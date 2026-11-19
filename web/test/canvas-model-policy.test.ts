@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { canvasConnectionError } from "../src/lib/canvas/canvas-connection-policy";
+import { planBatchConnections } from "../src/lib/canvas/canvas-batch-connection";
 import { buildGenerationConfig, resolveCanvasGenerationModel } from "../src/lib/canvas/canvas-project-generation";
 import { defaultModelCapabilityConfig } from "../src/lib/model-capabilities";
 import { groupModelsByDisplayName, inferVideoOperation, modelCompatibilityError, modelGroupReferenceLimits, resolveCompatibleModel, resolveModelGenerationDefaults, resolveModelVideoBooleanOptions } from "../src/lib/model-selection";
@@ -383,19 +384,23 @@ describe("画布连线能力", () => {
         expect(canvasConnectionError(config, nodes, [], { fromNodeId: "video", toNodeId: "target" })).toContain("不能连接参考视频");
     });
 
-    test("Seedance 2.0 合计 12 个素材后拒绝再添加，2.5 为 50 个", () => {
-        for (const [model, total] of [["seedance-2.0", 12], ["seedance-2.5", 50]] as const) {
-            const value = `relay::${model}`;
-            const profile = defaultModelCapabilityConfig("full-video", model);
-            const config: AiConfig = {
-                ...defaultConfig,
-                channels: [{ id: "relay", name: "渠道", baseUrl: "https://api.example.com", apiKey: "test-key", apiFormat: "openai", models: [model], modelProfiles: [{ model, capability: "video", billingMode: "per_second", unitPriceMicrocredits: 1, capabilityConfig: profile, capabilitySource: "user" }] }],
-                models: [value],
-                videoModels: [value],
-                videoModel: value,
-                model: value,
-            };
-            const nodes = [node("target", CanvasNodeType.Config, "video")];
+    test("Seedance 两代同时可用时，按当前节点模型对单条和批量连线执行 12/50 上限", () => {
+        const models = ["seedance-2.0", "seedance-2.5"];
+        const modelProfiles = models.map(model => ({
+            model, capability: "video" as const, protocol: "full-video" as const,
+            capabilityConfig: defaultModelCapabilityConfig("full-video", model), capabilitySource: "user" as const,
+        }));
+        const options = models.map(model => `relay::${model}`);
+        const config: AiConfig = {
+            ...defaultConfig,
+            channels: [{ id: "relay", name: "渠道", baseUrl: "https://api.example.com", apiKey: "test-key", apiFormat: "openai", models, modelProfiles }],
+            models: options, videoModels: options, videoModel: options[1], model: options[1],
+        };
+        for (const { model, capabilityConfig: profile } of modelProfiles) {
+            const total = model === "seedance-2.0" ? 12 : 50;
+            const target = node("target", CanvasNodeType.Config, "video");
+            target.metadata = { ...target.metadata, model: `relay::${model}` };
+            const nodes = [target];
             const connections: CanvasConnection[] = [];
             const imageCount = profile.video!.references.maxImages;
             const audioCount = profile.video!.references.maxAudios;
@@ -412,7 +417,14 @@ describe("画布连线能力", () => {
             expect(connections).toHaveLength(total);
             const extra = node("extra", CanvasNodeType.Image);
             nodes.push(extra);
-            expect(canvasConnectionError(config, nodes, connections, { fromNodeId: "extra", toNodeId: "target" })).toContain(`合计最多 ${total} 个`);
+            const reason = canvasConnectionError(config, nodes, connections, { fromNodeId: "extra", toNodeId: "target" });
+            expect(reason).toContain(`合计最多 ${total} 个`);
+            const plan = planBatchConnections({ sourceNodeIds: [...connections.map(edge => edge.fromNodeId), extra.id],
+                targetNodeId: target.id, nodes, connections: [], config, allowCapacityOverflow: true });
+            expect(plan.connections).toHaveLength(total);
+            expect(plan.skipped).toEqual([{ nodeId: extra.id, reason }]);
+            const withoutExplicitModel = node(target.id, CanvasNodeType.Config, "video");
+            expect(canvasConnectionError({ ...config, videoModel: `relay::${model}` }, [withoutExplicitModel, ...nodes.slice(1)], connections, { fromNodeId: extra.id, toNodeId: target.id })).toBe(reason);
         }
     });
 

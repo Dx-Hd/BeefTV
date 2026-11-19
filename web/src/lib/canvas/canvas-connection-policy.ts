@@ -1,12 +1,13 @@
 import { maxModelInputCapacity, maxModelTotalReferenceCapacity, type ModelInputSummary } from "@/lib/model-selection";
 import { isCanvasMediaNode } from "@/lib/canvas/canvas-node-semantics";
+import { resolveCanvasGenerationModel } from "@/lib/canvas/canvas-generation-config";
 import { canNodeAcceptInputConnection, getNodeAcceptedInputKinds, getNodeGenerationMode, getNodeInputKind, getNodeMaxInputCount } from "@/lib/canvas/node-registry";
 import type { AiConfig } from "@/stores/use-config-store";
 import { CanvasNodeType, type CanvasConnection, type CanvasDisplayConnection, type CanvasNodeData } from "@/types/canvas";
 
 type ConnectionCandidate = Pick<CanvasConnection, "fromNodeId" | "toNodeId">;
 type CanvasConnectionPolicyOptions = {
-    // 仅跳过参考素材数量上限，媒体类型不兼容仍然拒绝。
+    // 批量建节点可跳过分类配额，仍执行所选模型的合计上限。
     ignoreCapacity?: boolean;
 };
 
@@ -69,7 +70,8 @@ export function canvasConnectionError(config: AiConfig, nodes: CanvasNodeData[],
         return options.ignoreCapacity ? "" : capacityError(config, mode, "image", visualInputCount, "参考图");
     }
     if (mode === "video") {
-        const maximum = options.ignoreCapacity ? null : maxModelTotalReferenceCapacity(config);
+        const selected = resolveCanvasGenerationModel(config, target.metadata?.model, "video") || resolveCanvasGenerationModel(config, config.videoModel, "video");
+        const maximum = maxModelTotalReferenceCapacity(config, selected);
         const total = visualInputCount + input.videoCount + input.audioCount;
         if (maximum !== null && total > maximum) return `已配置模型参考素材合计最多 ${maximum} 个（含图片、视频与音频）`;
         return options.ignoreCapacity ? "" : capacityError(config, mode, "image", visualInputCount, "参考图") || capacityError(config, mode, "video", input.videoCount, "参考视频") || capacityError(config, mode, "audio", input.audioCount, "参考音频");

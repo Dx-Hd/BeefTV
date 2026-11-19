@@ -95,7 +95,7 @@ describe("large canvas media rendering", () => {
     test("does not eagerly load or resize LibTV thumbnails", () => {
         expect(canvasNodeContentSource).toContain('loading="lazy"');
         expect(canvasNodeContentSource).not.toContain('importedFromLibTV ? "eager"');
-        expect(canvasNodeContentSource).toContain("if (importedFromLibTV) return;");
+        expect(canvasNodeContentSource).toMatch(/if \([^\n]*\bimportedFromLibTV\) return;/);
     });
 
     test("keeps canvas node action context stable across viewport renders", () => {
@@ -138,7 +138,7 @@ describe("audio canvas interaction", () => {
         expect(canvasNodeContentSource.match(/function AudioNodeContent[\s\S]*?\n}\n/)?.[0] || "").not.toContain("useNodeResourceUrl");
         expect(canvasAudioPlayerSource).not.toContain("播放结束，点击重新播放");
         expect(canvasAudioPlayerSource).not.toContain("pr-24");
-        expect(canvasAudioPlayerSource).toContain("formatAudioTime(snapshot.currentTimeMs)}/{durationMs ? formatAudioTime(durationMs) : \"--:--\"");
+        expect(canvasAudioPlayerSource).toContain('aria-valuetext={`${formatAudioTime(snapshot.currentTimeMs, true)} / ${durationMs ? formatAudioTime(durationMs, true) : "--:--"}`}');
     });
 
     test("isolates player controls from canvas gestures", () => {

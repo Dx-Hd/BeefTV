@@ -406,8 +406,8 @@ export function maxModelInputCapacity(config: AiConfig, capability: "image" | "v
     }, 0);
 }
 
-export function maxModelTotalReferenceCapacity(config: AiConfig) {
-    const options = selectableModelsByCapability(config, "video");
+export function maxModelTotalReferenceCapacity(config: AiConfig, selected?: string) {
+    const options = selected ? [selected] : selectableModelsByCapability(config, "video");
     if (!options.length) return null;
     if (options.some((model) => !hasDeclaredModelCapability(config, model, "video"))) return null;
     let maximum: number | null = null;
