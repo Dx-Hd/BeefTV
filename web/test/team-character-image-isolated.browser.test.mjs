@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,12 +18,18 @@ for (const count of [1, 2]) test(`团队画布角色图片 ${count === 1 ? "单�
     let vite;
     let browser;
     try {
+        const port = await new Promise((done, fail) => {
+            const probe = createNetServer().once("error", fail).listen(0, "127.0.0.1", () => {
+                const { port } = probe.address();
+                probe.close(() => done(port));
+            });
+        });
         vite = await createServer({
             root, configFile: false, envFile: false, envPrefix: "SYNTHETIC_FIXTURE_", publicDir: false,
             cacheDir: join(sandbox, "vite-cache"), plugins: [react()],
             resolve: { alias: { "@": join(root, "src") } },
             define: { __APP_VERSION__: '"fixture"', __APP_CHANGELOG__: '""', __BEEFTV_HEAVY_MEDIA_ENABLED__: "false", "import.meta.env.VITE_CANVAS_LOCAL_MODE": '"true"', "import.meta.env.VITE_CANVAS_BACKEND_URL": '"/api"' },
-            server: { host: "127.0.0.1", port: 0, hmr: false, watch: { ignored: ["**/*"] } }, logLevel: "silent",
+            server: { host: "127.0.0.1", port, strictPort: true, hmr: false, watch: { ignored: ["**/*"] } }, logLevel: "silent",
         });
         await vite.listen();
         const address = vite.httpServer?.address();
@@ -104,7 +111,7 @@ for (const count of [1, 2]) test(`团队画布角色图片 ${count === 1 ? "单�
             return route.fulfill({ status: 404, json: { code: 404, msg: "未配置的测试接口" } });
         });
         try {
-            await page.goto(`${origin}/team.html`);
+            await page.goto(`${origin}/team.html`, { waitUntil: "domcontentloaded", timeout: 60000 });
             await page.getByRole("button", { name: "按团队编号登录", exact: true }).click();
             await page.getByLabel("团队编号").fill("team");
             await page.getByLabel("成员账号").fill("fixture");
