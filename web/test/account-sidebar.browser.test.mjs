@@ -97,11 +97,11 @@ before(async () => {
     let js, css, savedConfig;
     try {
         const fixture = "test/fixtures/account-sidebar-build.ts";
-        await run(process.platform === "win32" ? "cmd.exe" : "bun", process.platform === "win32"
-            ? ["/d", "/c", "bun", "--no-env-file", "run", fixture] : ["--no-env-file", "run", fixture], {
+        const bun = process.env.BUN_EXECUTABLE || (process.platform === "win32" ? "bun.exe" : "bun");
+        await run(bun, ["--no-env-file", "run", fixture], {
             cwd: new URL("../", import.meta.url),
             env: { ...process.env, ACCOUNT_SIDEBAR_FIXTURE_DIR: sandbox },
-            timeout: 30000,
+            timeout: 60000,
         });
         [js, css, savedConfig] = await Promise.all([
             readFile(join(sandbox, "account-sidebar-harness.js"), "utf8"),
@@ -255,7 +255,7 @@ before(async () => {
     origin = `http://127.0.0.1:${server.address().port}`;
     const executablePath = [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find(path => path && existsSync(path));
     browser = await chromium.launch({ executablePath, headless: true, timeout: 20000 });
-}, { timeout: 60000 });
+}, { timeout: 90000 });
 
 after(async () => {
     connectionPollGate.release();

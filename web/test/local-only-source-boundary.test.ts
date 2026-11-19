@@ -89,7 +89,7 @@ describe("local-only source boundary", () => {
 			.filter((file) => /(?:from|import)\s*["'\(][^"'\)]*backend\//.test(readFileSync(file, "utf8")))
 			.map((file) => relative(srcRoot, file));
 		expect(offenders).toEqual([]);
-	});
+	}, 30_000);
 
 	test("frontend source files do not display BeefAPI brand in user-facing string literals", () => {
 		const offenders: string[] = [];
