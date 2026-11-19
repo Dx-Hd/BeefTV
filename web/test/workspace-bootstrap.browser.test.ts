@@ -19,7 +19,7 @@ beforeAll(async () => {
     };
     const build = await Bun.build({
         entrypoints: [import.meta.dir + "/fixtures/workspace-bootstrap-harness.tsx"], target: "browser",
-        define: { "process.env.NODE_ENV": '"production"' },
+        define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' },
         plugins: [{ name: "bootstrap-dependencies", setup(builder) {
             builder.onResolve({ filter: /^@\// }, args => args.path in stubs
                 ? { path: args.path, namespace: "bootstrap-test" }

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 import { existsSync, mkdirSync } from "node:fs";
 import postcss from "postcss";
 import tailwindcss from "@tailwindcss/postcss";
@@ -12,7 +13,7 @@ beforeAll(async () => {
         "@/services/diagnostics/diagnostics-api": `export const previewDiagnosticBundle=async()=>({taskCount:0,apiCallCount:0,updateLog:{status:'available',lines:4,truncated:false}}); export const exportDiagnosticBundle=async()=>({bundleId:'DIAG_FIXTURE'}); export const downloadDiagnosticBundle=async()=>{window.exported++;return 'saved'};`,
         "@/services/diagnostics/client-diagnostics": `export const getClientDiagnosticEvents=()=>[]; export const getClientDiagnosticSnapshot=async()=>({events:[],coverage:{status:'available',launchId:'fixture-launch',sessionCount:1,retainedCount:0,exportedCount:0,droppedCount:0,expiredCount:0,writeErrorCount:0,readErrorCount:0,maxAgeHours:24,maxEvents:500,maxBytes:524288,persisted:true}}); export const getDiagnosticRuntime=()=>({}); export const taskDiagnosticHeaders=()=>({}); export const getDiagnosticTraceId=()=>''; export const recordDiagnosticEvent=()=>{};`,
     };
-    const build = await Bun.build({ entrypoints: [import.meta.dir+"/fixtures/update-diagnostics-harness.tsx"], target: "browser", define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"', "__APP_VERSION__": '"v1.7.20"' }, plugins: [{ name: "aliases", setup(builder) {
+    const build = await Bun.build({ entrypoints: [import.meta.dir+"/fixtures/update-diagnostics-harness.tsx"], target: "browser", define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"', "__APP_VERSION__": '"v1.7.20"' }, plugins: [unusedFFmpegAssetUrls, { name: "aliases", setup(builder) {
         builder.onResolve({ filter: /^@\// }, args => args.path in stubs ? { path: args.path, namespace: "stub" } : { path: Bun.resolveSync("../src/"+args.path.slice(2), import.meta.dir) });
         builder.onLoad({ filter: /.*/, namespace: "stub" }, args => ({ contents: stubs[args.path], loader: "tsx", resolveDir: import.meta.dir }));
     } }] });

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 import type { BunPlugin } from "bun";
 import { existsSync } from "node:fs";
 import { chromium, type Browser, type Page } from "playwright";
@@ -20,7 +21,7 @@ const recoveredAsset = {
 beforeAll(async () => {
     // CI pins Bun 1.3.9, whose build API does not resolve every tsconfig path
     // alias transitively. Resolve the repository's one alias explicitly.
-    const plugins: BunPlugin[] = [{ name: "test-source-alias", setup(builder) {
+    const plugins: BunPlugin[] = [unusedFFmpegAssetUrls, { name: "test-source-alias", setup(builder) {
         builder.onResolve({ filter: /^@\// }, (args) => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));
     } }];
     const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/video-recovery-harness.tsx"], plugins, target: "browser", define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' } });

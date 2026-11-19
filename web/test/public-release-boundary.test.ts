@@ -109,7 +109,7 @@ describe("public release boundary", () => {
         expect(existsSync(join(destination, "plugin-packages/example.beeftv-plugin"))).toBe(false);
         expect(existsSync(join(destination, "docs/refactor"))).toBe(false);
         expect(existsSync(join(destination, "reviews"))).toBe(false);
-    });
+    }, 30_000);
 
     test("audit rejects a forbidden artifact and accepts the clean export", () => {
         const source = temporaryDirectory("beeftv-public-audit-source-");

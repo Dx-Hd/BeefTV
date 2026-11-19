@@ -42,6 +42,7 @@ afterAll(async () => { await browser?.close(); server?.stop(true); });
 
 test("official-only account can cancel CNY confirmation without creating a task", async () => {
     await page.goto(server.url.toString());
+    const initialNodes = JSON.parse(await page.locator("#snapshot").innerText()).nodes;
     const start = page.getByRole("button", { name: "开始批量超分", exact: true });
     await start.click();
     const dialog = page.getByRole("dialog");
@@ -50,7 +51,7 @@ test("official-only account can cancel CNY confirmation without creating a task"
     await dialog.getByRole("button", { name: /取\s*消/ }).click();
     await dialog.waitFor({ state: "hidden" });
     expect(creates).toHaveLength(0);
-    expect(JSON.parse(await page.locator("#snapshot").innerText()).nodes).toHaveLength(2);
+    expect(JSON.parse(await page.locator("#snapshot").innerText()).nodes).toEqual(initialNodes);
 }, 15_000);
 
 test("confirmation submits one official task and repeats only query the original", async () => {

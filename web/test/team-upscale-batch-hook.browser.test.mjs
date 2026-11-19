@@ -28,7 +28,8 @@ test("批量超分确认只展示积分，取消不显示成功", { timeout: 900
             if (url.pathname === "/src/pages/canvas/team-upscale-executor.ts") return route.fulfill({ contentType: "application/javascript", body: `export async function executeTeamUpscale() { throw new Error("unexpected single operation"); }
 export async function executeTeamUpscaleBatch(input) {
   if (!input.sourceNodeIds.length) throw new Error("请选择图片素材");
-  const confirmed = await input.confirm({ items: [{}, {}], totalPoints: 16 }, input.signal);
+  const items = input.sourceNodeIds.map(() => ({ pricing: { mediaType: "image", points: 8 } }));
+  const confirmed = await input.confirm({ items, totalPoints: 16 }, input.signal);
   return { recovered: false, submitted: confirmed };
 }` });
             return route.continue();
@@ -37,7 +38,7 @@ export async function executeTeamUpscaleBatch(input) {
         await page.waitForFunction(() => Boolean(window.upscaleHookFixture));
         await page.evaluate(() => { window.pendingBatchHook = window.upscaleHookFixture.runBatch(); });
         const confirmation = page.getByRole("dialog").filter({ hasText: "确认团队批量超分" });
-        await confirmation.getByText("本次超分 2 张图片，预计使用 16 积分。").waitFor();
+        await confirmation.getByText("source-1：8 积分；source-2：8 积分。本次共预留 16 积分。", { exact: true }).waitFor();
         assert.doesNotMatch(await confirmation.innerText(), /[¥￥]|人民币|API 成本/);
         await confirmation.getByRole("button", { name: /取\s*消/ }).click();
         await confirmation.waitFor({ state: "hidden" });
