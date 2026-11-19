@@ -24,6 +24,7 @@ const activeCleanups = new Map<string, () => void>();
 const activatingPromises = new Map<string, Promise<boolean>>();
 /** 每个已激活插件加载的入口地址；从文件夹重新安装后地址变了，就要换成新代码。 */
 const loadedEntries = new Map<string, string>();
+const failedEntries = new Map<string, string>();
 
 /** 地址带上安装内容的指纹（没有时用版本号），同版本重新安装也会加载新模块而不是浏览器缓存里的旧模块。 */
 function clientEntryFor(pluginId: string, manifest?: PluginManifest | PluginManifestV2): string | undefined {
@@ -161,7 +162,7 @@ export async function loadAndActivateClientPlugin(
         }
 
         const clientEntry = clientEntryFor(pluginId, manifest);
-        if (!clientEntry) {
+        if (!clientEntry || failedEntries.get(pluginId) === clientEntry) {
             return false;
         }
 
@@ -177,9 +178,15 @@ export async function loadAndActivateClientPlugin(
                 timeoutMs,
                 reportBackendError: true,
             });
-            if (activated) loadedEntries.set(pluginId, clientEntry);
+            if (activated) {
+                loadedEntries.set(pluginId, clientEntry);
+                failedEntries.delete(pluginId);
+            } else {
+                failedEntries.set(pluginId, clientEntry);
+            }
             return activated;
         } catch (err) {
+            failedEntries.set(pluginId, clientEntry);
             const message = err instanceof Error ? err.message : String(err);
             disposePluginContributions(pluginId);
             usePluginStore.getState().setError(pluginId, message);
@@ -205,6 +212,7 @@ export function deactivateClientPlugin(pluginId: string): void {
     const cleanup = activeCleanups.get(pluginId);
     activeCleanups.delete(pluginId);
     loadedEntries.delete(pluginId);
+    failedEntries.delete(pluginId);
     if (cleanup) {
         cleanup();
     } else {
@@ -213,6 +221,7 @@ export function deactivateClientPlugin(pluginId: string): void {
 }
 
 export function deactivateAllClientPlugins(): void {
+    failedEntries.clear();
     for (const pluginId of Array.from(activeCleanups.keys())) {
         deactivateClientPlugin(pluginId);
     }
@@ -277,6 +286,7 @@ export function syncActiveClientPlugins(changedPluginId?: string): void {
     const installationsById = new Map(storeState.installations.map((inst) => [inst.manifest.id, inst]));
 
     if (changedPluginId) {
+        failedEntries.delete(changedPluginId);
         const inst = installationsById.get(changedPluginId);
         const localEnabled = inst ? inst.enabled : false;
         if (!isPluginEffectivelyEnabled(changedPluginId, localEnabled)) {

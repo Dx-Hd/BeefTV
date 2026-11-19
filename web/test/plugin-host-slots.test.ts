@@ -10,6 +10,7 @@ import {
     activateClientPluginModule,
     deactivateAllClientPlugins,
     deactivateClientPlugin,
+    loadAndActivateClientPlugin,
     syncActiveClientPlugins,
 } from "../src/lib/plugins/plugin-client-loader";
 import {
@@ -338,6 +339,33 @@ describe("plugin host slots, events, and lifecycle", () => {
 
         disposePluginEvents(pluginId);
         expect(getPluginEventListenerCount("generation.submitted")).toBe(0);
+    });
+
+    test("a failing plugin entry is not retried automatically at the same revision", async () => {
+        const manifest = {
+            id: "missing-client-fixture",
+            name: "Missing client fixture",
+            version: "1.0.0",
+            client: "fixture-client.js",
+            permissions: [],
+            contributes: {},
+        };
+        usePluginStore.getState().ensurePlugin(manifest);
+        let writes = 0;
+        const unsubscribe = usePluginStore.subscribe((next, previous) => {
+            if (next.runtimeStatuses !== previous.runtimeStatuses) writes++;
+        });
+        try {
+            expect(await loadAndActivateClientPlugin(manifest.id, { manifest })).toBe(false);
+            expect(usePluginStore.getState().runtimeStatuses[manifest.id]).toBe("invalid");
+            expect(await loadAndActivateClientPlugin(manifest.id, { manifest })).toBe(false);
+            expect(writes).toBe(1);
+            expect(await loadAndActivateClientPlugin(manifest.id, { manifest: { ...manifest, version: "2.0.0" } })).toBe(false);
+            expect(writes).toBe(2);
+        } finally {
+            unsubscribe();
+            deactivateClientPlugin(manifest.id);
+        }
     });
 
     test("activateClientPluginModule isolates faulty plugins, rolls back partial slots, and marks invalid", async () => {
