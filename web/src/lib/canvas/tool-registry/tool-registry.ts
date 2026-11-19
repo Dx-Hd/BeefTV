@@ -4,6 +4,7 @@ import { createElement } from "react";
 import type { FloatingDockEntry } from "@/components/ui/aceternity/floating-dock";
 import { ART_CRITIQUE_NODE_TYPE } from "@/lib/art-critique/contracts";
 import { listCreatableNodeDefinitions } from "@/lib/canvas/node-registry";
+import { isTeamCanvasContext } from "@/services/team-canvas-session";
 
 import type { AddNodeMenuCommand, AddNodeMenuContext, NodeToolbarGroup, ToolCategory, ToolContext, ToolDefinition, ToolbarId, ToolbarPrefs } from "./tool-definition";
 
@@ -61,7 +62,8 @@ function getPluginNodeMenuCommands(suppressedNodeTypes?: ReadonlySet<string>): A
                 icon: definition.icon || createElement(FallbackIcon, { "aria-hidden": true }),
                 section: "node",
                 defaultOrder: 1000 + index,
-                applicable: (ctx: AddNodeMenuContext) => !ctx.enabledPluginIds || ctx.enabledPluginIds.has(pluginId),
+                applicable: (ctx: AddNodeMenuContext) => !ctx.enabledPluginIds || ctx.enabledPluginIds.has(pluginId) ||
+                    (definition.type === ART_CRITIQUE_NODE_TYPE && isTeamCanvasContext()),
                 run: (ctx: AddNodeMenuContext) => ctx.handlers.onAddExtensionNode(definition.type),
             };
         });

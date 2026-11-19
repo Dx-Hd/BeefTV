@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { APP_STATE_STORE_NAME, localForageInstance } from "@/lib/localforage-storage";
 import { getActiveUserScope, onStorageNamespaceChange, setWorkspaceStorageScope } from "@/lib/user-scope";
 import { isEmbeddedRuntime } from "@/lib/embedded-runtime";
+import "@/lib/plugins/builtin/ai-art-critique";
 import { ApiError } from "@/services/api/request";
 import { teamCanvasRevision, teamMemberMe, type TeamSession } from "@/services/api/team-member";
 import { clearTeamResourceCache } from "@/services/resource-blob-cache";

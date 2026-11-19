@@ -73,9 +73,10 @@ export function AiArtCritiqueModal({ canvasId, node, upstreamNodes, open, onClos
     const effectiveConfig = useEffectiveConfig();
     const selectedCritiqueModel = effectiveConfig.textModel.trim();
     const configuredCritiqueModelLabel = selectedCritiqueModel ? modelOptionLabel(effectiveConfig, selectedCritiqueModel) : "未配置文本/视觉理解模型";
-    const enabled = usePluginStore((state) => state.pluginStates[ART_CRITIQUE_PLUGIN_ID]?.effectiveEnabled ?? (ART_CRITIQUE_PLUGIN_ID in state.runtimeStatuses ? state.runtimeStatuses[ART_CRITIQUE_PLUGIN_ID] === "enabled" : Boolean(state.installations.find((item) => item.manifest.id === ART_CRITIQUE_PLUGIN_ID)?.enabled)));
+    const pluginEnabled = usePluginStore((state) => state.pluginStates[ART_CRITIQUE_PLUGIN_ID]?.effectiveEnabled ?? (ART_CRITIQUE_PLUGIN_ID in state.runtimeStatuses ? state.runtimeStatuses[ART_CRITIQUE_PLUGIN_ID] === "enabled" : Boolean(state.installations.find((item) => item.manifest.id === ART_CRITIQUE_PLUGIN_ID)?.enabled)));
     const input = useMemo(() => { const images = upstreamNodes.filter(isArtCritiqueImageInput); return images.length === 1 ? images[0] : undefined; }, [upstreamNodes]);
     const teamContext = isTeamCanvasContext();
+    const enabled = teamContext || pluginEnabled;
     const team = useTeamArtCritique(open && teamContext, node, input);
     const verifiedTeamState = team.report.status === "verified" || team.report.status === "stale" ? team.report.state : undefined;
     const state = teamContext ? verifiedTeamState || createDefaultArtCritiqueState() : node?.metadata?.artCritique || createDefaultArtCritiqueState();
@@ -172,7 +173,6 @@ export function AiArtCritiqueModal({ canvasId, node, upstreamNodes, open, onClos
         if (abortRef.current) return;
         if (isTeamCanvasContext()) {
             if (!teamContext) setLocalError(TEAM_ART_CRITIQUE_UNAVAILABLE);
-            else if (!enabled) setLocalError("插件尚未启用，请先到插件管理中开启 AI 审美批改");
             else await team.run();
             return;
         }
