@@ -1,10 +1,15 @@
-import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { after as afterAll, before as beforeAll, beforeEach, test } from "node:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
-import { chromium, type Browser } from "playwright";
+import { join, resolve } from "node:path";
+import { Readable } from "node:stream";
+import react from "@vitejs/plugin-react";
+import { chromium, type Browser, type Page } from "playwright";
+import { expect } from "playwright/test";
+import { createServer, type ViteDevServer } from "vite";
 
-let browser: Browser, server: ReturnType<typeof Bun.serve>;
+let browser: Browser, server: ViteDevServer, origin: string;
 let scratch: string;
 const resources = new Map<string, { bytes: Buffer; kind: string; mimeType: string }>();
 const chats: Record<string, any>[] = [], supplements: Record<string, any>[] = [];
@@ -37,21 +42,10 @@ beforeAll(async () => {
     jpeg = readFileSync(scratch + "/portrait.jpg");
     wav = readFileSync(scratch + "/beat.wav"); video = readFileSync(scratch + "/motion.mp4");
     longWav = readFileSync(scratch + "/long-beat.wav");
-    const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/assistant-input-harness.tsx"], target: "browser", define: {
-        "import.meta.env.DEV": "false", "import.meta.env.PROD": "true", "import.meta.env.MODE": '"production"', "import.meta.env.VITE_CANVAS_LOCAL_MODE": '"true"',
-        "import.meta.env.VITE_CANVAS_BACKEND_URL": '"/api"', "process.env.NODE_ENV": '"production"',
-    }, plugins: [{ name: "test-source", setup(builder) {
-        builder.onResolve({ filter: /^@\/components\/model-logo$/ }, () => ({ path: "model-logo", namespace: "test-icons" }));
-        builder.onLoad({ filter: /.*/, namespace: "test-icons" }, () => ({ contents: "export function ModelLogo() { return null; }", loader: "js" }));
-        builder.onResolve({ filter: /^@\// }, args => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));
-    } }] });
-    if (!build.success) throw new Error(build.logs.join("\n"));
-    const js = await build.outputs.find(output => output.path.endsWith(".js"))!.text(), css = await build.outputs.find(output => output.path.endsWith(".css"))?.text() || "";
+    const root = resolve(import.meta.dirname, "..");
     const ok = (data: unknown) => Response.json({ code: 0, data });
-    server = Bun.serve({ port: 0, async fetch(req) {
+    const respond = async (req: Request) => {
         const pathname = new URL(req.url).pathname;
-        if (pathname === "/harness.js") return new Response(js, { headers: { "content-type": "application/javascript" } });
-        if (pathname === "/harness.css") return new Response(css, { headers: { "content-type": "text/css" } });
         if (pathname === "/api/agent-clients" && req.method === "POST") {
             externalConnections.push(await req.json());
             return ok({ client: { id: "external-fixture", kind: "codex", label: "Codex", mode: "read-write" }, setup: { kind: "codex", title: "Codex", command: "beeftv connect fixture-only" } });
@@ -117,16 +111,55 @@ beforeAll(async () => {
             return new Response(JSON.stringify({ type: "turn_end", ...turn }) + "\n", { headers: { "content-type": "application/x-ndjson" } });
         }
         if (pathname.startsWith("/api/")) return ok({});
-        return new Response('<html><meta name="viewport" content="width=device-width"><style>:root{--background:#fff;--foreground:#222;--muted:#f4f4f4;--muted-foreground:#666;--border:#ddd;--card:#fff;--fs-body:14px}*{box-sizing:border-box}body{margin:0}</style><link rel="stylesheet" href="/harness.css"><div id="root"></div><script type="module" src="/harness.js"></script></html>', { headers: { "content-type": "text/html" } });
-    } });
+        const markup = '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>:root{--background:#fff;--foreground:#222;--muted:#f4f4f4;--muted-foreground:#666;--border:#ddd;--card:#fff;--fs-body:14px}*{box-sizing:border-box}body{margin:0}</style></head><body><div id="root"></div><script type="module" src="/test/fixtures/assistant-input-harness.tsx"></script></body></html>';
+        return new Response(await server.transformIndexHtml(pathname, markup), { headers: { "content-type": "text/html; charset=utf-8" } });
+    };
+    server = await createServer({
+        root, configFile: false, envFile: false, envPrefix: "ASSISTANT_INPUT_FIXTURE_", publicDir: false, cacheDir: join(scratch, "vite"),
+        define: { __APP_VERSION__: '"fixture"', __BEEFTV_HEAVY_MEDIA_ENABLED__: "false", "import.meta.env.VITE_CANVAS_LOCAL_MODE": '"true"', "import.meta.env.VITE_CANVAS_BACKEND_URL": '"/api"' },
+        resolve: { alias: { "@": join(root, "src") } },
+        plugins: [react(), {
+            name: "assistant-input-fixture",
+            configureServer(vite) {
+                vite.middlewares.use(async (request, response, next) => {
+                    if (!request.url) return next();
+                    const url = new URL(request.url, origin);
+                    if (url.pathname !== "/" && !url.pathname.startsWith("/api/")) return next();
+                    try {
+                        const input = new Request(url, {
+                            method: request.method,
+                            headers: new Headers(request.rawHeaders.reduce<[string, string][]>((headers, value, index, all) => {
+                                if (index % 2 === 0) headers.push([value, all[index + 1]!]);
+                                return headers;
+                            }, [])),
+                            ...(request.method === "GET" || request.method === "HEAD" ? {} : { body: Readable.toWeb(request), duplex: "half" }),
+                        } as RequestInit);
+                        const mocked = await respond(input);
+                        response.writeHead(mocked.status, Object.fromEntries(mocked.headers));
+                        response.end(Buffer.from(await mocked.arrayBuffer()));
+                    } catch (error) { next(error); }
+                });
+            },
+        }],
+        server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    });
+    await server.listen();
+    const address = server.httpServer?.address();
+    if (!address || typeof address === "string") throw new Error("Fixture did not listen on a loopback port");
+    origin = `http://127.0.0.1:${address.port}`;
     const executablePath = [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find((item): item is string => Boolean(item && existsSync(item)));
     browser = await chromium.launch({ executablePath, headless: true });
-}, 60000);
-afterAll(async () => { await browser?.close(); server?.stop(true); if (scratch) rmSync(scratch, { recursive: true, force: true }); });
+}, { timeout: 60000 });
+afterAll(async () => { releaseFirstPreview?.(); await browser?.close(); await server?.close(); if (scratch) rmSync(scratch, { recursive: true, force: true }); });
 beforeEach(() => { registeredAssets.length = 0; });
 
-test("real Sidebar handles file, paste, drop, attachment-only, purpose/range, draft restore and busy supplement", async () => {
-    const page = await browser.newPage({ viewport: { width: 390, height: 900 } }); await page.goto(server.url.toString().replace("localhost", "127.0.0.1"));
+async function openFixture(page: Page) {
+    await page.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    await page.goto(origin);
+}
+
+test("real Sidebar handles file, paste, drop, attachment-only, purpose/range, draft restore and busy supplement", { timeout: 60000 }, async () => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 900 } }); await openFixture(page);
     await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>('button[aria-label="添加参考素材"]')?.disabled);
     await page.locator('input[type="file"]').setInputFiles({ name: "portrait.jpg", mimeType: "image/jpeg", buffer: jpeg });
     await page.getByRole("combobox", { name: "portrait.jpg 的用途" }).waitFor();
@@ -184,14 +217,14 @@ test("real Sidebar handles file, paste, drop, attachment-only, purpose/range, dr
     expect(await page.getByRole("button", { name: "停止", exact: true }).count()).toBe(0);
     expect(chats).toHaveLength(2);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await page.screenshot({ path: "/tmp/beeftv-assistant-input-ui.png" }); await page.close();
+    await page.screenshot({ path: join(scratch, "beeftv-assistant-input-ui.png") }); await page.close();
     // 这条用例串了文件、粘贴、拖放和草稿恢复；机器繁忙时 30 秒会不够，超时会被 bun 杀掉
     // 共享浏览器，连累同文件其余用例，所以和其他重用例一样给 60 秒。
-}, 60000);
+});
 
-test("asset registration failure remains unsent; explicit upload retry keeps its idempotency key and invalid range blocks send", async () => {
+test("asset registration failure remains unsent; explicit upload retry keeps its idempotency key and invalid range blocks send", { timeout: 15000 }, async () => {
     const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
-    await page.goto(server.url.toString().replace("localhost", "127.0.0.1"));
+    await openFixture(page);
     await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>('button[aria-label="添加参考素材"]')?.disabled);
     const before = chats.length, firstKey = uploadKeys.length;
     failNextAsset = true;
@@ -232,11 +265,11 @@ test("asset registration failure remains unsent; explicit upload retry keeps its
     await page.waitForFunction(async () => (await (window as any).assistantInputFixture.draft())?.attachments.some((item: any) => item.name === "range.wav" && item.purpose === "first-frame"));
     expect(await legacy.locator('.ant-select').innerText()).toBe("首帧");
     await page.close();
-}, 15000);
+});
 
-test("native-local Sidebar publishes accepted uploads for immediate @ reuse, and removal preserves ownership", async () => {
+test("native-local Sidebar publishes accepted uploads for immediate @ reuse, and removal preserves ownership", { timeout: 15000 }, async () => {
     const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
-    await page.goto(server.url.toString().replace("localhost", "127.0.0.1"));
+    await openFixture(page);
     await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>('button[aria-label="添加参考素材"]')?.disabled);
     expect(await page.evaluate(() => (window as any).assistantInputFixture.nativeLocal())).toBe(true);
     await page.locator('input[type="file"]').setInputFiles({ name: "reuse.jpg", mimeType: "image/jpeg", buffer: jpeg });
@@ -263,11 +296,11 @@ test("native-local Sidebar publishes accepted uploads for immediate @ reuse, and
     expect(chats[before]?.attachments).toBeUndefined();
 
     await page.close();
-}, 15000);
+});
 
-test("missing resource duration is recovered from a real twelve-second WAV for registration, draft and range validation", async () => {
+test("missing resource duration is recovered from a real twelve-second WAV for registration, draft and range validation", { timeout: 15000 }, async () => {
     const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
-    await page.goto(server.url.toString().replace("localhost", "127.0.0.1"));
+    await openFixture(page);
     await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>('button[aria-label="添加参考素材"]')?.disabled);
     await page.locator('input[type="file"]').setInputFiles({ name: "twelve-seconds.wav", mimeType: "audio/wav", buffer: longWav });
     await page.getByRole("combobox", { name: "twelve-seconds.wav 的用途" }).waitFor();
@@ -283,12 +316,12 @@ test("missing resource duration is recovered from a real twelve-second WAV for r
     expect(await page.getByRole("button", { name: "发送", exact: true }).isDisabled()).toBe(true);
     expect(chats).toHaveLength(before);
     await page.close();
-}, 15000);
+});
 
-test("permission choices persist; trusted active mode locks the turn and supplements cannot elevate it", async () => {
+test("permission choices persist; trusted active mode locks the turn and supplements cannot elevate it", { timeout: 20000 }, async () => {
     running = false; cancelled = false;
     const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
-    await page.goto(server.url.toString().replace("localhost", "127.0.0.1"));
+    await openFixture(page);
     const selector = page.getByRole("combobox", { name: "助手权限" });
     await page.waitForFunction(() => !document.querySelector<HTMLInputElement>('input[aria-label="助手权限"]')?.disabled);
     const selectedText = () => selector.locator('xpath=ancestor::div[contains(@class,"ant-select")][1]').innerText();
@@ -327,13 +360,13 @@ test("permission choices persist; trusted active mode locks the turn and supplem
         return sidebars.length > 0 && sidebars.every(el => el.getAnimations().every(animation => animation.playState !== "running"));
     }, { timeout: 5000 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await page.screenshot({ path: "/tmp/beeftv-assistant-permissions-390.png" });
+    await page.screenshot({ path: join(scratch, "beeftv-assistant-permissions-390.png") });
     await page.close();
-}, 20000);
+});
 
-test("external Agent connection has no permission chooser and submits only the client kind", async () => {
+test("external Agent connection has no permission chooser and submits only the client kind", { timeout: 15000 }, async () => {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-    await page.goto(server.url.toString().replace("localhost", "127.0.0.1"));
+    await openFixture(page);
     await page.getByRole("button", { name: "连接外部 Agent", exact: true }).click();
     const panel = page.locator(".agent-connect-panel");
     await panel.getByText("连接后可使用 BeefTV 的全部创作工具。每次操作的审批由 Codex 负责。", { exact: true }).waitFor();
@@ -342,14 +375,14 @@ test("external Agent connection has no permission chooser and submits only the c
     await panel.getByRole("button", { name: "生成连接配置", exact: true }).click(); await connected;
     expect(externalConnections.at(-1)).toEqual({ kind: "codex" });
     await panel.getByRole("status").filter({ hasText: "等待工具连接" }).waitFor();
-    await page.screenshot({ path: "/tmp/beeftv-external-agent-connect.png" });
+    await page.screenshot({ path: join(scratch, "beeftv-external-agent-connect.png") });
     await page.close();
-}, 15000);
+});
 
-test("cross-canvas receipts report every target and one atomic undo refreshes all canvases only after success", async () => {
+test("cross-canvas receipts report every target and one atomic undo refreshes all canvases only after success", { timeout: 15000 }, async () => {
     running = false;
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-    await page.goto(server.url.toString().replace("localhost", "127.0.0.1"));
+    await openFixture(page);
     await page.waitForFunction(() => !document.querySelector<HTMLInputElement>('input[aria-label="助手权限"]')?.disabled);
     await page.getByRole("combobox", { name: "助手权限" }).click();
     await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').getByText("完全访问", { exact: true }).click();
@@ -371,15 +404,15 @@ test("cross-canvas receipts report every target and one atomic undo refreshes al
     expect(undoRequests).toHaveLength(before + 2);
     expect(undoRequests.at(-1)).toEqual({ canvasId: "input-canvas" });
     expect(await page.evaluate(() => (window as any).assistantInputFixture.changedCanvases())).toEqual(["input-canvas", "other-canvas", "input-canvas", "other-canvas"]);
-    await page.screenshot({ path: "/tmp/beeftv-assistant-cross-canvas-undo.png" });
+    await page.screenshot({ path: join(scratch, "beeftv-assistant-cross-canvas-undo.png") });
     await page.close();
-}, 15000);
+});
 
 for (const mode of ["markdown", "zip"] as const) {
-    test(`assistant installs ${mode} privately and sends the installed version pin`, async () => {
+    test(`assistant installs ${mode} privately and sends the installed version pin`, { timeout: 20000 }, async () => {
         running = false; installedSkills = [];
         const page = await browser.newPage();
-        await page.goto(server.url.toString().replace("localhost", "127.0.0.1"));
+        await openFixture(page);
         await page.getByRole("button", { name: "选择技能", exact: true }).click();
         await page.getByText("还没有已安装的技能。", { exact: true }).waitFor();
         await page.getByRole("button", { name: "安装技能", exact: true }).click();
@@ -398,5 +431,5 @@ for (const mode of ["markdown", "zip"] as const) {
         await page.getByRole("button", { name: "发送", exact: true }).click(); await sent;
         expect(chats.at(-1)?.skills).toEqual([{ skillId: "coffee", versionId: "coffee-v2", contentHash: "b".repeat(64) }]);
         await page.close();
-    }, 20000);
+    });
 }

@@ -15,7 +15,7 @@ function collectTestFiles(directory) {
 }
 
 function testCommand(files) {
-    return files.length === 1 && files[0].endsWith(".browser.test.mjs")
+    return files.length === 1 && /\.browser\.test\.m(?:js|ts)$/.test(files[0])
         ? ["node", "--test", files[0]]
         : [process.execPath, "test", ...files];
 }
@@ -71,7 +71,7 @@ if (import.meta.main) {
     const isolated = files.filter((file) => {
         // Browser suites own subprocesses and should not share a Bun worker with
         // shell-script tests or modules that replace browser globals.
-        if (/\.browser\.test\.(?:mjs|[jt]sx?)$/.test(file)) return true;
+        if (/\.browser\.test\.m?[jt]sx?$/.test(file)) return true;
         const source = readFileSync(join(root, file), "utf8");
         // Bun module replacements persist beyond mock.restore(); isolate their import graphs.
         if (source.includes("mock.module(")) return true;

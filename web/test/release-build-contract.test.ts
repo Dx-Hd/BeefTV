@@ -61,9 +61,9 @@ describe("desktop release build contract", () => {
         expect(afterFail).toEqual(["1.test.ts"]);
     });
 
-    test("runs Node browser tests with Node skip semantics", async () => {
+    test.each(["mjs", "mts"])("runs %s browser tests with Node skip semantics", async (extension) => {
         const directory = mkdtempSync(join(tmpdir(), "beeftv-browser-test-"));
-        const file = join(directory, "fixture.browser.test.mjs");
+        const file = join(directory, `fixture.browser.test.${extension}`);
         try {
             writeFileSync(file, 'import { test } from "node:test"; test("skipped", { skip: true }, () => { throw new Error("must not run"); });');
             expect(await runIsolatedPool([file], 1)).toBe(0);
