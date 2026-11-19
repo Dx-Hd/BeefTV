@@ -99,8 +99,10 @@ export function CanvasWorkflowEditorGraph({ definition, operations, selected, co
                         setLinkPoint(undefined);
                     }
                 } else if (gesture.current?.id) {
-                    const g = gesture.current;
-                    onMove(g.id!, { x: g.initialX + (event.clientX - g.x) / view.k, y: g.initialY + (event.clientY - g.y) / view.k });
+                    const { id, x, y, initialX, initialY } = gesture.current;
+                    const dx = event.clientX - x;
+                    const dy = event.clientY - y;
+                    if (dx || dy) onMove(id, { x: initialX + dx / view.k, y: initialY + dy / view.k });
                 }
                 gesture.current = undefined; setPreview(undefined);
             }}
