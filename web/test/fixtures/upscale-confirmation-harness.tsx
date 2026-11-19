@@ -12,21 +12,27 @@ import { createModelChannel, useConfigStore } from "../../src/stores/use-config-
 import { CanvasNodeType, type CanvasNodeData, type CanvasConnection } from "../../src/types/canvas";
 import { createCanvasPageUiStore } from "../../src/stores/canvas/use-canvas-page-ui-store";
 const pageUi = createCanvasPageUiStore();
+const root = document.getElementById("root")!;
+const resourceId = root.dataset.resourceId || "owned-source";
 
 setActiveUserScope("upscale-confirmation-test");
 useConfigStore.setState(state => ({ config: { ...state.config, channels: [createModelChannel({ id: "beeftv", pinned: true, enabled: true, credentialRef: "beeftv", baseUrl: "https://beeftv.app", models: [] })] } }));
 
 function Harness() {
     const [nodes, setNodes] = useState<CanvasNodeData[]>([
-        { id: "source", title: "原图", type: CanvasNodeType.Image, position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { status: "success", storageKey: "resource:owned-source", naturalWidth: 100, naturalHeight: 100 } },
+        { id: "source", title: "原图", type: CanvasNodeType.Image, position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { status: "success", storageKey: `resource:${resourceId}`, naturalWidth: 100, naturalHeight: 100 } },
         { id: "processor", type: CanvasNodeType.Upscale, position: { x: 200, y: 0 }, width: 360, height: 200, metadata: { upscale: createDefaultUpscaleSettings() } },
+        { id: "output", type: CanvasNodeType.Image, position: { x: 650, y: 0 }, width: 100, height: 100, metadata: {} },
     ]);
-    const [connections, setConnections] = useState<CanvasConnection[]>([{ id: "edge", fromNodeId: "source", toNodeId: "processor" }]);
+    const [connections, setConnections] = useState<CanvasConnection[]>([
+        { id: "edge", fromNodeId: "source", toNodeId: "processor" },
+        { id: "output-edge", fromNodeId: "processor", toNodeId: "output" },
+    ]);
     const [error, setError] = useState("");
     const [observed, setObserved] = useState("");
     const nodesRef = useRef(nodes); nodesRef.current = nodes;
     const connectionsRef = useRef(connections); connectionsRef.current = connections;
-    const { startUpscaleBatch } = useCanvasUpscaleBatch({ pageUi, projectId: "upscale-canvas", nodesRef, connectionsRef, setNodes, setConnections, prepareResource: async () => "owned-source", observeTask: task => setObserved(task.id) });
+    const { startUpscaleBatch } = useCanvasUpscaleBatch({ pageUi, projectId: "upscale-canvas", nodesRef, connectionsRef, setNodes, setConnections, prepareResource: async () => resourceId, observeTask: task => setObserved(task.id) });
     const processor = nodes.find(node => node.id === "processor")!;
     return <>
         <CanvasNodeGraphContext.Provider value={{ getUpstreamNodes: () => [nodes[0]], getNode: id => nodes.find(node => node.id === id) }}>
@@ -37,4 +43,4 @@ function Harness() {
         <pre id="snapshot" style={{ marginTop: 700 }}>{JSON.stringify({ nodes, observed, error })}</pre>
     </>;
 }
-createRoot(document.getElementById("root")!).render(<ConfigProvider><App><Harness /></App></ConfigProvider>);
+createRoot(root).render(<ConfigProvider><App><Harness /></App></ConfigProvider>);

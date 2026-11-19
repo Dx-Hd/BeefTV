@@ -27,6 +27,7 @@ import (
 	"infinite-canvas/backend/internal/beeftv"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/team"
+	"infinite-canvas/backend/internal/topaz"
 	"infinite-canvas/backend/internal/workspace"
 
 	"github.com/gin-gonic/gin"
@@ -36,17 +37,24 @@ import (
 func TestTeamUpscaleProductionRoutesAndWorker(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, scenario := range []struct {
-		name    string
-		role    string
-		unknown bool
-		video   bool
+		name     string
+		role     string
+		unknown  bool
+		video    bool
+		personal bool
+		browser  bool
 	}{
 		{name: "admin-completed", role: team.RoleAdmin},
 		{name: "editor-unknown", role: team.RoleEditor, unknown: true},
 		{name: "video-completed", role: team.RoleEditor, video: true},
 		{name: "video-unknown", role: team.RoleAdmin, video: true, unknown: true},
+		{name: "personal-image", personal: true},
+		{name: "personal-image-browser", personal: true, browser: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			if scenario.browser && os.Getenv("BEEFTV_PERSONAL_UPSCALE_BROWSER") != "1" {
+				t.Skip("set BEEFTV_PERSONAL_UPSCALE_BROWSER=1 to run Chromium against the owner router")
+			}
 			var original bytes.Buffer
 			imageData := image.NewNRGBA(image.Rect(0, 0, 3, 2))
 			imageData.Set(1, 1, color.NRGBA{R: 230, A: 255})
@@ -81,8 +89,18 @@ func TestTeamUpscaleProductionRoutesAndWorker(t *testing.T) {
 				options = []string{"upscale_factor", "H264_output"}
 				source = makeVideo("1")
 			}
+			result := source
+			if scenario.personal {
+				var encoded bytes.Buffer
+				output := image.NewNRGBA(image.Rect(0, 0, 2*width, 2*height))
+				output.Set(2, 2, color.NRGBA{G: 230, A: 255})
+				if err := png.Encode(&encoded, output); err != nil {
+					t.Fatal(err)
+				}
+				result = encoded.Bytes()
+			}
 			digest := sha256.Sum256(source)
-			var uploads, posts, queries atomic.Int32
+			var uploads, estimates, posts, queries atomic.Int32
 			var releaseUnknown atomic.Bool
 			var received []byte
 			var submittedRef string
@@ -108,6 +126,13 @@ func TestTeamUpscaleProductionRoutesAndWorker(t *testing.T) {
 				case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
 					w.Header().Set(beeftv.MediaProtocolHeader, beeftv.MediaProtocolVersion)
 					_ = json.NewEncoder(w).Encode(map[string]any{"media_protocol": beeftv.MediaDiscovery{Version: beeftv.MediaProtocolVersion, SupportedMediaTypes: []string{"upscale"}, TaskSubmitURL: "/v1/media/tasks", TaskQueryURLTemplate: "/v1/media/tasks/{task_ref}", UploadsURL: "/v1/media/uploads"}, "data": []any{map[string]any{"id": modelID, "media_capabilities_version": "fixture", "media_capabilities": map[string]any{"upscale": beeftv.MediaCapability{Operations: []string{"upscale"}, Options: options, ReferenceKinds: []string{kind}, MaxOutputs: 1}}}}})
+				case scenario.personal && r.Method == http.MethodPost && r.URL.Path == "/v1/media-upscale/estimate":
+					estimates.Add(1)
+					var request map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request["model"] != modelID || request["image_url"] != upstream.URL+"/source" || request["upscale_factor"] != float64(2) || request["output_format"] != outputFormat || request["face_enhancement"] != false || r.Header.Get("Idempotency-Key") != "" {
+						t.Errorf("unexpected synthetic upscale estimate: %v %v", request, err)
+					}
+					_ = json.NewEncoder(w).Encode(beeftv.UpscaleEstimate{Model: modelID, Currency: "CNY", Reservation: 1.25})
 				case r.Method == http.MethodPost && r.URL.Path == "/v1/media/uploads":
 					uploads.Add(1)
 					_ = json.NewEncoder(w).Encode(beeftv.UploadSession{Ticket: "fixture", UploadURL: upstream.URL + "/put", UploadMethod: "PUT"})
@@ -115,6 +140,9 @@ func TestTeamUpscaleProductionRoutesAndWorker(t *testing.T) {
 					body, err := io.ReadAll(r.Body)
 					if err != nil {
 						t.Error(err)
+					}
+					if scenario.personal && !bytes.Equal(body, source) {
+						t.Error("upstream upload did not contain the owned source bytes")
 					}
 					receivedMu.Lock()
 					received = body
@@ -152,7 +180,7 @@ func TestTeamUpscaleProductionRoutesAndWorker(t *testing.T) {
 					}
 				case r.Method == http.MethodGet && r.URL.Path == "/result":
 					w.Header().Set("Content-Type", mime)
-					_, _ = w.Write(source)
+					_, _ = w.Write(result)
 				default:
 					t.Errorf("unexpected synthetic upstream request: %s %s", r.Method, r.URL.Path)
 					w.WriteHeader(http.StatusNotFound)
@@ -209,6 +237,52 @@ func TestTeamUpscaleProductionRoutesAndWorker(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			ownerServer := httptest.NewServer(rt.handler)
+			defer ownerServer.Close()
+			client := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil}}
+			defer client.CloseIdleConnections()
+			call := func(server, method, path, token string, value any) (int, []byte) {
+				t.Helper()
+				var body io.Reader
+				if value != nil {
+					raw, err := json.Marshal(value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					body = bytes.NewReader(raw)
+				}
+				request, err := http.NewRequest(method, server+path, body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.Header.Set("Content-Type", "application/json")
+				if token != "" {
+					request.Header.Set("Authorization", "Bearer "+token)
+				}
+				response, err := client.Do(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer response.Body.Close()
+				raw, err := io.ReadAll(response.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bytes.Contains(raw, []byte("synthetic-key")) {
+					t.Fatal("synthetic credential appeared in HTTP response")
+				}
+				return response.StatusCode, raw
+			}
+			if scenario.personal {
+				resource, err := rt.service.UploadLocalResourceFile(owner.ID, fileName, int64(len(source)), kind, width, height, 0, bytes.NewReader(source))
+				if err != nil {
+					t.Fatal(err)
+				}
+				verifyPersonalUpscale(t, rt, ownerServer.URL, resource, result, scenario.browser, &estimates, &uploads, &posts, func(method, path string, value any) (int, []byte) {
+					return call(ownerServer.URL, method, path, "", value)
+				})
+				return
+			}
 			members := team.New(rt.db)
 			group, err := members.Create(owner.ID, "synthetic upscale team")
 			if err != nil {
@@ -258,42 +332,8 @@ func TestTeamUpscaleProductionRoutesAndWorker(t *testing.T) {
 			if _, err := workspace.CreateCanvas(tokens[team.RoleEditor], canvas); err != nil {
 				t.Fatal(err)
 			}
-			ownerServer := httptest.NewServer(rt.handler)
-			defer ownerServer.Close()
 			memberServer := httptest.NewServer(rt.teamHandler)
 			defer memberServer.Close()
-			call := func(server, method, path, token string, value any) (int, []byte) {
-				t.Helper()
-				var body io.Reader
-				if value != nil {
-					raw, err := json.Marshal(value)
-					if err != nil {
-						t.Fatal(err)
-					}
-					body = bytes.NewReader(raw)
-				}
-				request, err := http.NewRequest(method, server+path, body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				request.Header.Set("Content-Type", "application/json")
-				if token != "" {
-					request.Header.Set("Authorization", "Bearer "+token)
-				}
-				response, err := (&http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil}}).Do(request)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer response.Body.Close()
-				raw, err := io.ReadAll(response.Body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if bytes.Contains(raw, []byte("synthetic-key")) {
-					t.Fatal("synthetic credential appeared in HTTP response")
-				}
-				return response.StatusCode, raw
-			}
 			rate := map[string]any{"revision": 0, "items": []any{map[string]any{"mediaType": kind, "mode": "precision", "model": modelName, "scale": 2, "outputFormat": outputFormat, "maxSourcePixels": maxPixels, "pointsPerUnit": 8, "apiCostMicros": 400000}}}
 			if status, raw := call(ownerServer.URL, http.MethodPut, "/api/settings/upscale-point-rates", "", rate); status != http.StatusOK {
 				t.Fatalf("owner pricing route: %d %s", status, raw)
@@ -562,4 +602,118 @@ func TestTeamUpscaleProductionRoutesAndWorker(t *testing.T) {
 			}
 		})
 	}
+}
+
+func verifyPersonalUpscale(t *testing.T, rt *Runtime, backend string, source *model.Resource, result []byte, browser bool, estimates, uploads, posts *atomic.Int32, call func(string, string, any) (int, []byte)) {
+	t.Helper()
+	const estimatePath = "/api/media-upscale/estimate"
+	const submitPath = "/api/media-upscale/tasks"
+	request := topaz.Request{ResourceID: source.ID, ChannelID: "beeftv", Mode: "precision", Model: "Standard V2", Scale: 2, OutputFormat: "png", ClientOperationID: "personal-upscale-operation", ProjectID: "upscale-canvas", NodeID: "output"}
+	canvas := map[string]any{"project": map[string]any{"id": request.ProjectID, "title": "Synthetic personal upscale", "revision": 0, "nodes": []any{map[string]any{"id": request.NodeID, "type": "image", "metadata": map[string]any{}}}, "connections": []any{}}}
+	if status, raw := call(http.MethodPut, "/api/canvas-projects/"+request.ProjectID, canvas); status != http.StatusOK {
+		t.Fatalf("seed owner canvas: %d %s", status, raw)
+	}
+	readData := func(method, path string, body, target any) {
+		t.Helper()
+		status, raw := call(method, path, body)
+		response := struct {
+			Code *int `json:"code"`
+			Data any  `json:"data"`
+		}{Data: target}
+		if status != http.StatusOK || json.Unmarshal(raw, &response) != nil || response.Code == nil || *response.Code != 0 {
+			t.Fatalf("%s %s: %d %s", method, path, status, raw)
+		}
+	}
+	operationPath := func() string {
+		return "/api/tasks/by-operation/" + request.ClientOperationID + "?projectId=" + request.ProjectID
+	}
+	var admitted model.Task
+	wantEstimates := int32(1)
+	if browser {
+		// The node previews the price, then each confirmation attempt refreshes it.
+		wantEstimates = 3
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		script, err := filepath.Abs(filepath.Join("..", "..", "..", "web", "test", "team-upscale-personal.browser.test.mjs"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(ctx, "node", "--test", "--test-reporter=tap", "--test-name-pattern=^personal upscale owner routes$", script)
+		cmd.Env = append(os.Environ(), "BEEFTV_PERSONAL_UPSCALE_URL="+backend, "BEEFTV_PERSONAL_UPSCALE_RESOURCE_ID="+source.ID)
+		output, err := cmd.CombinedOutput()
+		if err != nil || !bytes.Contains(output, []byte("ok 1 - personal upscale owner routes")) {
+			t.Fatalf("personal upscale browser: %v\n%s", err, output)
+		}
+		t.Logf("Chromium owner-route test passed\n%s", output)
+		if err := rt.db.Where("user_id = ? AND project_id = ?", source.UserID, request.ProjectID).First(&admitted).Error; err != nil || admitted.ClientOperationID == nil {
+			t.Fatalf("browser did not admit an owner operation: %v", err)
+		}
+		request.ClientOperationID = *admitted.ClientOperationID
+	} else {
+		var estimate struct {
+			MediaType           string
+			Source, Output      struct{ Width, Height int }
+			Currency            string
+			Reservation         float64
+			GenerationSubmitted *bool
+			CloudProcessing     bool
+		}
+		quoteRequest := request
+		quoteRequest.ClientOperationID = ""
+		readData(http.MethodPost, estimatePath, quoteRequest, &estimate)
+		if estimate.MediaType != "image" || estimate.Source.Width != source.Width || estimate.Source.Height != source.Height || estimate.Output.Width != 2*source.Width || estimate.Output.Height != 2*source.Height || estimate.Currency != "CNY" || estimate.Reservation != 1.25 || estimate.GenerationSubmitted == nil || *estimate.GenerationSubmitted || !estimate.CloudProcessing {
+			t.Fatalf("unexpected owner estimate: %+v", estimate)
+		}
+		if status, raw := call(http.MethodGet, operationPath(), nil); status != http.StatusNotFound {
+			t.Fatalf("estimate created or exposed a task: %d %s", status, raw)
+		}
+		readData(http.MethodPost, submitPath, request, &admitted)
+		var replay model.Task
+		readData(http.MethodPost, submitPath, request, &replay)
+		if replay.ID != admitted.ID {
+			t.Fatalf("personal operation replay changed task ID: %s -> %s", admitted.ID, replay.ID)
+		}
+	}
+	var receipt model.Task
+	readData(http.MethodGet, operationPath(), nil, &receipt)
+	if admitted.ID == "" || receipt.ID != admitted.ID || receipt.UserID != source.UserID || receipt.ProjectID != request.ProjectID || receipt.ClientOperationID == nil || *receipt.ClientOperationID != request.ClientOperationID || receipt.Operation != "media.upscale.topaz" || receipt.Type != "canvas_image" || receipt.Status != model.TaskStatusQueued {
+		t.Fatalf("unexpected owner operation receipt: id=%s user=%s project=%s type=%s operation=%s status=%s", receipt.ID, receipt.UserID, receipt.ProjectID, receipt.Type, receipt.Operation, receipt.Status)
+	}
+	if estimates.Load() != wantEstimates || uploads.Load() != wantEstimates || posts.Load() != 0 {
+		t.Fatalf("unexpected upstream traffic before worker: estimates=%d uploads=%d submits=%d", estimates.Load(), uploads.Load(), posts.Load())
+	}
+	rt.service.StartWorker()
+	var delivered model.Task
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		delivered = model.Task{}
+		readData(http.MethodGet, "/api/tasks/"+admitted.ID, nil, &delivered)
+		if delivered.Status == model.TaskStatusFailed || (delivered.Status == model.TaskStatusSucceeded && len(delivered.Outputs) == 1 && delivered.Outputs[0].MaterializedAssetID != "") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if delivered.Status != model.TaskStatusSucceeded || len(delivered.Outputs) != 1 {
+		t.Fatalf("owner delivery failed: status=%s stage=%s error=%s outputs=%+v", delivered.Status, delivered.Stage, delivered.Error, delivered.Outputs)
+	}
+	output := delivered.Outputs[0]
+	if output.MediaType != "image" || output.ResourceID == "" || output.ResourceID == source.ID || output.MaterializedAssetID == "" {
+		t.Fatalf("unexpected personal output: %+v", output)
+	}
+	var stored model.Resource
+	var materialized model.Asset
+	if err := rt.db.First(&stored, "id = ? AND user_id = ?", output.ResourceID, source.UserID).Error; err != nil {
+		t.Fatalf("personal output resource ownership: %v", err)
+	}
+	if err := rt.db.First(&materialized, "id = ? AND user_id = ?", output.MaterializedAssetID, source.UserID).Error; err != nil {
+		t.Fatalf("personal materialized asset ownership: %v", err)
+	}
+	if status, raw := call(http.MethodGet, "/api/resources/"+output.ResourceID+"/file", nil); status != http.StatusOK || !bytes.Equal(raw, result) {
+		t.Fatalf("personal output bytes differ: status=%d bytes=%d", status, len(raw))
+	}
+	var tasks int64
+	if err := rt.db.Model(&model.Task{}).Where("user_id = ?", source.UserID).Count(&tasks).Error; err != nil || tasks != 1 || estimates.Load() != wantEstimates || uploads.Load() != wantEstimates+1 || posts.Load() != 1 {
+		t.Fatalf("personal dispatch counts: tasks=%d estimates=%d uploads=%d submits=%d err=%v", tasks, estimates.Load(), uploads.Load(), posts.Load(), err)
+	}
+	t.Logf("personal upscale: %d task, %d estimate(s), %d source uploads, %d upstream dispatch, one owned image output", tasks, estimates.Load(), uploads.Load(), posts.Load())
 }
