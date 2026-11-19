@@ -51,7 +51,7 @@ test("完整团队画布逐阶段确认积分并恢复原批改和交付", { ski
     const node = frame.locator('[data-node-id="critique"]');
     const approval = frame.getByRole("dialog").filter({ hasText: "确认批改积分" });
     async function openCanvas() {
-        await page.getByRole("listitem").filter({ hasText: "合成批改画布" }).getByRole("button", { name: "打开", exact: true }).click();
+        await page.getByRole("listitem").filter({ hasText: "合成批改画布" }).getByRole("button", { name: /^打\s*开$/ }).click();
         await frame.locator("[data-canvas-editor]").waitFor();
     }
     async function reopenCanvas() {
@@ -77,6 +77,7 @@ test("完整团队画布逐阶段确认积分并恢复原批改和交付", { ski
         await page.getByLabel("密码").fill(password);
         await page.getByRole("button", { name: /^登\s*录$/ }).click();
         await openCanvas();
+        await frame.getByRole("button", { name: "画布保存状态：已保存到团队", exact: true }).waitFor();
         await openCritique("开始 AI 批改");
         const start = frame.getByRole("button", { name: "开始批改", exact: true });
         await start.click();
