@@ -68,6 +68,46 @@ func storyboardRowsOf(t *testing.T, svc *Service, canvasID, nodeID string) []map
 	return nil
 }
 
+func TestStoryboardTextBindLeavesRowsForEditor(t *testing.T) {
+	svc, canvasID, nodeID, _ := storyboardFixture(t)
+	doc, err := svc.loadCanvasDoc("owner", canvasID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := findCanvasNode(doc, nodeID)
+	meta := nodeMetadata(node)
+	meta["taskId"] = "story-task"
+	meta["status"] = "loading"
+	node["metadata"] = meta
+	if _, err := svc.saveCanvasDocWithRevision("owner", canvasID, doc, canvasRevisionValue(doc)); err != nil {
+		t.Fatal(err)
+	}
+	before, err := svc.UserCanvasProject("owner", canvasID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := TaskOutputBind{CanvasID: canvasID, NodeID: nodeID, TaskID: "story-task", MediaType: "text", Content: `{"rows":[{"plotDescription":"打开信封"}]}`}
+	_, err = svc.BindTaskOutputToExistingNode("owner", patch)
+	var refusal *kernel.AppError
+	if !errors.As(err, &refusal) || refusal.Reason != "unsupported_result_shape" {
+		t.Fatalf("raw text bind: %v", err)
+	}
+	after, err := svc.UserCanvasProject("owner", canvasID)
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("raw text bind changed persisted canvas: %v", err)
+	}
+
+	patch.Content = ""
+	patch.Storyboard = map[string]any{"rows": []any{map[string]any{"id": "shot-1", "shotNumber": 1, "durationSeconds": 5, "plotDescription": "打开信封"}}}
+	if _, err := svc.BindTaskOutputToExistingNode("owner", patch); err != nil {
+		t.Fatal(err)
+	}
+	rows := storyboardRowsOf(t, svc, canvasID, nodeID)
+	if len(rows) != 1 || rows[0]["plotDescription"] != "打开信封" {
+		t.Fatalf("structured bind did not save its row: %#v", rows)
+	}
+}
+
 func strPtr(value string) *string { return &value }
 func floatPtr(v float64) *float64 { return &v }
 

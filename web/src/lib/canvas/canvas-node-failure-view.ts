@@ -12,7 +12,7 @@ import {
     type TaskOutcome,
     type TaskOutcomeCopy,
 } from "@/lib/task-outcome";
-import type { CanvasNodeData } from "@/types/canvas";
+import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 import { authoritativeNodeOutcome } from "@/lib/canvas/canvas-node-failure-state";
 import type { GenerationTask } from "@/services/api/task-center";
 
@@ -63,7 +63,9 @@ function nodeNeedsGenerationRecovery(node: CanvasNodeData) {
     const pendingAgentContinuation = metadata.agentGenerationContinuation?.status === "pending";
     const aggregateBatchRoot = metadata.isBatchRoot && metadata.batchChildIds?.length && !metadata.taskId;
     if (aggregateBatchRoot && !pendingAgentContinuation) return false;
-    return pendingAgentContinuation || ["submitting", "unknown"].includes(metadata.generationSubmissionState || "") || metadata.status === "loading" || metadata.errorDetails === LEGACY_INTERRUPTED_GENERATION_DETAILS || Boolean(metadata.taskId && (metadata.status !== "success" || (metadata.taskStatus === "succeeded" && !metadata.content && !metadata.storageKey)));
+    const hasStoryboardRows = node.type === CanvasNodeType.Script && Boolean(metadata.storyboard?.rows?.length);
+    const missingResult = !metadata.content && !metadata.storageKey && !hasStoryboardRows;
+    return pendingAgentContinuation || ["submitting", "unknown"].includes(metadata.generationSubmissionState || "") || metadata.status === "loading" || metadata.errorDetails === LEGACY_INTERRUPTED_GENERATION_DETAILS || Boolean(metadata.taskId && (metadata.status !== "success" || (metadata.taskStatus === "succeeded" && missingResult)));
 }
 
 export function canvasNodeFailureView(

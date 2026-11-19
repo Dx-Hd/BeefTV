@@ -98,6 +98,15 @@ func (s *Service) bindTaskOutputOnce(userID string, patch TaskOutputBind) (TaskO
 			Message: message, Details: refusal,
 		}
 	}
+	// The personal storyboard editor consumes the raw model text and saves the
+	// normalized rows. A plain-text bind would mark the script complete first
+	// and race that canvas save.
+	if nodeString(node, "type") == "script" && patch.MediaType == "text" && patch.Storyboard == nil {
+		return TaskOutputBindResult{}, &kernel.AppError{
+			Status: http.StatusConflict, Reason: kernel.ErrorReason("unsupported_result_shape"),
+			Message: "分镜脚本需要结构化镜头行，原始文本已保留在任务结果中",
+		}
+	}
 	metadata := nodeMetadata(node)
 	if alreadyBound(metadata, patch) {
 		return TaskOutputBindResult{Revision: canvasRevisionValue(doc), Node: cloneNode(node)}, nil
