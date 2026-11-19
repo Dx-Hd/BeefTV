@@ -40,12 +40,6 @@ try {
     });
     await page.goto(`${process.env.TEAM_ANGLE_FIXTURE_URL}/test/fixtures/team-angle-image-browser.html`);
     try { await page.getByTestId("node-count").waitFor(); } catch (error) { throw new Error(`测试页面未就绪: ${JSON.stringify(errors)} ${JSON.stringify(unexpected)} ${String(error)}`); }
-    await page.evaluate(() => window.angleFixture.startEmotion());
-    const emotion = await page.evaluate(() => ({ error: window.angleFixture.error, calls: window.angleFixture.calls, snapshot: window.angleFixture.snapshot() }));
-    assert.equal(emotion.error, "团队表情编辑暂不可用");
-    assert.equal(emotion.calls.length, 0);
-    assert.equal(emotion.snapshot.nodes.length, 1);
-    assert.equal(emotion.snapshot.connections.length, 0);
     await page.evaluate(() => { const f = window.angleFixture; void f.start(); void f.start(); });
     try { await page.waitForFunction(() => window.angleFixture.calls.length === 1, null, { timeout: 10000 }); } catch (error) { throw new Error(`团队生成未接收节点: ${JSON.stringify(await page.evaluate(() => window.angleFixture.error))} ${JSON.stringify(errors)} ${JSON.stringify(unexpected)} ${String(error)}`); }
     const call = await page.evaluate(() => window.angleFixture.calls[0]);

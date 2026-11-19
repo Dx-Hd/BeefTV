@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { chromium, type Browser, type Page } from "playwright";
 import postcss from "postcss";
 import tailwind from "@tailwindcss/postcss";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 let server: ReturnType<typeof Bun.serve>;
@@ -11,7 +12,7 @@ const errors: string[] = [];
 beforeAll(async () => {
     const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/h3-aspect-hint-harness.tsx"], target: "browser", define: {
         "import.meta.env.DEV": "false", "import.meta.env.PROD": "true", "import.meta.env.MODE": '"production"', "import.meta.env.VITE_CANVAS_LOCAL_MODE": '"true"', "import.meta.env.VITE_CANVAS_BACKEND_URL": '"/api"', "process.env.NODE_ENV": '"production"',
-    }, plugins: [{ name: "source", setup(builder) {
+    }, plugins: [unusedFFmpegAssetUrls, { name: "source", setup(builder) {
         builder.onResolve({ filter: /^@\/components\/model-logo$/ }, () => ({ path: "model-logo", namespace: "test-icons" }));
         builder.onLoad({ filter: /.*/, namespace: "test-icons" }, () => ({ contents: "export function ModelLogo() { return null; }", loader: "js" }));
         builder.onResolve({ filter: /^@\// }, (args) => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));
@@ -68,6 +69,11 @@ async function assertCharacterWarning(page: Page) {
     expect(await panel.getByRole("button", { name: "9:16", exact: true }).isVisible()).toBe(true);
 }
 
+async function closeSettings(page: Page) {
+    await page.getByRole("button", { name: /^高级设置：/, expanded: true }).click();
+    await page.locator(".canvas-image-settings-popover").waitFor({ state: "hidden" });
+}
+
 test("video mode status follows references and existing settings without changing them", async () => {
     for (const [width, dark] of [[1280, false], [390, true]] as const) {
         const page = await open(width, dark);
@@ -96,14 +102,18 @@ test("actual prompt panel updates keyframe hints, reconnects and changes H3 mode
     const page = await open();
     try {
         await assertLocked(page);
+        await closeSettings(page);
         await page.getByRole("button", { name: "只用尾帧", exact: true }).click();
         await assertLocked(page, "尾帧");
+        await closeSettings(page);
         await page.getByRole("button", { name: "首尾帧", exact: true }).click();
         await assertLocked(page);
+        await closeSettings(page);
         await page.getByRole("button", { name: "断开图片", exact: true }).click();
         await page.getByRole("button", { name: /高级设置：.*9:16/ }).click();
         await page.locator(".canvas-image-settings-popover").getByRole("button", { name: "16:9", exact: true }).click();
         expect(await page.getByTestId("saved-size").textContent()).toBe("16:9");
+        await closeSettings(page);
         await page.getByRole("button", { name: "接入图片", exact: true }).click();
         await page.getByRole("button", { name: /高级设置：.*随首帧图片/ }).waitFor();
         await page.getByRole("button", { name: "minimax-h3-max", exact: true }).click();
@@ -113,12 +123,15 @@ test("actual prompt panel updates keyframe hints, reconnects and changes H3 mode
         await page.getByRole("button", { name: "指定首帧", exact: true }).click();
         await page.getByRole("button", { name: "加入角色卡", exact: true }).click();
         await assertCharacterWarning(page);
+        await closeSettings(page);
         await page.getByRole("button", { name: "只用尾帧", exact: true }).click();
         await assertCharacterWarning(page);
+        await closeSettings(page);
         await page.getByRole("button", { name: "普通参考", exact: true }).click();
         await page.getByRole("button", { name: /高级设置：.*16:9/ }).click();
         await page.locator(".canvas-image-settings-popover").getByRole("button", { name: "9:16", exact: true }).click();
         expect(await page.getByTestId("saved-size").textContent()).toBe("9:16");
+        await closeSettings(page);
         await page.getByRole("button", { name: "minimax-h3-max-turbo", exact: true }).click();
         await page.getByRole("button", { name: "仅角色卡", exact: true }).click();
         await page.getByRole("button", { name: /高级设置：.*9:16/ }).click();

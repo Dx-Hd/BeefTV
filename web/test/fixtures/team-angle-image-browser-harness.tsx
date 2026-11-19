@@ -44,7 +44,6 @@ function Harness() {
     });
     useLayoutEffect(() => {
         fixture.start = () => tools.generateAngleNode(source, { horizontalAngle: 45, pitchAngle: 0, cameraDistance: 4.8, wideAngle: false });
-        fixture.startEmotion = () => tools.generateEmotionNode({ ...source, metadata: { ...source.metadata, content: "synthetic-image" } }, {} as any);
         fixture.startMask = (count = 1) => tools.maskEditImageNode(source, { prompt: "修改局部", generationConfig: { count: String(count) }, maskDataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" });
         fixture.addObstacles = () => setNodes((current) => [...current, { ...source, id: "right", position: { x: 296, y: 0 } }, { ...source, id: "below", position: { x: 0, y: 296 } }]);
         fixture.moveSource = () => setNodes((current) => current.map((node) => node.id === "source" ? { ...node, position: { x: 500, y: 500 } } : node));

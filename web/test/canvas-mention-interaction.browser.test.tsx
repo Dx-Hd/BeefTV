@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 import type { BunPlugin } from "bun";
 import { chromium, type Browser, type Page } from "playwright";
 
@@ -8,6 +9,7 @@ let server: ReturnType<typeof Bun.serve>;
 
 beforeAll(async () => {
     const plugins: BunPlugin[] = [
+        unusedFFmpegAssetUrls,
         {
             name: "test-source-alias",
             setup(builder) {

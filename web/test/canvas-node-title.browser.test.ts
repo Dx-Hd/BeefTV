@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { chromium, type Browser, type Page } from "playwright";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 let page: Page;
@@ -11,8 +12,8 @@ beforeAll(async () => {
         entrypoints: [import.meta.dir + "/fixtures/canvas-node-drag-harness.tsx"],
         target: "browser", format: "esm",
         define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' },
-        plugins: [{ name: "alias", setup(builder) {
-            builder.onLoad({ filter: /src\/components\/model-logo\.tsx$/ }, () => ({ contents: "export function ModelLogo() { return null; }", loader: "js" }));
+        plugins: [unusedFFmpegAssetUrls, { name: "alias", setup(builder) {
+            builder.onLoad({ filter: /src[\\/]components[\\/]model-logo\.tsx$/ }, () => ({ contents: "export function ModelLogo() { return null; }", loader: "js" }));
             builder.onLoad({ filter: /\.(css|svg|png|jpe?g|gif|webp|woff2?)$/ }, () => ({ contents: "export default ''", loader: "js" }));
             builder.onResolve({ filter: /^@\// }, (args) => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));
         } }],

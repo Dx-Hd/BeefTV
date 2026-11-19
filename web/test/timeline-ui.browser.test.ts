@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chromium, type Browser, type Page } from "playwright";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 let server: ReturnType<typeof Bun.serve>;
@@ -9,9 +10,10 @@ beforeAll(async () => {
     const build = await Bun.build({
         entrypoints: [import.meta.dir + "/fixtures/timeline-ui-harness.tsx"], target: "browser",
         define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' },
-        plugins: [{ name: "encoder-task-failure-boundaries", setup(build) {
-            build.onResolve({ filter: /^(?:@\/lib\/timeline\/timeline-export|@\/services\/api\/(?:task-center|timeline-tasks)|file-saver)$/ }, () => ({ path: import.meta.dir + "/fixtures/timeline-ui-runtime.ts" }));
-            // Resolve remaining source aliases explicitly on the CI-pinned Bun 1.3.9.
+        plugins: [unusedFFmpegAssetUrls, { name: "encoder-task-failure-boundaries", setup(build) {
+            // Resolve the harness import and the aliases to one module so they share a receipt on Windows.
+            const runtime = resolve(import.meta.dir, "fixtures/timeline-ui-runtime.ts");
+            build.onResolve({ filter: /^(?:\.\/timeline-ui-runtime|@\/lib\/timeline\/timeline-export|@\/services\/api\/(?:task-center|timeline-tasks)|file-saver)$/ }, () => ({ path: runtime }));
             build.onResolve({ filter: /^@\// }, (args) => ({ path: Bun.resolveSync(resolve(import.meta.dir, "../src", args.path.slice(2)), import.meta.dir) }));
         } }],
     });

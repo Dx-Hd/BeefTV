@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chromium, type Browser } from "playwright";
 import { productCss } from "./fixtures/product-css";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 let server: ReturnType<typeof Bun.serve>;
@@ -9,7 +10,7 @@ beforeAll(async () => {
     const bundle = await Bun.build({
         entrypoints: [import.meta.dir + "/fixtures/canvas-creation-preferences-harness.tsx"], target: "browser",
         define: { "import.meta.env.DEV": "false", "import.meta.env.PROD": "true", "import.meta.env.MODE": '"production"', "import.meta.env.VITE_CANVAS_LOCAL_MODE": '"true"', "import.meta.env.VITE_CANVAS_BACKEND_URL": '"/api"', "process.env.NODE_ENV": '"production"' },
-        plugins: [{ name: "source", setup(builder) {
+        plugins: [unusedFFmpegAssetUrls, { name: "source", setup(builder) {
             builder.onResolve({ filter: /^@\/components\/model-logo$/ }, () => ({ path: "model-logo", namespace: "test-icons" }));
             builder.onLoad({ filter: /.*/, namespace: "test-icons" }, () => ({ contents: "export function ModelLogo() { return null; }", loader: "js" }));
             builder.onResolve({ filter: /^@\// }, args => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));
@@ -40,8 +41,10 @@ for (const mode of ["image", "video"]) {
             await page.goto(`${server.url}?mode=${mode}`);
             const panel = page.getByTestId("node-panel");
             await panel.getByRole("button", { name: `${mode}-a`, exact: true }).click();
-            await page.getByRole("button", { name: "Fixture", exact: true }).click();
-            await page.getByRole("option", { name: `${mode}-b`, exact: true }).click();
+            if (mode === "image") {
+                await page.getByRole("button", { name: "Fixture", exact: true }).click();
+            }
+            await page.getByRole("option", { name: mode === "image" ? "image-b" : "video-b Fixture", exact: true }).click();
             const current = JSON.parse((await page.getByTestId("current-config").textContent())!);
             expect(current.model).toBe(`fixture::${mode}-b`);
             expect(current.size).toBe(mode === "image" ? "1:1" : "9:16");

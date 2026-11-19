@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync } from "node:fs";
 import { compileAppStyles } from "./helpers/app-styles";
 import { chromium, type Browser, type Page } from "playwright";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 let page: Page;
@@ -19,7 +20,7 @@ beforeAll(async () => {
             "import.meta.env.VITE_CANVAS_BACKEND_URL": '"/api"',
             "process.env.NODE_ENV": '"production"',
         },
-        plugins: [{
+        plugins: [unusedFFmpegAssetUrls, {
             name: "test-source",
             setup(builder) {
                 builder.onResolve({ filter: /^@\/components\/model-logo$/ }, () => ({ path: "model-logo", namespace: "test-icons" }));
@@ -103,13 +104,15 @@ test("提示堆停在短剧流程条下方", async () => {
 }, 30_000);
 
 test("提示之间的空隙不拦截下层点击", async () => {
-    await page.goto(`http://localhost:${server.port}/?notice=2`);
+    await page.goto(`http://localhost:${server.port}/?notice=2&selection=0`);
     const notices = page.locator('[data-slot="callout"]');
     await notices.nth(1).waitFor({ state: "visible" });
     const first = await notices.nth(0).boundingBox();
     const second = await notices.nth(1).boundingBox();
     expect(first).not.toBeNull();
     expect(second).not.toBeNull();
-    await page.mouse.click(first!.x + first!.width / 2, (first!.y + first!.height + second!.y) / 2);
+    const firstBottom = first!.y + first!.height;
+    expect(second!.y).toBeGreaterThan(firstBottom);
+    await page.mouse.click(first!.x + first!.width / 2, (firstBottom + second!.y) / 2);
     expect(await page.locator("#behind-count").textContent()).toBe("1");
 }, 30_000);

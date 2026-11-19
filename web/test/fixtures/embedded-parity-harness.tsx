@@ -36,7 +36,7 @@ function Harness() {
             {guide ? <div id="guide-bar" style={{ position: "fixed", left: "50%", top: "var(--canvas-topbar-offset,56px)", width: 320, height: 40, transform: "translateX(-50%)", zIndex: "var(--z-toolbar)" }} /> : null}
             <div data-testid="selection-canvas" ref={containerRef} style={{ position: "relative", width: 760, height: 260, border: "1px solid rgba(255,255,255,.14)", borderRadius: 16, background: "#151922" }}>
                 <div ref={anchorRef} style={{ position: "absolute", left: 378, top: 150, width: 4, height: 4 }} />
-                {mounted ? <CanvasProjectSelectionToolbar
+                {mounted && params.get("selection") !== "0" ? <CanvasProjectSelectionToolbar
                     anchorRef={anchorRef}
                     containerRef={containerRef}
                     count={2}

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { chromium, type Browser, type Page } from "playwright";
 import { productCss } from "./fixtures/product-css";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 let page: Page;
@@ -21,6 +22,7 @@ beforeAll(async () => {
             "process.env.NODE_ENV": '"production"',
         },
         plugins: [
+            unusedFFmpegAssetUrls,
             {
                 name: "alias",
                 setup(builder) {

@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chromium, type Browser, type Page } from "playwright";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 let browser: Browser;
 let server: ReturnType<typeof Bun.serve>;
 beforeAll(async () => {
     const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/canvas-document-ownership-harness.tsx"], target: "browser",
         define: { "import.meta.env.DEV": "false", "import.meta.env.PROD": "true", "import.meta.env.MODE": '"production"', "import.meta.env.VITE_CANVAS_LOCAL_MODE": '"true"', "import.meta.env.VITE_CANVAS_BACKEND_URL": '"/api"', "process.env.NODE_ENV": '"production"' },
-        plugins: [{ name: "document-boundaries", setup(builder) {
+        plugins: [unusedFFmpegAssetUrls, { name: "document-boundaries", setup(builder) {
             builder.onResolve({ filter: /^@\// }, args => args.importer.endsWith("/use-canvas-document-state.ts") && args.path === "@/services/workspace-mode"
                 ? { path: args.path, namespace: "document-boundary" } : { path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) });
             builder.onLoad({ filter: /.*/, namespace: "document-boundary" }, () => ({ contents: "export const isLocalWorkspaceMode=()=>false;", loader: "js" }));
@@ -14,7 +15,7 @@ beforeAll(async () => {
     if (!build.success) throw new Error(build.logs.join("\n"));
     const script = await build.outputs[0]!.text();
     server = Bun.serve({ port: 0, fetch: request => new URL(request.url).pathname === "/harness.js" ? new Response(script, { headers: { "Content-Type": "application/javascript" } })
-        : new Response('<!doctype html><meta charset="utf-8"><div id="root"></div><script src="/harness.js"></script>', { headers: { "Content-Type": "text/html; charset=utf-8" } }) });
+        : new Response('<!doctype html><meta charset="utf-8"><div id="root"></div><script type="module" src="/harness.js"></script>', { headers: { "Content-Type": "text/html; charset=utf-8" } }) });
     browser = await chromium.launch({ headless: true });
 });
 afterAll(async () => { await browser?.close(); server?.stop(true); });

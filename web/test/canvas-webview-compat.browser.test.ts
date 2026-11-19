@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { chromium, type Browser } from "playwright";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 let script: string;
@@ -10,7 +11,7 @@ beforeAll(async () => {
         entrypoints: [import.meta.dir + "/fixtures/canvas-webview-compat-harness.tsx"],
         target: "browser",
         define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' },
-        plugins: [{ name: "alias", setup(builder) {
+        plugins: [unusedFFmpegAssetUrls, { name: "alias", setup(builder) {
             builder.onResolve({ filter: /^@\// }, (args) => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));
         } }],
     });

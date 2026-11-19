@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chromium, type Browser } from "playwright";
 import { productCss } from "./fixtures/product-css";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 let server: ReturnType<typeof Bun.serve>;
@@ -20,7 +21,7 @@ beforeAll(async () => {
             "import.meta.env.VITE_CANVAS_BACKEND_URL": '"/api"',
             "process.env.NODE_ENV": '"development"',
         },
-        plugins: [{
+        plugins: [unusedFFmpegAssetUrls, {
             name: "source",
             setup(builder) {
                 builder.onResolve({ filter: /^@\// }, (args) => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));

@@ -1,13 +1,14 @@
 import { beforeAll, afterAll, expect, test } from "bun:test";
 import { chromium, webkit, type Browser } from "playwright";
 import { existsSync } from "node:fs";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 let server: ReturnType<typeof Bun.serve>;
 beforeAll(async () => {
     const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/canvas-lod-interaction-harness.tsx"], target: "browser",
         define: { "process.env.NODE_ENV": '"production"', "import.meta.env": '{"DEV":false,"PROD":true,"MODE":"production","VITE_CANVAS_LOCAL_MODE":"false"}' },
-        plugins: [{ name: "aliases", setup(builder) { builder.onResolve({ filter: /^@\// }, args => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) })); } }] });
+        plugins: [unusedFFmpegAssetUrls, { name: "aliases", setup(builder) { builder.onResolve({ filter: /^@\// }, args => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) })); } }] });
     if (!build.success) throw new Error(build.logs.join("\n"));
     const script = await build.outputs[0].text();
     server = Bun.serve({ port: 0, fetch: req => new URL(req.url).pathname === "/harness.js"

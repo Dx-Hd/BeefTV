@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 import type { BunPlugin } from "bun";
 import { existsSync } from "node:fs";
 import { chromium, type Browser, type Page } from "playwright";
@@ -27,13 +28,14 @@ function json(data: unknown) {
 
 beforeAll(async () => {
     const plugins: BunPlugin[] = [
+        unusedFFmpegAssetUrls,
         {
             name: "test-source-alias",
             setup(builder) {
                 builder.onResolve({ filter: /^@\// }, (args) => ({
                     path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir),
                 }));
-                builder.onLoad({ filter: /src\/services\/project-asset-sync\.ts$/ }, () => ({
+                builder.onLoad({ filter: /src[\\/]services[\\/]project-asset-sync\.ts$/ }, () => ({
                     contents: `
                         export async function ensureCanvasNodeAsset(options) {
                             const harness = window.__editorHarness;

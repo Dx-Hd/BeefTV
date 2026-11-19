@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser, server: ReturnType<typeof Bun.serve>, scratch: string;
 let delayVoice = false;
@@ -28,7 +29,7 @@ beforeAll(async () => {
     const hookPath = "web/src/hooks/use-timeline-preview-playback.ts";
     const hookSource = hookRef ? execFileSync("git", ["show", `${hookRef}:${hookPath}`], { cwd: resolve(sourceRoot, ".."), encoding: "utf8" }) : readFileSync(resolve(sourceRoot, "src/hooks/use-timeline-preview-playback.ts"), "utf8");
     hookSha256 = createHash("sha256").update(hookSource).digest("hex");
-    const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/timeline-preview-playback-harness.tsx"], target: "browser", define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' }, plugins: [{ name: "timeline-preview-source", setup(builder) {
+    const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/timeline-preview-playback-harness.tsx"], target: "browser", define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' }, plugins: [unusedFFmpegAssetUrls, { name: "timeline-preview-source", setup(builder) {
         builder.onResolve({ filter: /^@\/hooks\/use-timeline-preview-playback$/ }, () => ({ path: "timeline-preview-hook-snapshot", namespace: "timeline-hook-snapshot" }));
         builder.onLoad({ filter: /.*/, namespace: "timeline-hook-snapshot" }, () => ({ contents: hookSource, loader: "ts", resolveDir: sourceRoot }));
         builder.onResolve({ filter: /^@\// }, args => {

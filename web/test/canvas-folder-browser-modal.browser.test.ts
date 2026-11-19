@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chromium, type Browser } from "playwright";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 
@@ -16,7 +17,7 @@ test("文件夹全屏浏览层列出内容，搜索能过滤，Esc 和「收起�
         entrypoints: [import.meta.dir + "/fixtures/canvas-folder-browser-modal-harness.tsx"],
         target: "browser",
         define: { "process.env.NODE_ENV": '"production"', "import.meta.env": "{}" },
-        plugins: [{ name: "alias", setup(builder) {
+        plugins: [unusedFFmpegAssetUrls, { name: "alias", setup(builder) {
             builder.onResolve({ filter: /^@\// }, args => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));
         } }],
     });

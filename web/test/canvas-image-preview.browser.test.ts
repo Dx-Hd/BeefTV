@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { chromium } from "playwright";
 import { existsSync } from "node:fs";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 test("重复节点共用按屏幕尺寸生成的透明预览，放大切档且原件字节和动画不变", async () => {
     const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/canvas-image-preview-harness.ts"], target: "browser",
         define: { "process.env.NODE_ENV": '"production"', "import.meta.env": '{"VITE_CANVAS_LOCAL_MODE":"false","VITE_CANVAS_BACKEND_URL":"/api"}' },
-        plugins: [{ name: "alias", setup(builder) {
+        plugins: [unusedFFmpegAssetUrls, { name: "alias", setup(builder) {
             // Bun 1.3.9 can miss these relative imports when the same module is
             // also reached through @/. Resolve both spellings to the same file.
             builder.onResolve({ filter: /^\.\.?\/.*(?:canvas-theme|user-scope)$/ }, args => ({ path: Bun.resolveSync(args.path, args.resolveDir) }));

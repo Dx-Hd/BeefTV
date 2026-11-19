@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { chromium, type Browser, type Page } from "playwright";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser, page: Page, server: ReturnType<typeof Bun.serve>, dir: string;
 let writes = 0, videoReads = 0;
@@ -14,7 +15,7 @@ beforeAll(async () => {
         const result = Bun.spawnSync(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", `color=c=${color}:s=320x180:d=1`, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", `${dir}/${color}.mp4`]);
         if (result.exitCode) throw new Error(result.stderr.toString());
     }
-    const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/canvas-derived-preview-harness.tsx"], target: "browser", plugins: [{ name: "alias", setup(builder) {
+    const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/canvas-derived-preview-harness.tsx"], target: "browser", plugins: [unusedFFmpegAssetUrls, { name: "alias", setup(builder) {
         builder.onResolve({ filter: /^@\// }, (args) => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));
         builder.onLoad({ filter: /\.(css|svg|png|jpe?g|gif|webp|woff2?)$/ }, () => ({ contents: "export default ''", loader: "js" }));
     } }], define: { "import.meta.env.DEV": "false", "import.meta.env.PROD": "true", "import.meta.env.MODE": '"production"', "import.meta.env.VITE_CANVAS_LOCAL_MODE": '"false"', "import.meta.env.VITE_CANVAS_BACKEND_URL": '""', "process.env.NODE_ENV": '"production"' } });

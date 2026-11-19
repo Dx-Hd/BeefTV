@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 import { existsSync } from "node:fs";
 import { chromium, type Browser, type Page } from "playwright";
 import type { BunPlugin } from "bun";
@@ -17,11 +18,11 @@ let diagnosticInputs: any[];
 beforeAll(async () => {
     const plugin: BunPlugin = { name: "repair-harness", setup(builder) {
         builder.onResolve({ filter: /^@\// }, args => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));
-        builder.onLoad({ filter: /src\/components\/model-logo\.tsx$/ }, () => ({ contents: "export function ModelLogo() { return null; }", loader: "js" }));
-        builder.onLoad({ filter: /src\/lib\/canvas\/canvas-export\.ts$/ }, () => ({ loader: "js", contents: `export async function exportCanvasProjects(projects, title, options) { window.__repairHarness.downloads.push({projects, title, options}); return "saved"; }` }));
+        builder.onLoad({ filter: /src[\\/]components[\\/]model-logo\.tsx$/ }, () => ({ contents: "export function ModelLogo() { return null; }", loader: "js" }));
+        builder.onLoad({ filter: /src[\\/]lib[\\/]canvas[\\/]canvas-export\.ts$/ }, () => ({ loader: "js", contents: `export async function exportCanvasProjects(projects, title, options) { window.__repairHarness.downloads.push({projects, title, options}); return "saved"; }` }));
         builder.onLoad({ filter: /\.(svg|png|jpe?g|gif|webp|woff2?)$/ }, () => ({ contents: "export default ''", loader: "js" }));
     } };
-    const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/canvas-pr108-repair-harness.tsx"], plugins: [plugin], target: "browser",
+    const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/canvas-pr108-repair-harness.tsx"], plugins: [unusedFFmpegAssetUrls, plugin], target: "browser",
         define: { "process.env.NODE_ENV": '"production"', "import.meta.env.DEV": "false", "import.meta.env.PROD": "true", "import.meta.env.MODE": '"production"',
             "import.meta.env.VITE_APP_VERSION": '"test"', "import.meta.env.VITE_BUILD_COMMIT": '"test"',
             "import.meta.env.VITE_CANVAS_LOCAL_MODE": '"false"', "import.meta.env.VITE_CANVAS_BACKEND_URL": '"/api"' } });

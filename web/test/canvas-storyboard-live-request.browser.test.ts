@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 import type { BunPlugin } from "bun";
 import { existsSync } from "node:fs";
 import { chromium, type Browser, type Page } from "playwright";
@@ -28,7 +29,7 @@ async function waitUntil(label: string, check: () => boolean | Promise<boolean>,
 }
 
 beforeAll(async () => {
-    const plugins: BunPlugin[] = [{ name: "test-source-alias", setup(builder) {
+    const plugins: BunPlugin[] = [unusedFFmpegAssetUrls, { name: "test-source-alias", setup(builder) {
         builder.onResolve({ filter: /^@\// }, (args) => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));
         builder.onLoad({ filter: /\.(css|svg|png|jpe?g|gif|webp|woff2?)$/ }, () => ({ contents: "export default ''", loader: "js" }));
     } }];

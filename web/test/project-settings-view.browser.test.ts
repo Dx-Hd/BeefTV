@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { BunPlugin } from "bun";
 import { existsSync } from "node:fs";
 import { chromium, type Browser, type Page } from "playwright";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 let page: Page;
@@ -63,6 +64,7 @@ type HarnessState = {
 
 beforeAll(async () => {
     const plugins: BunPlugin[] = [
+        unusedFFmpegAssetUrls,
         {
             name: "test-source-alias",
             setup(builder) {

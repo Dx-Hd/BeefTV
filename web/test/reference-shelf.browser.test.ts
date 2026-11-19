@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chromium, type Browser, type Page } from "playwright";
+import { unusedFFmpegAssetUrls } from "./helpers/unused-ffmpeg-asset-urls";
 
 let browser: Browser;
 let server: ReturnType<typeof Bun.serve>;
@@ -8,7 +9,7 @@ beforeAll(async () => {
     const build = await Bun.build({
         entrypoints: [import.meta.dir + "/fixtures/reference-shelf-harness.tsx"],
         target: "browser",
-        plugins: [{ name: "alias", setup(builder) {
+        plugins: [unusedFFmpegAssetUrls, { name: "alias", setup(builder) {
             builder.onResolve({ filter: /^@\// }, (args) => ({ path: Bun.resolveSync("../src/" + args.path.slice(2), import.meta.dir) }));
         } }],
         define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' },
