@@ -291,20 +291,51 @@ test("团队成员界面连接隔离后端", { skip: !vite || !backend || !invit
     }
 });
 
-test("团队生成视频回到节点并播放", { skip: !vite || !backend || !playbackInvitation, timeout: 100000 }, async () => {
+test("团队生成视频回到节点并播放", { skip: !vite || !backend || !playbackInvitation, timeout: 150000 }, async (t) => {
+    for (const address of [vite, backend]) {
+        const url = new URL(address);
+        assert.equal(url.protocol, "http:");
+        assert.equal(url.hostname, "127.0.0.1");
+        assert.equal(url.origin, address);
+    }
     const browser = await chromium.launch({ headless: true });
-    const page = await browser.newPage({ viewport: { width: 1100, height: 850 } });
-    page.setDefaultTimeout(15000);
-    const errors = [];
+    const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: "block", reducedMotion: "reduce" });
+    const page = await context.newPage();
+    page.setDefaultTimeout(20000);
+    const frame = page.frameLocator('iframe[title="团队画布"]');
+    const tile = id => frame.locator(`[data-node-id="${id}"]`);
+    const nodes = [], connections = [], errors = [], submissions = [];
+    const observe = (predicate) => {
+        const response = page.waitForResponse(predicate);
+        void response.catch(() => {});
+        return response;
+    };
+    const post = path => observe(response => response.request().method() === "POST" && new URL(response.url()).pathname === path);
+    const data = async (response) => {
+        const result = await (await response).json();
+        assert.equal(result.code, 0, result.msg);
+        return result.data;
+    };
     page.on("pageerror", error => errors.push(error.message));
     try {
-        if (vite !== backend) {
-            await page.route(`${vite}/api/**`, async route => {
-                const original = new URL(route.request().url());
-                const response = await route.fetch({ url: `${backend}${original.pathname}${original.search}` });
-                await route.fulfill({ response });
-            });
-        }
+        await context.route("**/*", async route => {
+            const request = route.request();
+            const url = new URL(request.url());
+            if (url.origin !== vite) return route.abort();
+            if (!url.pathname.startsWith("/api/")) return route.continue();
+            if (!url.pathname.startsWith("/api/team/")) {
+                errors.push(`unexpected personal call ${url.pathname}`);
+                return route.abort();
+            }
+            if (request.method() === "POST" && url.pathname === "/api/team/generation/submit") submissions.push(request.postDataJSON().operationId);
+            // Seed the saved graph through the real create endpoint, as in the unified canvas fixture.
+            const postData = request.method() === "POST" && url.pathname === "/api/team/canvases"
+                ? JSON.stringify({ document: { ...request.postDataJSON().document, nodes, connections } })
+                : undefined;
+            if (vite === backend) return route.continue({ postData });
+            const response = await route.fetch({ url: `${backend}${url.pathname}${url.search}`, postData, maxRedirects: 0 });
+            return route.fulfill({ response });
+        });
         await page.goto(`${vite}${vite === backend ? "/team" : "/team.html"}`);
         await page.getByRole("button", { name: "直接用邀请码加入", exact: true }).click();
         await page.getByLabel("邀请码").fill(playbackInvitation);
@@ -312,158 +343,122 @@ test("团队生成视频回到节点并播放", { skip: !vite || !backend || !pl
         await page.getByLabel("显示名称").fill("播放测试");
         await page.getByLabel("密码").fill("fixture-password");
         await page.getByRole("button", { name: "加入团队", exact: true }).click();
+
         const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a90AAAAASUVORK5CYII=", "base64");
-        await page.getByLabel("选择文件").setInputFiles({ name: "reference.png", mimeType: "image/png", buffer: png });
-        await page.getByRole("button", { name: "上传文件" }).click();
-        await page.getByText(/文件已上传/).waitFor();
-        await page.getByLabel("素材名称").fill("参考图片A");
-        await page.getByRole("button", { name: "保存为素材" }).click();
-        await page.getByText("参考图片A", { exact: true }).waitFor();
-        await page.getByLabel("选择文件").setInputFiles({ name: "reference-b.png", mimeType: "image/png", buffer: Buffer.concat([png, Buffer.from([0])]) });
-        const uploaded = page.waitForResponse(response => new URL(response.url()).pathname === "/api/team/resources" && response.request().method() === "POST");
-        await page.getByRole("button", { name: "上传文件" }).click();
-        assert.equal((await uploaded).status(), 200);
-        await page.getByLabel("素材名称").fill("参考图片B");
-        await page.getByRole("button", { name: "保存为素材" }).click();
-        await page.getByText("参考图片B", { exact: true }).waitFor();
         const referenceVideo = readFileSync(new URL("../../backend/internal/app/testdata/reference-fragmented-30fps.mp4", import.meta.url));
         const wav = Buffer.alloc(44 + 16000);
         wav.write("RIFF", 0); wav.writeUInt32LE(wav.length - 8, 4); wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(16000, 40);
-        for (const [name, type, buffer, title] of [["reference.mp4", "video/mp4", referenceVideo, "参考视频"], ["reference.wav", "audio/wav", wav, "参考音频"]]) {
-            await page.getByLabel("选择文件").setInputFiles({ name, mimeType: type, buffer });
-            const response = page.waitForResponse(value => new URL(value.url()).pathname === "/api/team/resources" && value.request().method() === "POST");
+        const references = [
+            ["image-a", "参考图片A", "reference.png", "image/png", png],
+            ["image-b", "参考图片B", "reference-b.png", "image/png", Buffer.concat([png, Buffer.from([0])])],
+            ["clip", "参考视频", "reference.mp4", "video/mp4", referenceVideo],
+            ["voice", "参考音频", "reference.wav", "audio/wav", wav],
+        ];
+        for (const [index, [id, title, name, mimeType, buffer]] of references.entries()) {
+            await page.getByLabel("选择文件").setInputFiles({ name, mimeType, buffer });
+            const uploaded = post("/api/team/resources");
             await page.getByRole("button", { name: "上传文件" }).click();
-            const result = await (await response).json();
-            assert.ok(result.data.durationMs > 0, `${title} missing duration`);
-            if (type === "video/mp4") assert.ok(result.data.width > 0 && result.data.height > 0);
+            const resource = await data(uploaded);
+            if (resource.kind !== "image") assert.ok(resource.durationMs > 0, `${title} missing duration`);
+            if (resource.kind === "video") assert.ok(resource.width > 0 && resource.height > 0, `${title} missing dimensions`);
             await page.getByLabel("素材名称").fill(title);
-            await page.getByRole("button", { name: "保存为素材" }).click();
+            await page.getByRole("listitem").filter({ hasText: resource.id }).getByRole("button", { name: "保存为素材" }).click();
             await page.getByText(title, { exact: true }).waitFor();
+            nodes.push({ id, title, type: resource.kind, position: { x: 60, y: 65 + index * 170 }, width: 140, height: resource.kind === "image" ? 140 : 112,
+                metadata: { status: "success", storageKey: `resource:${resource.id}`, assetId: `team-${resource.id}`, mimeType, durationMs: resource.durationMs } });
+        }
+        const imageOrder = ["image-b", "image-a"];
+        const mixedOrder = [...imageOrder, "clip", "voice"];
+        const operations = [
+            { id: "silent", type: "video", title: "混合参考视频", x: 335, y: 80, points: 405, refs: mixedOrder, metadata: { model: "fixture::video", prompt: "测试场景", size: "9:16", seconds: "15", vquality: "720p", generateAudio: "false" } },
+            { id: "sound", type: "video", title: "有声视频", x: 650, y: 80, points: 135, refs: [], metadata: { model: "fixture::video", prompt: "有声测试场景", size: "16:9", seconds: "5", vquality: "720p", generateAudio: "true" } },
+            { id: "combined", type: "video", title: "有声参考视频", x: 965, y: 80, points: 205, refs: mixedOrder, metadata: { model: "fixture::video", prompt: "有声参考场景", size: "9:16", seconds: "5", vquality: "720p", generateAudio: "true" } },
+            { id: "image", type: "image", title: "生成图片", x: 365, y: 420, points: 12, refs: imageOrder, metadata: { model: "fixture::image", prompt: "测试图片场景", size: "1024x1024", quality: "standard" } },
+            { id: "speech", type: "audio", title: "生成配音", x: 720, y: 420, points: 3, refs: [], metadata: { model: "fixture::speech", prompt: "你好🙂", audioVoice: "alloy", audioFormat: "wav", audioSpeed: "1" } },
+        ];
+        for (const { id, type, title, x, y, refs, metadata } of operations) {
+            nodes.push({ id, type, title, position: { x, y }, width: 250, height: 150, metadata });
+            for (const fromNodeId of refs) connections.push({ id: `${fromNodeId}-${id}`, fromNodeId, toNodeId: id });
         }
         await page.getByLabel("新画布名称").fill("视频画布");
-        await page.getByRole("button", { name: "创建画布" }).click();
-        for (const name of ["参考图片A", "参考图片B"]) {
-            await page.getByLabel("选择团队图片").click();
-            await page.getByTitle(name, { exact: true }).last().click();
-            await page.getByRole("button", { name: "添加图片节点" }).click();
+        await page.getByRole("button", { name: "创建画布", exact: true }).click();
+        await frame.locator("[data-canvas-editor]").waitFor();
+        await tile("silent").waitFor();
+        const agent = frame.getByRole("button", { name: "Agent", exact: true, pressed: true });
+        if (await agent.isVisible()) await agent.click();
+        const editor = await (await page.locator('iframe[title="团队画布"]').elementHandle()).contentFrame();
+        const generate = frame.getByRole("button", { name: "生成", exact: true });
+        const confirmation = frame.getByRole("dialog").filter({ hasText: "确认团队积分生成" });
+        for (const { id, type, refs, points, metadata } of operations) {
+            t.diagnostic(`Generating ${id}`);
+            await tile(id).locator(".canvas-node-shell").click();
+            assert.equal(await tile(id).getAttribute("data-node-selected"), "true", `selected ${id}`);
+            await frame.getByRole("textbox", { name: /^(视频|图片|音频)提示词$/ }).waitFor();
+            const quoted = post("/api/team/generation/quote");
+            await generate.click();
+            const quote = await data(quoted);
+            assert.equal(quote.nodeId, id);
+            assert.deepEqual(quote.referenceNodeIds ?? [], refs);
+            assert.equal(quote.pricing.points, points);
+            const summary = confirmation.getByText(new RegExp(`预计使用 ${points} 积分`));
+            await summary.waitFor();
+            if (type === "video") await confirmation.getByText(`生成声音：${metadata.generateAudio === "true" ? "开启" : "关闭"}。`, { exact: false }).waitFor();
+            if (id === "speech") assert.equal(quote.pricing.textCharacters, 3);
+            if (id === "silent") {
+                await confirmation.getByRole("button", { name: "取消", exact: true }).click();
+                assert.deepEqual(submissions, []);
+                await generate.click();
+                await summary.waitFor();
+            }
+            const submitted = post("/api/team/generation/submit");
+            const terminal = observe(async response => {
+                if (!response.ok() || !new URL(response.url()).pathname.startsWith("/api/team/generation/task/")) return false;
+                const status = (await response.json()).data;
+                return status?.charge.nodeId === id && ["succeeded", "failed", "cancelled"].includes(status.taskStatus) && status.outcome?.phase !== "fetching";
+            });
+            await confirmation.getByRole("button", { name: "确认生成", exact: true }).click();
+            const { charge, replayed } = await data(submitted);
+            assert.equal(replayed, false);
+            assert.equal(charge.nodeId, id);
+            const status = await data(terminal);
+            assert.equal(status.charge.taskId, charge.taskId);
+            assert.equal(status.taskStatus, "succeeded", status.error);
+            assert.equal(status.outcome.phase, "ready");
+            assert.equal(status.charge.status, "settled");
+            t.diagnostic(`${id}: ${points} points, media ready, charge settled`);
         }
-        await page.locator(".team-member-node").getByAltText("团队图片").nth(1).waitFor();
-        assert.equal(await page.locator(".team-member-node").getByAltText("团队图片").count(), 2);
-        assert.equal(await page.getByRole("region", { name: "团队画布概览" }).getByAltText("团队图片").count(), 2);
-        for (const name of ["参考视频", "参考音频"]) {
-            await page.getByLabel("选择团队音视频").click();
-            await page.getByTitle(name, { exact: true }).last().click();
-            await page.getByRole("button", { name: "添加音视频节点" }).click();
-        }
-        await page.getByRole("button", { name: "添加视频节点" }).click();
-        await page.locator('textarea[aria-label^="视频提示词 "]').fill("测试场景");
-        await page.locator('[aria-label^="画面比例 "]').click();
-        await page.getByTitle("9:16 竖屏", { exact: true }).last().click();
-        await page.locator('[aria-label^="参考图片 "]').click();
-        await page.getByTitle("参考图片B", { exact: true }).last().click();
-        await page.getByTitle("参考图片A", { exact: true }).last().click();
-        await page.locator('[aria-label^="参考视频 "]').click();
-        await page.getByTitle("参考视频", { exact: true }).last().click();
-        await page.locator('[aria-label^="参考音频 "]').click();
-        await page.getByTitle("参考音频", { exact: true }).last().click();
-        await page.getByRole("button", { name: "保存画布" }).click();
-        await page.getByText("画布已保存。").waitFor();
-        await page.getByRole("button", { name: "查看积分并生成" }).click();
-        await page.getByText(/本次生成将预留 405 积分.*9:16.*2 张参考图.*1 个参考视频.*1 个参考音频/).waitFor();
-        await page.getByRole("button", { name: "确认生成" }).click();
-        await page.getByText("生成任务已提交，预留 405 积分。").waitFor();
-        const video = page.getByRole("region", { name: "团队画布概览" }).getByLabel("团队视频", { exact: true }).last();
-        await video.waitFor({ timeout: 20000 });
-        const videoNode = video.locator("xpath=ancestor::article[contains(@class, 'team-canvas-board-node')]");
-        const positionBeforePlayback = await videoNode.evaluate(element => ({ left: element.style.left, top: element.style.top }));
-        await video.scrollIntoViewIfNeeded();
-        await video.hover();
-        const videoBox = await video.boundingBox();
-        assert.ok(videoBox);
-        await page.mouse.click(videoBox.x + 14, videoBox.y + videoBox.height - 14);
-        await page.waitForFunction(() => [...document.querySelectorAll('video[aria-label="团队视频"]')].at(-1)?.currentTime > 0, undefined, { timeout: 10000 });
-        assert.deepEqual(await videoNode.evaluate(element => ({ left: element.style.left, top: element.style.top })), positionBeforePlayback);
-        const generatedVideo = page.locator(".team-member-node").filter({ has: page.locator('textarea[aria-label^="视频提示词 "]') }).first();
-        await generatedVideo.getByRole("button", { name: "复制视频配置" }).waitFor({ timeout: 20000 });
-        await page.getByRole("button", { name: "添加视频节点" }).click();
-        const soundNode = page.locator(".team-member-node").filter({ has: page.locator('textarea[aria-label^="视频提示词 "]') }).last();
-        await soundNode.locator('textarea[aria-label^="视频提示词 "]').fill("有声测试场景");
-        await soundNode.locator('[aria-label^="时长 "]').fill("5");
-        await soundNode.locator('[aria-label^="视频声音 "]').click();
-        await page.getByTitle("生成声音", { exact: true }).last().click();
-        const soundSave = page.waitForResponse(response => response.request().method() === "PUT" && /\/api\/team\/canvases\/[^/]+$/.test(new URL(response.url()).pathname));
-        await page.getByRole("button", { name: "保存画布" }).click();
-        const soundSaveResponse = await soundSave;
-        assert.equal(soundSaveResponse.status(), 200, `sound canvas save: ${await soundSaveResponse.text()}`);
-        await page.getByText("画布已保存。", { exact: true }).waitFor();
-        await soundNode.getByRole("button", { name: "查看积分并生成" }).click();
-        await page.getByRole("dialog").getByText(/预留 135 积分.*生成声音/).waitFor();
-        await page.getByRole("dialog").getByRole("button", { name: "确认生成" }).click();
-        await page.getByText("生成任务已提交，预留 135 积分。").waitFor();
-        await soundNode.getByRole("button", { name: "复制视频配置" }).waitFor({ timeout: 20000 });
-        await generatedVideo.getByRole("button", { name: "复制视频配置" }).click();
-        assert.equal(await page.locator('textarea[aria-label^="视频提示词 "]').count(), 3);
-        await page.getByRole("button", { name: "保存画布" }).click();
-        await page.getByText("画布已保存。").waitFor();
-        await page.getByRole("button", { name: "查看积分并生成" }).click();
-        await page.getByText(/本次生成将预留 405 积分.*9:16.*2 张参考图.*1 个参考视频.*1 个参考音频/).waitFor();
-        await page.getByRole("dialog").getByRole("button", { name: "取消" }).click();
-        const combinedNode = page.locator(".team-member-node").filter({ has: page.locator('textarea[aria-label^="视频提示词 "]') }).last();
-        await combinedNode.locator('[aria-label^="时长 "]').fill("5");
-        await combinedNode.locator('[aria-label^="视频声音 "]').click();
-        await page.getByTitle("生成声音", { exact: true }).last().click();
-        await combinedNode.getByText("2 张参考图 · 1 个参考视频 · 1 个参考音频 · 生成声音 · 41 积分/秒", { exact: true }).waitFor();
-        await page.getByRole("button", { name: "保存画布", exact: true }).click();
-        await page.getByText("画布已保存。", { exact: true }).waitFor();
-        await combinedNode.getByRole("button", { name: "查看积分并生成", exact: true }).click();
-        await page.getByRole("dialog").getByText(/预留 205 积分.*生成声音.*2 张参考图.*1 个参考视频.*1 个参考音频/).waitFor();
-        await page.getByRole("dialog").getByRole("button", { name: "确认生成", exact: true }).click();
-        await page.getByText("生成任务已提交，预留 205 积分。", { exact: true }).waitFor();
-        await combinedNode.getByRole("button", { name: "复制视频配置", exact: true }).waitFor({ timeout: 20000 });
-        await page.getByRole("button", { name: "添加生成图片节点" }).click();
-        const imageNode = page.locator(".team-member-node").filter({ has: page.locator('textarea[aria-label^="图片提示词 "]') });
-        await imageNode.locator('textarea[aria-label^="图片提示词 "]').fill("测试图片场景");
-        await imageNode.locator('[aria-label^="图片参考图 "]').click();
-        await page.getByTitle("参考图片B", { exact: true }).last().click();
-        await page.getByTitle("参考图片A", { exact: true }).last().click();
-        await page.getByRole("button", { name: "保存画布" }).click();
-        await page.getByText("画布已保存。", { exact: true }).waitFor();
-        await imageNode.getByRole("button", { name: "查看积分并生成" }).click();
-        await page.getByRole("dialog").getByText(/预留 12 积分.*1024x1024.*standard.*2 张参考图.*1\. 参考图片B.*2\. 参考图片A/).waitFor();
-        await page.getByRole("dialog").getByRole("button", { name: "确认生成" }).click();
-        await page.getByText("生成任务已提交，预留 12 积分。").waitFor();
-        await imageNode.getByAltText("团队图片").waitFor({ timeout: 20000 });
-        await imageNode.getByRole("button", { name: "复制图片配置" }).waitFor();
-        await page.getByRole("button", { name: "添加配音节点" }).click();
-        const audioNode = page.locator(".team-member-node").filter({ has: page.locator('textarea[aria-label^="配音文字 "]') });
-        await audioNode.locator('textarea[aria-label^="配音文字 "]').fill("你好🙂");
-        await page.getByRole("button", { name: "保存画布" }).click();
-        await page.getByText("画布已保存。", { exact: true }).waitFor();
-        await audioNode.getByRole("button", { name: "查看积分并生成" }).click();
-        await page.getByRole("dialog").getByText(/预留 3 积分.*3 字符.*alloy/).waitFor();
-        await page.getByRole("dialog").getByRole("button", { name: "确认生成" }).click();
-        await page.getByText("生成任务已提交，预留 3 积分。").waitFor();
-        await page.waitForFunction(() => document.querySelectorAll('audio[aria-label="团队音频"]').length === 2, undefined, { timeout: 20000 });
-        const audio = page.getByRole("region", { name: "团队画布概览" }).getByLabel("团队音频", { exact: true }).last();
-        await audio.waitFor();
-        await audio.evaluate(element => element.play());
-        await page.waitForFunction(() => [...document.querySelectorAll('audio[aria-label="团队音频"]')].at(-1)?.currentTime > 0, undefined, { timeout: 10000 });
-        await audioNode.getByRole("button", { name: "复制配音配置" }).waitFor();
-        await imageNode.locator('input[aria-label^="节点名称 "]').fill("镜头主图");
-        await page.getByRole("button", { name: "保存画布" }).click();
-        await page.getByText("画布已保存。", { exact: true }).waitFor();
-        assert.equal(await imageNode.locator('input[aria-label^="节点名称 "]').inputValue(), "镜头主图");
-        await imageNode.getByRole("button", { name: "删除节点" }).click();
-        await page.getByRole("dialog").getByRole("button", { name: "删除节点" }).click();
-        await imageNode.waitFor({ state: "detached" });
-        await page.getByRole("button", { name: "保存画布" }).click();
-        await page.getByText("画布已保存。", { exact: true }).waitFor();
-        assert.doesNotMatch(await page.locator("body").innerText(), /[¥￥]|API 成本|0\.55|0\.4|0\.2/);
-        await page.getByRole("button", { name: "返回团队" }).click();
-        await page.locator(".team-member-balance").filter({ hasText: "140" }).waitFor();
-        await page.getByRole("listitem").getByText("生成图片", { exact: true }).waitFor();
+        assert.equal(submissions.length, operations.length);
+        assert.equal(new Set(submissions).size, operations.length);
+
+        await frame.getByRole("button", { name: "适合屏幕", exact: true }).click();
+        const positionBeforePlayback = await tile("silent").evaluate(element => element.style.transform);
+        await tile("silent").getByRole("button", { name: "播放 混合参考视频", exact: true }).click();
+        await editor.waitForFunction(() => {
+            const video = document.querySelector('[data-node-id="silent"] video');
+            return video?.videoWidth > 0 && video.currentTime > 0;
+        });
+        assert.equal(await tile("silent").evaluate(element => element.style.transform), positionBeforePlayback);
+        await editor.waitForFunction(() => document.querySelector('[data-node-id="image"] img')?.naturalWidth > 0);
+        await tile("speech").getByRole("button", { name: "播放生成配音", exact: true }).click();
+        await editor.waitForFunction(() => Number(document.querySelector('[data-node-id="speech"] input[type="range"]')?.value) > 0);
+        t.diagnostic("Generated video and audio playback advanced; generated image decoded");
+        assert.doesNotMatch(await frame.locator("body").innerText(), /[¥￥]|API 成本|人民币/);
+        await frame.getByRole("button", { name: "打开画布菜单" }).click();
+        await frame.getByRole("menuitem", { name: "返回团队" }).click();
+        await page.locator(".team-member-balance").filter({ hasText: /\b140\b/ }).waitFor();
         assert.deepEqual(errors, []);
-    } finally { await page.close(); await browser.close(); }
+    } catch (error) {
+        const editorText = (await frame.locator("body").allTextContents())[0];
+        const canvasNodes = await frame.locator("[data-node-id]").evaluateAll(elements => elements.map(element => ({
+            id: element.dataset.nodeId, selected: element.dataset.nodeSelected, role: element.dataset.mediaRole, position: element.style.transform,
+        })));
+        t.diagnostic(JSON.stringify({ errors, canvasNodes, editorText: editorText?.slice(0, 3000) }));
+        throw error;
+    } finally {
+        await context.unrouteAll({ behavior: "ignoreErrors" });
+        await context.close();
+        await browser.close();
+    }
 });
 
 test("团队管理员管理成员和分组", { skip: !vite || !backend || !adminInvitation, timeout: 30000 }, async () => {

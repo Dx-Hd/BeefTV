@@ -136,6 +136,8 @@ func TestTeamBrowserVideoDelivery(t *testing.T) {
 			select {
 			case requests <- request:
 			default:
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": "fixture-video", "status": "completed", "video_url": upstream.URL + "/video.mp4"})
@@ -162,6 +164,8 @@ func TestTeamBrowserVideoDelivery(t *testing.T) {
 			select {
 			case imageRequests <- map[string]any{"model": r.FormValue("model"), "size": r.FormValue("size"), "quality": r.FormValue("quality"), "n": r.FormValue("n"), "images": images}:
 			default:
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a90AAAAASUVORK5CYII="}]}`))
@@ -174,6 +178,8 @@ func TestTeamBrowserVideoDelivery(t *testing.T) {
 			select {
 			case imageRequests <- request:
 			default:
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a90AAAAASUVORK5CYII="}]}`))
@@ -186,6 +192,8 @@ func TestTeamBrowserVideoDelivery(t *testing.T) {
 			select {
 			case audioRequests <- request:
 			default:
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
 			}
 			w.Header().Set("Content-Type", "audio/wav")
 			_, _ = w.Write(wav)
@@ -264,14 +272,16 @@ func TestTeamBrowserVideoDelivery(t *testing.T) {
 	if webDir != "" {
 		vite = server.URL
 	}
-	cmd := exec.Command("node", "--test", "test/team-member-live.browser.test.mjs")
+	ctx, cancel := context.WithTimeout(context.Background(), 165*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "node", "--test", "--test-name-pattern=^团队生成视频回到节点并播放$", "test/team-member-live.browser.test.mjs")
 	cmd.Dir = filepath.Join("..", "..", "..", "web")
-	cmd.Env = append(os.Environ(), "TEAM_FIXTURE_VITE="+vite, "TEAM_FIXTURE_BACKEND="+server.URL, "TEAM_FIXTURE_PLAYBACK_INVITE="+invite, "TEAM_FIXTURE_ID="+group.ID)
-	var output bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &output, &output
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("browser video delivery failed: %v\n%s", err, output.String())
+	cmd.Env = append(os.Environ(), "TEAM_FIXTURE_VITE="+vite, "TEAM_FIXTURE_BACKEND="+server.URL, "TEAM_FIXTURE_PLAYBACK_INVITE="+invite)
+	output, err := cmd.CombinedOutput()
+	if err != nil || !bytes.Contains(output, []byte("Generated video and audio playback advanced; generated image decoded")) {
+		t.Fatalf("browser video delivery failed: %v\n%s", err, output)
 	}
+	t.Logf("%s", output)
 	var referenceGroups map[string]any
 	select {
 	case request := <-requests:
@@ -329,10 +339,6 @@ func TestTeamBrowserVideoDelivery(t *testing.T) {
 	default:
 		t.Fatal("sound/reference video request did not reach fixture upstream")
 	}
-	var combinedCharges []model.TeamGenerationCharge
-	if err := db.Where("team_id = ? AND kind = ? AND generate_audio = ? AND points = ?", group.ID, "video", true, 205).Find(&combinedCharges).Error; err != nil || len(combinedCharges) != 1 || combinedCharges[0].Status != "settled" || combinedCharges[0].MediaReferenceSnapshot == "" || combinedCharges[0].APICostMicros != 4150000 || combinedCharges[0].DurationMs != 5000 {
-		t.Fatalf("sound/reference cost snapshot was not settled once: %+v %v", combinedCharges, err)
-	}
 	select {
 	case request := <-imageRequests:
 		images, _ := request["images"].([]string)
@@ -353,6 +359,44 @@ func TestTeamBrowserVideoDelivery(t *testing.T) {
 	default:
 		t.Fatal("audio request did not reach fixture upstream")
 	}
+
+	var charges []model.TeamGenerationCharge
+	if err := db.Where("team_id = ?", group.ID).Find(&charges).Error; err != nil {
+		t.Fatal(err)
+	}
+	expected := map[string]struct {
+		kind                      string
+		points, cost, duration    int64
+		generateAudio, references bool
+	}{
+		"silent":   {"video", 405, 8250000, 15000, false, true},
+		"sound":    {"video", 135, 2750000, 5000, true, false},
+		"combined": {"video", 205, 4150000, 5000, true, true},
+		"image":    {"image", 12, 700000, 0, false, true},
+		"speech":   {"audio", 3, 600, 0, false, false},
+	}
+	if len(charges) != len(expected) {
+		t.Fatalf("got %d charges, want %d", len(charges), len(expected))
+	}
+	for _, charge := range charges {
+		want, ok := expected[charge.NodeID]
+		if !ok || charge.Kind != want.kind || charge.Status != "settled" || charge.Points != want.points || charge.APICostMicros != want.cost || charge.DurationMs != want.duration || charge.GenerateAudio != want.generateAudio || (charge.MediaReferenceSnapshot != "") != want.references || charge.OperationID == "" || charge.TaskID == "" {
+			t.Fatalf("unexpected settled charge for %s: %+v", charge.NodeID, charge)
+		}
+		delete(expected, charge.NodeID)
+		var events []model.TeamPointEvent
+		if err := db.Where("team_id = ? AND operation_id IN ?", group.ID, []string{"generation-reserve:" + charge.ID, "generation-settled:" + charge.ID}).Order("kind").Find(&events).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 2 || events[0].Kind != "reserve" || events[0].Amount != -want.points || events[1].Kind != "settled" || events[1].Amount != 0 {
+			t.Fatalf("unexpected point events for %s: %+v", charge.NodeID, events)
+		}
+	}
+	account, err := service.PointAccount(group.ID, owner)
+	if err != nil || account.Account.Balance != 140 {
+		t.Fatalf("expected 140 points after settlement, got %+v: %v", account.Account, err)
+	}
+	t.Log("Verified three video requests, one image edit and one speech request, ordered reference URLs, and five reservation/settlement pairs (140 points remaining)")
 }
 
 func TestTeamBrowserWithRealLocalServices(t *testing.T) {
