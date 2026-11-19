@@ -1,6 +1,8 @@
 import { lazy, Suspense, type MutableRefObject } from "react";
 import { App } from "antd";
 import { syncNodeSubtitlesToTimeline } from "@/lib/timeline/timeline-build";
+import { applyNodeConfigPatch } from "@/lib/canvas/canvas-project-domain";
+import { hasUnconfirmedCanvasEdits } from "@/services/local-workspace-repository";
 import { CanvasNodeType } from "@/types/canvas";
 import type { useCanvasDocumentState } from "./use-canvas-document-state";
 import type { useCanvasProjectDialogs } from "./use-canvas-project-dialogs";
@@ -84,6 +86,7 @@ export type CanvasProjectEditorDialogsProps = {
     onDeleteNodes: (nodeIds: Set<string>) => void;
     onAddDirectorImage: (image: Awaited<ReturnType<typeof uploadImage>>, title: string, signal: AbortSignal) => Promise<{ assetId?: string; persisted?: boolean } | void>;
     onFlush: () => void | Promise<void>;
+    persistLocalEdits: () => Promise<void>;
     onClearCanvas: () => void;
     onSetPrimaryVersion: (nodeId: string) => void;
     assets: {
@@ -105,7 +108,7 @@ export function CanvasProjectEditorDialogs({
     projectId, readOnly = false, theme, config, document, dialogs, renderModel, generation,
     nodeEditor, mediaTools, styles, director, viewport, viewportSize, onFocusNode, onSearchFocusNode,
     imports, timeline, directorOnboardingScope, onDeleteNodes, onAddDirectorImage,
-    onFlush, onClearCanvas, onSetPrimaryVersion, assets,
+    onFlush, persistLocalEdits, onClearCanvas, onSetPrimaryVersion, assets,
 }: CanvasProjectEditorDialogsProps) {
     const { message } = App.useApp();
     const { nodes, connections, setNodes } = document;
@@ -215,6 +218,14 @@ export function CanvasProjectEditorDialogs({
                 </Suspense>
             ) : null}
             <AiArtCritiqueModal
+                canvasId={projectId}
+                onCheckpoint={async (nodeId, state) => {
+                    const current = document.nodesRef.current;
+                    if (readOnly || !current.some(node => node.id === nodeId)) throw new Error("当前画布无法保存分析进度");
+                    setNodes(current.map(node => node.id === nodeId ? applyNodeConfigPatch(node, { artCritique: state }) : node));
+                    await persistLocalEdits();
+                    if (hasUnconfirmedCanvasEdits(projectId)) throw new Error("请保存画布后继续分析");
+                }}
                 startRequestId={dialogs.artCritiqueStartRequest?.nodeId === artCritiqueNode?.id ? dialogs.artCritiqueStartRequest?.id : undefined}
                 restartRequested={Boolean(dialogs.artCritiqueStartRequest?.nodeId === artCritiqueNode?.id && dialogs.artCritiqueStartRequest?.restart)}
                 onRunningChange={running => { dialogs.artCritiqueRunningRef.current = running; }}

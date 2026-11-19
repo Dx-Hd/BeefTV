@@ -22,9 +22,11 @@ export async function executeArtCritique(input: {
     onStage?: ArtCritiquePipelineOptions["onStage"];
     onDraftReport?: ArtCritiquePipelineOptions["onDraftReport"];
     submitStage?: typeof runBackendToolGenerationTask;
+    canvasId: string;
+    resume?: boolean;
 }, dependencies = { inspectImage: inspectAgentImage, runTask: runBackendToolGenerationTask, runPipeline: runArtCritiquePipeline }) {
     if (isTeamCanvasContext()) throw new Error(TEAM_ART_CRITIQUE_UNAVAILABLE);
-    if (!input.nodeId || !input.runId || !isArtCritiqueImageInput(input.source)) throw new Error("分析需要真实目标节点、执行标识和已有图片");
+    if (!input.canvasId || !input.nodeId || !input.runId || !isArtCritiqueImageInput(input.source)) throw new Error("分析需要真实画布、目标节点、执行标识和已有图片");
     const scope = getActiveUserScope();
     const assertLive = () => {
         if (input.signal.aborted || getActiveUserScope() !== scope || isTeamCanvasContext()) throw new DOMException("分析已停止或账号已切换", "AbortError");
@@ -45,6 +47,7 @@ export async function executeArtCritique(input: {
             const result = await (input.submitStage || dependencies.runTask)({
                 config, messages, tools: [tool], toolChoice: { type: "function", name: toolName },
                 prompt: `图片审美分析：${toolName}`, signal,
+                ...(!input.submitStage ? { operation: { id: `critique:${input.runId}:${toolName}`, projectId: input.canvasId, resume: Boolean(input.resume) } } : {}),
                 metadata: { source: "art-critique", nodeId: input.nodeId, runId: input.runId, stage: toolName },
                 // A task can be accepted while the user stops observing; retain that receipt.
                 onTaskCreated: (task) => { if (getActiveUserScope() === scope) input.onTaskCreated(toolName, task.id); },

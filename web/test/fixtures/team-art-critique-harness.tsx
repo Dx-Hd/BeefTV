@@ -30,4 +30,4 @@ if (session) {
 }
 const state = { updates: 0, running: 0 };
 Object.assign(window, { __critiqueFixture: state });
-createRoot(document.getElementById("root")!).render(<App><AiArtCritiqueModal node={node} upstreamNodes={[image]} open onClose={() => {}} startRequestId={params.has("auto") ? "start" : undefined} onUpdateState={() => { state.updates++; }} onRunningChange={() => { state.running++; }} /></App>);
+createRoot(document.getElementById("root")!).render(<App><AiArtCritiqueModal canvasId="canvas" onCheckpoint={async () => { if (session) throw new Error("团队批改不应写入个人画布"); }} node={node} upstreamNodes={[image]} open onClose={() => {}} startRequestId={params.has("auto") ? "start" : undefined} onUpdateState={() => { state.updates++; }} onRunningChange={() => { state.running++; }} /></App>);

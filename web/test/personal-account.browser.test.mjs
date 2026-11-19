@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright";
 
 const origin = process.env.PERSONAL_FIXTURE_URL;
@@ -184,22 +185,30 @@ test("个人账号工作台在同一浏览器中隔离画布和素材", { skip: 
 
 const critiqueOrigin = process.env.PERSONAL_CRITIQUE_ORIGIN;
 
-test("个人审美批改通过本地工作区保存九个阶段和报告", { skip: !critiqueOrigin, timeout: 120000 }, async () => {
+test("个人画布审美批改恢复已提交阶段并保存九阶段报告", { skip: !critiqueOrigin, timeout: 120000 }, async () => {
     assert.match(critiqueOrigin, /^http:\/\/127\.0\.0\.1:\d+$/);
     const browser = await chromium.launch({ headless: true, executablePath: process.env.PERSONAL_BROWSER || undefined });
     const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: "block" });
-    await context.route("**/*", route => new URL(route.request().url()).origin === critiqueOrigin ? route.continue() : route.abort());
+    const launchToken = process.env.PERSONAL_CRITIQUE_LAUNCH_TOKEN;
+    await context.addInitScript(config => {
+        window.go = { main: { DesktopApp: { RuntimeConfig: async () => config } } };
+    }, { baseURL: `${critiqueOrigin}/api`, launchToken, uiBootstrapToken: process.env.PERSONAL_CRITIQUE_UI_TOKEN });
+    await context.route("**/*", route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== critiqueOrigin || url.pathname === "/api/plugins/updates") return route.abort();
+        return route.continue();
+    });
     const page = await context.newPage();
-    const errors = [], apiWrites = [], prepared = [];
+    const errors = [], apiWrites = [], submitted = [];
     page.on("pageerror", error => errors.push(error.message));
     page.on("request", request => {
         const pathname = new URL(request.url()).pathname;
         if (!pathname.startsWith("/api/") || request.method() !== "POST") return;
         apiWrites.push(pathname);
-        if (pathname.endsWith("/submissions/prepare")) prepared.push(request.postDataJSON());
+        if (pathname === "/api/tasks") submitted.push(request.postDataJSON());
     });
     const api = async (pathname, options) => {
-        const response = await context.request.fetch(critiqueOrigin + pathname, options);
+        const response = await context.request.fetch(critiqueOrigin + pathname, { ...options, maxRedirects: 0, headers: { "X-Desktop-Token": launchToken } });
         const body = await response.json();
         assert.ok(response.ok() && body.code === 0, `${pathname}: ${response.status()} ${body.msg}`);
         return body.data;
@@ -226,60 +235,94 @@ test("个人审美批改通过本地工作区保存九个阶段和报告", { ski
             ],
             connections: [{ id: "edge", fromNodeId: "source", toNodeId: "critique" }],
         } } });
-        const media = observeResponse(page, response => new URL(response.url()).pathname === content && response.ok());
-        await page.goto(`${critiqueOrigin}/canvas/${canvasId}`);
+        await page.goto(`${critiqueOrigin}/plugins`);
         const later = page.getByRole("button", { name: /^稍\s*后$/ });
         if (await later.waitFor({ timeout: 3000 }).then(() => true, () => false)) await later.click();
-        await page.getByRole("button", { name: "开始 AI 批改", exact: true }).click();
+        const activation = observeResponse(page, response => new URL(response.url()).pathname === "/api/plugins/ai-art-critique/activation" && response.request().method() === "PUT");
+        await page.getByRole("switch", { name: "AI 审美批改，当前已停用，点击启用" }).click();
+        assert.equal((await (await activation).json()).data.state.effectiveEnabled, true);
+        await page.getByRole("switch", { name: "AI 审美批改，当前已启用，点击停用" }).waitFor();
+
+        let lostOperation;
+        let confirmedTask;
+        let hiddenLookup = false;
+        await page.route("**/api/tasks", async route => {
+            if (route.request().method() !== "POST" || lostOperation) return route.continue();
+            const { input, projectId } = route.request().postDataJSON();
+            if (input.metadata.stage !== "analyze_art_scene") return route.continue();
+            lostOperation = input.metadata.clientOperationId;
+            assert.equal(projectId, canvasId);
+            const { project } = await api(canvasApi);
+            const checkpoint = project.nodes.find(node => node.id === "critique").metadata.artCritique;
+            assert.equal(checkpoint.status, "running");
+            assert.equal(checkpoint.lastRunId, input.metadata.runId);
+            const accepted = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
+            assert.ok(accepted.ok(), `First stage returned ${accepted.status()} ${(await accepted.json()).msg}`);
+            confirmedTask = (await accepted.json()).data.id;
+            await route.abort("failed");
+        });
+        await page.route("**/api/tasks/by-operation/**", async route => {
+            if (lostOperation && !hiddenLookup && decodeURIComponent(new URL(route.request().url()).pathname).endsWith(`/${lostOperation}`)) {
+                hiddenLookup = true;
+                return route.fulfill({ status: 503, json: { code: 503, msg: "Synthetic unavailable receipt" } });
+            }
+            return route.continue();
+        });
+        const media = observeResponse(page, response => new URL(response.url()).pathname === content && response.ok());
+        await page.goto(`${critiqueOrigin}/canvas/${canvasId}`);
+        const openCritique = () => page.getByRole("button", { name: "开始 AI 批改", exact: true }).click();
+        await openCritique();
         const dialog = page.getByRole("dialog").filter({ hasText: "AI 审美批改" });
         await dialog.getByRole("button", { name: "开始批改", exact: true }).click();
-        await dialog.getByText("画面失衡", { exact: true }).first().waitFor({ timeout: 65000 });
+        await dialog.getByText("分析失败", { exact: true }).waitFor();
+        assert.ok(confirmedTask && hiddenLookup);
         assert.deepEqual(await (await media).body(), file);
+        const waitForSavedState = async status => {
+            const deadline = Date.now() + 20000;
+            while (Date.now() < deadline) {
+                const { project } = await api(canvasApi);
+                const critique = project.nodes.find(node => node.id === "critique").metadata.artCritique;
+                if (critique?.status === status) return critique;
+                await delay(250);
+            }
+            assert.fail(`The canvas did not persist ${status}`);
+        };
+        const interrupted = await waitForSavedState("failed");
+        assert.equal(lostOperation, `critique:${interrupted.lastRunId}:analyze_art_scene`);
+        assert.equal(interrupted.stageTaskIds.analyze_art_scene, undefined);
 
-        const saved = await page.waitForFunction(async pathname => {
-            const response = await fetch(pathname);
-            if (!response.ok) return false;
-            const { data } = await response.json();
-            const state = data.project.nodes.find(node => node.id === "critique").metadata.artCritique;
-            return state?.status === "completed" && state;
-        }, canvasApi, { timeout: 20000, polling: 400 });
-        const state = await saved.jsonValue();
-        assert.equal(state.sourceNodeId, "source");
-        assert.equal(state.report.sourceFingerprint, state.sourceFingerprint);
+        await page.reload();
+        await openCritique();
+        const recovered = observeResponse(page, response => decodeURIComponent(new URL(response.url()).pathname).endsWith(`/by-operation/${lostOperation}`) && response.ok());
+        await dialog.getByRole("button", { name: "继续上次分析", exact: true }).click();
+        assert.equal((await (await recovered).json()).data.id, confirmedTask);
+        await dialog.getByText("分析完成", { exact: true }).waitFor({ timeout: 60000 });
+        const state = await waitForSavedState("completed");
+        assert.equal(state.lastRunId, interrupted.lastRunId);
+        assert.equal(state.stageTaskIds.analyze_art_scene, confirmedTask);
         assert.deepEqual(state.report.pipelineWarnings ?? [], []);
         assert.deepEqual(state.report.verificationSummary, { checked: 2, confirmed: 1, uncertain: 1, rejected: 0 });
         const issue = state.report.issues.find(item => item.id === "i1");
         assert.equal(issue.targetSource, "model");
         assert.equal(issue.editPrompt, "只调整左侧布局并保留主体。");
-
-        const stages = Object.keys(state.stageTaskIds).sort();
-        assert.equal(stages.length, 9);
+        assert.equal(Object.keys(state.stageTaskIds).length, 9);
         assert.equal(new Set(Object.values(state.stageTaskIds)).size, 9);
-        assert.equal(apiWrites.filter(path => path === "/api/creation-runs").length, 1);
-        assert.ok(apiWrites.every(path => !/^\/api\/(?:team\/|tasks(?:\/|$)|ai\/)/.test(path)), apiWrites.join("\n"));
-        assert.deepEqual(prepared.map(({ request }) => request.input.metadata.stage).sort(), stages);
-        for (const { request } of prepared) {
-            assert.equal(request.input.metadata.source, "art-critique");
-            assert.equal(request.input.metadata.runId, state.lastRunId);
+        assert.equal(submitted.length, 9);
+        assert.ok(apiWrites.every(path => !/^\/api\/(?:team\/|ai\/|creation-runs)/.test(path)), apiWrites.join("\n"));
+        for (const request of submitted) {
+            const { source, runId, stage, clientOperationId } = request.input.metadata;
+            assert.equal(source, "art-critique");
+            assert.equal(runId, state.lastRunId);
+            assert.equal(clientOperationId, `critique:${runId}:${stage}`);
             assert.deepEqual(request.input.referenceImages, [{ storageKey }]);
-        }
-        const { submissions } = await api(`/api/creation-runs/${state.executionRunId}`);
-        assert.deepEqual(submissions.map(item => item.itemKey).sort(), stages.map(stage => `stage:${stage}`));
-        await Promise.all(submissions.map(async submission => {
-            const stage = submission.itemKey.slice("stage:".length);
-            assert.ok(submission.approvedAt);
-            assert.equal(submission.taskId, state.stageTaskIds[stage]);
-            const task = await api(`/api/tasks/${submission.taskId}`);
+            const task = await api(`/api/tasks/${state.stageTaskIds[stage]}`);
             assert.equal(task.type, "canvas_text");
             assert.equal(task.status, "succeeded");
+            assert.equal(task.projectId, canvasId);
+            assert.equal(task.clientOperationId, clientOperationId);
             assert.equal(JSON.parse(task.resultJson).toolCalls[0].function.name, stage);
-        }));
-
-        await page.reload();
-        await page.getByRole("button", { name: "查看批改报告", exact: true }).click();
-        await dialog.getByText("画面失衡", { exact: true }).first().waitFor();
+        }
         assert.deepEqual(errors, []);
-        console.log(`Personal critique ${canvasApi}: owned resource ${resource.id}, run ${state.executionRunId}, 9 successful tasks and restored report`);
     } catch (error) {
         console.error({ apiWrites, errors, visibleText: await page.locator("body").innerText({ timeout: 3000 }).catch(() => "unavailable") });
         throw error;

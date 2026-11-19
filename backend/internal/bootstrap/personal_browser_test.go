@@ -18,8 +18,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"infinite-canvas/backend/internal/plugins"
 )
 
 func TestTeamUnifiedCanvasBrowser(t *testing.T) {
@@ -89,7 +87,16 @@ func TestPersonalArtCritiqueBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("CANVAS_OFFICIAL_PLUGIN_DIR", filepath.Join(repoRoot, "plugin-packages"))
+	const protocolPackage = "openai-chat-completions.beeftv-plugin"
+	packages := t.TempDir()
+	archive, err := os.ReadFile(filepath.Join(repoRoot, "plugin-packages", protocolPackage))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packages, protocolPackage), archive, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CANVAS_OFFICIAL_PLUGIN_DIR", packages)
 	t.Setenv("CANVAS_ALLOW_PRIVATE_UPSTREAMS", "true")
 	fixture, err := os.ReadFile(filepath.Join(repoRoot, "backend", "internal", "team", "art_critique_test_multi.json"))
 	if err != nil {
@@ -161,21 +168,15 @@ func TestPersonalArtCritiqueBrowser(t *testing.T) {
 	t.Cleanup(upstream.Close)
 
 	dataDir := t.TempDir()
-	rt, err := Open(t.Context(), Config{DataDir: dataDir, ListenAddr: "127.0.0.1:0", AutoMigrate: true, ShutdownTimeout: 5 * time.Second})
+	rt, err := Open(t.Context(), Config{Profile: ProfileDesktop, DataDir: dataDir, ListenAddr: "127.0.0.1:0", AutoMigrate: true, ShutdownTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Disable unrelated background provider and plugin refreshes in this fixture.
 	rt.personalChild = true
 	t.Cleanup(func() { _ = rt.Close(context.Background()) })
-	owner, err := rt.service.LocalWorkspaceOwner()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rt.service.SetUserPluginEnabled(owner, plugins.AIArtCritique, true); err != nil {
-		t.Fatal(err)
-	}
-	config := fmt.Sprintf(`{"textModel":"fixture::vision","channels":[{"id":"fixture","name":"Synthetic vision","enabled":true,"apiKey":"synthetic-only","baseUrl":%q,"apiFormat":"openai","models":["vision"],"modelProfiles":[{"model":"vision","capability":"text","protocol":"openai-chat","capabilityConfig":{"text":{"streaming":false}}}]}]}`, upstream.URL+"/v1")
+	const capabilities = `{"version":1,"text":{"streaming":false,"references":{"maxImages":1,"maxImageBytes":10000}}}`
+	config := fmt.Sprintf(`{"textModel":"fixture::vision","channels":[{"id":"fixture","scope":"user","name":"Synthetic vision","enabled":true,"baseUrl":%q,"apiKey":"synthetic-only","apiFormat":"openai","models":["vision"],"modelProfiles":[{"model":"vision","capability":"text","protocol":"chat-completion","capabilityConfig":%s}]}]}`, upstream.URL+"/v1", capabilities)
 	if err := rt.service.SaveLocalModelConfig([]byte(config)); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +186,7 @@ func TestPersonalArtCritiqueBrowser(t *testing.T) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/api/"):
 			api.ServeHTTP(w, r)
-		case r.URL.Path == "/canvas/personal-critique-fixture":
+		case r.URL.Path == "/plugins" || r.URL.Path == "/canvas/personal-critique-fixture":
 			http.ServeFile(w, r, filepath.Join(webDir, "index.html"))
 		default:
 			files.ServeHTTP(w, r)
@@ -198,9 +199,12 @@ func TestPersonalArtCritiqueBrowser(t *testing.T) {
 	t.Logf("personal canvas=%s/canvas/personal-critique-fixture model=%s/v1/chat/completions web=%s SQLite data=%s", origin, upstream.URL, webDir, dataDir)
 	ctx, cancel := context.WithTimeout(t.Context(), 140*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, "node", "--test", "--test-name-pattern=个人审美批改", filepath.Join(repoRoot, "web", "test", "personal-account.browser.test.mjs"))
+	command := exec.CommandContext(ctx, "node", "--test", "--test-name-pattern=个人画布审美批改", filepath.Join(repoRoot, "web", "test", "personal-account.browser.test.mjs"))
 	command.Dir = filepath.Join(repoRoot, "web")
-	command.Env = append(os.Environ(), "PERSONAL_CRITIQUE_ORIGIN="+origin, "PERSONAL_CRITIQUE_PNG="+fixtureImage)
+	command.Env = append(os.Environ(),
+		"PERSONAL_CRITIQUE_ORIGIN="+origin, "PERSONAL_CRITIQUE_PNG="+fixtureImage,
+		"PERSONAL_CRITIQUE_LAUNCH_TOKEN="+rt.LaunchToken(), "PERSONAL_CRITIQUE_UI_TOKEN="+rt.UIBootstrapToken(),
+	)
 	output, err := command.CombinedOutput()
 	mu.Lock()
 	defer mu.Unlock()

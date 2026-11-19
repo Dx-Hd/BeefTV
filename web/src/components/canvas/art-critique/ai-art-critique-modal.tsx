@@ -29,7 +29,8 @@ import { getActiveUserScope } from "@/lib/user-scope";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { resolveImageUrl } from "@/services/image-storage";
 import { isTeamCanvasContext } from "@/services/team-canvas-session";
-import { modelOptionLabel, useEffectiveConfig } from "@/stores/use-config-store";
+import { modelOptionLabel, resolveModelChannel, useEffectiveConfig } from "@/stores/use-config-store";
+import { createClientId } from "@/lib/client-id";
 import { usePluginStore } from "@/stores/use-plugin-store";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import type { CanvasNodeData } from "@/types/canvas";
@@ -39,6 +40,8 @@ import { useTeamArtCritique } from "./use-team-art-critique";
 import { TeamArtCritiqueApproval } from "./team-art-critique-approval";
 
 type AiArtCritiqueModalProps = {
+    canvasId: string;
+    onCheckpoint: (nodeId: string, state: ArtCritiqueNodeState) => Promise<void>;
     startRequestId?: string;
     restartRequested?: boolean;
     onRunningChange?: (running: boolean) => void;
@@ -65,7 +68,7 @@ type CanvasTheme = (typeof canvasThemes)[keyof typeof canvasThemes];
 type AiArtCritiqueView = "overview" | "detail";
 type ArtCritiquePromptStatus = "ready" | "pending" | "unavailable";
 
-export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdateState, startRequestId, restartRequested, onRunningChange }: AiArtCritiqueModalProps) {
+export function AiArtCritiqueModal({ canvasId, node, upstreamNodes, open, onClose, onUpdateState, onCheckpoint, startRequestId, restartRequested, onRunningChange }: AiArtCritiqueModalProps) {
     const theme = canvasThemes[useActiveTheme()];
     const effectiveConfig = useEffectiveConfig();
     const selectedCritiqueModel = effectiveConfig.textModel.trim();
@@ -77,6 +80,7 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
     const verifiedTeamState = team.report.status === "verified" || team.report.status === "stale" ? team.report.state : undefined;
     const state = teamContext ? verifiedTeamState || createDefaultArtCritiqueState() : node?.metadata?.artCritique || createDefaultArtCritiqueState();
     const currentFingerprint = input ? artCritiqueSourceFingerprint(input) : "";
+    const canResume = Boolean(state.lastRunId && selectedCritiqueModel && state.status !== "completed" && state.sourceFingerprint === currentFingerprint && state.lastRunModel === selectedCritiqueModel);
     const stale = Boolean(state.report && currentFingerprint && state.report.sourceFingerprint !== currentFingerprint) || (teamContext && team.report.status === "stale");
     const visibleState: ArtCritiqueNodeState = stale && state.status !== "running" ? { ...state, status: "stale" } : state;
     const [personalPreviewUrl, setPersonalPreviewUrl] = useState("");
@@ -94,7 +98,7 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
     const abortRef = useRef<AbortController | null>(null);
     const startedRequestRef = useRef<string | undefined>(undefined);
     const currentRunTargetRef = useRef("");
-    currentRunTargetRef.current = `${getActiveUserScope()}:${node?.id || ""}:${currentFingerprint}`;
+    currentRunTargetRef.current = `${getActiveUserScope()}:${canvasId}:${node?.id || ""}:${currentFingerprint}`;
 
     useEffect(() => {
         if (teamContext) return;
@@ -127,7 +131,7 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
     }, [node?.id, currentFingerprint, open]);
 
     useEffect(() => () => abortRef.current?.abort(), []);
-    useEffect(() => () => abortRef.current?.abort(), [node?.id, currentFingerprint]);
+    useEffect(() => () => abortRef.current?.abort(), [canvasId, node?.id, currentFingerprint]);
     useEffect(() => { if (!enabled || teamContext) abortRef.current?.abort(); }, [enabled, teamContext]);
     useEffect(() => { if (teamContext) onRunningChange?.(team.running); }, [teamContext, team.running, onRunningChange]);
 
@@ -180,7 +184,7 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
             setLocalError("插件尚未启用，请先到插件管理中开启 AI 审美批改");
             return;
         }
-        if (resume && (!state.executionRunId || state.sourceFingerprint !== artCritiqueSourceFingerprint(input) || state.lastRunModel !== selectedCritiqueModel)) {
+        if (resume && !canResume) {
             setLocalError("原分析的图片或模型已变化，请开始新的分析");
             return;
         }
@@ -189,7 +193,7 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
         setHoveredIssueId(null);
         setDraftReportVisible(false);
         const sourceFingerprint = artCritiqueSourceFingerprint(input);
-        const runId = resume && state.lastRunId ? state.lastRunId : `art-critique-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const runId = resume && state.lastRunId ? state.lastRunId : createClientId();
         let executionRunId = resume ? state.executionRunId : undefined;
         const controller = new AbortController();
         abortRef.current = controller;
@@ -212,23 +216,25 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
             errorMessage: undefined,
             updatedAt: new Date().toISOString(),
         };
-        publishState(baseState);
         setRunning(true);
         setActiveStage("preparing");
         setLocalError("");
         let latestStage: ArtCritiquePipelineStage = "preparing";
         let runningReport: ArtCritiqueReport | undefined = state.report;
         const stageTaskIds: Record<string, string> = resume ? { ...state.stageTaskIds } : {};
-        const approval = new ApprovedToolExecution({
-            clientKey: `art-critique:${runId}`, runId: executionRunId,
-            identity: { kind: "art-critique", nodeId: node.id, sourceFingerprint, model: selectedCritiqueModel }, signal: controller.signal,
-            onRun: (id) => { executionRunId = id; publishState({ ...baseState, stageTaskIds: { ...stageTaskIds } }); },
-        });
+        const approval = executionRunId || resolveModelChannel(effectiveConfig, selectedCritiqueModel).scope === "system"
+            ? new ApprovedToolExecution({
+                clientKey: `art-critique:${runId}`, runId: executionRunId,
+                identity: { kind: "art-critique", nodeId: node.id, sourceFingerprint, model: selectedCritiqueModel }, signal: controller.signal,
+                onRun: (id) => { executionRunId = id; publishState({ ...baseState, stageTaskIds: { ...stageTaskIds } }); },
+            }) : undefined;
         try {
+            if (approval) publishState(baseState);
+            else await onCheckpoint(node.id, { ...baseState, executionRunId: undefined, lastRunModel: selectedCritiqueModel });
             const report = await executeArtCritique({
-                    nodeId: node.id, runId, source: input, config: effectiveConfig,
+                    canvasId, nodeId: node.id, runId, source: input, config: effectiveConfig, resume,
                     signal: controller.signal,
-                    submitStage: approval.execute,
+                    submitStage: approval?.execute,
                     onTaskCreated: (stage, taskId) => {
                         stageTaskIds[stage] = taskId;
                         publishState({ ...baseState, stageTaskIds: { ...stageTaskIds }, analysisStage: latestStage, updatedAt: new Date().toISOString() });
@@ -281,7 +287,7 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
             setLocalError(errorMessage);
             publishState({ ...baseState, stageTaskIds: { ...stageTaskIds }, status: "failed", analysisStage: "failed", errorCode: error instanceof Error ? error.message : "art_critique_failed", errorMessage, updatedAt: new Date().toISOString() });
         } finally {
-            approval.dispose();
+            approval?.dispose();
             if (abortRef.current === controller) abortRef.current = null;
             setRunning(false);
             onRunningChange?.(false);
@@ -293,7 +299,7 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
     useEffect(() => {
         if (!open || !node || !startRequestId || running || (teamContext && (team.loading || !team.modelKey)) || startedRequestRef.current === startRequestId) return;
         startedRequestRef.current = startRequestId;
-        void runReview(Boolean(!restartRequested && state.executionRunId && state.status !== "completed" && state.sourceFingerprint === currentFingerprint && state.lastRunModel === selectedCritiqueModel));
+        void runReview(!restartRequested && canResume);
     }, [open, node?.id, startRequestId, running, teamContext, team.loading, team.modelKey]);
 
     const modelStatusLabel = running ? "正在使用" : visibleState.report?.modelLabel ? "报告使用" : selectedCritiqueModel ? "待使用" : "需要配置";
@@ -496,7 +502,7 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
                                             取消分析
                                         </Button>
                                     ) : null}
-                                    {!running && state.executionRunId && state.status !== "completed" && !stale && state.lastRunModel === selectedCritiqueModel ? <Button size="small" disabled={teamContext || !input || !enabled} onClick={() => void runReview(true)}>继续上次分析</Button> : null}
+                                    {!teamContext && !running && canResume ? <Button size="small" disabled={!input || !enabled} onClick={() => void runReview()}>开始新分析</Button> : null}
                                     <Button
                                         type="primary"
                                         size="small"
@@ -504,9 +510,9 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
                                         icon={running ? <LoaderCircle className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
                                         loading={running}
                                         disabled={running || !input || !enabled || (teamContext ? !team.canEdit || team.loading : !selectedCritiqueModel)}
-                                        onClick={() => void runReview()}
+                                        onClick={() => void runReview(!teamContext && canResume)}
                                     >
-                                        {visibleState.report ? "重新批改" : "开始批改"}
+                                        {!teamContext && canResume ? "继续上次分析" : visibleState.report ? "重新批改" : "开始批改"}
                                     </Button>
                                 </div>
                             </div>

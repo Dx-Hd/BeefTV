@@ -65,7 +65,7 @@ test("团队批改弹窗核对报告并逐阶段确认积分", { timeout: 180000
                         return ok({ replayed: false, receipt: { state: "received", operationId: input.operationId, stage: input.stage, confirmation: quote.confirmation, resourceId: quote.resourceId, contentSha256: quote.contentSha256, canvasRevision: quote.canvasRevision, configRevision: quote.configRevision, response: { content: "", toolCalls: [{ id: input.stage, type: "function", function: { name: input.stage, arguments: JSON.stringify(data) } }] } } });
                     }
                     if (url.pathname.startsWith("/api/team/")) return ok({ models: [] });
-                    return route.fulfill({ status: 503, json: { code: 503, msg: "合成测试拒绝个人任务" } });
+                    return route.fulfill({ status: 400, json: { code: 400, msg: "合成测试拒绝个人任务" } });
                 } catch (error) {
                     if (!closing) { errors.push(error instanceof Error ? error.message : String(error)); await route.abort().catch(() => {}); }
                 }
@@ -77,8 +77,9 @@ test("团队批改弹窗核对报告并逐阶段确认积分", { timeout: 180000
                     await button.waitFor();
                     assert.equal(await button.isEnabled(), true);
                     await button.click();
-                    await page.getByText("合成测试拒绝个人任务", { exact: false }).first().waitFor();
-                    assert.ok(calls.includes("POST /api/creation-runs"));
+                    await page.getByText("批改失败", { exact: true }).waitFor();
+                    assert.ok(calls.includes("POST /api/tasks"));
+                    assert.ok(calls.every(call => !call.includes(" /api/team/") && !call.includes(" /api/creation-runs")));
                 } else {
                     await page.goto(`${origin}/_parent`);
                     const frame = await (await page.locator("iframe").elementHandle()).contentFrame();

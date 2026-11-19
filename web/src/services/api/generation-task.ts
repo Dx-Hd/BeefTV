@@ -4,7 +4,7 @@ import { resolveReferenceMediaDuration } from "@/lib/reference-media-metadata";
 import { getImageBlob } from "@/services/image-storage";
 import { resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
 import { createGenerationTask, findGenerationTaskByOperation, waitForGenerationTask, type GenerationTask, type CreateTaskInput } from "@/services/api/task-center";
-import { submitGenerationCommand } from "./generation-submission";
+import { GenerationSubmissionUnknownError, submissionAcceptanceUnknown, submitGenerationCommand } from "./generation-submission";
 import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
 import { isArkPlanBaseUrl } from "@/lib/seedance-video";
 import { seedreamFamily } from "@/lib/seedream-image";
@@ -132,6 +132,7 @@ type BackendToolGenerationOptions = {
     onDelta?: (text: string) => void;
     onTaskCreated?: (task: GenerationTask) => void;
     metadata?: { source: string; nodeId?: string; runId?: string; stage?: string };
+    operation?: { id: string; projectId: string; resume: boolean };
 };
 
 // 准备和执行复用完全相同的任务协议，准备阶段不提交模型任务。
@@ -156,6 +157,7 @@ export function prepareBackendToolGenerationTask(options: BackendToolGenerationO
         operation: "text",
         prompt: options.prompt,
         model: options.config.model,
+        ...(options.operation ? { projectId: options.operation.projectId } : {}),
         ...(logicalModelId ? { logicalModelId } : {}),
         input: {
             mode: "text",
@@ -164,7 +166,10 @@ export function prepareBackendToolGenerationTask(options: BackendToolGenerationO
             agentRequests: buildBackendToolRequests(options.messages, options.tools, options.toolChoice, options.config),
             textOptions: { stream: modelCapabilityConfigFor(options.config, requestConfig.model).text?.streaming !== false },
             referenceImages: [...imageKeys].map((storageKey) => ({ storageKey })),
-            metadata: options.metadata || { source: "canvas-online-agent" },
+            metadata: {
+                ...(options.metadata || { source: "canvas-online-agent" }),
+                ...(options.operation ? { clientOperationId: options.operation.id } : {}),
+            },
         },
     };
     if (new Blob([JSON.stringify(task)]).size > 15 * 1024 * 1024) {
@@ -174,7 +179,24 @@ export function prepareBackendToolGenerationTask(options: BackendToolGenerationO
 }
 
 export async function runBackendToolGenerationTask(options: BackendToolGenerationOptions): Promise<ToolResponseResult> {
-    const task = await createGenerationTask(prepareBackendToolGenerationTask(options));
+    const { operation, signal } = options;
+    const request = prepareBackendToolGenerationTask(options);
+    let task: GenerationTask;
+    if (operation) {
+        const lookup = () => findGenerationTaskByOperation(operation.id, operation.projectId, signal);
+        try {
+            const previous = operation.resume ? await lookup() : undefined;
+            throwIfAborted(signal);
+            task = previous ?? await submitGenerationCommand(request, operation.id, createGenerationTask, lookup, () => !signal?.aborted, false);
+        } catch (error) {
+            if (error instanceof GenerationSubmissionUnknownError || (operation.resume && submissionAcceptanceUnknown(error))) {
+                throw new DOMException("暂时无法确认分析阶段的原任务，请继续上次分析", "AbortError");
+            }
+            throw error;
+        }
+    } else {
+        task = await createGenerationTask(request);
+    }
     options.onTaskCreated?.(task);
     const completed = await waitForGenerationTask(task.id, { signal: options.signal, initialTask: task, onTextDelta: options.onDelta });
     const result = parseBackendGenerationResult(completed);

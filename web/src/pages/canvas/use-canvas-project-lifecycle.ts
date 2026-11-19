@@ -871,6 +871,7 @@ export function useCanvasProjectLifecycle({
         restoreCanvasProjectVersion,
         saveCanvasProject,
         forceSaveCanvasProject,
+        persistLocalEdits,
         updateProject,
     };
 }

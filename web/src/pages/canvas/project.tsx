@@ -292,7 +292,7 @@ function InfiniteCanvasPage() {
         [cleanupAssetImages, getHistoryCleanupContext],
     );
 
-    const { loadError, retryLoad, addedSkills, clearCanvasFiles, createAndOpenCanvas, currentProject, deleteCurrentProject, renameCurrentProject, reloadLatestCanvasProject, restoreCanvasProjectVersion, saveCanvasProject, forceSaveCanvasProject, updateProject } = useCanvasProjectLifecycle({
+    const { loadError, retryLoad, addedSkills, clearCanvasFiles, createAndOpenCanvas, currentProject, deleteCurrentProject, renameCurrentProject, reloadLatestCanvasProject, restoreCanvasProjectVersion, saveCanvasProject, forceSaveCanvasProject, persistLocalEdits, updateProject } = useCanvasProjectLifecycle({
         adoptNodes,
         projectId,
         projectLoaded,
@@ -1934,7 +1934,7 @@ function InfiniteCanvasPage() {
                             }}
                             directorOnboardingScope={directorOnboardingScope}
                             onDeleteNodes={deleteNodes} onAddDirectorImage={addDirectorReferenceToCanvas}
-                            onFlush={flushCanvasStorePersistence} onClearCanvas={clearCanvas}
+                            onFlush={flushCanvasStorePersistence} persistLocalEdits={persistLocalEdits} onClearCanvas={clearCanvas}
                             onSetPrimaryVersion={setPrimaryVersion}
                             assets={{
                                 pickerOpen: assetPickerOpen, multiple: assetInsertScope === "canvas",

@@ -7,7 +7,7 @@ import { runArtCritiquePipeline, type ArtCritiquePipelineOptions } from "../src/
 import { endTeamCanvasSession, startTeamCanvasSession } from "../src/services/team-canvas-session";
 
 const source = createCanvasNode(CanvasNodeType.Image, { x: 0, y: 0 }, { storageKey: "resource:original" });
-const options = () => ({ nodeId: "analysis", runId: "run", source, config: defaultConfig, signal: new AbortController().signal, onTaskCreated: (_stage: string, _id: string) => {} });
+const options = () => ({ canvasId: "canvas", nodeId: "analysis", runId: "run", source, config: defaultConfig, signal: new AbortController().signal, onTaskCreated: (_stage: string, _id: string) => {} });
 
 test("分析阶段使用资源引用、记录后台任务并拒绝重复阶段提交", async () => {
     let submitted = 0;
