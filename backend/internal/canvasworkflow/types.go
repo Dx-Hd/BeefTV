@@ -1,6 +1,7 @@
 package canvasworkflow
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -40,6 +41,15 @@ type Definition struct {
 	EditorLayoutVersion int                 `json:"editorLayoutVersion,omitempty"`
 	PresentationVersion int                 `json:"presentationVersion,omitempty"`
 }
+
+func (d Definition) MarshalJSON() ([]byte, error) {
+	type wireDefinition Definition
+	if d.Edges == nil {
+		d.Edges = []Edge{}
+	}
+	return json.Marshal(wireDefinition(d))
+}
+
 type Template struct {
 	ID          string     `json:"id"`
 	Revision    int        `json:"revision"`

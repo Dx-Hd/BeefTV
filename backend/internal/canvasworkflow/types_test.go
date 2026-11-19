@@ -1,6 +1,27 @@
 package canvasworkflow
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestCanvasWorkflowDefinitionWithNoEdgesSerializesAnArray(t *testing.T) {
+	var legacy Definition
+	if err := json.Unmarshal([]byte(`{"version":1,"edges":null}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var received Definition
+	if err := json.Unmarshal(encoded, &received); err != nil {
+		t.Fatal(err)
+	}
+	if received.Edges == nil || len(received.Edges) != 0 {
+		t.Fatalf("client did not receive an empty edge array: %s", encoded)
+	}
+}
 
 func TestCanvasWorkflowGraphValidation(t *testing.T) {
 	valid := Definition{Version: 1, Nodes: []Node{{ID: "depth", Title: "Depth", Role: "depth", MediaType: "video"}, {ID: "video", Title: "Video", Role: "input", MediaType: "video"}}, Edges: []Edge{{From: "video", To: "depth"}}, OutputNodeIDs: []string{"depth"}}

@@ -429,7 +429,7 @@ func Compile(host CompileHost, user string, d Definition, existing *model.Canvas
 			if err != nil {
 				return CompileResult{}, BadRequest("「" + n.Title + "」的模型或素材配置无效：" + err.Error())
 			}
-			if ok {
+			if ok && taskInput.Mode == "video" {
 				if config, yes := input["config"].(map[string]any); yes {
 					config["vquality"] = vquality
 				}

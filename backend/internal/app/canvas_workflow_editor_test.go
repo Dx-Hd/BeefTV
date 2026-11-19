@@ -72,8 +72,26 @@ func TestCanvasWorkflowDirectGenerationKinds(t *testing.T) {
 				t.Fatal(err)
 			}
 			d := cw.Definition{Version: 1, Nodes: []cw.Node{{ID: "generate", Title: "Generate", Role: "operation", MediaType: kind, OperationID: "generate." + kind, OperationVersion: 1, Config: map[string]any{"modelOption": "custom::new-model", "prompt": "A landscape"}}}, OutputNodeIDs: []string{"generate"}}
-			if _, err := s.workflowTemplates().Create("owner", cw.CreateRequest{Name: "Direct " + kind, Definition: d}); err != nil {
+			templates := s.workflowTemplates()
+			prepared, err := templates.Prepare("owner", d, "", 0)
+			if err != nil {
 				t.Fatal(err)
+			}
+			created, err := templates.Create("owner", cw.CreateRequest{Name: "Direct " + kind, Definition: prepared})
+			if err != nil {
+				t.Fatal(err)
+			}
+			editor, err := templates.Editor("owner", created.ID, created.Revision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			edited, err := templates.Prepare("owner", editor.Workflow.Definition, created.ID, created.Revision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			updated, err := templates.Update("owner", created.ID, cw.UpdateRequest{Name: "Edited " + kind, Definition: edited, ExpectedRevision: created.Revision})
+			if err != nil || updated.Revision != created.Revision+1 {
+				t.Fatalf("result=%+v error=%v", updated, err)
 			}
 		})
 	}
