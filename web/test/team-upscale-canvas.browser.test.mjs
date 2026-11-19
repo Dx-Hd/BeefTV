@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,8 +13,14 @@ const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
 const webp = Buffer.from("UklGRjoAAABXRUJQVlA4IC4AAADQAQCdASoDAAIAAUAmJaACdLoB+AADsAD+6Wkf+YJX5Budf/2ln60P60P+XAAA", "base64");
 
 test("真实团队画布图片格式、超分确认、丢回执恢复与查看者权限", { timeout: 360000 }, async () => {
+    const port = await new Promise((done, fail) => {
+        const probe = createNetServer().once("error", fail).listen(0, "127.0.0.1", () => {
+            const { port } = probe.address();
+            probe.close(() => done(port));
+        });
+    });
     const sandbox = await mkdtemp(path.join(tmpdir(), "team-upscale-canvas-"));
-    const vite = await createServer({ root, configFile: false, envDir: sandbox, envPrefix: "UPSCALE_TEST_", cacheDir: path.join(sandbox, "vite"), resolve: { alias: { "@": path.join(root, "src") } }, esbuild: { jsx: "automatic" }, server: { host: "127.0.0.1", port: 0, watch: { ignored: ["**/*"] } }, logLevel: "silent" });
+    const vite = await createServer({ root, configFile: false, envDir: sandbox, envPrefix: "UPSCALE_TEST_", cacheDir: path.join(sandbox, "vite"), resolve: { alias: { "@": path.join(root, "src") } }, esbuild: { jsx: "automatic" }, server: { host: "127.0.0.1", port, strictPort: true, watch: { ignored: ["**/*"] } }, logLevel: "silent" });
     let browser;
     try {
         await vite.listen();
@@ -111,7 +118,7 @@ test("真实团队画布图片格式、超分确认、丢回执恢复与查看�
                 } catch (error) { errors.push(String(error)); await route.abort().catch(() => {}); }
             });
             try {
-                await page.goto(`${origin}/team.html`);
+                await page.goto(`${origin}/team.html`, { waitUntil: "domcontentloaded", timeout: 60000 });
                 await page.getByRole("button", { name: "按团队编号登录", exact: true }).click();
                 await page.getByLabel("团队编号").fill("team");
                 await page.getByLabel("成员账号").fill("fixture");
