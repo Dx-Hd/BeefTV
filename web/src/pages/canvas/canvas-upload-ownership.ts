@@ -1,6 +1,28 @@
+import { useCallback, useLayoutEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import { canvasOwnerEpochMatches, type CanvasOwnerEpoch, type CanvasOwnerLifetime } from "@/pages/canvas/canvas-owner-epoch";
 import type { CanvasNodeAssetResult, EnsureCanvasNodeAssetOptions } from "@/services/project-asset-sync";
-import type { CanvasNodeData } from "@/types/canvas";
+import { connectAndAppendCanvasResourceMention } from "@/lib/canvas/canvas-text-mention";
+import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
+
+export function connectUploadedVideoReferences(nodes: CanvasNodeData[], connections: CanvasConnection[], targetId: string, sourceIds: string[], createId: () => string) {
+    let nextNodes = nodes;
+    let nextConnections = connections;
+    let linkedCount = 0;
+    for (const sourceId of sourceIds) {
+        const target = nextNodes.find((node) => node.id === targetId);
+        const source = nextNodes.find((node) => node.id === sourceId);
+        if (target?.type !== CanvasNodeType.Video || !source || ![CanvasNodeType.Image, CanvasNodeType.Video, CanvasNodeType.Audio].includes(source.type as CanvasNodeType)) continue;
+        try {
+            const linked = connectAndAppendCanvasResourceMention(nextNodes, nextConnections, targetId, sourceId, createId());
+            nextNodes = linked.nodes;
+            nextConnections = linked.connections;
+            linkedCount += 1;
+        } catch {
+            // Keep the uploaded node available for manual recovery.
+        }
+    }
+    return { nodes: nextNodes, connections: nextConnections, linkedCount };
+}
 
 export type OwnedCanvasUploadGuard = {
     owner: CanvasOwnerEpoch;
@@ -102,6 +124,54 @@ export function createOwnedCanvasUploadGuard(input: {
             return error !== undefined && isOwnedCanvasUploadStop(error);
         },
     };
+}
+
+export function useCanvasUploadPermission(input: {
+    readOnly: boolean;
+    lifetime: CanvasOwnerLifetime;
+    canvasId: string;
+    canvasIdRef: { current: string };
+    mountedRef: { current: boolean };
+    setNodes: Dispatch<SetStateAction<CanvasNodeData[]>>;
+    setConnections: Dispatch<SetStateAction<CanvasConnection[]>>;
+}) {
+    const { readOnly, lifetime, canvasId, canvasIdRef, mountedRef } = input;
+    const readOnlyRef = useRef(readOnly);
+    const permissionRef = useRef(new AbortController());
+    useLayoutEffect(() => {
+        readOnlyRef.current = readOnly;
+        if (readOnly) {
+            lifetime.invalidate();
+            permissionRef.current.abort();
+        } else if (permissionRef.current.signal.aborted) {
+            permissionRef.current = new AbortController();
+        }
+    }, [lifetime, readOnly]);
+    const createUploadGuard = useCallback(() => {
+        const guard = createOwnedCanvasUploadGuard({
+            lifetime, canvasId, getLiveCanvasId: () => canvasIdRef.current, mounted: () => mountedRef.current,
+        });
+        const signal = AbortSignal.any([guard.signal, permissionRef.current.signal]);
+        return {
+            ...guard,
+            signal,
+            alive: () => !readOnlyRef.current && !signal.aborted && guard.alive(),
+            suppress: (error?: unknown) => signal.aborted || readOnlyRef.current || guard.suppress(error),
+        };
+    }, [canvasId, canvasIdRef, lifetime, mountedRef]);
+    const setNodes = useCallback<Dispatch<SetStateAction<CanvasNodeData[]>>>((update) => {
+        const epoch = lifetime.current();
+        if (readOnlyRef.current) return;
+        input.setNodes((current) => readOnlyRef.current || epoch !== lifetime.current()
+            ? current : typeof update === "function" ? update(current) : update);
+    }, [input.setNodes, lifetime]);
+    const setConnections = useCallback<Dispatch<SetStateAction<CanvasConnection[]>>>((update) => {
+        const epoch = lifetime.current();
+        if (readOnlyRef.current) return;
+        input.setConnections((current) => readOnlyRef.current || epoch !== lifetime.current()
+            ? current : typeof update === "function" ? update(current) : update);
+    }, [input.setConnections, lifetime]);
+    return { readOnlyRef, createUploadGuard, setNodes, setConnections };
 }
 
 export async function persistOwnedCanvasUploadNode(

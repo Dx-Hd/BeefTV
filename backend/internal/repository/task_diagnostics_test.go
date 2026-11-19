@@ -30,7 +30,7 @@ func TestTaskDiagnosticsRoundTripAndRetry(t *testing.T) {
 	if err != nil || loaded.FailureDiagnostics == nil || loaded.FailureDiagnostics.Summary != d.Summary {
 		t.Fatalf("readback: %+v %v", loaded, err)
 	}
-	retried, err := r.RetryTask("user", loaded, 10)
+	retried, err := retryTaskForRepositoryTest(r, "user", loaded, 10)
 	if err != nil || retried.FailureDiagnostics != nil {
 		t.Fatalf("retry: %+v %v", retried, err)
 	}
@@ -92,7 +92,7 @@ func TestTaskFailureCategoryTravelsWithErrorText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if retried, err = r.RetryTask("user", retried, 10); err != nil || retried.ErrorCode != "" {
+	if retried, err = retryTaskForRepositoryTest(r, "user", retried, 10); err != nil || retried.ErrorCode != "" {
 		t.Fatalf("retry kept category: %+v %v", retried, err)
 	}
 }

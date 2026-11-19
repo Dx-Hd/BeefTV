@@ -4,8 +4,9 @@ import type { CanvasWorkflow, WorkflowDefinition, WorkflowNode, WorkflowValue } 
 import { fitNodeSize } from "./canvas-node-size";
 import { isWorkflowOperation, workflowOperationId } from "./workflow-editor";
 import { canvasNodeResourceId } from "./canvas-resource-id";
+import { teamWorkflowLocked } from "@/services/team-canvas-workflow-state";
 
-export type WorkflowInstanceAction = "start" | "retry" | "cancel";
+export type WorkflowInstanceAction = "start" | "retry" | "cancel" | "confirm" | "check" | "recover";
 
 export function workflowSlotTitle(node: WorkflowNode, definition: WorkflowDefinition): string {
     const title = node.title.trim();
@@ -21,7 +22,7 @@ export function workflowSlotTitle(node: WorkflowNode, definition: WorkflowDefini
     return ({ image: "图片参考", video: "视频参考", audio: "声音参考", text: "提示词" })[node.mediaType];
 }
 
-function workflowLevels(definition: WorkflowDefinition) {
+export function workflowLevels(definition: WorkflowDefinition) {
     const depth = new Map<string, number>();
     const level = (id: string, seen = new Set<string>()): number => {
         if (depth.has(id)) return depth.get(id)!;
@@ -130,7 +131,7 @@ export function workflowInstanceInputs(control: CanvasNodeData, nodes: CanvasNod
 
 export function workflowInstanceLocked(control?: CanvasNodeData) {
     const state = control?.metadata?.reusableWorkflow;
-    return Boolean(state?.intent || state?.run?.status === "queued" || state?.run?.status === "running");
+    return Boolean(state?.intent || state?.run?.status === "queued" || state?.run?.status === "running" || teamWorkflowLocked(control?.id));
 }
 
 export function isWorkflowMaterialSource(source: CanvasNodeData) {

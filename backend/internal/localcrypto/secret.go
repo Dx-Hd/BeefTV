@@ -8,11 +8,14 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"infinite-canvas/backend/internal/privatefile"
 )
 
 const Prefix = "enc:v1:"
@@ -77,7 +80,31 @@ func Decrypt(dataDir, value string) (string, error) {
 }
 
 func readKey(path string) ([]byte, error) {
-	key, err := os.ReadFile(path)
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("工作区密钥不是普通文件")
+	}
+	if err = privatefile.Check(path, info); err != nil {
+		if err = privatefile.Protect(file); err != nil {
+			return nil, fmt.Errorf("无法保护工作区密钥：%w", err)
+		}
+		info, err = file.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if err = privatefile.Check(path, info); err != nil {
+			return nil, fmt.Errorf("无法确认工作区密钥权限：%w", err)
+		}
+	}
+	key, err := io.ReadAll(io.LimitReader(file, 33))
 	if err != nil {
 		return nil, err
 	}
@@ -97,27 +124,49 @@ func Key(dataDir string) ([]byte, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
+	return createKey(path, privatefile.Protect)
+}
+
+// Create a private, complete file before publishing its name. Other processes
+// can never observe an empty or partially written workspace key.
+func createKey(path string, protect func(*os.File) error) ([]byte, error) {
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if errors.Is(err, os.ErrExist) {
-		return readKey(path)
-	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".settings-key-*")
 	if err != nil {
 		return nil, err
 	}
-	if _, err = file.Write(key); err != nil {
-		_ = file.Close()
+	tempPath := file.Name()
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(tempPath)
+		}
+	}()
+	defer file.Close()
+	if err = protect(file); err != nil {
+		return nil, fmt.Errorf("无法保护工作区密钥：%w", err)
+	}
+	written, err := file.Write(key)
+	if err != nil {
 		return nil, err
 	}
+	if written != len(key) {
+		return nil, io.ErrShortWrite
+	}
 	if err = file.Sync(); err != nil {
-		_ = file.Close()
 		return nil, err
 	}
 	if err = file.Close(); err != nil {
 		return nil, err
 	}
+	if err = publishKey(tempPath, path); errors.Is(err, os.ErrExist) {
+		return readKey(path)
+	} else if err != nil {
+		return nil, err
+	}
+	published = true
 	return key, nil
 }

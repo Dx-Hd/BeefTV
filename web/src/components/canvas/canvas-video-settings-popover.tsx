@@ -21,9 +21,11 @@ type CanvasVideoSettingsPopoverProps = {
     buttonClassName?: string;
     placement?: "topLeft" | "top" | "topRight" | "bottomLeft" | "bottom" | "bottomRight";
     summaryOverride?: string;
+    outputCount?: 1 | 2 | 4;
+    onOutputCountChange?: (count: 1 | 2 | 4) => void;
 };
 
-export function CanvasVideoSettingsPopover({ config, onConfigChange, buttonClassName, placement = "topLeft", summaryOverride, taskConstraints, children }: CanvasVideoSettingsPopoverProps) {
+export function CanvasVideoSettingsPopover({ config, onConfigChange, buttonClassName, placement = "topLeft", summaryOverride, taskConstraints, children, outputCount, onOutputCountChange }: CanvasVideoSettingsPopoverProps) {
     const theme = canvasThemes[useActiveTheme()];
     const buttonRef = useRef<HTMLSpanElement>(null);
     const panelRef = useRef<HTMLDivElement>(null);
@@ -37,10 +39,11 @@ export function CanvasVideoSettingsPopover({ config, onConfigChange, buttonClass
     const size = videoProfile ? resolveVideoRatioValue(videoProfile, config.size) : "";
     const draftActive = Boolean(videoProfile?.draft?.supported && config.videoDraft === "true" && (!resolution || isVideoResolutionMatch(resolution, "480p")));
     const summary = [
+        ...(sizeSupported ? [taskConstraints?.ratioLabel || videoSizeLabel(size)] : []),
         ...(resolutionSupported ? [videoResolutionLabel(resolution)] : []),
         ...(draftActive ? ["样片"] : []),
-        ...(sizeSupported ? [taskConstraints?.ratioLabel || videoSizeLabel(size)] : []),
         taskConstraints?.durationLocked ? "随原视频时长" : videoSecondsLabel(config.videoSeconds, videoProfile),
+        ...(outputCount ? [`${outputCount}个`] : []),
     ].join(" · ");
     const displaySummary = summaryOverride || summary;
 
@@ -66,7 +69,7 @@ export function CanvasVideoSettingsPopover({ config, onConfigChange, buttonClass
         };
     }, [open]);
 
-    const panel = open && buttonRect ? <VideoSettingsPortal layer={canvasPopoverLayer(buttonRef.current)} buttonRect={buttonRect} panelRef={panelRef} placement={placement} theme={theme} config={config} onConfigChange={onConfigChange} taskConstraints={taskConstraints}>{children}</VideoSettingsPortal> : null;
+    const panel = open && buttonRect ? <VideoSettingsPortal layer={canvasPopoverLayer(buttonRef.current)} buttonRect={buttonRect} panelRef={panelRef} placement={placement} theme={theme} config={config} onConfigChange={onConfigChange} taskConstraints={taskConstraints} outputCount={outputCount} onOutputCountChange={onOutputCountChange}>{children}</VideoSettingsPortal> : null;
 
     return (
         <>
@@ -90,9 +93,13 @@ function VideoSettingsPortal({
     onConfigChange,
     taskConstraints,
     children,
+    outputCount,
+    onOutputCountChange,
 }: {
     layer: number | string;
     children?: ReactNode;
+    outputCount?: 1 | 2 | 4;
+    onOutputCountChange?: (count: 1 | 2 | 4) => void;
     taskConstraints?: VideoSettingsConstraints;
     buttonRect: DOMRect;
     panelRef: RefObject<HTMLDivElement | null>;
@@ -104,12 +111,12 @@ function VideoSettingsPortal({
     const resetVideoSettings = useCreationPreferencesStore((state) => state.resetVideoSettings);
     const gap = 8;
     const margin = 12;
-    const width = Math.min(356, window.innerWidth - margin * 2);
+    const width = Math.max(0, Math.min(340, window.innerWidth - margin * 2));
     const alignRight = placement?.endsWith("Right");
     const alignCenter = placement === "top" || placement === "bottom";
     const left = alignCenter ? buttonRect.left + buttonRect.width / 2 - width / 2 : alignRight ? buttonRect.right - width : buttonRect.left;
     const topPlacement = placement?.startsWith("top");
-    const estimatedHeight = 370;
+    const estimatedHeight = 500;
     const topSpace = buttonRect.top - gap - margin;
     const bottomSpace = window.innerHeight - buttonRect.bottom - gap - margin;
     const placeAbove = topPlacement ? topSpace >= estimatedHeight || topSpace >= bottomSpace : bottomSpace < estimatedHeight && topSpace > bottomSpace;
@@ -118,10 +125,10 @@ function VideoSettingsPortal({
         zIndex: layer,
         width,
         left: Math.max(margin, Math.min(window.innerWidth - width - margin, left)),
-        ...(placeAbove ? { bottom: window.innerHeight - buttonRect.top + gap, maxHeight: Math.max(260, topSpace) } : { top: buttonRect.bottom + gap, maxHeight: Math.max(260, bottomSpace) }),
-        background: theme.canvas.background,
+        ...(placeAbove ? { bottom: window.innerHeight - buttonRect.top + gap, maxHeight: Math.max(0, topSpace) } : { top: buttonRect.bottom + gap, maxHeight: Math.max(0, bottomSpace) }),
+        background: theme.node.panel,
         border: `1px solid ${theme.toolbar.border}`,
-        borderRadius: 10,
+        borderRadius: 16,
         boxShadow: `0 24px 72px ${theme.spatial.shadow}`,
         padding: 12,
         overflowY: "auto",
@@ -137,7 +144,12 @@ function VideoSettingsPortal({
             onMouseDown={(event) => event.stopPropagation()}
             onClick={(event) => event.stopPropagation()}
         >
-            <VideoSettingsPanel config={config} onConfigChange={(key, value) => onConfigChange(key, value)} theme={theme} className="space-y-3" taskConstraints={taskConstraints} />
+            <VideoSettingsPanel config={config} onConfigChange={(key, value) => onConfigChange(key, value)} theme={theme} showTitle={false} className="space-y-4" taskConstraints={taskConstraints} />
+            {outputCount && onOutputCountChange ? <div className="mt-4 space-y-1.5" role="group" aria-label="视频生成数量">
+                <div className="text-xs font-semibold">生成数量</div>
+                <div className="grid grid-cols-3 gap-1.5">{([1, 2, 4] as const).map((count) => <button key={count} type="button" aria-pressed={outputCount === count} onClick={() => onOutputCountChange(count)} className="h-8 rounded-lg border text-xs font-medium" style={{ background: outputCount === count ? theme.toolbar.activeBg : "transparent", borderColor: outputCount === count ? theme.node.activeStroke : theme.toolbar.border, color: theme.node.text }}>{count}个</button>)}</div>
+                {outputCount > 1 ? <p className="text-xs" style={{ color: theme.node.muted }}>每个视频单独提交并计费</p> : null}
+            </div> : null}
             {children ? <div className="mt-3">{children}</div> : null}
             <div className="mt-3 flex items-center justify-between gap-2 border-t pt-2 text-[var(--fs-micro)]" style={{ borderColor: theme.toolbar.border, color: theme.node.muted }}>
                 <span className="truncate">当前参数已自动设为默认</span>

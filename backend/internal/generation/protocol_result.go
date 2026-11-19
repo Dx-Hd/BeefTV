@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"time"
 
@@ -79,6 +80,9 @@ func finishProtocolResult(ctx context.Context, config Config, mode string, taskI
 			if err := ValidateImageArtifact(data, mimeType); err != nil {
 				return nil, err
 			}
+		}
+		if mode == "video" && (strings.EqualFold(mimeType, "text/html") || strings.EqualFold(mimeType, "application/json") || strings.HasPrefix(http.DetectContentType(data), "text/html")) {
+			return nil, errors.New("视频结果无效：服务返回了网页或 JSON")
 		}
 		if mode == "audio" {
 			mimeType, err = ValidateGeneratedAudio(mimeType, data, config.AudioFormat)

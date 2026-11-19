@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type LocalForage from "localforage";
 
+import { installLocalForageStoreFactoryForTests, MEDIA_FILES_STORE_NAME } from "../src/lib/localforage-storage";
 import { canvasAudioPlayback, getCanvasAudioPlaybackSnapshot, seekCanvasAudio, subscribeCanvasAudioNode, toggleCanvasAudio } from "../src/services/canvas-audio-playback";
+import { deleteLocalMedia } from "../src/services/local-media-repository";
 
 type AudioEventName = "loadedmetadata" | "timeupdate" | "playing" | "pause" | "ended" | "error" | "durationchange";
 
@@ -147,5 +150,29 @@ describe("canvas audio playback", () => {
         expect(getCanvasAudioPlaybackSnapshot("audio-b").phase).toBe("paused");
         expect(getCanvasAudioPlaybackSnapshot("audio-b").currentTimeMs).toBe(800);
         expect(FakeAudio.instances).toHaveLength(1);
+    });
+
+    test("recovers local audio after its saved object URL expires", async () => {
+        const storageKey = "audio:test:reload-recovery";
+        const blob = new Blob(["saved audio"], { type: "audio/wav" });
+        installLocalForageStoreFactoryForTests((storeName) => ({
+            ready: async () => undefined,
+            getItem: async (key: string) => storeName === MEDIA_FILES_STORE_NAME && key === storageKey ? blob : null,
+            removeItem: async () => undefined,
+        }) as unknown as LocalForage);
+
+        try {
+            canvasAudioPlayback.stop();
+            await toggleCanvasAudio({ nodeId: "audio-recovery", storageKey, content: "blob:http://localhost/expired" });
+            const resolvedUrl = FakeAudio.instances[0]?.src;
+            expect(resolvedUrl).toBeTruthy();
+            expect(resolvedUrl).not.toBe("blob:http://localhost/expired");
+            expect(await (await fetch(resolvedUrl!)).text()).toBe("saved audio");
+            expect(getCanvasAudioPlaybackSnapshot("audio-recovery").phase).toBe("playing");
+        } finally {
+            canvasAudioPlayback.stop();
+            await deleteLocalMedia([storageKey]);
+            installLocalForageStoreFactoryForTests();
+        }
     });
 });

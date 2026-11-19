@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
 
 import { AssetLibraryPickerModal, type AssetLibraryPickerItem, type AssetPickerMediaKind } from "@/components/assets/asset-library-picker-modal";
 import { useExternalAssetSources } from "@/hooks/use-external-asset-sources";
@@ -6,7 +7,9 @@ import { externalAssetToInsertPayload, type InsertAssetPayload } from "@/compone
 import { compileCharacterReferencePrompt } from "@/lib/canvas/canvas-character-reference";
 import { ASSET_CATEGORY_LABELS, normalizeAssetCategory } from "@/lib/asset-category";
 import { resourceFileUrl, resourceIdFromStorageKey } from "@/services/api/resources";
-import type { ProjectAsset, ProjectDetail } from "@/services/api/projects";
+import { canvasProjectQueryKey, type ProjectAsset, type ProjectDetail } from "@/services/api/projects";
+import { teamProjectCharacters } from "@/services/api/team-project-characters";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import { getWorkspaceAsset } from "@/services/api/workspace-data";
 import { usesWorkspaceAssetLibraryApi } from "@/services/workspace-asset-read";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
@@ -33,9 +36,20 @@ export function CanvasProjectAssetModal({
 }) {
     const mediaAssets = useAssetStore((state) => state.assets);
     const externalAssetSources = useExternalAssetSources(open);
+    const teamSession = getTeamCanvasSession();
+    const teamProjectId = teamSession ? detail?.project.id || "" : "";
+    // 团队项目详情不携带角色卡，需从团队角色接口读取。
+    const teamCharacters = useQuery({
+        queryKey: [...canvasProjectQueryKey(teamProjectId, teamSession), "characters"],
+        queryFn: ({ signal }) => teamProjectCharacters(teamSession!, teamProjectId).list(signal),
+        enabled: open && Boolean(teamSession && teamProjectId),
+    });
     const items = useMemo<ProjectPickerItem[]>(() => {
         const mediaById = new Map(mediaAssets.map((asset) => [asset.id, asset]));
-        const projectItems = (detail?.assets || []).flatMap((asset): ProjectPickerItem[] => {
+        const teamCards = new Map((teamCharacters.data?.items || []).map((item) => [item.asset.id, item.character]));
+        const projectItems = (detail?.assets || []).flatMap((source): ProjectPickerItem[] => {
+            const card = source.character || (source.category === "character" ? teamCards.get(source.id) : undefined);
+            const asset = card ? { ...source, character: card } : source;
             if (asset.category === "character" && asset.character) return [{ id: asset.id, category: "character", folderId: asset.folderId, project: asset, character: asset }];
             const media = mediaById.get(asset.id);
             if (media?.status === "archived") return [];
@@ -44,7 +58,7 @@ export function CanvasProjectAssetModal({
         if (detail) return projectItems;
         // 自由画布未关联项目时回退到个人素材库。
         return mediaAssets.filter((asset) => asset.kind !== "model" && asset.kind !== "entity" && asset.status !== "archived").map((media): ProjectPickerItem => ({ id: media.id, category: normalizeAssetCategory(media.category), media }));
-    }, [detail?.assets, mediaAssets]);
+    }, [detail?.assets, mediaAssets, teamCharacters.data]);
     const localPickerItems = useMemo<AssetLibraryPickerItem[]>(
         () =>
             items.map((item) => {

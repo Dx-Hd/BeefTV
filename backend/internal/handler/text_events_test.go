@@ -126,6 +126,11 @@ func textReplayRouter(t *testing.T) (*gin.Engine, *app.Service, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
 	if err := database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}

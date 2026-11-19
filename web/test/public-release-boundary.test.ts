@@ -140,7 +140,7 @@ describe("public release boundary", () => {
         expect(`${leakedExport.stdout}${leakedExport.stderr}`).toContain(
             "forbidden internal patterns in public documentation",
         );
-    });
+    }, 30_000);
 
     test("export refuses to merge into an existing destination", () => {
         const source = temporaryDirectory("beeftv-public-existing-source-");

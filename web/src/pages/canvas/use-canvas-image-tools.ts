@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type { useAppProps } from "antd/es/app/context";
 import { nanoid } from "nanoid";
 
@@ -19,7 +19,8 @@ import { cancelIncompleteImageBatch } from "@/lib/canvas/canvas-image-batch-retr
 import { buildAngleLabel, buildAnglePrompt, createCanvasNode } from "@/lib/canvas/canvas-project-domain";
 import { resolveCanvasStyleExecution } from "@/lib/canvas/canvas-style-execution";
 import { buildGenerationConfig, buildImageGenerationMetadata, nodeReferenceImage, isGenerationCanceled, runBackendCanvasGenerationTask } from "@/lib/canvas/canvas-project-generation";
-import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
+import { fitImageNodeToDecodedSize, fitNodeSize } from "@/lib/canvas/canvas-node-size";
+import { stampCanvasNodeChanges } from "@/lib/canvas/canvas-node-timestamps";
 import { compositeEmotionImage, emotionGenerationSize, emotionProviderMask, normalizeEmotionPromptForProvider, resolveEmotionEditPlan } from "@/lib/canvas/canvas-emotion";
 import { DEFAULT_PORTRAIT_TEXTURE_SETTINGS } from "@/lib/canvas/canvas-portrait-texture";
 import { IMAGE_PROMPT_REVERSE, VIDEO_PROMPT_REVERSE } from "@/lib/prompts";
@@ -30,6 +31,8 @@ import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
 import { defaultImageParamsForModel, normalizeMaskEditQuality, normalizeMaskEditSize, resolveMaskEditModel } from "@/lib/model-selection";
 import { navigateToSettings } from "@/lib/settings-navigation";
 import { resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import type { GenerationTask } from "@/services/api/task-center";
 import { defaultConfig, resolveModelRequestConfig, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
@@ -44,7 +47,9 @@ const NODE_STATUS_IDLE = "idle" as const;
 export type UseCanvasImageToolsOptions = {
     pageUi: CanvasPageUiStoreHook;
     projectId: string;
+    domainProjectId?: string;
     nodesRef: { current: CanvasNodeData[] };
+    connectionsRef: { current: CanvasConnection[] };
     setNodes: Dispatch<SetStateAction<CanvasNodeData[]>>;
     setConnections: Dispatch<SetStateAction<CanvasConnection[]>>;
     setRunningNodeId: Dispatch<SetStateAction<string | null>>;
@@ -53,12 +58,13 @@ export type UseCanvasImageToolsOptions = {
     bindGenerationTask: (targetNodeId: string, task: GenerationTask) => void;
     beginMediaOperation: () => ReturnType<typeof createCanvasMediaOperation>;
     persistMediaNodes: (mediaNodes: CanvasNodeData[], mediaConnections?: CanvasConnection[], options?: { signal?: AbortSignal }) => Promise<Map<string, string>>;
+    generateTeamImage?: (nodeId: string, prompt: string) => Promise<unknown>;
     message: useAppProps["message"];
 };
 
 export function useCanvasImageTools({
-    pageUi, projectId, nodesRef, setNodes, setConnections, setRunningNodeId,
-    startGenerationRequest, finishGenerationRequest, bindGenerationTask, beginMediaOperation, persistMediaNodes, message,
+    pageUi, projectId, domainProjectId, nodesRef, connectionsRef, setNodes, setConnections, setRunningNodeId,
+    startGenerationRequest, finishGenerationRequest, bindGenerationTask, beginMediaOperation, persistMediaNodes, generateTeamImage, message,
 }: UseCanvasImageToolsOptions) {
     const effectiveConfig = useEffectiveConfig();
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
@@ -67,6 +73,9 @@ export function useCanvasImageTools({
     const [maskEditNodeId, setMaskEditNodeId] = useState<string | null>(null);
     const [upscaleNodeId, setUpscaleNodeId] = useState<string | null>(null);
     const [angleNodeId, setAngleNodeId] = useState<string | null>(null);
+    const teamAnglePending = useRef(false);
+    const teamMaskPending = useRef(false);
+    const teamEmotionPending = useRef(false);
     const [lightingNodeId, setLightingNodeId] = useState<string | null>(null);
     const [emotionNodeId, setEmotionNodeId] = useState<string | null>(null);
 
@@ -237,7 +246,7 @@ export function useCanvasImageTools({
         const operation = beginMediaOperation();
         if (!operation.isCurrent()) return;
         try {
-            if (!node.metadata?.content) return;
+            if (!node.metadata?.content && !node.metadata?.storageKey) return;
             const baseGenerationConfig = buildGenerationConfig(effectiveConfig, node, "image");
             const requestedModel = payload.generationConfig?.model || payload.generationConfig?.imageModel || baseGenerationConfig.model;
             const selectedModel = resolveMaskEditModel(
@@ -274,6 +283,48 @@ export function useCanvasImageTools({
             if (!styleExecution) return;
             const { prompt: effectivePrompt, metadata: styleMetadata } = styleExecution;
             const requestedCount = Math.max(1, Number(generationConfig.count) || 1);
+            if (getTeamCanvasSession()) {
+                if (!generateTeamImage) { message.error("团队图片生成暂不可用，请重新打开画布"); return; }
+                if (styleMetadata.styleProfileJson || styleMetadata.styleExecutionPlan) { message.error("项目画风暂不支持团队局部编辑，请先停用画风"); return; }
+                if (generationConfig.seedreamMode || generationConfig.seedreamMaxImages || generationConfig.seedreamOutputFormat || generationConfig.seedreamOptimize || generationConfig.seedreamWatermark === "true") { message.error("当前图片高级选项暂不支持团队积分生成"); return; }
+                if (!nodesRef.current.some((item) => item.id === node.id && item.metadata?.storageKey === node.metadata?.storageKey && item.metadata?.content === node.metadata?.content)) { message.error("原图片已变化，请重新选择"); return; }
+                if (teamMaskPending.current) return;
+                teamMaskPending.current = true;
+                setMaskEditNodeId(null);
+                try {
+                    const mask = await operation.wait(uploadImage(payload.maskDataUrl));
+                    if (!mask.storageKey.startsWith("resource:")) throw new Error("蒙版尚未保存到团队，请重试");
+                    const sourceAfterUpload = nodesRef.current.find((item) => item.id === node.id && item.type === node.type && item.metadata?.storageKey === node.metadata?.storageKey && item.metadata?.content === node.metadata?.content);
+                    if (!sourceAfterUpload) throw new Error("原图片已变化，请重新选择");
+                    const maskId = nanoid();
+                    const targetId = nanoid();
+                    const initialPosition = findAvailableGenerationGroupPosition(nodesRef.current, { x: sourceAfterUpload.position.x, y: sourceAfterUpload.position.y + sourceAfterUpload.height + 96 }, sourceAfterUpload);
+                    const pendingMask: CanvasNodeData = { id: maskId, type: CanvasNodeType.Image, title: "局部编辑蒙版", position: initialPosition, width: sourceAfterUpload.width, height: sourceAfterUpload.height, metadata: imageMetadata(mask) };
+                    const assetIds = await operation.wait(persistMediaNodes([pendingMask]));
+                    const assetId = assetIds.get(maskId);
+                    if (!assetId) { message.error("蒙版素材尚未确认保存，请核对后重试"); return; }
+                    const liveSource = nodesRef.current.find((item) => item.id === node.id && item.type === node.type && item.metadata?.storageKey === node.metadata?.storageKey && item.metadata?.content === node.metadata?.content);
+                    if (!liveSource) throw new Error("原图片已变化，请重新选择");
+                    const otherNodes = nodesRef.current.filter((item) => item.id !== maskId);
+                    const maskPosition = findAvailableGenerationGroupPosition(otherNodes, { x: liveSource.position.x, y: liveSource.position.y + liveSource.height + 96 }, liveSource);
+                    const maskNode: CanvasNodeData = { ...pendingMask, position: maskPosition, width: liveSource.width, height: liveSource.height, metadata: { ...pendingMask.metadata, assetId } };
+                    const targetPosition = findAvailableGenerationGroupPosition([...otherNodes, maskNode], { x: liveSource.position.x + liveSource.width + 96, y: liveSource.position.y }, liveSource);
+                    const target: CanvasNodeData = { id: targetId, type: CanvasNodeType.Image, title: userPrompt.slice(0, 32) || "局部编辑结果", position: targetPosition, width: liveSource.width, height: liveSource.height, metadata: { prompt: effectivePrompt, composerContent: effectivePrompt, status: NODE_STATUS_IDLE, generationType: "edit", model: generationConfig.model, size: generationConfig.size, quality: generationConfig.quality, transparentBackground: generationConfig.transparentBackground, count: requestedCount, imageMaskNodeId: maskId, generatedFromNodeId: node.id } };
+                    const connection: CanvasConnection = { id: nanoid(), fromNodeId: node.id, toNodeId: targetId };
+                    nodesRef.current = [...otherNodes, maskNode, target];
+                    connectionsRef.current = [...connectionsRef.current, connection];
+                    setNodes(nodesRef.current);
+                    setConnections(connectionsRef.current);
+                    pageUi.getState().setSelectedNodeIds(new Set([targetId]));
+                    pageUi.getState().setDialogNodeId(targetId);
+                    await generateTeamImage(targetId, effectivePrompt);
+                } catch (error) {
+                    if (operation.isCurrent()) message.error(generationErrorMessage(error));
+                } finally {
+                    teamMaskPending.current = false;
+                }
+                return;
+            }
             const generationMetadata = buildImageGenerationMetadata("edit", generationConfig, requestedCount, [source]);
             setMaskEditNodeId(null);
             const rootId = nanoid();
@@ -383,7 +434,7 @@ export function useCanvasImageTools({
         } catch (error) {
             if (operation.isCurrent()) throw error;
         }
-    }, [beginMediaOperation, pageUi, bindGenerationTask, effectiveConfig, finishGenerationRequest, isAiConfigReady, message, nodesRef, persistMediaNodes, projectId, resolveImageEditStyle, setConnections, setNodes, setRunningNodeId, startGenerationRequest]);
+    }, [beginMediaOperation, pageUi, bindGenerationTask, connectionsRef, effectiveConfig, finishGenerationRequest, generateTeamImage, isAiConfigReady, message, nodesRef, persistMediaNodes, projectId, resolveImageEditStyle, setConnections, setNodes, setRunningNodeId, startGenerationRequest]);
 
     const upscaleImageNode = useCallback(async (node: CanvasNodeData, params: CanvasImageUpscaleParams) => {
         const operation = beginMediaOperation();
@@ -412,7 +463,7 @@ export function useCanvasImageTools({
     const generateAngleNode = useCallback(async (node: CanvasNodeData, params: CanvasImageAngleParams) => {
         const operation = beginMediaOperation();
         if (!operation.isCurrent()) return;
-        if (!node.metadata?.content) return;
+        if (!node.metadata?.content && !node.metadata?.storageKey) return;
         const generationConfig = { ...buildGenerationConfig(effectiveConfig, node, "image"), count: "1" };
         if (!isAiConfigReady(generationConfig, generationConfig.model)) {
             navigateToSettings({ continueCreation: true });
@@ -427,6 +478,32 @@ export function useCanvasImageTools({
         const styleExecution = resolveImageEditStyle(node, prompt, generationConfig);
         if (!styleExecution) return;
         const { prompt: effectivePrompt, metadata: styleMetadata } = styleExecution;
+        if (getTeamCanvasSession()) {
+            if (!generateTeamImage) { message.error("团队图片生成暂不可用，请重新打开画布"); return; }
+            if (styleMetadata.styleProfileJson || styleMetadata.styleExecutionPlan) { message.error("项目画风暂不支持团队多视角生成，请先停用画风"); return; }
+            const liveSource = nodesRef.current.find((item) => item.id === node.id && item.type === node.type && item.metadata?.storageKey === node.metadata?.storageKey && item.metadata?.content === node.metadata?.content);
+            if (!liveSource) { message.error("原图片已变化，请重新选择"); return; }
+            if (teamAnglePending.current) return;
+            teamAnglePending.current = true;
+            try {
+                const position = findAvailableGenerationGroupPosition(nodesRef.current, { x: liveSource.position.x + liveSource.width + 96, y: liveSource.position.y }, imageSpec);
+                const child: CanvasNodeData = { id: childId, type: CanvasNodeType.Image, title, position, width: imageSpec.width, height: imageSpec.height, metadata: { prompt: effectivePrompt, composerContent: effectivePrompt, status: NODE_STATUS_IDLE, generationType: "edit", model: generationConfig.model, size: generationConfig.size, quality: generationConfig.quality, count: 1, generatedFromNodeId: node.id } };
+                const connection: CanvasConnection = { id: nanoid(), fromNodeId: node.id, toNodeId: childId };
+                nodesRef.current = [...nodesRef.current, child];
+                connectionsRef.current = [...connectionsRef.current, connection];
+                setNodes(nodesRef.current);
+                setConnections(connectionsRef.current);
+                setAngleNodeId(null);
+                pageUi.getState().setSelectedNodeIds(new Set([childId]));
+                pageUi.getState().setDialogNodeId(childId);
+                await generateTeamImage(childId, effectivePrompt);
+            } catch (error) {
+                if (operation.isCurrent()) message.error(generationErrorMessage(error));
+            } finally {
+                teamAnglePending.current = false;
+            }
+            return;
+        }
         const generationMetadata = buildImageGenerationMetadata("edit", generationConfig, 1, [source]);
         setAngleNodeId(null);
         setRunningNodeId(childId);
@@ -457,7 +534,7 @@ export function useCanvasImageTools({
                 setRunningNodeId(null);
             }
         }
-    }, [beginMediaOperation, pageUi, bindGenerationTask, effectiveConfig, finishGenerationRequest, isAiConfigReady, nodesRef, persistMediaNodes, projectId, resolveImageEditStyle, setConnections, setNodes, setRunningNodeId, startGenerationRequest]);
+    }, [beginMediaOperation, pageUi, bindGenerationTask, connectionsRef, effectiveConfig, finishGenerationRequest, generateTeamImage, isAiConfigReady, message, nodesRef, persistMediaNodes, projectId, resolveImageEditStyle, setConnections, setNodes, setRunningNodeId, startGenerationRequest]);
 
     const generateLightingNode = useCallback((node: CanvasNodeData, options: CanvasImageLightingOptions, prompt: string) => {
         if (!node.metadata?.content) return;
@@ -483,12 +560,13 @@ export function useCanvasImageTools({
     const generateEmotionNode = useCallback(async (node: CanvasNodeData, payload: CanvasImageEmotionPayload) => {
         const operation = beginMediaOperation();
         if (!operation.isCurrent()) return;
+        const team = getTeamCanvasSession();
         if (!node.metadata?.content) return;
         const baseConfig = buildGenerationConfig(effectiveConfig, node, "image");
         const providerSize = emotionGenerationSize(payload.editRegion);
         const generationConfig = { ...baseConfig, count: "1", size: providerSize, quality: !baseConfig.quality || baseConfig.quality === "auto" ? "high" : baseConfig.quality };
         if (!isAiConfigReady(generationConfig, generationConfig.model)) { navigateToSettings({ continueCreation: true }); return; }
-        if (resolveModelRequestConfig(generationConfig, generationConfig.model).interfaceType !== "openai-image") {
+        if (!team && resolveModelRequestConfig(generationConfig, generationConfig.model).interfaceType !== "openai-image") {
             message.error("表情编辑需要支持多参考图编辑的 OpenAI Images 渠道");
             return;
         }
@@ -505,6 +583,62 @@ export function useCanvasImageTools({
         const providerPrompt = normalizeEmotionPromptForProvider(effectivePrompt);
         const generationMetadata = { ...buildImageGenerationMetadata("edit", generationConfig, 1, [source]), size: `${payload.imageWidth}x${payload.imageHeight}` };
         const emotionEdit = { sourceNodeId: node.id, characterName: payload.characterName, presetId: payload.presetId, intimacy: payload.intimacy, arousal: payload.arousal, label: payload.label, faceBox: payload.faceBox, editRegion: payload.editRegion, sourceWidth: payload.imageWidth, sourceHeight: payload.imageHeight, providerSize, editMode: editPlan.mode };
+        if (team) {
+            if (!generateTeamImage) { message.error("团队图片生成暂不可用，请重新打开画布"); return; }
+            if (styleMetadata.styleProfileJson || styleMetadata.styleExecutionPlan) { message.error("项目画风暂不支持团队表情编辑，请先停用画风"); return; }
+            if (teamEmotionPending.current) return;
+            const unchangedSource = () => nodesRef.current.find((item) => item.id === node.id && item.type === node.type && item.metadata?.storageKey === node.metadata?.storageKey && item.metadata?.content === node.metadata?.content);
+            if (!unchangedSource()) { message.error("原图片已变化，请重新选择"); return; }
+            teamEmotionPending.current = true;
+            setEmotionNodeId(null);
+            try {
+                const crop = await operation.wait(uploadImage(payload.sourceDataUrl));
+                const character = await operation.wait(uploadImage(payload.characterDataUrl));
+                const mask = editPlan.mode === "provider-mask" ? await operation.wait(uploadImage(payload.maskDataUrl)) : undefined;
+                if (![crop, character, ...(mask ? [mask] : [])].every((item) => item.storageKey.startsWith("resource:"))) throw new Error("表情素材尚未保存到团队，请重试");
+                const sourceAfterUpload = unchangedSource();
+                if (!sourceAfterUpload) throw new Error("原图片已变化，请重新选择");
+                const cropId = nanoid(), characterId = nanoid(), maskId = mask ? nanoid() : undefined;
+                const draftNodes: CanvasNodeData[] = [
+                    { id: cropId, type: CanvasNodeType.Image, title: "表情编辑区域", position: sourceAfterUpload.position, width: sourceAfterUpload.width, height: sourceAfterUpload.height, metadata: imageMetadata(crop) },
+                    { id: characterId, type: CanvasNodeType.Image, title: `${payload.characterName}参考`, position: sourceAfterUpload.position, width: sourceAfterUpload.width, height: sourceAfterUpload.height, metadata: imageMetadata(character) },
+                    ...(mask && maskId ? [{ id: maskId, type: CanvasNodeType.Image, title: "表情编辑蒙版", position: sourceAfterUpload.position, width: sourceAfterUpload.width, height: sourceAfterUpload.height, metadata: imageMetadata(mask) }] : []),
+                ];
+                const assetIds = new Map<string, string>();
+                for (const draft of draftNodes) {
+                    const asset = await operation.wait(ensureCanvasNodeAsset({ canvasId: projectId, domainProjectId, node: draft, source: "canvas-manual" }));
+                    if (!asset.confirmed || !asset.assetId) throw new Error("表情素材尚未确认保存，请核对后重试");
+                    assetIds.set(draft.id, asset.assetId);
+                }
+                const liveSource = unchangedSource();
+                if (!liveSource) throw new Error("原图片已变化，请重新选择");
+                const occupied = nodesRef.current.filter((item) => !draftNodes.some((draft) => draft.id === item.id));
+                const prepared: CanvasNodeData[] = [];
+                for (const [index, draft] of draftNodes.entries()) {
+                    const width = draft.metadata?.naturalWidth || draft.width;
+                    const height = draft.metadata?.naturalHeight || draft.height;
+                    const sized = fitImageNodeToDecodedSize(draft, width, height);
+                    const position = findAvailableGenerationGroupPosition([...occupied, ...prepared], { x: liveSource.position.x, y: liveSource.position.y + liveSource.height + 96 + index * (liveSource.height + 48) }, sized);
+                    prepared.push({ ...sized, position, metadata: { ...sized.metadata, assetId: assetIds.get(draft.id) } });
+                }
+                const targetPosition = findAvailableGenerationGroupPosition([...occupied, ...prepared], { x: liveSource.position.x + liveSource.width + 96, y: liveSource.position.y }, liveSource);
+                const target: CanvasNodeData = { id: childId, type: CanvasNodeType.Image, title: `${payload.characterName} · ${payload.label}`, position: targetPosition, width: liveSource.width, height: liveSource.height, metadata: { prompt: providerPrompt, composerContent: providerPrompt, status: NODE_STATUS_IDLE, generationType: "edit", model: generationConfig.model, size: providerSize, quality: generationConfig.quality, count: 1, imageMaskNodeId: maskId, generatedFromNodeId: node.id, emotionEdit: { ...emotionEdit, cropNodeId: cropId, characterNodeId: characterId } } };
+                const edges: CanvasConnection[] = [{ id: nanoid(), fromNodeId: node.id, toNodeId: cropId }, { id: nanoid(), fromNodeId: cropId, toNodeId: childId }, { id: nanoid(), fromNodeId: characterId, toNodeId: childId }];
+                nodesRef.current = stampCanvasNodeChanges(nodesRef.current, [...occupied, ...prepared, target]);
+                connectionsRef.current = [...connectionsRef.current, ...edges];
+                setNodes(nodesRef.current);
+                setConnections(connectionsRef.current);
+                pageUi.getState().setSelectedNodeIds(new Set([childId]));
+                pageUi.getState().setDialogNodeId(childId);
+                if (editPlan.notice) message.info(editPlan.notice);
+                await generateTeamImage(childId, providerPrompt);
+            } catch (error) {
+                if (operation.isCurrent()) message.error(generationErrorMessage(error));
+            } finally {
+                teamEmotionPending.current = false;
+            }
+            return;
+        }
         if (editPlan.notice) message.info(editPlan.notice);
         setEmotionNodeId(null);
         setRunningNodeId(childId);
@@ -540,7 +674,7 @@ export function useCanvasImageTools({
                 setRunningNodeId(null);
             }
         }
-    }, [beginMediaOperation, pageUi, bindGenerationTask, effectiveConfig, finishGenerationRequest, isAiConfigReady, message, nodesRef, persistMediaNodes, projectId, resolveImageEditStyle, setConnections, setNodes, setRunningNodeId, startGenerationRequest]);
+    }, [beginMediaOperation, pageUi, bindGenerationTask, connectionsRef, domainProjectId, effectiveConfig, finishGenerationRequest, generateTeamImage, isAiConfigReady, message, nodesRef, persistMediaNodes, projectId, resolveImageEditStyle, setConnections, setNodes, setRunningNodeId, startGenerationRequest]);
 
     return {
         clearDeletedImageNodes, angleNodeId, lightingNodeId, emotionNodeId, annotationNodeId,

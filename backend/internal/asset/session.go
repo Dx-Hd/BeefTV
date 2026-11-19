@@ -727,6 +727,18 @@ func (s *Service) releaseOrphanReservationsLocked() error {
 			}
 			continue
 		}
+		if existing == nil {
+			protected, protectErr := s.repo.CanvasImportReservationProtected(row.UserID, row.Identity)
+			if protectErr != nil {
+				if first == nil {
+					first = protectErr
+				}
+				continue
+			}
+			if protected {
+				continue
+			}
+		}
 		if settleErr := s.settleOrphanReservation(row, existing); settleErr != nil && first == nil {
 			first = settleErr
 		}

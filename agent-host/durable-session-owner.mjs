@@ -269,7 +269,8 @@ export function createDurableSessionStore({ sessionRoot, workspaceRoot, getModel
       getModels,
       extensions,
     });
-    entry.harness = await Harness.open(await openNodeSqliteStorage(path.join(dir, `${uuid}.sqlite`)), {
+    // SQLite's WAL files need an extended path when a Windows workspace is deeply nested.
+    entry.harness = await Harness.open(await openNodeSqliteStorage(path.toNamespacedPath(path.join(dir, `${uuid}.sqlite`))), {
       models, registry,
       // Do not repeat a failed model request: the upstream may already have billed it.
       // pi 1.5 counts a request cut off by a host restart as a failed attempt too, so that

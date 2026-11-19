@@ -64,6 +64,9 @@ func AssetFromJSON(userID string, raw json.RawMessage) (model.Asset, error) {
 		return model.Asset{}, kernel.BadAuthRequest("素材数据格式错误")
 	}
 	document["id"], _ = json.Marshal(id)
+	if primaryVersionID != "" {
+		document["primaryVersionId"], _ = json.Marshal(primaryVersionID)
+	}
 	normalized, err := json.Marshal(document)
 	if err != nil {
 		return model.Asset{}, kernel.BadAuthRequest("素材数据格式错误")

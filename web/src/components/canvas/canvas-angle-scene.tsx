@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp } from "lucide-react";
 
+import { useTeamCanvasMediaUrl } from "@/components/cached-resource-image";
 import { cn } from "@/lib/utils";
 
 import "./canvas-angle-scene.css";
@@ -43,7 +44,7 @@ export function CanvasAngleScene({
     rotate,
     tilt,
     distance,
-    imageSrc,
+    imageSrc: rawImageSrc,
     faceLabels,
     dirLabels,
     onRotateChange,
@@ -59,6 +60,7 @@ export function CanvasAngleScene({
     onRotateChange: (value: number) => void;
     onTiltChange: (value: number) => void;
 }) {
+    const imageSrc = useTeamCanvasMediaUrl(undefined, rawImageSrc);
     const scale = visualScale(distance);
     const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
     const [dragging, setDragging] = useState(false);
@@ -74,6 +76,7 @@ export function CanvasAngleScene({
 
     useEffect(() => {
         setNaturalSize(null);
+        if (!imageSrc) return;
         let cancelled = false;
         const image = new Image();
         image.onload = () => {
@@ -92,7 +95,7 @@ export function CanvasAngleScene({
     }, [naturalSize]);
 
     const screenBg = useMemo<CSSProperties>(() => ({
-        backgroundImage: `url("${imageSrc}")`,
+        backgroundImage: imageSrc ? `url("${imageSrc}")` : undefined,
         backgroundSize: "contain",
         backgroundPosition: "center",
         backgroundRepeat: "no-repeat",
@@ -166,7 +169,7 @@ export function CanvasAngleScene({
                         <div className="canvas-angle-skybox-space" style={{ perspective: 900 }}>
                             <div className="canvas-angle-cube-wrap" style={{ transition: dragging ? "none" : undefined, transform: `scale(${scale}) rotateX(${-tilt}deg) rotateY(${rotate}deg)` }}>
                                 <div className="canvas-angle-cube" style={cubeStyle}>
-                                    <div className="canvas-angle-cube-face is-front has-image"><img src={imageSrc} alt="" draggable={false} /></div>
+                                    <div className="canvas-angle-cube-face is-front has-image"><img src={imageSrc || undefined} alt="" draggable={false} /></div>
                                     <div className="canvas-angle-cube-face is-back"><span>{faceLabels.back}</span></div>
                                     <div className="canvas-angle-cube-face is-right"><span>{faceLabels.right}</span></div>
                                     <div className="canvas-angle-cube-face is-left"><span>{faceLabels.left}</span></div>
@@ -186,7 +189,7 @@ export function CanvasAngleScene({
             <div ref={sceneRef} className={cn("canvas-angle-unified is-camera", dragging && "is-dragging")} style={{ perspective: 1200 }} onPointerDown={onPointerDown}>
                 <div className="canvas-angle-subject-wrap">
                     <div className="canvas-angle-subject" style={{ width: subjectSize.width, height: subjectSize.height, transition: dragging ? "none" : "transform 120ms ease-out", transform: `scale(${scale})` }}>
-                        <img src={imageSrc} alt="" draggable={false} />
+                        <img src={imageSrc || undefined} alt="" draggable={false} />
                     </div>
                 </div>
                 <div className="canvas-angle-orbit" aria-hidden>

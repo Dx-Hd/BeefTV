@@ -3,6 +3,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { loadCanvasDrawingPreview } from "@/lib/canvas/canvas-drawing-storage";
 import { resolveImageUrl } from "@/services/image-storage";
+import { ownedResourceIdFromMediaRef, resourceStorageKey, safeResourcePreviewFallback } from "@/services/api/resources";
+import { getTeamCanvasSession, isTeamCanvasContext, type TeamCanvasSession } from "@/services/team-canvas-session";
 import { acquireCanvasVideoPreview, canvasDerivedPreviewSourceKey } from "@/services/canvas-video-preview";
 
 type ResolvedPreview = {
@@ -11,7 +13,7 @@ type ResolvedPreview = {
     owner: PreviewRequest;
 };
 
-type PreviewRequest = { cancelled: boolean; release?: () => void };
+type PreviewRequest = { cancelled: boolean; sessionKey: string; release?: () => void };
 
 function releaseRequest(request: PreviewRequest) {
     request.cancelled = true;
@@ -20,29 +22,53 @@ function releaseRequest(request: PreviewRequest) {
 
 const previewPromiseCache = new Map<string, Promise<string>>();
 const leasedReferenceOwners = new WeakMap<CanvasResourceReference, PreviewRequest>();
+const teamSessionIds = new WeakMap<TeamCanvasSession, number>();
+let nextTeamSessionId = 0;
+
+function previewSessionKey() {
+    const session = getTeamCanvasSession();
+    if (!session) return isTeamCanvasContext() ? "team:waiting" : "personal";
+    let id = teamSessionIds.get(session);
+    if (!id) { id = ++nextTeamSessionId; teamSessionIds.set(session, id); }
+    return `team:${id}`;
+}
 
 function isActivelyLeasedReference(reference: CanvasResourceReference) {
     const owner = leasedReferenceOwners.get(reference);
-    return Boolean(owner && !owner.cancelled);
+    return Boolean(owner && !owner.cancelled && owner.sessionKey === previewSessionKey());
 }
 
 function withLeasedOwner(reference: CanvasResourceReference, url: string, owner: PreviewRequest) {
-    const next = { ...reference, previewUrl: url };
+    const next = { ...reference, previewUrl: safeResourcePreviewFallback(url) || undefined };
     leasedReferenceOwners.set(next, owner);
     return next;
+}
+
+function safeReference(reference: CanvasResourceReference) {
+    const previewUrl = safeResourcePreviewFallback(reference.previewUrl);
+    const mediaUrl = safeResourcePreviewFallback(reference.mediaUrl);
+    return previewUrl === (reference.previewUrl || "") && mediaUrl === (reference.mediaUrl || "") ? reference : { ...reference, previewUrl: previewUrl || undefined, mediaUrl: mediaUrl || undefined };
+}
+
+function previewStorageKey(reference: CanvasResourceReference) {
+    const key = reference.kind === "video" ? reference.previewStorageKey : reference.storageKey;
+    if (key || !isTeamCanvasContext()) return key;
+    const id = ownedResourceIdFromMediaRef(undefined, reference.previewUrl);
+    return id ? resourceStorageKey(id) : undefined;
 }
 
 export function useResolvedCanvasResourceReferences(references: CanvasResourceReference[], options?: { projectId?: string; videoPreviewEnabled?: boolean }) {
     const projectId = options?.projectId;
     const videoPreviewEnabled = options?.videoPreviewEnabled;
+    const sessionKey = previewSessionKey();
     const requests = useMemo(
         () => references.flatMap((reference) => {
             if (isActivelyLeasedReference(reference)) return [];
             const decodeVideo = videoPreviewEnabled ?? reference.active;
             const identity = previewIdentity(reference, projectId, decodeVideo);
-            return identity ? [{ reference, decodeVideo, identity: JSON.stringify([reference.id, identity, reference.kind === "video" && decodeVideo]) }] : [];
+            return identity ? [{ reference, decodeVideo, identity: JSON.stringify([sessionKey, reference.id, identity, reference.kind === "video" && decodeVideo]) }] : [];
         }),
-        [projectId, references, videoPreviewEnabled],
+        [projectId, references, sessionKey, videoPreviewEnabled],
     );
     const [resolvedById, setResolvedById] = useState<Record<string, ResolvedPreview>>({});
     const inFlight = useRef(new Map<string, PreviewRequest>());
@@ -61,7 +87,7 @@ export function useResolvedCanvasResourceReferences(references: CanvasResourceRe
         }
         requests.forEach(({ reference, identity, decodeVideo }) => {
             if (inFlight.current.has(identity)) return;
-            const request: PreviewRequest = { cancelled: false };
+            const request: PreviewRequest = { cancelled: false, sessionKey };
             inFlight.current.set(identity, request);
             const isCurrent = () => !request.cancelled;
             void (async () => {
@@ -89,18 +115,19 @@ export function useResolvedCanvasResourceReferences(references: CanvasResourceRe
 
     return useMemo(
         () => references.map((reference) => {
-            if (isActivelyLeasedReference(reference)) return reference;
+            if (isActivelyLeasedReference(reference)) return safeReference(reference);
+            const staleLease = leasedReferenceOwners.has(reference);
             const decodeVideo = videoPreviewEnabled ?? reference.active;
             const key = previewIdentity(reference, projectId, decodeVideo);
-            const identity = key ? JSON.stringify([reference.id, key, reference.kind === "video" && decodeVideo]) : "";
+            const identity = key ? JSON.stringify([sessionKey, reference.id, key, reference.kind === "video" && decodeVideo]) : "";
             const resolved = identity ? resolvedById[reference.id] : undefined;
             const owned = resolved?.identity === identity && inFlight.current.get(identity) === resolved.owner && !resolved.owner.cancelled;
             if (owned) return withLeasedOwner(reference, resolved.url, resolved.owner);
             // Never render a derived URL without an active owner, including the
             // first render after scrolling back.
-            return reference.videoPreviewSource && !reference.previewStorageKey && reference.previewUrl?.startsWith("blob:") ? { ...reference, previewUrl: undefined } : reference;
+            return safeReference(staleLease || (reference.videoPreviewSource && !reference.previewStorageKey && reference.previewUrl?.startsWith("blob:")) ? { ...reference, previewUrl: undefined } : reference);
         }),
-        [projectId, references, resolvedById, videoPreviewEnabled],
+        [projectId, references, resolvedById, sessionKey, videoPreviewEnabled],
     );
 }
 
@@ -110,7 +137,7 @@ function previewIdentity(reference: CanvasResourceReference, projectId?: string,
         if (!projectId) return "";
         return `drawing:${projectId}:${reference.drawingId}:${reference.drawingRevision || 0}`;
     }
-    const storageKey = reference.kind === "video" ? reference.previewStorageKey : reference.storageKey;
+    const storageKey = previewStorageKey(reference);
     if (reference.kind === "video" && reference.videoPreviewSource) {
         if (!storageKey && !decodeVideo) return "";
         return `video:${storageKey || ""}:${canvasDerivedPreviewSourceKey(reference.videoPreviewSource)}`;
@@ -120,28 +147,29 @@ function previewIdentity(reference: CanvasResourceReference, projectId?: string,
 }
 
 function resolveReferencePreview(reference: CanvasResourceReference, identity: string, projectId?: string) {
-    if (reference.kind === "video" && !reference.previewStorageKey) return Promise.resolve(reference.previewUrl || "");
-    const cached = previewPromiseCache.get(identity);
+    const teamContext = isTeamCanvasContext();
+    const storageKey = previewStorageKey(reference);
+    if (reference.kind === "video" && !storageKey) return Promise.resolve(safeResourcePreviewFallback(reference.previewUrl));
+    const cached = teamContext ? undefined : previewPromiseCache.get(identity);
     if (cached) return cached;
     if (reference.drawingId && projectId) {
         const pending = loadCanvasDrawingPreview(projectId, reference.drawingId)
-            .then((preview) => preview ? blobToDataUrl(preview) : reference.previewUrl || "")
-            .catch(() => reference.previewUrl || "")
+            .then((preview) => preview ? blobToDataUrl(preview) : safeResourcePreviewFallback(reference.previewUrl))
+            .catch(() => safeResourcePreviewFallback(reference.previewUrl))
             .then((url) => {
-                if (!url) previewPromiseCache.delete(identity);
+                if (!url && !teamContext) previewPromiseCache.delete(identity);
                 return url;
             });
-        previewPromiseCache.set(identity, pending);
+        if (!teamContext) previewPromiseCache.set(identity, pending);
         return pending;
     }
-    const storageKey = reference.kind === "video" ? reference.previewStorageKey : reference.storageKey;
     const pending = resolveImageUrl(storageKey, reference.previewUrl || "", { cacheMiss: true })
-        .catch(() => reference.previewUrl || "")
+        .catch(() => safeResourcePreviewFallback(reference.previewUrl))
         .then((url) => {
-            if (!url) previewPromiseCache.delete(identity);
+            if (!url && !teamContext) previewPromiseCache.delete(identity);
             return url;
         });
-    previewPromiseCache.set(identity, pending);
+    if (!teamContext) previewPromiseCache.set(identity, pending);
     return pending;
 }
 

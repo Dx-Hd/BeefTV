@@ -89,16 +89,27 @@ describe("canvas workspace project grouping", () => {
         expect(library).toContain("canvasIdsForWorkspaceProjects(localProjects, selectedIds)");
     });
 
-    test("keeps the workspace title stable while switching between child canvases", () => {
-        const editor = readFileSync(new URL("../src/pages/canvas/project.tsx", import.meta.url), "utf8");
-        const lifecycle = readFileSync(new URL("../src/pages/canvas/use-canvas-project-lifecycle.ts", import.meta.url), "utf8");
-        const projectMenu = readFileSync(new URL("../src/pages/canvas/use-canvas-project-menu.ts", import.meta.url), "utf8");
-
-        expect(editor).toContain("const workspaceProject = workspaceCanvases[0] || null");
-        expect(editor).toContain('title={workspaceProject?.title === "未命名项目" || !workspaceProject?.title ? "未命名工作区" : workspaceProject.title}');
-        expect(editor).toContain("workspaceTitle: workspaceProject?.title");
-        expect(projectMenu).toContain('setTitleDraft(workspaceTitle || "未命名工作区")');
-        expect(lifecycle).toContain("renameProject(canvasWorkspaceProjectId(currentProject), title)");
+    test("keeps the renamed workspace title stable across child canvases", () => {
+        const previousProjects = useCanvasStore.getState().projects;
+        try {
+            let rootId = "";
+            let childId = "";
+            withCanvasStorePersistenceSuppressed(() => {
+                useCanvasStore.setState({ projects: [] });
+                rootId = useCanvasStore.getState().createProject("原工作区");
+                childId = useCanvasStore.getState().createProject("子画布", undefined, rootId);
+                const child = useCanvasStore.getState().openProject(childId)!;
+                useCanvasStore.getState().renameProject(workspaceProject.canvasWorkspaceProjectId!(child), "新工作区");
+            });
+            for (const selectedId of [rootId, childId]) {
+                const canvases = workspaceProject.listCanvasWorkspaceProjectCanvases!(useCanvasStore.getState().projects, selectedId);
+                expect(canvases[0].id).toBe(rootId);
+                expect(canvases[0].title).toBe("新工作区");
+                expect(canvases.map((item) => item.id)).toEqual([rootId, childId]);
+            }
+        } finally {
+            withCanvasStorePersistenceSuppressed(() => useCanvasStore.setState({ projects: previousProjects }));
+        }
     });
 
     test("duplicates the selected canvas name and complete content inside the same workspace project", () => {
@@ -167,19 +178,6 @@ describe("canvas workspace project grouping", () => {
         expect(editor).toContain("onRenameCanvas=");
         expect(editor).toContain("onDuplicateCanvas=");
         expect(editor).toContain("onDeleteCanvas=");
-    });
-
-    test("matches the LibTV canvas switcher hierarchy and hover affordance", () => {
-        const topBar = readFileSync(new URL("../src/pages/canvas/canvas-project-top-bar.tsx", import.meta.url), "utf8");
-        const styles = readFileSync(new URL("../src/styles/globals.css", import.meta.url), "utf8");
-
-        expect(topBar).not.toContain('label: <Link to="/canvas">画布列表</Link>');
-        expect(topBar).toContain('className="canvas-topbar-canvas-menu-panel"');
-        expect(topBar).toContain('aria-label="新建画布"');
-        expect(topBar).toContain("canvas-topbar-canvas-menu-check");
-        expect(topBar).toContain("canvas-topbar-canvas-menu-more");
-        expect(styles).toContain(".canvas-topbar-canvas-menu-row:hover .canvas-topbar-canvas-menu-more");
-        expect(styles).toContain(".canvas-topbar-canvas-menu-row:hover .canvas-topbar-canvas-menu-check");
     });
 
     test("renames a canvas inline without opening a modal", () => {

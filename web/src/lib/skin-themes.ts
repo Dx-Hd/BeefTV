@@ -393,6 +393,39 @@ export const DEFAULT_CLASSIC_SKIN: SkinDefinition = {
     },
 };
 
+// Carbon Studio 风格自定义皮肤：暖黑底 + 古铜金强调，零紫。dark 为主，light 为暖纸配套。
+export const CARBON_BRONZE_SKIN: SkinDefinition = {
+    id: "carbon-bronze",
+    name: "古铜暗色",
+    description: "Carbon Studio · 暖黑古铜金",
+    locked: false,
+    tokens: {
+        light: {
+            ...DEFAULT_CLASSIC_SKIN.tokens.light,
+            canvas: "#f7f4ef", surface: "#fffdf9", surfaceSubtle: "#f0ebe2", surfaceRaised: "#e6ddd0", overlay: "#fffdf9", text: "#2a2419", textMuted: "#6e6557", border: "#e2d9cc",
+            control: "#fffdf9", controlHover: "#f3eee5", controlActive: "#e9e1d5", controlBorder: "#d8cdbd", controlFocus: "#8c6a2c", controlDisabledBackground: "#f0ebe2", controlDisabledForeground: "#b3a892",
+            switchChecked: "#8c6a2c", switchCheckedHover: "#7d5e26", switchCheckedHandle: "#fffdf9", switchUnchecked: "#c7bba7", switchUncheckedHover: "#aa9d86", switchUncheckedHandle: "#fffdf9",
+            primary: "#8c6a2c", primaryHover: "#7d5e26", primaryActive: "#6e5220", primaryForeground: "#fffdf9", selected: "#f0e6d2", selectedHover: "#e8dcc4", selectedActive: "#dfd0b5", selectedForeground: "#6e5626",
+            icon: "#4a4234", iconMuted: "#a89c86", iconActive: "#8c6a2c", success: "#4d7f50", warning: "#bd6819", danger: "#bd3d32", dangerHover: "#a33229", dangerActive: "#892a23", dangerForeground: "#fffdf9", info: "#8c6a2c",
+            workspace: "#fffdf9", workspaceGrid: "#efe8dd", adminBackground: "#f3eee5", adminSurface: "#fffdf9", adminSubtle: "#f7f2ea", adminStrong: "#e9e1d5", authBackground: "#14110b", authPanel: "#1c1810", authCard: "#241f15", authAccent: "#d8b76e", authMuted: "#b3a892",
+        },
+        dark: {
+            ...DEFAULT_CLASSIC_SKIN.tokens.dark,
+            canvas: "#111111", surface: "#1a1a1a", surfaceSubtle: "#202020", surfaceRaised: "#262626", overlay: "#1e1e1e", text: "#f2efe9", textMuted: "#9a958c", border: "#2c2a26",
+            control: "#1c1c1c", controlHover: "#242424", controlActive: "#2c2c2c", controlBorder: "#3a3833", controlFocus: "#c9a45a", controlDisabledBackground: "#1a1a1a", controlDisabledForeground: "#5c5850",
+            switchChecked: "#c9a45a", switchCheckedHover: "#d8b76e", switchCheckedHandle: "#1a1408", switchUnchecked: "#4a463e", switchUncheckedHover: "#5c5850", switchUncheckedHandle: "#f2efe9",
+            primary: "#c9a45a", primaryHover: "#d8b76e", primaryActive: "#b8934a", primaryForeground: "#1a1408", selected: "#2a2418", selectedHover: "#332c1d", selectedActive: "#3d3423", selectedForeground: "#e8d9b0",
+            icon: "#d8d2c6", iconMuted: "#7a756b", iconActive: "#c9a45a", success: "#6fbf73", warning: "#e0a458", danger: "#e06c5a", dangerHover: "#ec8877", dangerActive: "#c9563f", dangerForeground: "#2b0d08", info: "#c2a878",
+            workspace: "#161616", workspaceGrid: "#232323", adminBackground: "#0e0e0e", adminSurface: "#1a1a1a", adminSubtle: "#202020", adminStrong: "#262626", authBackground: "#0d0d0d", authPanel: "#141414", authCard: "#1a1a1a", authAccent: "#c9a45a", authMuted: "#8a857c",
+        },
+        components: {
+            ...DEFAULT_CLASSIC_SKIN.tokens.components,
+            buttonRadius: 10, inputRadius: 10, cardRadius: 14, overlayRadius: 18, menuRadius: 8, checkboxRadius: 5,
+            borderWidth: 1, hoverLift: 1, motionFast: 140, motionNormal: 200, shadowStyle: "soft",
+        },
+    },
+};
+
 const HEX_COLOR = /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i;
 const MANAGED_VARIABLES = [
     "--background",
@@ -680,6 +713,10 @@ export function skinCSSVariables(skin: SkinDefinition, mode: SkinThemeMode): Rec
         "--popover-foreground": color.text,
         "--primary": color.primary,
         "--primary-foreground": color.primaryForeground,
+        "--btn-solid-bg": color.primary,
+        "--btn-solid-hover-bg": color.primaryHover,
+        "--btn-solid-active-bg": color.primaryActive,
+        "--btn-solid-fg": color.primaryForeground,
         "--secondary": color.surfaceSubtle,
         "--secondary-foreground": color.text,
         "--muted": color.surfaceSubtle,

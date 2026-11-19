@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { createCanvasOwnerLifetime } from "@/pages/canvas/canvas-owner-epoch";
 import {
+    connectUploadedVideoReferences,
     persistOwnedCanvasUploadNode,
     shouldSuppressOwnedCanvasCallback,
     type PersistOwnedCanvasUploadNodeDeps,
@@ -51,6 +52,38 @@ function persistDeps(overrides: Partial<PersistOwnedCanvasUploadNodeDeps> = {}):
 }
 
 const read = (path: string) => readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src", path), "utf8");
+
+describe("uploaded video references", () => {
+    const media = (id: string, type: CanvasNodeType): CanvasNodeData => ({
+        id, type, title: id, position: { x: 0, y: 0 }, width: 100, height: 100,
+        metadata: { content: `https://example.test/${id}` },
+    });
+    const target = { ...media("target", CanvasNodeType.Video), metadata: { prompt: "镜头", composerContent: "镜头" } };
+
+    test("connects each uploaded image, video and audio and adds prompt mentions", () => {
+        const sources = [media("image", CanvasNodeType.Image), media("video", CanvasNodeType.Video), media("audio", CanvasNodeType.Audio)];
+        let id = 0;
+        const result = connectUploadedVideoReferences([target, ...sources], [], target.id, sources.map((node) => node.id), () => `edge-${++id}`);
+        expect(result.linkedCount).toBe(3);
+        expect(result.connections.map((edge) => [edge.fromNodeId, edge.toNodeId])).toEqual(sources.map((node) => [node.id, target.id]));
+        const prompt = result.nodes.find((node) => node.id === target.id)?.metadata?.composerContent;
+        expect(prompt).toContain("镜头");
+        for (const source of sources) expect(prompt).toContain(`@[node:${source.id}]`);
+    });
+
+    test("leaves failed references unconnected when the target is missing, locked or would create a cycle", () => {
+        const image = media("image", CanvasNodeType.Image);
+        const audio = media("audio", CanvasNodeType.Audio);
+        const cycle = [{ id: "reverse", fromNodeId: target.id, toNodeId: image.id }];
+        const partial = connectUploadedVideoReferences([target, image, audio], cycle, target.id, [target.id, image.id, audio.id, "missing"], () => "new-edge");
+        expect(partial.linkedCount).toBe(1);
+        expect(partial.connections).toEqual([...cycle, { id: "new-edge", fromNodeId: audio.id, toNodeId: target.id }]);
+        expect(partial.nodes.find((node) => node.id === target.id)?.metadata?.composerContent).not.toContain("@[node:image]");
+        expect(connectUploadedVideoReferences([image], [], target.id, [image.id], () => "edge").linkedCount).toBe(0);
+        expect(connectUploadedVideoReferences([{ ...target, metadata: { locked: true } }, image], [], target.id, [image.id], () => "edge").linkedCount).toBe(0);
+        expect(connectUploadedVideoReferences([{ ...target, type: CanvasNodeType.Image }, image], [], target.id, [image.id], () => "edge").linkedCount).toBe(0);
+    });
+});
 
 describe("persistOwnedCanvasUploadNode", () => {
     test("deferred React updater does not modify replacement canvas nodes", async () => {

@@ -53,6 +53,25 @@ test("character main and supplemental representations remain resource references
     expect(read).not.toHaveBeenCalled();
 });
 
+test("pinned character references resolve the requested historical version", async () => {
+    const detail = spyOn(projects, "getProjectCharacter").mockImplementation(async (_projectId, _assetId, versionId) => ({
+        asset: { id: "character", title: "禾禾" },
+        character: { versionId: versionId || "current", definition: { role: versionId ? "旧设定" : "新设定" }, representations: [{ id: "primary", resourceId: versionId ? "old-image" : "current-image", role: "primary" }] },
+    } as Awaited<ReturnType<typeof projects.getProjectCharacter>>));
+    restores.push(() => detail.mockRestore());
+    const pinned = { ...context([]), characterReferences: [{ nodeId: "character-node", assetId: "character", requestedVersionId: "historical" }] };
+    const resolved = await hydrateNodeGenerationContext(pinned, "canvas", "project", "image");
+    expect(detail).toHaveBeenCalledWith("project", "character", "historical");
+    expect(resolved.resolvedCharacterVersions).toEqual([{ assetId: "character", versionId: "historical" }]);
+    expect(resolved.referenceImages.map(image => image.storageKey)).toEqual(["resource:old-image"]);
+    expect(resolved.prompt).toContain("旧设定");
+    const current = await hydrateNodeGenerationContext({ ...pinned, characterReferences: [{ nodeId: "character-node", assetId: "character" }] }, "canvas", "project", "image");
+    expect(current.resolvedCharacterVersions).toEqual([{ assetId: "character", versionId: "current" }]);
+    expect(current.referenceImages.map(image => image.storageKey)).toEqual(["resource:current-image"]);
+    detail.mockResolvedValue({ asset: { id: "character", title: "禾禾" }, character: { versionId: "current", definition: {}, representations: [] } } as Awaited<ReturnType<typeof projects.getProjectCharacter>>);
+    await expect(hydrateNodeGenerationContext(pinned, "canvas", "project", "image")).rejects.toThrow("角色版本与画布引用不一致");
+});
+
 test("drawing and color grade sources materialize even when their preview has a resource key", async () => {
     const read = preventImageRead();
     const drawingResolve = spyOn(drawing, "resolveCanvasDrawingReference").mockImplementation(async (_projectId, image) => ({ ...image, storageKey: "resource:drawing-render", dataUrl: "" }));

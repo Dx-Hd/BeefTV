@@ -20,6 +20,7 @@ import (
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/operations"
 	"infinite-canvas/backend/internal/repository"
+	"infinite-canvas/backend/internal/resource"
 )
 
 type lockOrderFixture struct {
@@ -148,7 +149,7 @@ func (fx *lockOrderFixture) createTaskHoldingMutex(held chan struct{}) error {
 	fx.service.storageMu.Lock()
 	defer fx.service.storageMu.Unlock()
 	close(held)
-	return createTaskWithStorageQuotaRepository(fx.service.repo, task, policy)
+	return resource.CreateTaskWithStorageQuota(fx.service.repo, task, policy)
 }
 
 func (fx *lockOrderFixture) seedRunningTask() model.Task {

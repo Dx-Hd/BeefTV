@@ -86,6 +86,7 @@ func TestGenerationDependencyReferenceSelection(t *testing.T) {
 		{name: "deleted structured frame", kind: "video", frame: "deleted", wantBlocked: true},
 		{name: "ready self edit", prompt: "use @[node:shot]"},
 		{name: "character asset is hydrated elsewhere", extra: []map[string]any{{"id": "character", "type": "image", "metadata": map[string]any{"workflowKind": "character", "characterAssetId": "asset-1"}}}, edges: [][2]string{{"character", "shot"}}},
+		{name: "spaced character mention selects only its character", prompt: "use @角色 1", extra: []map[string]any{{"id": "character", "type": "image", "metadata": map[string]any{"workflowKind": "character", "characterAssetId": "asset-1"}}}, edges: [][2]string{{"character", "shot"}, {"empty", "shot"}}},
 		{name: "pending conversion", extra: []map[string]any{{"id": "convert", "type": "media-conversion", "metadata": map[string]any{"mediaConversion": map[string]any{"status": "processing"}}}}, edges: [][2]string{{"convert", "shot"}}, wantBlocked: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,6 +125,10 @@ func TestGenerationDependencyNodeMentionUsesNormalizedBoundary(t *testing.T) {
 		{"@图片1\u00a0next", false},
 		{"@图片1\vnext", false},
 		{"@图片1\ufeffnext", false},
+		{"@图片1|next", false},
+		{"@图片1\"next", false},
+		{"@图片1'next", false},
+		{"@图片1`next", false},
 		{"@图片1\u0085next", true},
 	} {
 		t.Run(tc.prompt, func(t *testing.T) {

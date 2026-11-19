@@ -407,6 +407,17 @@ func TestCanvasTaskBindTextUsesReceiptTransaction(t *testing.T) {
 	if h.receiptCount(t, localtask.AttachNodeEffectKey(task.ID, "node-text", 0)) != 1 {
 		t.Fatal("text bind bypassed the receipt transaction")
 	}
+	replay, err := h.bindTask(t, task.ID, "node-text", 0)
+	if err != nil || !replay.Replayed {
+		t.Fatalf("text replay = %#v err=%v", replay, err)
+	}
+	payload, _ := replay.Result.(map[string]any)
+	if status, _ := payload["bindingStatus"].(string); status != "bound" {
+		t.Fatalf("text replay bindingStatus = %#v; plain text is not cleared media", payload["bindingStatus"])
+	}
+	if content, _ := payload["content"].(string); content != "成片旁白" {
+		t.Fatalf("text replay current content = %#v", payload["content"])
+	}
 }
 
 func TestCanvasTaskBindSQLiteFailureBeforePatchLeavesAsset(t *testing.T) {

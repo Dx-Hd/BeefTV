@@ -76,6 +76,7 @@ export async function runBackendCanvasGenerationTask(
             metadata: { nodeId, ...(mode === "video" && !metadata?.videoEditOperation ? { videoEditOperation: "image_to_video" } : {}), ...metadata },
             onTaskUpdate: onTaskCreated,
             clientOperationId,
+            allowSubmissionReplay: mode === "video" ? false : undefined,
             retryOf,
             attemptGroupId,
             resolveReferenceLinks,
@@ -256,6 +257,8 @@ export function resetGenerationTaskMetadata(metadata: CanvasNodeMetadata | undef
     delete next.taskClientOperationId;
     delete next.generationSubmissionState;
     delete next.retryOf;
+    delete (next as Record<string, unknown>).retryOutcome;
+    delete (next as Record<string, unknown>).retryInputHash;
     delete next.attemptGroupId;
     delete next.taskStatus;
     delete next.taskProgress;
@@ -630,7 +633,9 @@ export function resetInterruptedGeneration(nodes: CanvasNodeData[] = []) {
                 ? { ...mediaNode, width: Math.max(mediaNode.width, configWidth), height: Math.max(mediaNode.height, configHeight) }
                 : mediaNode.type === CanvasNodeType.Script && mediaNode.height < NODE_DEFAULT_SIZE[CanvasNodeType.Script].height
                   ? { ...mediaNode, height: NODE_DEFAULT_SIZE[CanvasNodeType.Script].height }
-                  : mediaNode;
+                  : mediaNode.type === CanvasNodeType.Audio && mediaNode.width === 320 && mediaNode.height === 320 && !mediaNode.metadata?.manualSize && !mediaNode.metadata?.freeResize && !mediaNode.metadata?.locked && !mediaNode.metadata?.workflowSlot
+                    ? { ...mediaNode, height: NODE_DEFAULT_SIZE[CanvasNodeType.Audio].height }
+                    : mediaNode;
         const restoredNode = markGenerationRecoveryRestore(resizedNode.metadata?.status === "loading" ? { ...resizedNode, metadata: { ...resizedNode.metadata, errorDetails: "正在从任务中心恢复生成状态..." } } : resizedNode);
         if (restoredNode !== node) changed = true;
         return restoredNode;

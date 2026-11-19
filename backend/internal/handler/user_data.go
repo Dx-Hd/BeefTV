@@ -272,6 +272,9 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 		if delivery.RedirectURL != "" {
 			// CDN 或对象存储直连地址允许安全短期缓存
 			c.Header("Cache-Control", "private, max-age=86400, stale-while-revalidate=3600")
+			if _, personal := personalAccount(c.Request); personal {
+				c.Header("Cache-Control", "private, no-store")
+			}
 			c.Header("Referrer-Policy", "no-referrer")
 			c.Header("X-Content-Type-Options", "nosniff")
 			c.Redirect(http.StatusTemporaryRedirect, delivery.RedirectURL)
@@ -319,6 +322,9 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			c.Header("Cache-Control", "private, max-age=2592000, stale-while-revalidate=86400")
 		} else {
 			c.Header("Cache-Control", "private, no-cache")
+		}
+		if _, personal := personalAccount(c.Request); personal {
+			c.Header("Cache-Control", "private, no-store")
 		}
 		c.Header("ETag", serveETag)
 		c.Header("Accept-Ranges", "bytes")

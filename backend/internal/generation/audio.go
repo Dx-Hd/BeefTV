@@ -15,6 +15,11 @@ func RunAudioTask(ctx context.Context, input Input) (map[string]interface{}, err
 	if input.Mode == "" {
 		input.Mode = "audio"
 	}
+	if runtime, ok := RuntimeFromContext(ctx); ok && runtime.TeamPricing != nil {
+		if err := runtime.TeamPricing.CheckMode(ctx, input); err != nil {
+			return nil, RequestPreparationError{Cause: err}
+		}
+	}
 	if resolved, ok := input.Metadata["resolvedCharacterVersions"].([]interface{}); ok && len(resolved) > 0 {
 		voice := metadataString(input.Metadata, "resolvedCharacterVoiceKey")
 		hasOmniReference := len(input.ReferenceImages) > 0 || len(input.ReferenceAudios) > 0 || strings.TrimSpace(input.Config.AudioInstructions) != ""
@@ -28,6 +33,11 @@ func RunAudioTask(ctx context.Context, input Input) (map[string]interface{}, err
 		return runManagedAudioTask(ctx, client, input)
 	}
 	if managedConnection(input.Config) {
+		if runtime, ok := RuntimeFromContext(ctx); ok && runtime.TeamPricing != nil {
+			if err := runtime.TeamPricing.rejectManagedFallback(ctx); err != nil {
+				return nil, RequestPreparationError{Cause: err}
+			}
+		}
 		return runLegacyManagedAudio(ctx, input)
 	}
 	if input.Config.InterfaceType == "" {

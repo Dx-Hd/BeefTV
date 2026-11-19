@@ -176,7 +176,6 @@ func opCanvasGenerationPropose(ctx *Context, params json.RawMessage) (any, error
 		return nil, err
 	}
 	proposalID := newProposalID()
-	pricing := ResolveModelPricing(ctx.Domain, resolved.ModelKey)
 	graph := generationDependencyGraph{nodes: owned, incoming: map[string][]string{}, config: map[string]string{}}
 	if edges, ok := doc["connections"].([]any); ok {
 		for _, v := range edges {
@@ -210,7 +209,6 @@ func opCanvasGenerationPropose(ctx *Context, params json.RawMessage) (any, error
 			"kind":             args.Kind,
 			"model":            resolved.Display,
 			"modelKey":         resolved.ModelKey,
-			"pricing":          pricing,
 			"prompt":           prompt,
 			"parameters":       paramsMap,
 			"referenceNodeIds": refs,
@@ -225,14 +223,14 @@ func opCanvasGenerationPropose(ctx *Context, params json.RawMessage) (any, error
 			ReferenceNodeIDs: refs,
 		})
 	}
-	orderEstimate := EstimateGenerationCost(ctx.Domain, estimateGenerationTargets(owned, fallbackTargets))
+	orderEstimate := EstimateGenerationCost(ctx.Domain, ctx.Points, estimateGenerationTargets(owned, fallbackTargets))
 	for i := range targetsSummary {
 		targetsSummary[i]["estimate"] = orderEstimate.Items[i]
 	}
 	approvalMode := ctx.Caller.EffectiveApprovalMode()
 	result := map[string]any{
 		"proposalId": proposalID, "orderId": proposalID, "kind": args.Kind, "nodeIds": nodeIDs,
-		"model": resolved.Display, "modelKey": resolved.ModelKey, "pricing": pricing,
+		"model": resolved.Display, "modelKey": resolved.ModelKey,
 		"estimate":     orderEstimate.Summary,
 		"approvalMode": string(approvalMode), "status": string(GenerationOrderPending),
 		"note": strings.TrimSpace(args.Note), "targets": targetsSummary,
@@ -254,7 +252,7 @@ func opCanvasGenerationPropose(ctx *Context, params json.RawMessage) (any, error
 			}
 		}
 		proposedTargets = targets
-		productionEstimate := EstimateGenerationCost(ctx.Domain, estimateGenerationTargets(owned, targets))
+		productionEstimate := EstimateGenerationCost(ctx.Domain, ctx.Points, estimateGenerationTargets(owned, targets))
 		estimated := make([]estimatedGenerationTarget, len(targets))
 		for i, target := range targets {
 			estimated[i] = estimatedGenerationTarget{GenerationTarget: target, Estimate: productionEstimate.Items[i]}
@@ -297,7 +295,6 @@ func opCanvasGenerationPropose(ctx *Context, params json.RawMessage) (any, error
 		Kind:                args.Kind,
 		Model:               resolved.Display,
 		ModelKey:            resolved.ModelKey,
-		Pricing:             pricing,
 		Note:                strings.TrimSpace(args.Note),
 		NodeIDs:             nodeIDs,
 		ProductionNodeIDs:   args.ProductionNodeIDs,

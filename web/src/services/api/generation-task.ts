@@ -49,6 +49,7 @@ type BackendGenerationTaskOptions = {
     streamText?: boolean;
     enableThinking?: boolean;
     clientOperationId?: string;
+    allowSubmissionReplay?: boolean;
     retryOf?: string;
     retryContextsByBatchIndex?: Array<{ retryOf: string; attemptGroupId: string; clientOperationId: string }>;
     attemptGroupId?: string;
@@ -275,7 +276,7 @@ async function createBackendGenerationTask(options: BackendGenerationTaskOptions
         return submitGenerationCommand(backendGenerationTaskInput(options, prepared), operationId,
             (input) => dependencies.createTask(input),
             dependencies.findTask && options.projectId ? () => dependencies.findTask!(operationId, options.projectId!) : undefined,
-            () => !options.signal?.aborted);
+            () => !options.signal?.aborted, options.allowSubmissionReplay);
     };
     let task: GenerationTask;
     try {

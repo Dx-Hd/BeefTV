@@ -13,17 +13,19 @@ import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
 import { imageMetadata } from "@/lib/canvas/canvas-generation-task-sync";
 import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
 import { mediaResultMetadata } from "@/lib/canvas/canvas-node-semantics";
-import { persistOwnedCanvasMediaNodes } from "@/lib/canvas/canvas-media-persist";
+import { CanvasMediaReadbackConflictError, CanvasMediaReadbackUnconfirmedError, persistOwnedCanvasMediaNodes, readSavedCanvasMediaProject } from "@/lib/canvas/canvas-media-persist";
 import { generationErrorMessage } from "@/lib/generation-error";
+import { isEmbeddedRuntime } from "@/lib/embedded-runtime";
+import { getActiveUserScope, onStorageNamespaceChange } from "@/lib/user-scope";
 import { getMediaBlob, resolveMediaUrl } from "@/services/file-storage";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { syncLocalCanvasSnapshot } from "@/services/local-workspace-sync";
 import { openLocalCanvasProjectFromBackend } from "@/services/local-workspace-repository";
-import { http } from "@/services/api/request";
+import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
 import { flushCanvasStorePersistence, useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { isLocalExecutorSessionStop } from "@/lib/plugins/builtin/editor/local-executor-session";
-import { useCanvasOwnerLifetime } from "./canvas-owner-epoch";
+import { CanvasOwnerAbandonedError, useCanvasOwnerLifetime } from "./canvas-owner-epoch";
 import { createCanvasMediaOperation } from "./canvas-media-operation";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
 import type { StartCanvasUploadStatus } from "./use-canvas-upload";
@@ -48,6 +50,7 @@ export type UseCanvasMediaToolsOptions = {
     startGenerationRequest: (targetNodeId: string, originNodeId: string, runningId?: string, controller?: AbortController) => AbortController;
     finishGenerationRequest: (targetNodeId: string, controller: AbortController) => void;
     bindGenerationTask: (targetNodeId: string, task: GenerationTask) => void;
+    generateTeamImage?: (nodeId: string, prompt: string) => Promise<unknown>;
 };
 
 export function useCanvasMediaTools({
@@ -64,6 +67,7 @@ export function useCanvasMediaTools({
     startGenerationRequest,
     finishGenerationRequest,
     bindGenerationTask,
+    generateTeamImage,
 }: UseCanvasMediaToolsOptions) {
     const { message, modal } = App.useApp();
     const [panoramaConfigNodeId, setPanoramaConfigNodeId] = useState<string | null>(null);
@@ -71,7 +75,27 @@ export function useCanvasMediaTools({
     const depthObserversRef = useRef(new Set<AbortController>());
     projectIdRef.current = projectId;
     const { lifetime, mountedRef } = useCanvasOwnerLifetime(projectId);
-    const beginMediaOperation = useCallback(() => createCanvasMediaOperation(lifetime, projectId, () => projectIdRef.current, () => mountedRef.current), [lifetime, mountedRef, projectId]);
+    const beginMediaOperation = useCallback(() => {
+        const team = getTeamCanvasSession();
+        const operation = createCanvasMediaOperation(lifetime, projectId, () => projectIdRef.current, () => mountedRef.current);
+        const teamScope = team && (isEmbeddedRuntime() ? `embedded-workspace-v1:${team.scope}` : team.scope);
+        const isCurrent = () => operation.isCurrent() && getTeamCanvasSession() === team && (team
+            ? team.canvasId === projectId && team.auth.member.active && team.auth.member.role !== "viewer" && getActiveUserScope() === teamScope
+            : !isTeamCanvasContext());
+        return {
+            isCurrent,
+            async wait<T>(pending: PromiseLike<T>): Promise<T> {
+                const result = await operation.wait(pending);
+                if (!isCurrent()) throw new CanvasOwnerAbandonedError();
+                return result;
+            },
+            run<T>(action: () => T): T | undefined {
+                if (isCurrent()) return action();
+            },
+        };
+    }, [lifetime, mountedRef, projectId]);
+
+    useEffect(() => onStorageNamespaceChange(() => lifetime.invalidate()), [lifetime]);
 
     useEffect(() => {
         setPanoramaConfigNodeId(null);
@@ -87,13 +111,30 @@ export function useCanvasMediaTools({
         mediaConnections: CanvasConnection[] = [],
         options?: { signal?: AbortSignal },
     ) => {
+        const team = getTeamCanvasSession();
+        if (team && (team.canvasId !== projectId || !team.auth.member.active || team.auth.member.role === "viewer")) {
+            throw new Error("当前团队成员不能修改此画布");
+        }
+        const owner = lifetime.capture(projectId);
+        const teamScope = team && (isEmbeddedRuntime() ? `embedded-workspace-v1:${team.scope}` : team.scope);
+        if ((team && owner.userScope !== teamScope) || (!team && isTeamCanvasContext())) throw new DOMException("Aborted", "AbortError");
+        const scopeAbort = team ? new AbortController() : undefined;
+        const unwatchScope = scopeAbort && onStorageNamespaceChange(() => scopeAbort.abort());
+        const signal = scopeAbort ? (options?.signal ? AbortSignal.any([options.signal, scopeAbort.signal]) : scopeAbort.signal) : options?.signal;
+        const assertOwnership = () => {
+            if (signal?.aborted || !mountedRef.current || !lifetime.matches(owner, projectIdRef.current) || getTeamCanvasSession() !== team) {
+                throw new DOMException("Aborted", "AbortError");
+            }
+        };
+        let committedRevision = 0;
+        let failureReported = false;
         try {
             return await persistOwnedCanvasMediaNodes({
                 canvasId: projectId,
                 domainProjectId,
                 mediaNodes,
                 mediaConnections,
-                signal: options?.signal,
+                signal,
             }, {
                 ensureCanvasNodeAsset,
                 getStoredProject: (canvasId) => {
@@ -106,27 +147,44 @@ export function useCanvasMediaTools({
                 flushPersistence: async () => {
                     await flushCanvasStorePersistence();
                 },
-                syncSnapshot: (id, patch) => syncLocalCanvasSnapshot(id, patch),
-                readSavedProject: async (canvasId) => {
-                    const { project } = await http.get<{ project: { nodes: CanvasNodeData[] } }>(
-                        `/canvas-projects/${encodeURIComponent(canvasId)}`,
-                        { signal: options?.signal },
-                    );
-                    return project;
+                syncSnapshot: async (id, patch) => {
+                    const saved = await syncLocalCanvasSnapshot(id, patch);
+                    assertOwnership();
+                    if (team) {
+                        if (!Number.isSafeInteger(saved.revision) || (saved.revision ?? 0) < 1) throw new CanvasMediaReadbackUnconfirmedError();
+                        committedRevision = saved.revision!;
+                    }
                 },
+                readSavedProject: (canvasId, assetIds) => readSavedCanvasMediaProject(canvasId, team, committedRevision, mediaNodes, assetIds, signal),
+                assertOwnership,
                 setNodes,
                 getLiveProjectId: () => projectIdRef.current,
                 getLiveNodes: () => nodesRef.current,
                 getLiveConnections: () => connectionsRef.current,
                 isLocalWorkspace: isLocalWorkspaceMode,
-                warn: (text) => { message.warning(text); },
-                error: (text) => { message.error(text); },
+                warn: (text, kind) => {
+                    if (team && kind === "readback-unconfirmed") modal.warning({ title: "画布已提交，回读未确认", content: text, okText: "知道了" });
+                    else message.warning(text);
+                },
+                error: (text, error) => {
+                    if (!team) message.error(text);
+                    else {
+                        failureReported = true;
+                        if (error instanceof CanvasMediaReadbackConflictError) modal.error({ title: "团队画布回读发生变化", content: error.message, okText: "知道了" });
+                        else modal.error({ title: "团队画布保存未确认", content: `团队素材已上传，画布提交未确认，请核对原画布：${error instanceof Error ? error.message : "未知错误"}`, okText: "知道了" });
+                    }
+                },
             });
         } catch (error) {
-            if (isLocalExecutorSessionStop(error)) return new Map<string, string>();
+            if (!team && isLocalExecutorSessionStop(error)) return new Map<string, string>();
+            if (team && !failureReported && !isLocalExecutorSessionStop(error) && !signal?.aborted && mountedRef.current && lifetime.matches(owner, projectIdRef.current) && getTeamCanvasSession() === team) {
+                modal.error({ title: "团队媒体保存未确认", content: `请核对原画布和素材库，已上传的素材不会清理：${error instanceof Error ? error.message : "未知错误"}`, okText: "知道了" });
+            }
             throw error;
+        } finally {
+            unwatchScope?.();
         }
-    }, [connectionsRef, domainProjectId, message, nodesRef, projectId, setNodes]);
+    }, [connectionsRef, domainProjectId, lifetime, message, modal, mountedRef, nodesRef, projectId, setNodes]);
 
     const prepareUpscaleResource = useCallback(async (node: CanvasNodeData) => {
         const existing = ownedResourceIdFromMediaRef(node.metadata?.storageKey, node.metadata?.content);
@@ -270,7 +328,9 @@ export function useCanvasMediaTools({
     const { clearDeletedImageNodes, ...imageTools } = useCanvasImageTools({
         pageUi,
         projectId,
+        domainProjectId,
         nodesRef,
+        connectionsRef,
         setNodes,
         setConnections,
         setRunningNodeId,
@@ -279,6 +339,7 @@ export function useCanvasMediaTools({
         bindGenerationTask,
         beginMediaOperation,
         persistMediaNodes,
+        generateTeamImage,
         message,
     });
 

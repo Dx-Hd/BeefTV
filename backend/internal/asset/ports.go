@@ -30,6 +30,7 @@ type Repository interface {
 	Resources(userID string, limit int) ([]model.Resource, error)
 	ResourceByUploadKey(userID string, uploadKey string) (*model.Resource, error)
 	ListUploadReservations() ([]model.UserUploadReservation, error)
+	CanvasImportReservationProtected(userID string, identity string) (bool, error)
 	UploadReservation(userID string, identity string) (*model.UserUploadReservation, error)
 	ClearUploadReservation(userID string, identity string) error
 	ReleaseIdentifiedDailyUpload(userID string, day string, identity string, size int64) error

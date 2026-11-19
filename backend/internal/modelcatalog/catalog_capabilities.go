@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"math"
 	"strings"
+
+	"infinite-canvas/backend/internal/model"
 )
 
 // A managed declaration needs a version and explicit counts for each media
@@ -149,6 +151,19 @@ func NormalizeCatalogVideoCapability(raw json.RawMessage) (map[string]any, bool)
 			normalized[operation] = counts
 		}
 		video["operationReferences"] = normalized
+	}
+	if raw, present := object["operationFrameRoles"]; present {
+		byOperation, ok := raw.(map[string]any)
+		if !ok { return nil, false }
+		normalized := map[string]any{}
+		for operation, raw := range byOperation {
+			if (operation != "image_to_video" && operation != "reference_to_video") || !containsCatalogString(operations, operation) { return nil, false }
+			values, ok := catalogStringList(raw, true)
+			if !ok { return nil, false }
+			for _, roles := range values { if !model.ValidVideoFrameRoles(roles) { return nil, false } }
+			normalized[operation] = values
+		}
+		video["operationFrameRoles"] = normalized
 	}
 	if rawSupported, present := object["durationSupported"]; present {
 		supported, ok := rawSupported.(bool)
@@ -341,6 +356,7 @@ func normalizeCatalogReferences(input map[string]any) (map[string]any, bool) {
 		"maxImages":                    {0, 100},
 		"maxVideos":                    {0, 100},
 		"maxAudios":                    {0, 100},
+		"totalReferences":              {0, 200},
 		"maxVideoDurationSeconds":      {0, math.MaxInt32},
 		"minVideoDurationSeconds":      {0, math.MaxInt32},
 		"maxAudioDurationSeconds":      {0, math.MaxInt32},

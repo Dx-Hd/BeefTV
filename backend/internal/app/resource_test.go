@@ -265,7 +265,7 @@ func newResourceTestService(t *testing.T) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.SystemSetting{}, &model.UserDailyUploadUsage{}, &model.UserUploadReservation{}, &model.Resource{}); err != nil {
+	if err := db.AutoMigrate(&model.SystemSetting{}, &model.UserDailyUploadUsage{}, &model.UserUploadReservation{}, &model.Resource{}, &model.TeamCanvasImport{}); err != nil {
 		t.Fatal(err)
 	}
 	svc := &Service{repo: repository.New(db), dataDir: t.TempDir()}

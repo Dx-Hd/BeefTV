@@ -1,0 +1,144 @@
+.canvas-node-composer--video {
+    border: 1px solid color-mix(in srgb, var(--cn-text) 12%, transparent);
+    border-radius: var(--r-xl);
+    padding: 12px;
+}
+
+.canvas-node-composer--video .canvas-node-composer-prompt-tools {
+    justify-content: flex-start;
+    overflow-x: auto;
+}
+
+.canvas-node-composer--video .canvas-node-composer-prompt-tools .canvas-node-composer-header-action {
+    background: var(--canvas-composer-control-surface);
+}
+
+.canvas-node-composer--video .canvas-node-composer-prompt-tools .canvas-node-composer-expand {
+    margin-left: auto;
+    background: transparent;
+    flex-shrink: 0;
+}
+
+.canvas-node-composer--video .canvas-node-composer-model,
+.canvas-prompt-editor-modal--video .canvas-node-composer-model {
+    min-width: 100px;
+    max-width: 160px;
+    flex: 0 1 160px;
+}
+
+.canvas-node-composer--video .canvas-composer-model-picker {
+    background: transparent;
+}
+
+.canvas-node-composer--video .canvas-node-composer-video-mode {
+    background: transparent;
+    border: 0;
+    border-right: 1px solid color-mix(in srgb, var(--cn-text) 20%, transparent);
+    border-radius: 0;
+    cursor: pointer;
+}
+
+.canvas-node-composer--video .canvas-node-composer-video-mode:hover,
+.canvas-node-composer--video .canvas-composer-model-picker:hover {
+    background: var(--canvas-composer-control-hover);
+}
+
+.canvas-node-composer--video .canvas-node-composer-footer-controls,
+.canvas-prompt-editor-modal--video .canvas-node-composer-footer-controls {
+    flex: 1 1 auto;
+}
+
+.canvas-node-composer--video .canvas-node-composer-video-settings,
+.canvas-prompt-editor-modal--video .canvas-node-composer-video-settings {
+    order: -1;
+}
+
+.canvas-node-composer--video .canvas-node-composer-footer-controls > :last-child,
+.canvas-prompt-editor-modal--video .canvas-node-composer-footer-controls > :last-child {
+    margin-left: auto;
+}
+
+.canvas-node-composer--video .canvas-node-reference-drag-handle,
+.canvas-prompt-editor-modal--video .canvas-node-reference-drag-handle {
+    position: absolute;
+    z-index: 2;
+    inset: 0 auto 0 0;
+    width: 12px;
+    opacity: 0;
+}
+
+.canvas-node-composer--video .canvas-node-reference-order,
+.canvas-prompt-editor-modal--video .canvas-node-reference-order {
+    left: 2px;
+}
+
+.canvas-node-composer--video .canvas-node-reference-label,
+.canvas-prompt-editor-modal--video .canvas-node-reference-label {
+    position: absolute;
+    z-index: 2;
+    right: 1px;
+    bottom: 1px;
+    display: grid;
+    width: 18px;
+    height: 18px;
+    place-items: center;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: var(--canvas-composer-control-surface);
+    padding: 0;
+    font-size: 0;
+    opacity: 0;
+}
+
+.canvas-node-composer--video .canvas-node-reference-label::after,
+.canvas-prompt-editor-modal--video .canvas-node-reference-label::after {
+    content: "+";
+    font-size: var(--fs-body);
+    line-height: 1;
+}
+
+.canvas-node-composer--video [data-reference-frame-role],
+.canvas-node-composer--video [data-reference-omni-first-frame],
+.canvas-prompt-editor-modal--video [data-reference-frame-role],
+.canvas-prompt-editor-modal--video [data-reference-omni-first-frame] {
+    position: absolute;
+    z-index: 2;
+    left: 1px;
+    bottom: 1px;
+    display: grid;
+    width: 18px;
+    height: 18px;
+    place-items: center;
+    margin: 0;
+    padding: 0;
+    font-size: 0;
+}
+
+.canvas-node-composer--video [data-reference-frame-role]::after,
+.canvas-node-composer--video [data-reference-omni-first-frame]::after,
+.canvas-prompt-editor-modal--video [data-reference-frame-role]::after,
+.canvas-prompt-editor-modal--video [data-reference-omni-first-frame]::after {
+    content: "帧";
+    font-size: var(--fs-label);
+    line-height: 1;
+}
+
+.canvas-node-composer--video .canvas-node-reference-chip:hover .canvas-node-reference-label,
+.canvas-node-composer--video .canvas-node-reference-chip:hover .canvas-node-reference-drag-handle,
+.canvas-prompt-editor-modal--video .canvas-node-reference-chip:hover .canvas-node-reference-label,
+.canvas-prompt-editor-modal--video .canvas-node-reference-chip:hover .canvas-node-reference-drag-handle,
+.canvas-node-composer--video .canvas-node-reference-label:focus-visible,
+.canvas-node-composer--video .canvas-node-reference-drag-handle:focus-visible,
+.canvas-prompt-editor-modal--video .canvas-node-reference-label:focus-visible,
+.canvas-prompt-editor-modal--video .canvas-node-reference-drag-handle:focus-visible {
+    opacity: 1;
+}
+
+.canvas-node-composer--video .canvas-node-composer-resize-handle {
+    opacity: 0;
+}
+
+.canvas-node-composer--video .canvas-node-composer-resize-handle:hover,
+.canvas-node-composer--video .canvas-node-composer-resize-handle:focus-visible {
+    opacity: 1;
+}

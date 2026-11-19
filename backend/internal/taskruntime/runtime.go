@@ -12,6 +12,7 @@ import (
 
 	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/outbound"
 )
 
 // Runtime 拥有任务领取循环、槽位/任务租约续期、有界并发、排空和已领取任务的执行窗口。
@@ -291,7 +292,7 @@ func (r *Runtime) runClaimed(parent context.Context, task *model.Task, slot Slot
 	if parent == nil {
 		parent = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeout(outbound.WithWorkspaceEgress(parent, task.UserID), timeout)
 	defer cancel()
 	session := newSession(ctx, task)
 	if r.cancels != nil {

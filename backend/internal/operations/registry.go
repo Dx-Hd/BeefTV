@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 
+	"infinite-canvas/backend/internal/points"
+
 	"gorm.io/gorm"
 )
 
@@ -26,6 +28,7 @@ type Context struct {
 	UserID      string
 	Caller      Caller
 	Domain      Domain
+	Points      GenerationPointEstimator
 	// Store、Binder 和 TaskControl 供复用操作记录或任务域的操作使用；业务数据仍走 Domain。
 	Store       *Store
 	Binder      DomainBinder
@@ -324,14 +327,14 @@ func (r *Registry) Execute(req Request) (Result, error) {
 			return opErr
 		},
 	}
-	outcome, err := r.store.RunDomain(runCtx, runReq, r.binder, func(domain Domain) ([]byte, error) {
+	outcome, err := r.store.RunDomain(runCtx, runReq, r.binder, func(domain Domain, tx *gorm.DB) ([]byte, error) {
 		activeDomain = domain
 		// 撤销外部写入本身是回退动作，不能再记成一次新的外部写入。
 		trackCanvasWrite := !op.ReadOnly && op.ID != "skill.script.run" && op.ID != "canvas.external.write.undo" && strings.TrimSpace(target.CanvasID) != ""
 		if trackCanvasWrite {
 			beforeCanvasRaw, _ = domain.UserCanvasProject(req.UserID, target.CanvasID)
 		}
-		execCtx := &Context{Context: runCtx, UserID: req.UserID, Caller: caller, Domain: domain, OperationID: opID, TurnID: req.TurnID, Store: r.store, Binder: r.binder}
+		execCtx := &Context{Context: runCtx, UserID: req.UserID, Caller: caller, Domain: domain, Points: points.New(tx), OperationID: opID, TurnID: req.TurnID, Store: r.store, Binder: r.binder}
 		if controller, ok := r.binder.(TaskController); ok {
 			execCtx.TaskControl = controller
 		}
@@ -372,8 +375,8 @@ func (r *Registry) Execute(req Request) (Result, error) {
 		}
 	}
 	if outcome.Replayed && op.ProjectReplay != nil {
-		projected, projErr := r.store.RunDomain(runCtx, RunRequest{UserID: req.UserID}, r.binder, func(domain Domain) ([]byte, error) {
-			value, replayErr := op.ProjectReplay(&Context{Context: runCtx, UserID: req.UserID, Caller: caller, Domain: domain}, params, decoded)
+		projected, projErr := r.store.RunDomain(runCtx, RunRequest{UserID: req.UserID}, r.binder, func(domain Domain, tx *gorm.DB) ([]byte, error) {
+			value, replayErr := op.ProjectReplay(&Context{Context: runCtx, UserID: req.UserID, Caller: caller, Domain: domain, Points: points.New(tx)}, params, decoded)
 			if replayErr != nil {
 				return nil, replayErr
 			}

@@ -10,7 +10,7 @@ import type { AnimationClip } from "three";
 
 import { CanvasDirectorOnboarding } from "@/components/canvas/director/canvas-director-onboarding";
 import { DirectorSceneInspector } from "@/components/canvas/director/director-scene-inspector";
-import { DirectorScreenshotGallery } from "@/components/canvas/director/director-screenshot-gallery";
+import { DirectorScreenshotGallery, PanoramaHistoryThumbnail } from "@/components/canvas/director/director-screenshot-gallery";
 import { DirectorCameraScreenshotTabs, type DirectorCameraInspectorTab } from "@/components/canvas/director/director-camera-screenshot-tabs";
 import { DirectorCameraProperties } from "@/components/canvas/director/director-camera-properties";
 import { DirectorPanoramaAIModal } from "@/components/canvas/director/director-panorama-ai-modal";
@@ -49,7 +49,7 @@ import { applyDirectorUniformScale, createDirectorActor, createDirectorBillboard
 import { resolveDirectorSceneSelection, searchDirectorSceneItems } from "@/lib/canvas/director/director-scene-search";
 import { describeDirectorSaveStatus, resolveDirectorCloseOutcome, shouldBlockDirectorUnload, shouldOfferDirectorDraftRecovery } from "@/lib/canvas/director/director-save-wiring";
 import { useDirectorSaveCoordinator } from "@/components/canvas/director/use-director-save-coordinator";
-import { imageToDataUrl, resolvePreviewImageUrl, uploadImage } from "@/services/image-storage";
+import { imageToDataUrl, uploadImage } from "@/services/image-storage";
 import { requestImageQuestion } from "@/services/api/image";
 import { useAssetStore, type ImageAsset, type ModelAsset } from "@/stores/use-asset-store";
 import { useEffectiveConfig } from "@/stores/use-config-store";
@@ -2162,15 +2162,6 @@ function AddMenuButton({ label, items, open, onOpenChange }: { label: string; it
 }
 function QuickAdd({ label, icon, onClick }: { label: string; icon: ReactElement; onClick: () => void }) { return <button type="button" className="flex h-8 items-center gap-1.5 border px-2 text-[var(--fs-tiny)] transition hover:bg-black/5 dark:hover:bg-white/5" onClick={(event) => { onClick(); releaseDirectorFocusAfterPointer(event); }}><span className="[&>svg]:size-3.5">{icon}</span><span className="truncate">{label}</span></button>; }
 function PanoramaAction({ label, icon, disabled, onClick }: { label: string; icon: ReactElement; disabled?: boolean; onClick: () => void }) { return <button type="button" disabled={disabled} className="flex h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-sm transition hover:bg-white/5 disabled:opacity-55" onClick={(event) => { onClick(); releaseDirectorFocusAfterPointer(event); }}><span className="[&>svg]:size-4">{icon}</span><span>{label}</span></button>; }
-function PanoramaHistoryThumbnail({ storageKey, fallback }: { storageKey?: string; fallback: string }) {
-    const [url, setUrl] = useState(fallback);
-    useEffect(() => {
-        let active = true;
-        void resolvePreviewImageUrl(storageKey, fallback, { cacheMiss: true }).then((resolved) => { if (active) setUrl(resolved); });
-        return () => { active = false; };
-    }, [storageKey, fallback]);
-    return <img src={url} alt="" className="aspect-video w-full object-cover" />;
-}
 function IconButton({ label, disabled, expanded, controls, children, onClick }: { label: string; disabled?: boolean; expanded?: boolean; controls?: string; children: ReactNode; onClick: () => void }) { return <button type="button" aria-label={label} aria-expanded={expanded} aria-controls={controls} title={label} disabled={disabled} className="grid size-8 shrink-0 place-items-center rounded-md transition hover:bg-black/5 disabled:opacity-30 dark:hover:bg-white/10" onClick={(event) => { onClick(); releaseDirectorFocusAfterPointer(event); }}>{children}</button>; }
 const poseOptions: Array<{ label: string; value: DirectorPose }> = [
     { label: "站立", value: "stand" }, { label: "T型", value: "t_pose" }, { label: "行走", value: "walk" }, { label: "跑步", value: "run" },

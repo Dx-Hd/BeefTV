@@ -55,7 +55,12 @@ func (s *Service) admit(userID string, req CreateRequest) (*model.Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.validateRetryType(userID, taskType, normalizedInput); err != nil {
+	parent, err := s.retryParent(userID, taskType, normalizedInput)
+	if err != nil {
+		return nil, err
+	}
+	retry, err := parseRetryAdmission(normalizedInput)
+	if err != nil {
 		return nil, err
 	}
 	normalizedInput, err = s.deps.Secrets.ResolveManaged(normalizedInput)
@@ -74,6 +79,10 @@ func (s *Service) admit(userID string, req CreateRequest) (*model.Task, error) {
 	}
 	if selected.Input != nil {
 		normalizedInput = selected.Input
+	}
+	selectedRetry, err := parseRetryAdmission(normalizedInput)
+	if err != nil || !sameRetryAdmission(retry, selectedRetry) {
+		return nil, kernel.BadAuthRequest("原任务状态快照无效，请重新核对")
 	}
 	if strings.HasPrefix(taskType, "video_") {
 		if !s.deps.Catalog.HasExecutableVideoConfig(normalizedInput) {
@@ -176,7 +185,15 @@ func (s *Service) admit(userID string, req CreateRequest) (*model.Task, error) {
 	if s.deps.Present == nil {
 		return nil, unavailable()
 	}
-	err = s.deps.Persist.CreateAdmitted(&task, limit)
+	if retry.ID != "" {
+		persist, ok := s.deps.Persist.(RetryAdmissionPersistence)
+		if !ok {
+			return nil, unavailable()
+		}
+		err = persist.CreateAdmittedWithGuard(&task, limit, s.retryAdmissionGuard(retry, parent))
+	} else {
+		err = s.deps.Persist.CreateAdmitted(&task, limit)
+	}
 	if mapped, mapErr := mapPersistError(err, req, s.deps.Present, limit); mapErr != nil || mapped != nil {
 		return mapped, mapErr
 	}

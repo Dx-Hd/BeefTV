@@ -7,6 +7,7 @@ const pageUi = createCanvasPageUiStore();
 // into the rest of the frontend suite. The real hook owns confirmation and dispatch.
 const confirmations: { onOk: () => void }[] = [];
 const dispatched: any[] = [];
+let finishVideo: (() => void) | undefined;
 const react = await import("react");
 const clientDiagnostics = await import("@/services/diagnostics/client-diagnostics");
 mock.module("@/lib/canvas/canvas-generation-config", () => ({ resolvedCanvasGenerationRequirements: (config: any, node: any, capability: string, input: any) => ({ capability, input, videoSeconds: config.videoSeconds, videoOperation: node?.metadata?.videoEditOperation }) }));
@@ -29,7 +30,7 @@ mock.module("@/lib/canvas/canvas-style-execution", () => ({ resolveCanvasStyleEx
 mock.module("@/pages/canvas/canvas-generation-failure", () => ({ canvasImagePendingResultMessage: () => "", canvasGenerationFailureMetadata: () => ({}) }));
 mock.module("@/components/generation-reference-links", () => ({ createReferenceLinkResolver: () => undefined }));
 mock.module("@/pages/canvas/canvas-image-generation-executor", () => ({ executeImageGeneration: async (input: any) => { dispatched.push(input); input.nodesRef.current = input.canvasNodes.map((n: any) => n.id === input.nodeId ? { ...n, metadata: { ...n.metadata, storageKey: "new:" + n.id, taskId: "new-task:" + n.id } } : n); } }));
-mock.module("@/pages/canvas/canvas-media-generation-executors", () => ({ executeVideoGeneration: async (input: any) => { dispatched.push(input); }, executeAudioGeneration: async () => {} }));
+mock.module("@/pages/canvas/canvas-media-generation-executors", () => ({ CanvasVideoPartialFailure: class extends Error {}, executeVideoGeneration: async (input: any) => { dispatched.push(input); input.bindGenerationTask("output", { id: "first-video", status: "succeeded" }); await new Promise<void>(resolve => { finishVideo = resolve; }); }, executeAudioGeneration: async () => {} }));
 mock.module("@/pages/canvas/canvas-text-generation-executor", () => ({ executeTextGeneration: async () => {} }));
 
 const { useCanvasGenerationExecutor } = await import(process.env.BEEFTV_EXECUTOR_MODULE || "@/pages/canvas/use-canvas-generation-executor");
@@ -58,4 +59,20 @@ assert.equal(nodesRef.current.find(n => n.id === "text")!.metadata.taskId, "new-
 assert.equal(dispatched[1].canvasConnections[0].id, "new-link");
 assert.equal(dispatched[1].sourceNode.metadata.storageKey, "old:text");
 assert.equal(frozenNodes[0]!.metadata.storageKey, "old:image");
-console.log("PASS: shared frozen inputs, two concurrent targets, delayed repeat confirmation retain live results and connections");
+nodesRef.current = [{ ...node("video"), type: "video", metadata: { status: "success", content: "old", prompt: "coffee", videoOutputCount: 4 } } as any];
+const video = generate("video", "video", "coffee");
+while (!finishVideo) await new Promise(resolve => setTimeout(resolve, 1));
+assert.equal(dispatched.at(-1).videoOutputCount, 4);
+const countBefore = dispatched.length;
+const duplicateVideo = generate("video", "video", "coffee");
+await Promise.resolve();
+assert.equal(dispatched.length, countBefore, "one finished output must not release the multi-video source lock");
+finishVideo();
+await Promise.all([video, duplicateVideo]);
+finishVideo = undefined;
+const assistantVideo = generate("video", "video", "coffee", { confirmedInputs: { nodes: structuredClone(nodesRef.current), connections: [], config: {} as any, assets: [], skills: [] }, clientOperationId: "proposal:one" });
+while (!finishVideo) await new Promise(resolve => setTimeout(resolve, 1));
+assert.equal(dispatched.at(-1).videoOutputCount, 1, "assistant authorization remains one video per target");
+finishVideo();
+await assistantVideo;
+console.log("PASS: shared frozen inputs, two concurrent targets, delayed repeat confirmation retain live results and connections; multi-video lock retained");

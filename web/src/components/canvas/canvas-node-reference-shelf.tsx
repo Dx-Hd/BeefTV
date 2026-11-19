@@ -212,6 +212,7 @@ export function ConnectedReferenceShelf({
     videoModeState,
     onVideoMetadataChange,
     onTogglePromptFirstFrame,
+    previewImagesOnClick = false,
 }: {
     targetNodeId?: string;
     references: CanvasResourceReference[];
@@ -224,21 +225,24 @@ export function ConnectedReferenceShelf({
     videoModeState?: VideoReferenceModeState;
     onVideoMetadataChange?: (patch: Partial<CanvasNodeMetadata>) => void;
     onTogglePromptFirstFrame?: (reference: CanvasResourceReference) => void;
+    previewImagesOnClick?: boolean;
 }) {
     const activeReferences = references.filter((item) => item.active && item.kind !== "skill");
     const [imagePreview, setImagePreview] = useState<CanvasResourceReference | null>(null);
+    const [hoveredPreviewId, setHoveredPreviewId] = useState<string | null>(null);
     const [draggedReferenceId, setDraggedReferenceId] = useState<string | null>(null);
     const [dropTargetReferenceId, setDropTargetReferenceId] = useState<string | null>(null);
     if (!activeReferences.length) return null;
 
-    const imageReferences = activeReferences.filter((item) => item.kind === "image");
+    const reorderableReferences = activeReferences.filter((item) => item.nodeId && !item.assetId);
+    const imageReferences = reorderableReferences.filter((item) => item.kind === "image");
 
     const moveReference = (sourceId: string, targetId: string) => {
         if (!onReorder || sourceId === targetId) return;
-        const sourceIndex = activeReferences.findIndex((reference) => reference.nodeId === sourceId);
-        const targetIndex = activeReferences.findIndex((reference) => reference.nodeId === targetId);
+        const sourceIndex = reorderableReferences.findIndex((reference) => reference.nodeId === sourceId);
+        const targetIndex = reorderableReferences.findIndex((reference) => reference.nodeId === targetId);
         if (sourceIndex < 0 || targetIndex < 0) return;
-        const ordered = [...activeReferences];
+        const ordered = [...reorderableReferences];
         const [moved] = ordered.splice(sourceIndex, 1);
         ordered.splice(targetIndex, 0, moved);
         const nextIds = ordered.map((reference) => reference.nodeId);
@@ -254,8 +258,8 @@ export function ConnectedReferenceShelf({
     };
 
     const moveReferenceByOffset = (sourceId: string, offset: -1 | 1) => {
-        const sourceIndex = activeReferences.findIndex((reference) => reference.nodeId === sourceId);
-        const target = activeReferences[sourceIndex + offset];
+        const sourceIndex = reorderableReferences.findIndex((reference) => reference.nodeId === sourceId);
+        const target = reorderableReferences[sourceIndex + offset];
         if (!target) return;
         moveReference(sourceId, target.nodeId);
     };
@@ -266,7 +270,7 @@ export function ConnectedReferenceShelf({
         const nextStart = videoModeState.startFrameNodeId === first.nodeId ? second.nodeId : first.nodeId;
         const nextEnd = nextStart === first.nodeId ? second.nodeId : first.nodeId;
         if (onReorder) {
-            const reordered = activeReferences.map((ref) => {
+            const reordered = reorderableReferences.map((ref) => {
                 if (ref.nodeId === first.nodeId) return second;
                 if (ref.nodeId === second.nodeId) return first;
                 return ref;
@@ -304,7 +308,7 @@ export function ConnectedReferenceShelf({
     };
 
     const renderVideoRoleAction = (reference: CanvasResourceReference) => {
-        if (!videoModeState || reference.kind !== "image") return null;
+        if (!videoModeState || reference.kind !== "image" || !reference.nodeId || reference.assetId) return null;
         if (videoModeState.mode === "frames") {
             const isStart = videoModeState.startFrameNodeId === reference.nodeId;
             const isEnd = videoModeState.endFrameNodeId === reference.nodeId;
@@ -355,9 +359,9 @@ export function ConnectedReferenceShelf({
 
         if (!onTogglePromptFirstFrame) return null;
         const isPromptStart = videoModeState.promptFirstFrameNodeId === reference.nodeId;
-        const displayName = canvasResourceDisplayName(reference);
+        const displayName = previewImagesOnClick ? reference.label : `@${canvasResourceDisplayName(reference)}`;
         return (
-            <Tooltip title={isPromptStart ? `已写入「@${displayName} 作为首帧」（点击取消）` : `设为本镜头起始画面（自动写入 @${displayName} 作为首帧）`}>
+            <Tooltip title={isPromptStart ? `已写入「${displayName} 作为首帧」（点击取消）` : `设为本镜头起始画面（自动写入 ${displayName} 作为首帧）`}>
                 <button
                     type="button"
                     aria-pressed={isPromptStart}
@@ -393,6 +397,32 @@ export function ConnectedReferenceShelf({
                     {activeReferences.map((reference, index) => {
                         const displayName = canvasResourceDisplayName(reference);
                         const canPreview = Boolean(reference.previewUrl) && (reference.kind === "image" || reference.kind === "character" || reference.kind === "video");
+                        const previewOnClick = previewImagesOnClick && canPreview;
+                        const hoverImage = previewOnClick && (reference.kind === "image" || reference.kind === "character");
+                        const visibleName = previewImagesOnClick ? reference.label : displayName;
+                        const previewButton = (
+                            <button
+                                type="button"
+                                className="canvas-node-reference-preview"
+                                style={{ background: theme.toolbar.itemHover, color: theme.node.text, outlineColor: theme.node.activeStroke }}
+                                title={previewOnClick ? `预览 ${visibleName}` : canPreview ? `点击插入 @${displayName}（双击预览大图）` : previewImagesOnClick ? `引用 ${visibleName}` : `点击插入 @${displayName}`}
+                                aria-label={previewOnClick ? `预览 ${visibleName}` : canPreview ? `点击插入 @${displayName}（双击预览大图）` : previewImagesOnClick ? `引用 ${visibleName}` : `点击插入 @${displayName}`}
+                                onClick={(event) => {
+                                    event.stopPropagation();
+                                    if (previewOnClick) {
+                                        setHoveredPreviewId(null);
+                                        setImagePreview(reference);
+                                    } else onInsert(reference);
+                                }}
+                                onDoubleClick={(event) => {
+                                    event.stopPropagation();
+                                    if (!previewOnClick && canPreview) setImagePreview(reference);
+                                }}
+                            >
+                                <ReferenceThumbnail reference={reference} />
+                                {canPreview && !previewOnClick ? <span className="canvas-node-reference-preview-hint" aria-hidden="true"><Maximize2 className="size-3" /></span> : null}
+                            </button>
+                        );
                         const isDropTarget = dropTargetReferenceId === reference.id;
                         const showSwapAfter =
                             videoModeState?.mode === "frames" &&
@@ -466,13 +496,13 @@ export function ConnectedReferenceShelf({
                                         }
                                     }}
                                 >
-                                    {onReorder ? (
+                                    {onReorder && reference.nodeId && !reference.assetId ? (
                                         <button
                                             type="button"
                                             className="canvas-node-reference-drag-handle"
                                             draggable
-                                            title={`拖动调整 ${displayName} 的顺序`}
-                                            aria-label={`调整 ${displayName} 的顺序；使用左右方向键也可移动`}
+                                            title={`拖动调整 ${visibleName} 的顺序`}
+                                            aria-label={`调整 ${visibleName} 的顺序；使用左右方向键也可移动`}
                                             onDragStart={(event) => {
                                                 setDraggedReferenceId(reference.nodeId);
                                                 event.dataTransfer.effectAllowed = "move";
@@ -489,47 +519,29 @@ export function ConnectedReferenceShelf({
                                             <GripVertical className="size-3" />
                                         </button>
                                     ) : null}
-                                    <span className="canvas-node-reference-order" aria-hidden>{index + 1}</span>
-                                    <button
-                                        type="button"
-                                        className="canvas-node-reference-preview"
-                                        style={{ background: theme.toolbar.itemHover, color: theme.node.text, outlineColor: theme.node.activeStroke }}
-                                        title={canPreview ? `点击插入 @${displayName}（双击预览大图）` : `点击插入 @${displayName}`}
-                                        aria-label={canPreview ? `点击插入 @${displayName}（双击预览大图）` : `点击插入 @${displayName}`}
-                                        onClick={(event) => {
-                                            event.stopPropagation();
-                                            onInsert(reference);
-                                        }}
-                                        onDoubleClick={(event) => {
-                                            event.stopPropagation();
-                                            return canPreview ? setImagePreview(reference) : onInsert(reference);
-                                        }}
-                                    >
-                                        <ReferenceThumbnail reference={reference} />
-                                        {canPreview ? (
-                                            <span
-                                                className="canvas-node-reference-preview-hint"
-                                                aria-hidden="true"
-                                                title={`预览 ${reference.title}`}
-                                                onClick={(event) => {
-                                                    event.stopPropagation();
-                                                    setImagePreview(reference);
-                                                }}
-                                            >
-                                                <Maximize2 className="size-3" />
-                                            </span>
-                                        ) : null}
-                                    </button>
+                                    <span className="canvas-node-reference-order" aria-hidden>{previewImagesOnClick ? reference.label.match(/\d+$/)?.[0] || index + 1 : index + 1}</span>
+                                    {hoverImage ? (
+                                        <Popover
+                                            trigger="hover"
+                                            placement="top"
+                                            open={hoveredPreviewId === reference.id && !imagePreview}
+                                            onOpenChange={(open) => setHoveredPreviewId(open ? reference.id : null)}
+                                            styles={{ root: { pointerEvents: "none" }, container: { padding: 4, background: theme.node.panel } }}
+                                            content={<img src={reference.previewUrl} alt={`参考图悬停预览：${visibleName}`} className="block h-36 w-56 max-w-[calc(100vw-32px)] rounded-md object-contain" />}
+                                        >
+                                            {previewButton}
+                                        </Popover>
+                                    ) : previewButton}
                                     <button
                                         type="button"
                                         className="canvas-node-reference-label"
-                                        title={`插入 @${displayName}`}
+                                        title={previewImagesOnClick ? `引用 ${visibleName}` : `插入 @${displayName}`}
                                         onPointerDown={(event) => event.stopPropagation()}
                                         onMouseDown={(event) => event.stopPropagation()}
                                         onClick={(event) => { event.stopPropagation(); onInsert(reference); }}
                                     >
-                                        <span className="opacity-55">@</span>
-                                        <span className="truncate">{displayName}</span>
+                                        {!previewImagesOnClick ? <span className="opacity-55">@</span> : null}
+                                        <span className="truncate">{visibleName}</span>
                                     </button>
                                     {renderVideoRoleAction(reference)}
                                     {onRemove ? (
@@ -538,7 +550,7 @@ export function ConnectedReferenceShelf({
                                             className="canvas-node-reference-remove"
                                             style={{ background: theme.toolbar.panel, borderColor: theme.node.stroke, color: theme.node.text }}
                                             title="移除参考并删除连接"
-                                            aria-label={`移除参考 ${displayName}`}
+                                            aria-label={`移除参考 ${visibleName}`}
                                             onClick={(event) => {
                                                 event.stopPropagation();
                                                 onRemove(reference);
@@ -580,7 +592,7 @@ export function ConnectedReferenceShelf({
             {imagePreview?.previewUrl ? (
                 <AntImage
                     src={imagePreview.previewUrl}
-                    alt={imagePreview.title || imagePreview.label}
+                    alt={previewImagesOnClick ? imagePreview.label : imagePreview.title || imagePreview.label}
                     style={{ display: "none" }}
                     preview={{
                         open: true,

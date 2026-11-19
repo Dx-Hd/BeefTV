@@ -2,6 +2,7 @@ package editing
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -155,7 +156,7 @@ func TestRendererRejectsEmptyPlan(t *testing.T) {
 func TestRendererRejectsNonMediaFakeOutput(t *testing.T) {
 	src := requireTinyAVSource(t)
 	plan := shortVideoPlan()
-	renderer := &Renderer{FFmpeg: writeFakeFFmpeg(t, `out=""; for arg in "$@"; do out=$arg; done; printf 'not-a-media-file' > "$out"; exit 0`), Sources: fileSources{"src": src}}
+	renderer := &Renderer{FFmpeg: writeFakeFFmpeg(t, "nonmedia"), Sources: fileSources{"src": src}}
 	_, cleanup, err := renderer.Render(context.Background(), plan, nil)
 	if cleanup != nil {
 		cleanup()
@@ -168,15 +169,7 @@ func TestRendererRejectsNonMediaFakeOutput(t *testing.T) {
 func TestRendererKeepsBoundedFFmpegLogOnFailure(t *testing.T) {
 	src := requireTinyAVSource(t)
 	plan := shortVideoPlan()
-	renderer := &Renderer{FFmpeg: writeFakeFFmpeg(t, `
-i=0
-while [ "$i" -lt 8000 ]; do
-  printf 'ffmpeg debug line %s padding-padding-padding-padding\n' "$i" >&2
-  i=$((i+1))
-done
-printf 'UNIQUE_TAIL_MARKER_boom\n' >&2
-exit 1
-`), Sources: fileSources{"src": src}}
+	renderer := &Renderer{FFmpeg: writeFakeFFmpeg(t, "log-failure"), Sources: fileSources{"src": src}}
 	_, cleanup, err := renderer.Render(context.Background(), plan, nil)
 	if cleanup != nil {
 		cleanup()
@@ -229,11 +222,59 @@ func shortVideoPlan() *Plan {
 	}
 }
 
-func writeFakeFFmpeg(t *testing.T, script string) string {
+// A copy of the test binary supplies a portable fake encoder on Windows and Unix.
+func init() {
+	const prefix = "beeftv-fake-ffmpeg-"
+	name := strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
+	if !strings.HasPrefix(name, prefix) {
+		return
+	}
+	mode := strings.TrimPrefix(name, prefix)
+	if len(os.Args) < 2 {
+		os.Exit(2)
+	}
+	output := os.Args[len(os.Args)-1]
+	switch mode {
+	case "nonmedia":
+		if os.WriteFile(output, []byte("not-a-media-file"), 0600) != nil {
+			os.Exit(2)
+		}
+	case "log-failure":
+		for i := 0; i < 8000; i++ {
+			fmt.Fprintf(os.Stderr, "ffmpeg debug line %d padding-padding-padding-padding\n", i)
+		}
+		fmt.Fprintln(os.Stderr, "UNIQUE_TAIL_MARKER_boom")
+		os.Exit(1)
+	case "no-audio", "bad-duration":
+		args := []string{"-v", "error", "-y", "-f", "lavfi"}
+		if mode == "no-audio" {
+			args = append(args, "-i", "color=c=red:s=320x180:r=30:d=1", "-an", "-c:v", "libx264")
+		} else {
+			args = append(args, "-i", "color=c=red:s=320x180:r=30:d=3", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:v", "libx264", "-c:a", "aac")
+		}
+		cmd := exec.Command("ffmpeg", append(args, output)...)
+		cmd.Stderr = os.Stderr
+		if cmd.Run() != nil {
+			os.Exit(2)
+		}
+	default:
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func writeFakeFFmpeg(t *testing.T, mode string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "ffmpeg")
-	body := "#!/bin/sh\n" + script + "\n"
-	if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "beeftv-fake-ffmpeg-"+mode+".exe")
+	if err := os.WriteFile(path, body, 0700); err != nil {
 		t.Fatal(err)
 	}
 	return path

@@ -45,6 +45,12 @@ func RegisterWorkspaceRoutes(r *gin.RouterGroup, bootstrap workspaceBootstrap) {
 			return
 		}
 		publicUser := app.AuthUser{User: *user}
+		account, personal := personalAccount(c.Request)
+		if personal {
+			publicUser.Username = account.Login
+			publicUser.DisplayName = account.DisplayName
+			publicUser.Role = model.UserRoleUser
+		}
 		// Desktop model configuration is persisted separately under the workspace
 		// data directory. The bootstrap contract contains no account metadata.
 		logicalModels := []app.PublicLogicalModel{}
@@ -57,6 +63,11 @@ func RegisterWorkspaceRoutes(r *gin.RouterGroup, bootstrap workspaceBootstrap) {
 		if err != nil {
 			failService(c, err)
 			return
+		}
+		if personal && features != nil {
+			personalFeatures := *features
+			personalFeatures.PluginCenterEnabled = false
+			features = &personalFeatures
 		}
 		contract := LocalDesktopContract()
 		ok(c, gin.H{

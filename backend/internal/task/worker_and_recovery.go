@@ -355,30 +355,45 @@ func ProcessTimelineTranscription(
 		return FailTimelineTask(repo, logInfo, task, "转写失败", "字幕转写暂未开放")
 	}
 	logInfo(task.UserID, task.ID, "时间线转写任务开始", "")
-	executor := newExecutor(task.UserID, baseURL)
-	if input.Model != "" {
-		if task.Attempts > 1 {
-			return FailTimelineTask(repo, logInfo, task, "转写已中断", "上次云端转写结果未确认，未重复提交。请检查原任务和用量后重新创建转写")
-		}
-		if beef == nil {
-			return FailTimelineTask(repo, logInfo, task, "转写失败", "请先连接 BeefTV")
-		}
-		cred, err := beef.Resolve()
-		if err != nil || input.ManagedTokenID == "" || cred.TokenID != input.ManagedTokenID {
-			return FailTimelineTask(repo, logInfo, task, "转写失败", "BeefTV 连接已改变，请重新提交转写")
-		}
-		executor.Client = transcription.NewClient(cred.BaseURL)
-		if _, err := outbound.ValidateOutboundURL(cred.BaseURL); err != nil {
-			return FailTimelineTask(repo, logInfo, task, "转写失败", "云端转写地址不可用，请重新连接 BeefTV")
-		}
-		executor.Client.HTTP = outbound.OutboundHTTPClient(20 * time.Minute)
-		executor.Client.Model, executor.Client.APIKey = input.Model, cred.APIKey
-	}
-	result, err := executor.Run(ctx, input.ResourceID, input.Language, func(stage string, percent int) error {
-		return UpdateTimelineTaskProgress(repo, task, stage, percent)
-	})
+	cloud, recovered, err := RecoverTeamCloudTranscription(repo, task)
 	if err != nil {
 		return FailTimelineTask(repo, logInfo, task, "转写失败", err.Error())
+	}
+	var result transcription.Result
+	if recovered != nil {
+		result = *recovered
+	} else {
+		executor := newExecutor(task.UserID, baseURL)
+		if err := PrepareTeamTranscriptionExecutor(repo, task, executor); err != nil {
+			return FailTimelineTask(repo, logInfo, task, "转写失败", err.Error())
+		}
+		if input.Model != "" {
+			if !cloud && task.Attempts > 1 {
+				return FailTimelineTask(repo, logInfo, task, "转写已中断", "上次云端转写结果未确认，未重复提交。请检查原任务和用量后重新创建转写")
+			}
+			if beef == nil {
+				return FailTimelineTask(repo, logInfo, task, "转写失败", "请先连接 BeefTV")
+			}
+			cred, err := beef.Resolve()
+			if err != nil || input.ManagedTokenID == "" || cred.TokenID != input.ManagedTokenID {
+				return FailTimelineTask(repo, logInfo, task, "转写失败", "BeefTV 连接已改变，请重新提交转写")
+			}
+			executor.Client = transcription.NewClient(cred.BaseURL)
+			if _, err := outbound.ValidateOutboundURL(cred.BaseURL); err != nil {
+				return FailTimelineTask(repo, logInfo, task, "转写失败", "云端转写地址不可用，请重新连接 BeefTV")
+			}
+			executor.Client.HTTP = outbound.OutboundHTTPClient(20 * time.Minute)
+			executor.Client.Model, executor.Client.APIKey = input.Model, cred.APIKey
+			if err := PrepareTeamCloudTranscriptionExecutor(ctx, repo, task, executor, beef, cred); err != nil {
+				return FailTimelineTask(repo, logInfo, task, "转写失败", err.Error())
+			}
+		}
+		result, err = executor.Run(ctx, input.ResourceID, input.Language, func(stage string, percent int) error {
+			return UpdateTimelineTaskProgress(repo, task, stage, percent)
+		})
+		if err != nil {
+			return FailTimelineTask(repo, logInfo, task, "转写失败", err.Error())
+		}
 	}
 	payload, err := json.Marshal(result)
 	if err != nil {

@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { AlertCircle, BookOpenCheck, CheckCircle2, ChevronRight, Clapperboard, Copy, Download, FileText, GripVertical, Image as ImageIcon, Lock, Maximize2, Move3d, Music2, Pencil, RefreshCw, ScanSearch, Settings2, Star, Trash2, Video, WandSparkles } from "lucide-react";
+import { AlertCircle, AudioLines, BookOpenCheck, CheckCircle2, ChevronRight, Clapperboard, Copy, Download, FileText, GripVertical, Image as ImageIcon, Lock, Maximize2, Move3d, Pencil, RefreshCw, ScanSearch, Settings2, Star, Trash2, Video, WandSparkles } from "lucide-react";
 
 import { useCanvasNodeActions } from "./canvas-node-action-context";
 import { canvasNodeFailureView } from "@/lib/canvas/canvas-node-failure-view";
@@ -15,6 +15,7 @@ import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-refer
 import { ART_CRITIQUE_NODE_TYPE } from "@/lib/art-critique/contracts";
 import { canNodeAcceptInputConnection, canNodeOutputConnection, getNodeMinSize, shouldKeepAspectRatio } from "@/lib/canvas/node-registry";
 import { CanvasNodeContent } from "./canvas-node-content";
+import { formatAudioTime } from "./canvas-audio-player";
 import { CanvasVideoCropEditor, type CanvasVideoCropRect } from "./canvas-video-crop-dialog";
 import { CanvasImageCropEditor, type CanvasImageCropRect } from "./canvas-node-crop-dialog";
 import { CanvasImageAnnotationEditor } from "./canvas-node-annotation-dialog";
@@ -282,17 +283,22 @@ export const CanvasNode = React.memo(function CanvasNode({
         window.addEventListener("mouseup", handleResizeUp);
     };
 
-    useEffect(() => {
+    useLayoutEffect(() => {
+        if (readOnly) {
+            resizeRef.current.isResizing = false;
+            setIsEditingContent(false);
+            setIsEditingTitle(false);
+        }
         return () => {
             window.removeEventListener("mousemove", handleResizeMove);
             window.removeEventListener("mouseup", handleResizeUp);
         };
-    }, [handleResizeMove, handleResizeUp]);
+    }, [handleResizeMove, handleResizeUp, readOnly]);
 
     const commitTitle = () => {
         const next = titleDraft.trim();
         setIsEditingTitle(false);
-        if (!next) {
+        if (readOnly || !next) {
             setTitleDraft(data.title);
             return;
         }
@@ -344,6 +350,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 transform: `translate(${data.position.x + (dragOffset?.x || 0)}px, ${data.position.y + (dragOffset?.y || 0)}px)`,
                 width: data.width,
                 height: data.height,
+                pointerEvents: readOnly ? "auto" : undefined,
                 contain: "layout style",
             }}
             onMouseEnter={() => {
@@ -359,10 +366,10 @@ export const CanvasNode = React.memo(function CanvasNode({
             {!data.metadata?.reusableWorkflow ? <NodeExternalHeader
                 node={data}
                 scale={scale}
-                dimensionLabel={null}
+                dimensionLabel={data.type === CanvasNodeType.Audio && data.metadata?.durationMs ? formatAudioTime(data.metadata.durationMs) : null}
                 active={isSelected || isFocusRelated || hovered || Boolean(lodPinned)}
                 editable={!readOnly && !data.metadata?.locked && Boolean(onTitleChange)}
-                editing={isEditingTitle}
+                editing={isEditingTitle && !readOnly}
                 draft={titleDraft}
                 theme={theme}
                 onDraftChange={setTitleDraft}
@@ -379,8 +386,8 @@ export const CanvasNode = React.memo(function CanvasNode({
                 data-state={data.metadata?.status || (isActive ? "active" : isRelated ? "related" : "idle")}
                 style={{
                     background: hasImageContent || hasVideoContent || isDirectorNode ? "transparent" : theme.node.fill,
-                    // 固定占位但不绘制描边，避免聚焦切换时边框宽度变化造成白边跳动。
-                    border: isComposerNode || isDirectorNode ? "0" : `1px solid ${isSelected || isFocusRelated || isConnectionTarget ? theme.node.activeStroke : "transparent"}`,
+                    // 对齐 dx：静止描边 white/.08，选中切到 activeStroke；边框恒为 1px，只换颜色不跳宽度。
+                    border: isComposerNode || isDirectorNode ? "0" : `1px solid ${isSelected || isFocusRelated || isConnectionTarget ? theme.node.activeStroke : theme.node.stroke}`,
                     boxShadow: isComposerNode || isDirectorNode ? "none" : isSelected || isFocusRelated ? theme.node.hoverShadow : theme.node.shadow,
                     "--connection-tilt-x": `${connectionTilt?.rotateX || 0}deg`,
                     "--connection-tilt-y": `${connectionTilt?.rotateY || 0}deg`,
@@ -390,7 +397,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 onDoubleClick={(event) => {
                     if (isBatchRoot) {
                         event.stopPropagation();
-                        onToggleBatch?.(data.id);
+                        if (!readOnly) onToggleBatch?.(data.id);
                         return;
                     }
                     if (data.type === CanvasNodeType.Image && hasImageContent) {
@@ -404,7 +411,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                     }
                     if (data.type === CanvasNodeType.Drawing) {
                         event.stopPropagation();
-                        onOpenDrawing?.(data);
+                        if (!readOnly) onOpenDrawing?.(data);
                         return;
                     }
                     if (!readOnly && data.type === CanvasNodeType.Text && data.metadata?.workflowKind === "character" && data.metadata.characterAssetId) {
@@ -437,7 +444,8 @@ export const CanvasNode = React.memo(function CanvasNode({
                     <CanvasNodeContent
                         node={data}
                         theme={theme}
-                        isEditingContent={isEditingContent}
+                        readOnly={readOnly}
+                        isEditingContent={isEditingContent && !readOnly}
                         textareaRef={textareaRef}
                         isBatchRoot={isBatchRoot}
                         batchCount={batchCount}
@@ -451,17 +459,17 @@ export const CanvasNode = React.memo(function CanvasNode({
                         mentionReferences={mentionReferences}
                         onContentChange={onContentChange}
                         onStopEditing={() => setIsEditingContent(false)}
-                        onRetry={onRetry}
-                        onReloadResource={onReloadResource}
+                        onRetry={readOnly ? undefined : onRetry}
+                        onReloadResource={readOnly ? undefined : onReloadResource}
                         onOpenTaskDetails={onOpenTaskDetails}
-                        onCancelTask={onCancelTask}
-                        onToggleBatch={() => onToggleBatch?.(data.id)}
+                        onCancelTask={readOnly ? undefined : onCancelTask}
+                        onToggleBatch={readOnly ? undefined : () => onToggleBatch?.(data.id)}
                         reduceMediaEffects={reduceMediaEffects}
                         mediaActive={mediaActive}
                         scale={scale}
                         onMediaPlayRequest={onMediaPlayRequest}
                     />
-                    {imageCropActive && hasImageContent ? (
+                    {!readOnly && imageCropActive && hasImageContent ? (
                         <CanvasImageCropEditor
                             imageUrl={data.metadata?.content || ""}
                             imageDimensions={{ width: Math.max(1, data.metadata?.naturalWidth || data.width), height: Math.max(1, data.metadata?.naturalHeight || data.height) }}
@@ -469,7 +477,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                             onConfirm={(crop) => onConfirmImageCrop?.(data, crop)}
                         />
                     ) : null}
-                    {annotationActive && hasImageContent ? (
+                    {!readOnly && annotationActive && hasImageContent ? (
                         <CanvasImageAnnotationEditor
                             image={{ url: data.metadata?.content || "", storageKey: data.metadata?.storageKey }}
                             scale={scale}
@@ -477,7 +485,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                             onConfirm={(dataUrl) => onConfirmAnnotation?.(data, dataUrl)}
                         />
                     ) : null}
-                    {maskEditActive && maskEditConfig && hasImageContent ? (
+                    {!readOnly && maskEditActive && maskEditConfig && hasImageContent ? (
                         <CanvasImageMaskEditor
                             imageDimensions={{ width: Math.max(1, data.metadata?.naturalWidth || data.width), height: Math.max(1, data.metadata?.naturalHeight || data.height) }}
                             scale={scale}
@@ -486,7 +494,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                             onConfirm={(payload) => onConfirmMaskEdit?.(data, payload)}
                         />
                     ) : null}
-                    {videoCropActive && hasVideoContent ? (
+                    {!readOnly && videoCropActive && hasVideoContent ? (
                         <CanvasVideoCropEditor
                             videoUrl={data.metadata?.content || ""}
                             videoDimensions={{
@@ -542,7 +550,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 ) : null}
                 {showStatusTrack ? (
                     <div className={`absolute right-3 top-3 z-[var(--node-z-overlay)] flex min-w-0 items-center justify-end gap-1 ${data.metadata?.versionLabel ? "max-w-[calc(100%-104px)]" : "max-w-[calc(100%-24px)]"}`}>
-                        {isBatchRoot ? <BatchToggleBadge count={batchCount} expanded={batchExpanded} theme={theme} onToggle={() => onToggleBatch?.(data.id)} /> : null}
+                        {isBatchRoot && !readOnly ? <BatchToggleBadge count={batchCount} expanded={batchExpanded} theme={theme} onToggle={() => onToggleBatch?.(data.id)} /> : null}
                         {isBatchChild && !readOnly ? <BatchPrimaryBadge visible={batchPrimary || hovered || isSelected} selected={batchPrimary} theme={theme} onSelect={() => onSetBatchPrimary?.(data)} /> : null}
                         {data.metadata?.locked ? <NodeLockBadge theme={theme} /> : null}
                     </div>
@@ -740,6 +748,7 @@ function NodeExternalHeader({ node, scale, dimensionLabel, active, editable, edi
             style={{
                 "--canvas-node-width": `${node.width}px`,
                 "--canvas-node-header-width": `min(240px, max(112px, calc(var(--canvas-node-width) * var(--canvas-live-scale, ${scale}))))`,
+                width: node.type === CanvasNodeType.Audio ? `calc(var(--canvas-node-width) * var(--canvas-live-scale, ${scale}))` : undefined,
                 borderRadius: "var(--r-sm)",
                 color: active ? theme.node.text : theme.node.label,
                 transform: `scale(var(--canvas-live-inverse-scale, ${inverseScale}))`,
@@ -812,7 +821,7 @@ function NodeExternalHeader({ node, scale, dimensionLabel, active, editable, edi
 function nodeTypeIcon(type: CanvasNodeTypeId) {
     if (type === CanvasNodeType.Image) return ImageIcon;
     if (type === CanvasNodeType.Video) return Video;
-    if (type === CanvasNodeType.Audio) return Music2;
+    if (type === CanvasNodeType.Audio) return AudioLines;
     if (type === CanvasNodeType.Drawing) return Pencil;
     if (type === CanvasNodeType.Script) return Clapperboard;
     if (type === CanvasNodeType.Config) return Settings2;

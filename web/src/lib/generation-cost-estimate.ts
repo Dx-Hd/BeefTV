@@ -16,14 +16,10 @@ function cleanParameters(parameters: Record<string, string | undefined>): Record
 }
 
 /**
- * 直接读取服务端 generation.estimate 给出的结构化紧凑标签与完整说明，不在客户端复写舍入或解析文案。
+ * 直接读取服务端积分估算的标签与说明，不在客户端计算积分。
  */
-export function formatInlineCostEstimate(
-    estimate: CostEstimate | null | undefined,
-    options?: { hideVariableRate?: boolean },
-): InlineCostDisplay | null {
+export function formatInlineCostEstimate(estimate: CostEstimate | null | undefined): InlineCostDisplay | null {
     if (!estimate) return null;
-    if (estimate.variable && options?.hideVariableRate) return null;
     const label = estimate.label?.trim() || "";
     if (!label) return null;
     const tooltip = estimate.text?.trim() || label;
@@ -35,20 +31,21 @@ export function canvasNodeCostTarget({
     config,
     referenceImages,
     referenceVideos,
+    referenceAudios = 0,
     prompt = "",
 }: {
     mode: CanvasGenerationMode;
     config: AiConfig;
     referenceImages: number;
     referenceVideos: number;
+    referenceAudios?: number;
     prompt?: string;
 }): CostEstimateTarget | null {
     const modelKey = config.model.trim();
     if (!modelKey || (mode !== "image" && mode !== "video" && mode !== "audio")) return null;
     if (mode === "audio") {
-        const text = prompt.trim();
-        if (!text) return null;
-        return { modelKey, kind: "audio", parameters: { count: "1" }, text };
+        if (!prompt.trim()) return null;
+        return { modelKey, kind: "audio", parameters: cleanParameters({ count: "1", audioVoice: config.audioVoice, audioFormat: config.audioFormat, audioSpeed: config.audioSpeed, audioPitch: config.audioPitch, audioVolume: config.audioVolume, audioInstructions: config.audioInstructions }), text: prompt, referenceImages: Math.max(0, referenceImages), referenceVideos: Math.max(0, referenceVideos), referenceAudios: Math.max(0, referenceAudios) };
     }
     if (mode === "image") {
         return {
@@ -58,22 +55,28 @@ export function canvasNodeCostTarget({
                 size: config.size,
                 quality: config.quality,
                 count: config.count,
+                transparentBackground: config.transparentBackground,
                 seedreamMode: config.seedreamMode,
                 seedreamMaxImages: config.seedreamMaxImages,
             }),
             referenceImages: Math.max(0, referenceImages),
+            referenceVideos: Math.max(0, referenceVideos),
+            referenceAudios: Math.max(0, referenceAudios),
         };
     }
     return {
         modelKey,
         kind: "video",
         parameters: cleanParameters({
+            size: config.size,
             vquality: config.vquality,
             seconds: config.videoSeconds,
+            generateAudio: config.videoGenerateAudio,
             count: "1",
         }),
         referenceImages: Math.max(0, referenceImages),
         referenceVideos: Math.max(0, referenceVideos),
+        referenceAudios: Math.max(0, referenceAudios),
     };
 }
 
@@ -87,8 +90,11 @@ export function creationComposerCostTarget({
     count,
     seconds,
     videoQuality,
+    generateAudio,
+    transparentBackground,
     referenceImages,
     referenceVideos,
+    referenceAudios = 0,
 }: {
     mode: "text" | "image" | "video";
     model: string;
@@ -99,8 +105,11 @@ export function creationComposerCostTarget({
     count: string;
     seconds: string;
     videoQuality: string;
+    generateAudio?: string;
+    transparentBackground?: string;
     referenceImages: number;
     referenceVideos: number;
+    referenceAudios?: number;
 }): CostEstimateTarget | null {
     const modelKey = model.trim();
     if (!modelKey || (mode !== "image" && mode !== "video")) return null;
@@ -113,8 +122,11 @@ export function creationComposerCostTarget({
                 size: normalized.size || ratio,
                 quality: normalized.quality || quality,
                 count: normalized.count || count,
+                transparentBackground,
             }),
             referenceImages: Math.max(0, referenceImages),
+            referenceVideos: Math.max(0, referenceVideos),
+            referenceAudios: Math.max(0, referenceAudios),
         };
     }
     const normalized = normalizeVideoValue(videoProfile, { seconds, ratio, resolution: videoQuality });
@@ -122,12 +134,15 @@ export function creationComposerCostTarget({
         modelKey,
         kind: "video",
         parameters: cleanParameters({
+            size: normalized.ratio || ratio,
             vquality: (normalized.resolution ?? videoQuality).replace(/p$/i, ""),
             seconds: normalized.seconds || seconds,
+            generateAudio,
             count: "1",
         }),
         referenceImages: Math.max(0, referenceImages),
         referenceVideos: Math.max(0, referenceVideos),
+        referenceAudios: Math.max(0, referenceAudios),
     };
 }
 
@@ -151,6 +166,7 @@ export function batchTableCostTargets(
                 size: generation.size,
                 quality: generation.quality,
                 count: generation.count,
+                transparentBackground: generation.transparentBackground,
                 seedreamMode: generation.seedreamMode,
                 seedreamMaxImages: generation.seedreamMaxImages,
             }),
@@ -159,7 +175,7 @@ export function batchTableCostTargets(
     });
 }
 
-const BATCH_ESTIMATE_FALLBACK_TEXT = "预计费用：暂时算不出，按所选渠道实际计费";
+const BATCH_ESTIMATE_FALLBACK_TEXT = "预计积分：暂时无法计算";
 
 export async function estimateBatchCostSummaryText(
     targets: CostEstimateTarget[],

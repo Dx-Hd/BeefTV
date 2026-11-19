@@ -18,9 +18,7 @@ export const NODE_DEFAULT_SIZE = {
     // 配置节点同时承载模式、渠道、工作流和参数；预留稳定空间，避免控件和错误状态互相挤压。
     [CanvasNodeType.Config]: { width: 480, height: 390, title: "生成配置" },
     [CanvasNodeType.Video]: { width: 720, height: 405, title: "视频" },
-    // LibTV renders an empty audio node as a square media card, not a
-    // shallow waveform strip; this keeps the empty-state affordance visible.
-    [CanvasNodeType.Audio]: { width: 320, height: 320, title: "音频" },
+    [CanvasNodeType.Audio]: { width: 320, height: 148, title: "音频" },
     [CanvasNodeType.Frame]: { width: 760, height: 520, title: "未命名背板" },
     [CanvasNodeType.Workflow]: { width: 1180, height: 1030, title: "工作流" },
     [CanvasNodeType.WorkflowControl]: { width: 1100, height: 180, title: "工作流进度" },

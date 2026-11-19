@@ -1,5 +1,6 @@
 import { Palette, RotateCcw } from "lucide-react";
 
+import { useTeamCanvasMediaUrl } from "@/components/cached-resource-image";
 import { useUpstreamNodes } from "@/components/canvas/canvas-node-graph-context";
 import { useCanvasNodeActions } from "@/components/canvas/canvas-node-action-context";
 import { colorGradeCssFilter, DEFAULT_COLOR_GRADE, isNeutralColorGrade, type CanvasColorGrade } from "@/lib/canvas/canvas-color-grade";
@@ -32,7 +33,7 @@ export function ColorGradeNodeContent({ node, theme }: ColorGradeNodeContentProp
     // 判据要与 canvas-node-generation 的 readReferenceImage 完全一致，
     // 否则会出现「预览有图、生成却没用上」这种不报错的偏差。
     const inherited = upstream.find((item) => getNodeResourceKind(item) === "image" && item.metadata?.content);
-    const url = inherited?.metadata?.content || "";
+    const url = useTeamCanvasMediaUrl(inherited?.metadata?.storageKey, inherited?.metadata?.content || "");
     const grade = node.metadata?.colorGrade || DEFAULT_COLOR_GRADE;
 
     if (!url) {

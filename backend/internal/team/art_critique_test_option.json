@@ -1,0 +1,165 @@
+{
+  "texts": {
+    "analyze_art_scene": "请理解这张图片的场景上下文，不要寻找缺陷。图片名称：fixture",
+    "review_art_composition": "请只检查你负责的维度。图片名称：fixture\n\n场景上下文（只作为参考，不要盲从）：\n\n{\"imageType\":\"other\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"未确定\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"未确定\",\"estimatedIntent\":\"未确定\",\"sceneDepth\":\"medium\"}",
+    "review_art_color": "请只检查你负责的维度。图片名称：fixture\n\n场景上下文（只作为参考，不要盲从）：\n\n{\"imageType\":\"other\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"未确定\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"未确定\",\"estimatedIntent\":\"未确定\",\"sceneDepth\":\"medium\"}",
+    "review_art_lighting": "请只检查你负责的维度。图片名称：fixture\n\n场景上下文（只作为参考，不要盲从）：\n\n{\"imageType\":\"other\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"未确定\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"未确定\",\"estimatedIntent\":\"未确定\",\"sceneDepth\":\"medium\"}",
+    "review_art_structure": "请只检查你负责的维度。图片名称：fixture\n\n场景上下文（只作为参考，不要盲从）：\n\n{\"imageType\":\"other\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"未确定\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"未确定\",\"estimatedIntent\":\"未确定\",\"sceneDepth\":\"medium\"}",
+    "aggregate_art_critique": "请聚合这张图片的批改结果。图片名称：fixture\n\n场景上下文：\n\n{\"imageType\":\"landscape\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"风景\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"平静\",\"estimatedIntent\":\"空间感\",\"sceneDepth\":\"medium\"}\n\nReviewer 候选：\n\n[{\"id\":\"c3\",\"checkId\":\"light-direction\",\"kind\":\"option\",\"category\":\"lighting\",\"title\":\"柔和光线\",\"observation\":\"光线比较锐利\",\"reason\":\"可尝试另一种氛围\",\"evidence\":[\"边缘光比较明显\"],\"severity\":0.3,\"confidence\":0.8,\"targetDescription\":\"主体\",\"reviewer\":\"lighting\"}]"
+  },
+  "responses": {
+    "analyze_art_scene": {
+      "scene": {
+        "imageType": "landscape",
+        "style": [],
+        "subjects": [],
+        "intendedFocus": "风景",
+        "compositionType": [],
+        "lightingType": [],
+        "mood": "平静",
+        "estimatedIntent": "空间感",
+        "sceneDepth": "medium"
+      }
+    },
+    "review_art_composition": {
+      "candidates": []
+    },
+    "review_art_color": {
+      "candidates": []
+    },
+    "review_art_lighting": {
+      "candidates": [
+        {
+          "id": "c3",
+          "checkId": "light-direction",
+          "kind": "option",
+          "category": "lighting",
+          "title": "柔和光线",
+          "observation": "光线比较锐利",
+          "reason": "可尝试另一种氛围",
+          "evidence": [
+            "边缘光比较明显"
+          ],
+          "severity": 0.3,
+          "confidence": 0.8,
+          "targetDescription": "主体"
+        }
+      ]
+    },
+    "review_art_structure": {
+      "candidates": []
+    },
+    "aggregate_art_critique": {
+      "summary": "可尝试不同氛围",
+      "strengths": [
+        "主体清楚"
+      ],
+      "issues": [],
+      "options": [
+        {
+          "id": "o1",
+          "category": "lighting",
+          "title": "柔和光线",
+          "explanation": "可以尝试柔和光线",
+          "confidence": 0.8,
+          "suggestion": {
+            "goal": "调整氛围",
+            "actions": [
+              "柔化边缘光"
+            ],
+            "preserve": [
+              "保留主体"
+            ],
+            "expectedEffect": "气氛柔和"
+          },
+          "sourceCandidateIds": [
+            "c3"
+          ]
+        }
+      ]
+    },
+    "ground_art_critique_issues": {
+      "targets": [
+        {
+          "issueId": "i1",
+          "target": {
+            "type": "box",
+            "points": [
+              {
+                "x": 0.1,
+                "y": 0.1
+              },
+              {
+                "x": 0.4,
+                "y": 0.6
+              }
+            ]
+          },
+          "groundingConfidence": 0.9
+        }
+      ]
+    },
+    "verify_art_critique": {
+      "decisions": [
+        {
+          "issueId": "i1",
+          "verdict": "confirmed",
+          "confidence": 0.9,
+          "reason": "证据清楚"
+        }
+      ]
+    },
+    "generate_art_edit_prompts": {
+      "prompts": [
+        {
+          "issueId": "i1",
+          "editPrompt": "只调整左侧布局并保留主体。"
+        }
+      ]
+    }
+  },
+  "report": {
+    "schemaVersion": 1,
+    "rubricVersion": "2026-08-v1",
+    "summary": "可尝试不同氛围",
+    "strengths": [
+      "主体清楚"
+    ],
+    "issues": [],
+    "options": [
+      {
+        "id": "o1",
+        "category": "lighting",
+        "title": "柔和光线",
+        "explanation": "可以尝试柔和光线",
+        "confidence": 0.8,
+        "suggestion": {
+          "goal": "调整氛围",
+          "actions": [
+            "柔化边缘光"
+          ],
+          "preserve": [
+            "保留主体"
+          ],
+          "expectedEffect": "气氛柔和"
+        },
+        "sourceCandidateIds": [
+          "c3"
+        ]
+      }
+    ],
+    "sourceFingerprint": "fixture",
+    "createdAt": "2026-01-01T00:00:00Z",
+    "scene": {
+      "imageType": "landscape",
+      "style": [],
+      "subjects": [],
+      "intendedFocus": "风景",
+      "compositionType": [],
+      "lightingType": [],
+      "mood": "平静",
+      "estimatedIntent": "空间感",
+      "sceneDepth": "medium"
+    }
+  }
+}

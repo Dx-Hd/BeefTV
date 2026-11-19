@@ -23,9 +23,11 @@ type OutcomeFacts struct {
 	Unreadable            bool
 	DispatchState         string
 	HasImageReceipt       bool
+	HasCreateReceipt      bool
 	ImageResponseAccepted bool
 	SafeImageReplay       bool
 	RequestNotSent        bool
+	HasOutput             bool
 }
 
 func ComputeOutcome(task model.Task, resultState string, facts OutcomeFacts) Outcome {
@@ -49,6 +51,9 @@ func ComputeOutcome(task model.Task, resultState string, facts OutcomeFacts) Out
 	}
 	if facts.Unreadable {
 		return out("retrievable", "blocked", "evidence_unavailable")
+	}
+	if facts.HasOutput {
+		return out("retrievable", "blocked", "delivery_pending")
 	}
 	if outcome, ok := computeProviderSettlementOutcome(task); ok {
 		return outcome
@@ -91,6 +96,9 @@ func provablyNotSubmitted(task model.Task, facts OutcomeFacts) bool {
 	if facts.ImageResponseAccepted || task.ProviderRequestID != "" {
 		return false
 	}
+	if (facts.HasCreateReceipt || facts.HasImageReceipt) && facts.DispatchState != "rejected_no_job" {
+		return false
+	}
 	switch facts.DispatchState {
 	case "not_sent", "rejected_no_job":
 		return true
@@ -107,11 +115,19 @@ func isInputRejectedCode(code string) bool {
 func computeProviderSettlementOutcome(task model.Task) (Outcome, bool) {
 	deadline := strings.TrimSpace(task.ProviderReconcileDeadline())
 	terminalRecovery := task.RecoveryOutcome != nil && (*task.RecoveryOutcome == RecoveryNoResult || *task.RecoveryOutcome == RecoveryUnrecoverable)
+	usage := strings.ToLower(strings.TrimSpace(task.ProviderUsageState()))
+	billing := strings.ToLower(strings.TrimSpace(task.ProviderBillingState()))
+	unknownUsage := task.BeefUsageState != nil && usage != "pending" && usage != "reserved" && usage != "completed" && usage != "failed"
+	unknownBilling := task.BeefBillingState != nil && billing != "" && billing != "reserved" && billing != "precharged" && billing != "settled" && billing != "refunded"
+	contradictory := usage == "completed" && billing == "refunded" || usage == "failed" && billing == "settled"
+	if unknownUsage || unknownBilling || contradictory {
+		return Outcome{Phase: "failed", Regenerate: "blocked", Reason: ReasonSettlementPending, ReconcileDeadline: deadline}, true
+	}
 	if task.MediaSettlementPending() {
 		return Outcome{Phase: "failed", Regenerate: "blocked", Reason: ReasonSettlementPending, ReconcileDeadline: deadline}, true
 	}
 
-	switch strings.ToLower(strings.TrimSpace(task.ProviderUsageState())) {
+	switch usage {
 	case "completed":
 		if terminalRecovery {
 			return Outcome{Phase: "failed", Regenerate: "confirm", Reason: ReasonChargedResultUnrecoverable}, true
@@ -121,7 +137,7 @@ func computeProviderSettlementOutcome(task model.Task) (Outcome, bool) {
 		return Outcome{Phase: "failed", Regenerate: "allowed", Reason: providerRefundedFailureReason(task)}, true
 	}
 
-	switch strings.ToLower(strings.TrimSpace(task.ProviderBillingState())) {
+	switch billing {
 	case "settled":
 		if terminalRecovery {
 			return Outcome{Phase: "failed", Regenerate: "confirm", Reason: ReasonChargedResultUnrecoverable}, true

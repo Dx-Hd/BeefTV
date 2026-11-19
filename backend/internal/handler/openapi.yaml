@@ -21,6 +21,7 @@ tags:
   - name: canvas
   - name: resources
   - name: tasks
+  - name: team-generation
   - name: assets
   - name: admin
   - name: beeftv
@@ -28,6 +29,32 @@ tags:
   - name: assistant
   - name: creation-conversations
 paths:
+  /team/generation/task/{taskId}/recover-original:
+    post:
+      tags: [team-generation]
+      summary: 取回待核对的原图片或视频任务
+      description: |
+        由仍有编辑权限的任务创建者或团队管理员主动执行，无需请求体。任务需为失败且可取回，
+        积分记录需处于预留或结算状态。服务端查询原任务；托管服务未找到原请求时，使用原操作编号
+        和已保存的请求继续处理，不创建新任务或新增积分预留。发送前重新校验成员会话、原任务和积分记录；
+        退款或授权失效时不会补交。
+      security:
+        - teamBearer: []
+      parameters:
+        - in: path
+          name: taskId
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          $ref: "#/components/responses/Envelope"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
   /business/tools:
     get:
       tags: [agent-ops]
@@ -818,6 +845,8 @@ paths:
     post:
       tags: [tasks]
       summary: 创建生成任务
+      description: |
+        使用 metadata.retryOf 重建已有任务时，服务端在写入事务内重新核对原任务归属、类型和当前 outcome。可同时提交 metadata.retryOutcome（phase、regenerate、reason）和 metadata.retryInputHash，分别绑定详情接口返回的状态结论和持久输入摘要；两者不一致时拒绝创建。当前结论为 confirm 时必须提交两个一致的字段；allowed 兼容只传 retryOf。同一 clientOperationId 的重复请求回读原回执。含角色的重建要求角色版本、声音、提示词、模型线路和完整请求保持一致；当前带参考素材的角色任务不能重建，原任务缺少角色版本字段且带参考素材也不能重建。
       responses:
         "200":
           $ref: "#/components/responses/Envelope"
@@ -827,7 +856,9 @@ paths:
     get:
       tags: [tasks]
       summary: 任务详情
-      description: 生成结果正在取回时，data.delivery.outputs[] 给出每个输出的 downloadedBytes、totalBytes（未知为 -1）、bytesPerSecond 和 state（downloading / retrying / waiting）。waiting 表示服务端明确回复文件尚未就绪，retrying 表示下载出错后等待重试。字节数仅计入成功响应的文件内容。这是进程内存里的实时进度，不写数据库，取回结束即消失。
+      description: |
+        data.retryInputHash 是绑定已持久任务输入和路由代次的只读版本化 SHA-256 摘要；仅任务详情与按 clientOperationId 回读可能返回，原始输入缺失或无效时省略。摘要不包含输入明文，可用于绑定重建确认，但并非授权凭据。
+        生成结果正在取回时，data.delivery.outputs[] 给出每个输出的 downloadedBytes、totalBytes（未知为 -1）、bytesPerSecond 和 state（downloading / retrying / waiting）。waiting 表示服务端明确回复文件尚未就绪，retrying 表示下载出错后等待重试。字节数仅计入成功响应的文件内容。这是进程内存里的实时进度，不写数据库，取回结束即消失。
       parameters:
         - in: path
           name: id
@@ -838,6 +869,24 @@ paths:
           $ref: "#/components/responses/Envelope"
         "404":
           description: 任务不存在或无权访问
+  /tasks/{id}/retry:
+    post:
+      tags: [tasks]
+      summary: 安全重试或取回原任务
+      description: |
+        失败或取消的任务仅在写事务内核对当前发送、结果和结算证据后，且 outcome 为 failed、regenerate 为 allowed 时重新入队。需要确认、证据未知或原结果可取回时不会重新发送；普通重试保留原持久输入和模型线路。成功任务的暂停下载和已有图片回执仍使用原结果恢复。
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          $ref: "#/components/responses/Envelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
   /tasks/{id}/text-events:
     get:
       tags: [tasks]
@@ -884,6 +933,9 @@ paths:
 components:
   parameters:
   securitySchemes:
+    teamBearer:
+      type: http
+      scheme: bearer
     sessionCookie:
       type: apiKey
       in: cookie

@@ -2,6 +2,7 @@ import { Check, CheckCircle2, ChevronDown, CircleAlert, Download, Image as Image
 import { type CSSProperties, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { useTeamCanvasMediaUrl } from "@/components/cached-resource-image";
 import { getNodeInputKind } from "@/lib/canvas/node-registry";
 import { captureVideoPoster } from "@/lib/video-poster";
 import type { CanvasTheme } from "@/lib/canvas-theme";
@@ -20,7 +21,8 @@ import { getActiveUserScope } from "@/lib/user-scope";
 import { runLocalDepthEstimation } from "@/services/depth-runtime";
 import { runLocalLineartEstimation } from "@/services/lineart-runtime";
 import { runLocalPoseEstimation } from "@/services/pose-runtime";
-import { resolveImageUrl, setImageBlob } from "@/services/image-storage";
+import { resolveImageUrl, setImageBlob, uploadImage } from "@/services/image-storage";
+import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
 import { resolveMediaUrl } from "@/services/file-storage";
 import { LocalRuntimeClientError } from "@/services/local-runtime-session";
 import { useLocalRuntimeStore } from "@/stores/use-local-runtime-store";
@@ -32,11 +34,12 @@ import { useUpstreamNodes } from "../canvas-node-graph-context";
 type MediaConversionNodeContentProps = {
     node: CanvasNodeData;
     theme: CanvasTheme;
+    readOnly?: boolean;
 };
 
 const OPERATIONS = Object.keys(MEDIA_CONVERSION_OPERATION_LABELS) as MediaConversionOperation[];
 
-export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeContentProps) {
+export function MediaConversionNodeContent({ node, theme, readOnly = false }: MediaConversionNodeContentProps) {
     const { updateMetadata, updateNode, openVideoSegment } = useCanvasNodeActions();
     const upstream = useUpstreamNodes(node.id);
     const localRuntimeConnection = useLocalRuntimeStore((runtime) => runtime.connection);
@@ -51,33 +54,46 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
     const hasMultipleInputs = mediaInputs.length > 1;
     const isStale = Boolean(state.status === "completed" && (!currentFingerprint || state.sourceFingerprint !== currentFingerprint));
     const status = isStale ? "stale" : state.status;
-    const [sourceUrl, setSourceUrl] = useState("");
-    const [resultUrl, setResultUrl] = useState("");
+    const [personalSourceUrl, setPersonalSourceUrl] = useState("");
+    const [personalResultUrl, setPersonalResultUrl] = useState("");
+    const teamContext = isTeamCanvasContext();
+    const teamSourceUrl = useTeamCanvasMediaUrl(input?.metadata?.storageKey, input?.metadata?.content || "");
+    const teamPosterUrl = useTeamCanvasMediaUrl(undefined, input?.metadata?.previewContent || "");
+    const teamResultUrl = useTeamCanvasMediaUrl(state.resultStorageKey);
+    const sourceUrl = teamContext ? teamSourceUrl : personalSourceUrl;
+    const resultUrl = teamContext ? teamResultUrl : personalResultUrl;
     const [showResult, setShowResult] = useState(status === "completed" || status === "stale");
     const [notice, setNotice] = useState("");
     const abortRef = useRef<AbortController | null>(null);
+    const readOnlyRef = useRef(readOnly);
+    useLayoutEffect(() => {
+        readOnlyRef.current = readOnly;
+        if (readOnly) abortRef.current?.abort();
+    }, [readOnly]);
 
     useEffect(() => {
         let active = true;
+        if (teamContext) return () => { active = false; };
         const fallback = input?.metadata?.previewContent || input?.metadata?.content || "";
-        setSourceUrl(fallback);
+        setPersonalSourceUrl(fallback);
         if (!input?.metadata?.storageKey) return () => { active = false; };
         const resolver = input.type === CanvasNodeType.Image ? resolveImageUrl : resolveMediaUrl;
         void resolver(input.metadata.storageKey, fallback)
-            .then((resolved) => { if (active) setSourceUrl(resolved || fallback); })
-            .catch(() => { if (active) setSourceUrl(fallback); });
+            .then((resolved) => { if (active) setPersonalSourceUrl(resolved || fallback); })
+            .catch(() => { if (active) setPersonalSourceUrl(fallback); });
         return () => { active = false; };
-    }, [input?.id, input?.metadata?.content, input?.metadata?.previewContent, input?.metadata?.storageKey, input?.type]);
+    }, [input?.id, input?.metadata?.content, input?.metadata?.previewContent, input?.metadata?.storageKey, input?.type, teamContext]);
 
     useEffect(() => {
         let active = true;
-        setResultUrl("");
+        if (teamContext) return () => { active = false; };
+        setPersonalResultUrl("");
         if (!state.resultStorageKey) return () => { active = false; };
         void resolveImageUrl(state.resultStorageKey)
-            .then((resolved) => { if (active) setResultUrl(resolved); })
-            .catch(() => { if (active) setResultUrl(""); });
+            .then((resolved) => { if (active) setPersonalResultUrl(resolved); })
+            .catch(() => { if (active) setPersonalResultUrl(""); });
         return () => { active = false; };
-    }, [state.resultStorageKey]);
+    }, [state.resultStorageKey, teamContext]);
 
     useEffect(() => {
         if ((!updateNode && !updateMetadata) || !currentFingerprint || state.status !== "completed" || state.sourceFingerprint === currentFingerprint) return;
@@ -107,6 +123,7 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
     useEffect(() => () => abortRef.current?.abort(), []);
 
     const updateState = (patch: Partial<MediaConversionNodeState>) => {
+        if (readOnlyRef.current) return;
         if (updateNode) {
             updateNode(node.id, (current) => ({
                 ...current,
@@ -138,6 +155,7 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
     };
 
     const run = async () => {
+        if (readOnly) return;
         setNotice("");
         if (!input || !currentFingerprint) {
             setNotice("请先连接一张图片或一个视频");
@@ -162,6 +180,11 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
             setNotice("图片预览尚未准备好，请稍后重试");
             return;
         }
+        const team = getTeamCanvasSession();
+        if (!team && isTeamCanvasContext()) {
+            setNotice("团队会话已结束，请重新打开画布");
+            return;
+        }
 
         abortRef.current?.abort();
         const controller = new AbortController();
@@ -176,12 +199,8 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
                 if (captured.poster) {
                     posterObjectUrl = URL.createObjectURL(captured.poster);
                     conversionSourceUrl = posterObjectUrl;
-                } else if (input.metadata?.previewContent) {
-                    // Headless/codec-limited browsers may expose the video
-                    // element but not decode a frame. LibTV nodes already
-                    // carry a deterministic preview, so keep the conversion
-                    // usable instead of failing the whole node operation.
-                    conversionSourceUrl = input.metadata.previewContent;
+                } else if (team ? teamPosterUrl : input.metadata?.previewContent) {
+                    conversionSourceUrl = team ? teamPosterUrl : input.metadata!.previewContent!;
                 } else {
                     throw new LocalImageConversionError("source_unreadable", "无法读取视频首帧，请确认视频编码格式兼容");
                 }
@@ -194,8 +213,13 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
                     ? await runLocalPoseEstimation(sourceUrl, controller.signal)
                 : await convertImageLocally(conversionSourceUrl, state.operation, { signal: controller.signal, maxDimension: 1024 });
             if (controller.signal.aborted) return;
-            const storageKey = localConversionStorageKey(node.id, currentFingerprint, state.operation);
-            const url = await setImageBlob(storageKey, result.blob);
+            if (team) requireCurrentTeamCanvasSession(team);
+            const localKey = localConversionStorageKey(node.id, currentFingerprint, state.operation);
+            const uploaded = team ? await uploadImage(result.blob) : undefined;
+            const storageKey = uploaded?.storageKey || localKey;
+            const url = uploaded?.url || await setImageBlob(storageKey, result.blob);
+            if (team) requireCurrentTeamCanvasSession(team);
+            if (controller.signal.aborted || readOnlyRef.current) return;
             const completedAt = new Date().toISOString();
             const detectedPeople = state.operation === "pose" && "personCount" in result && typeof result.personCount === "number" ? result.personCount : undefined;
             const completedPatch = {
@@ -244,10 +268,10 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
                     },
                 });
             }
-            setResultUrl(url);
+            if (!team) setPersonalResultUrl(url);
             setShowResult(true);
         } catch (error) {
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted || (team && getTeamCanvasSession() !== team)) return;
             const aborted = error instanceof LocalImageConversionError && error.code === "aborted";
             if (aborted) return;
             if (error instanceof LocalRuntimeClientError) {
@@ -367,7 +391,7 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
                     theme={theme}
                     nodeId={node.id}
                     value={state.operation}
-                    disabled={status === "processing"}
+                    disabled={readOnly || status === "processing"}
                     onSelect={selectOperation}
                 />
                 <button
@@ -375,7 +399,7 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
                     data-canvas-no-zoom
                     className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-[var(--r-md)] px-4 text-[var(--fs-label)] font-semibold outline-none transition hover:brightness-105 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                     style={{ background: theme.accent.primary, color: theme.accent.onPrimary, outlineColor: theme.accent.primary }}
-                    disabled={buttonDisabled}
+                    disabled={readOnly || buttonDisabled}
                     onClick={(event) => { event.stopPropagation(); if (videoNeedsEditing) openVideoEditing(); else void run(); }}
                     onMouseDown={(event) => event.stopPropagation()}
                 >
@@ -386,7 +410,7 @@ export function MediaConversionNodeContent({ node, theme }: MediaConversionNodeC
 
             <div className="flex min-h-4 items-center gap-2 text-[var(--fs-micro)]" style={{ color: status === "unavailable" || status === "skipped" ? "var(--status-warning)" : notice || status === "error" ? "var(--status-error)" : theme.node.muted }}>
                 <span className="min-w-0 flex-1 truncate" title={notice || mediaConversionOperationDescription(state.operation)}>{notice || mediaConversionOperationDescription(state.operation)}</span>
-                {showRuntimeRecovery ? (
+                {showRuntimeRecovery && !readOnly ? (
                     <button
                         type="button"
                         className="shrink-0 rounded-[var(--r-sm)] px-1.5 py-0.5 font-semibold outline-none transition hover:bg-black/5 focus-visible:ring-2 dark:hover:bg-white/10"

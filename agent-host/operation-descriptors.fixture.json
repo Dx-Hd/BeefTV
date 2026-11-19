@@ -1702,7 +1702,7 @@
   },
   {
     "id": "generation.estimate",
-    "summary": "按已保存的价格目录估算一组生成的费用；不联网、不写入、不建任务，没有价格的项目会写明原因",
+    "summary": "按积分配置预估一组生成的积分；不联网、不写入、不建任务",
     "readOnly": true,
     "scope": "workspace_read",
     "params": {
@@ -1738,6 +1738,10 @@
                 "minimum": 0
               },
               "referenceVideos": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "referenceAudios": {
                 "type": "integer",
                 "minimum": 0
               },

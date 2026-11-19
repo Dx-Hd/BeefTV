@@ -8,7 +8,10 @@ import (
 	"time"
 
 	"infinite-canvas/backend/internal/beeftv"
+	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/outbound"
+
+	"gorm.io/gorm"
 )
 
 // ResourceInfo is the executor view of an owned workspace asset.
@@ -102,6 +105,36 @@ type ImageSubmissionPort interface {
 	Intercept(req *http.Request) (handled bool, data []byte, mimeType string, err error)
 }
 
+type DirectMediaSubmissionPort interface {
+	InterceptDirect(req *http.Request) (handled bool, data []byte, mimeType string, err error)
+}
+
+// StoryboardSkillSendPort validates the frozen storyboard context in the same
+// transaction that claims its first paid text send.
+type StoryboardSkillSendPort interface {
+	ValidateStoryboardSkillSendTx(context.Context, *gorm.DB, model.TeamGenerationCharge, model.Task, string) error
+}
+
+// TeamTextReferenceSendPort rechecks saved text references before transport.
+type TeamTextReferenceSendPort interface {
+	ValidateTeamTextReferenceSendTx(context.Context, *gorm.DB, model.TeamGenerationCharge, model.Task, string) error
+}
+
+// TeamMediaSkillSendPort rechecks a confirmed skill context inside the media send transaction.
+type TeamMediaSkillSendPort interface {
+	ValidateTeamMediaSkillSendTx(context.Context, *gorm.DB, model.TeamGenerationCharge, *model.TeamMediaSkillContext) error
+}
+
+// TeamMediaCharacterSendPort rechecks the frozen character plan at a paid send boundary.
+type TeamMediaCharacterSendPort interface {
+	ValidateTeamMediaCharacterSendTx(context.Context, *gorm.DB, model.TeamGenerationCharge, model.Task, *model.TeamMediaCharacterContext) error
+}
+
+// TeamMediaCharacterUploadPort checks authorization before reference uploads.
+type TeamMediaCharacterUploadPort interface {
+	ValidateTeamMediaCharacterUpload(context.Context, *model.TeamMediaCharacterContext) error
+}
+
 // PromptPort compiles user prompt templates and checks their structured result.
 // Video tasks never call Compile: the node prompt is the final prompt.
 type PromptPort interface {
@@ -132,7 +165,7 @@ type MediaProbePort interface {
 // Endpoints holds per-execution test/control-plane URL overrides.
 // Production leaves this empty and derives hosts from config/region.
 type Endpoints struct {
-	BeefTVVideoBaseURL       string
+	BeefTVVideoBaseURL        string
 	ArkPrivateAssetAPIBaseURL string
 }
 
@@ -168,6 +201,8 @@ type VideoDownloadCachePort interface {
 }
 
 type Runtime struct {
+	TeamPricing       *TeamPricingGuard
+	StoryboardSkills  StoryboardSkillSendPort
 	ReferenceStorage  ReferenceStoragePort
 	Resources         ResourcePort
 	Limits            LimitsPort
@@ -177,6 +212,7 @@ type Runtime struct {
 	DownloadCache     VideoDownloadCachePort
 	ReferenceProgress ReferenceProgressPort
 	Images            ImageSubmissionPort
+	DirectMedia       DirectMediaSubmissionPort
 	ManagedMedia      beeftv.MediaStatePort
 	Prompt            PromptPort
 	Config            ConfigPort

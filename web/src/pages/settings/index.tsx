@@ -12,12 +12,15 @@ import { StorageSettingsPane } from "./storage-settings-pane";
 import { DepthComponentsPanel } from "@/components/depth-components-panel";
 import { ReferenceStoragePane } from "./reference-storage-pane";
 import { getDesktopAppBinding } from "@/services/desktop-runtime";
+import { isPersonalAccountWorkspace } from "@/lib/runtime-mode";
 import { PageHeader } from "@/components/layout/workspace-page";
+import { PointRatesPane } from "./point-rates-pane";
+import { TeamPane } from "./team-pane";
 
-type ConfigSectionKey = "channels" | "models" | "storage" | "diagnostics";
+type ConfigSectionKey = "channels" | "models" | "storage" | "points" | "team" | "diagnostics";
 
 export function isConfigSection(value: string | null): value is ConfigSectionKey {
-    return value === "channels" || value === "storage" || value === "diagnostics";
+    return value === "channels" || value === "storage" || value === "points" || value === "team" || value === "diagnostics";
 }
 
 export default function SettingsPage() {
@@ -68,9 +71,11 @@ export default function SettingsPage() {
     };
 
     const panes: Record<Exclude<ConfigSectionKey, "diagnostics">, ReactNode> = {
+        points: <PointRatesPane />,
+        team: <TeamPane />,
         channels: (
             <SettingsPane>
-                <ChannelSettingsPane onOpenDiagnostics={() => selectSection("diagnostics")} />
+                <ChannelSettingsPane onOpenDiagnostics={isPersonalAccountWorkspace() ? undefined : () => selectSection("diagnostics")} />
                 <div className="settings-section model-default-section">
                     <div className="settings-pane-header">
                         <div className="min-w-0">
@@ -86,7 +91,7 @@ export default function SettingsPage() {
                 <PageHeader title="存储设置" />
                 <div className="storage-settings-sections">
                     <StorageSettingsPane />
-                    <ReferenceStoragePane />
+                    {!isPersonalAccountWorkspace() ? <ReferenceStoragePane /> : null}
                     {hasDepthComponents ? (
                         <section className="settings-section storage-settings-block space-y-4" aria-label="深度捕捉组件">
                             <div className="settings-pane-header"><h2>深度捕捉组件</h2></div>
@@ -113,6 +118,9 @@ export default function SettingsPage() {
 
     if (requestedSection === "assistant") {
         return <Navigate to="/skills" replace />;
+    }
+    if (isPersonalAccountWorkspace() && (requestedSection === "points" || requestedSection === "team")) {
+        return <Navigate to="/settings?section=channels" replace />;
     }
 
     return (

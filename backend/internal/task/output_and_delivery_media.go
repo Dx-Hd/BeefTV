@@ -1,7 +1,9 @@
 package task
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"sort"
 	"strconv"
@@ -226,6 +228,13 @@ func TaskForOutput(task model.Task) *model.Task {
 	return &task
 }
 
+func RetryInputHash(task model.Task) string {
+	if strings.TrimSpace(task.InputJSON) == "" || !json.Valid([]byte(task.InputJSON)) {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("retry-input-v1\x00%d\x00%s", task.RouteRun, task.InputJSON))))
+}
+
 // PersistedFailureView 是任务失败对外的文案与类目：优先使用失败当时保存的类目与脱敏文案。
 // 旧任务没有该类目时才按文案重新归类；未确认/未发出两个阶段保持按阶段给出的固定文案。
 func PersistedFailureView(message, stage, errorCode string) (string, string) {
@@ -385,9 +394,10 @@ func OutcomeFactsForTasks(repo *repository.Repository, tasks []model.Task, stage
 		}
 	}
 	evidence, err := repo.ImageRecoveryEvidence(ids)
+	receipts, receiptErr := repo.TaskCreateReceipts(ids)
 	facts := make(map[string]OutcomeFacts, len(tasks))
 	for _, task := range tasks {
-		f := OutcomeFacts{Unreadable: err != nil, RequestNotSent: task.Stage == stageRequestNotSent}
+		f := OutcomeFacts{Unreadable: err != nil || receiptErr != nil, RequestNotSent: task.Stage == stageRequestNotSent, HasCreateReceipt: receipts[task.ID]}
 		if e, ok := evidence[task.ID]; ok {
 			f.HasImageReceipt = e.HasReceipt
 			if e.Attempt != nil && e.Attempt.RouteRun == task.RouteRun {

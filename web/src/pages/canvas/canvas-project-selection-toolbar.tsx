@@ -1,62 +1,76 @@
-import type { RefObject } from "react";
+import { Dropdown } from "antd";
+import { AlignHorizontalSpaceAround, AlignVerticalSpaceAround, ChevronDown, Copy, Download, FolderPlus, Grid3X3, Scan } from "lucide-react";
+import { useState, type RefObject } from "react";
 
 import { CanvasSelectionToolbar } from "@/components/canvas/canvas-workspace-overlays";
-import { FloatingDock } from "@/components/ui/aceternity/floating-dock";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { canvasDockStyle } from "@/lib/canvas/canvas-aceternity-style";
-import { defaultToolbarPrefs, readToolbarPrefs, resolveToolbarEntries, type ToolContext, type ToolbarHandlers } from "@/lib/canvas/tool-registry";
-import type { CanvasAlignmentMode } from "@/lib/canvas/canvas-layout";
+import { collectDownloadableMediaNodes } from "@/lib/canvas/canvas-batch-download";
+import type { CanvasLayoutMode } from "@/lib/canvas/canvas-layout";
+import { canSaveCanvasNodeAsset } from "@/lib/canvas/canvas-node-asset";
 import { useCanvasThemeStore } from "@/stores/canvas/use-canvas-theme-store";
+import type { CanvasNodeData } from "@/types/canvas";
 
 type CanvasProjectSelectionToolbarProps = {
     anchorRef: RefObject<HTMLDivElement | null>;
     containerRef: RefObject<HTMLDivElement | null>;
     count: number;
-    selectedVideoCount: number;
-    mergingVideos: boolean;
-    onAlign: (mode: CanvasAlignmentMode) => void;
-    onArrange: (mode: "row" | "column" | "grid" | "flow") => void;
-    onCreateStoryboard: () => void;
-    onCreateReferenceGroup: () => void;
-    onPackToFolder?: () => void;
-    onBatchConnect: () => void;
-    onMergeVideos: () => void;
-    onAskAssistant?: () => void;
-    onSaveWorkflow?: () => void;
+    readOnly?: boolean;
+    isProjectLinked: boolean;
+    nodes: CanvasNodeData[];
+    selectedNodeIds: ReadonlySet<string>;
+    onArrange: (mode: CanvasLayoutMode) => void;
+    onSaveAssets: (nodes: CanvasNodeData[]) => Promise<void>;
+    onDuplicate: () => void;
+    onGroup: () => void;
+    onDownload: (nodes: CanvasNodeData[]) => Promise<void>;
 };
 
-export function CanvasProjectSelectionToolbar({ anchorRef, containerRef, count, selectedVideoCount, mergingVideos, onAlign, onArrange, onCreateStoryboard, onCreateReferenceGroup, onPackToFolder, onBatchConnect, onMergeVideos, onAskAssistant, onSaveWorkflow }: CanvasProjectSelectionToolbarProps) {
+const buttonClass = "aceternity-dock-command inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--dock-item-radius)] px-2.5 text-xs font-medium outline-none";
+
+export function CanvasProjectSelectionToolbar({ anchorRef, containerRef, count, readOnly = false, isProjectLinked, nodes, selectedNodeIds, onArrange, onSaveAssets, onDuplicate, onGroup, onDownload }: CanvasProjectSelectionToolbarProps) {
     const theme = canvasThemes[useCanvasThemeStore((state) => state.theme)];
-
-    const handlers = {
-        onAlign, onArrange, onCreateStoryboard, onCreateReferenceGroup, onPackToFolder, onBatchConnect, onMergeVideos, onAskAssistant, onSaveWorkflow,
-    } as Partial<ToolbarHandlers> as ToolbarHandlers;
-
-    const ctx: ToolContext = {
-        selectedCount: count,
-        selectedNodeTypes: new Set(),
-        selectedVideoCount,
-        canvasTool: "move",
-        workspaceMode: "professional",
-        isProjectLinked: false,
-        canUndo: false,
-        canRedo: false,
-        extractingVideoFrames: false,
-        extractingAudio: false,
-        trimmingVideo: false,
-        mergingVideos,
-        addPanelOpen: false,
-        appearancePanelOpen: false,
-        settingsPanelOpen: false,
-        handlers,
-    };
-
-    const prefs = readToolbarPrefs("selection") ?? defaultToolbarPrefs("selection");
-    const items = resolveToolbarEntries("selection", ctx, prefs);
+    const selectedNodes = nodes.filter((node) => selectedNodeIds.has(node.id));
+    const downloadableNodes = collectDownloadableMediaNodes(nodes, selectedNodeIds);
+    const [arrangeOpen, setArrangeOpen] = useState(false);
+    const [saving, setSaving] = useState(false);
+    const [downloading, setDownloading] = useState(false);
+    const assetLabel = isProjectLinked ? "保存到项目资产" : "保存到我的素材";
 
     return (
         <CanvasSelectionToolbar anchorRef={anchorRef} containerRef={containerRef} count={count}>
-            <FloatingDock items={items} size="compact" className="canvas-floating-dock" style={canvasDockStyle(theme)} ariaLabel="多选节点布局工具" />
+            <div role="toolbar" aria-label={`已选 ${count} 个节点的操作`} className="aceternity-floating-panel flex max-w-full items-center gap-0.5 overflow-x-auto rounded-[var(--r-lg)] border p-1" style={canvasDockStyle(theme)}>
+                <Dropdown
+                    open={arrangeOpen}
+                    onOpenChange={setArrangeOpen}
+                    trigger={["click"]}
+                    placement="bottomLeft"
+                    disabled={readOnly}
+                    menu={{ items: [
+                        { key: "grid", label: "宫格排列", icon: <Grid3X3 className="size-4" />, onClick: () => onArrange("grid") },
+                        { key: "row", label: "水平排列", icon: <AlignHorizontalSpaceAround className="size-4" />, onClick: () => onArrange("row") },
+                        { key: "column", label: "垂直排列", icon: <AlignVerticalSpaceAround className="size-4" />, onClick: () => onArrange("column") },
+                    ] }}
+                    popupRender={(menu) => <div className="canvas-node-toolbar-menu" data-canvas-no-zoom onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()}>{menu}</div>}
+                >
+                    <button type="button" className={`${buttonClass} ${arrangeOpen ? "is-active" : ""}`} aria-label="排列" aria-haspopup="menu" aria-expanded={arrangeOpen} disabled={readOnly}>
+                        <Grid3X3 className="size-4" aria-hidden="true" /><ChevronDown className="size-3" aria-hidden="true" />
+                    </button>
+                </Dropdown>
+                <span className="aceternity-dock-separator mx-0.5 h-5 w-px shrink-0" aria-hidden="true" />
+                <button type="button" className={buttonClass} disabled={readOnly || !selectedNodes.some(canSaveCanvasNodeAsset) || saving} onClick={() => { setSaving(true); void onSaveAssets(selectedNodes).finally(() => setSaving(false)); }}>
+                    <FolderPlus className="size-4" aria-hidden="true" />{assetLabel}
+                </button>
+                <button type="button" className={buttonClass} disabled={readOnly} onClick={onDuplicate}>
+                    <Copy className="size-4" aria-hidden="true" />创建副本
+                </button>
+                <button type="button" className={buttonClass} disabled={readOnly} onClick={onGroup}>
+                    <Scan className="size-4" aria-hidden="true" />打组
+                </button>
+                <button type="button" className={buttonClass} aria-label="下载" title="下载" disabled={!downloadableNodes.length || downloading} onClick={() => { setDownloading(true); void onDownload(downloadableNodes).finally(() => setDownloading(false)); }}>
+                    <Download className="size-4" aria-hidden="true" />
+                </button>
+            </div>
         </CanvasSelectionToolbar>
     );
 }

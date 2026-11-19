@@ -10,7 +10,8 @@ function leaveFlushEffect() {
     const start = lifecycle.indexOf("const flushOnLeave = (reason: string) => {");
     expect(start).toBeGreaterThan(-1);
     const effectStart = lifecycle.lastIndexOf("useEffect(() => {", start);
-    const end = lifecycle.indexOf("}, [connectionsRef, localMode, nodesRef, projectId, projectLoaded, updateProject, viewportRef]);", start);
+    const end = lifecycle.indexOf("\n    }, [", start);
+    expect(effectStart).toBeGreaterThan(-1);
     expect(end).toBeGreaterThan(start);
     return lifecycle.slice(effectStart, end);
 }

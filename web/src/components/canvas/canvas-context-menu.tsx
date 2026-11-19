@@ -38,6 +38,7 @@ import { resolveAddNodeMenuCommands, type AddNodeMenuContext } from "@/lib/canva
 import { usePluginSlot } from "@/lib/plugins/slot-registry";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import { usePluginStore } from "@/stores/use-plugin-store";
+import { resourceIdFromStorageKey } from "@/services/api/resources";
 import { cn } from "@/lib/utils";
 import { CanvasNodeType, type CanvasNodeData, type CanvasNodeTypeId, type CanvasWorkspaceMode, type ContextMenuState, type Position } from "@/types/canvas";
 
@@ -71,6 +72,7 @@ type CanvasNodeContextMenuProps = {
     onDuplicate: () => void;
     onDelete: () => void;
     onSaveAsset: () => void;
+    onDownload: () => void;
     onViewMedia: () => void;
     onEditText: () => void;
     onOpenDrawing: () => void;
@@ -115,6 +117,7 @@ export function CanvasNodeContextMenu({
     onDuplicate,
     onDelete,
     onSaveAsset,
+    onDownload,
     onViewMedia,
     onEditText,
     onOpenDrawing,
@@ -174,11 +177,13 @@ export function CanvasNodeContextMenu({
     const isAudio = node?.type === CanvasNodeType.Audio;
     const isFrame = isFrameNode(node);
     const isFolder = isCanvasFolderNode(node);
-    const hasNodeContent = isText ? Boolean(nodeContent.trim()) : Boolean(nodeContent);
+    const hasNodeContent = Boolean(nodeContent.trim());
     const canSaveAsset = Boolean(node && !isCharacterReference && (isText ? hasNodeContent : hasNodeContent && (isImage || isVideo || isAudio)));
     const canOpenPreview = Boolean(isMedia && hasNodeContent);
     const canGenerateFromText = Boolean(isText && !isCharacterReference && hasNodeContent);
-    const canCopyMediaUrl = Boolean(isMedia && hasNodeContent);
+    const hasResourceId = Boolean(resourceIdFromStorageKey(node?.metadata?.storageKey));
+    const canCopyImage = isImage && (hasNodeContent || hasResourceId);
+    const canCopyMediaUrl = Boolean(isMedia && ((hasNodeContent && !/^(data:|blob:)/i.test(nodeContent.trim())) || hasResourceId));
     const assetCategory = node ? canvasNodeAssetCategory(node) : "other";
     const hasMultiSelection = selectedCount >= 2;
     const position = getContextMenuPosition(menu, hasMultiSelection);
@@ -267,19 +272,16 @@ export function CanvasNodeContextMenu({
                                 </>
                             ) : isMedia ? (
                                 <>
-                                    {isImage ? (
-                                        <>
-                                            <MenuButton icon={<Maximize2 />} label="全景预览" disabled={!canOpenPreview} onClick={() => runAction(onViewMedia)} />
-                                            <MenuButton icon={<Tags />} label="资产分类" chevron onClick={() => setCategoryOpen(true)} />
-                                            <MenuButton icon={<Copy />} label="复制节点" shortcut="⌘C" onClick={() => runAction(onCopyNode)} />
-                                        </>
-                                    ) : (
-                                        <>
-                                            <MenuButton icon={<Maximize2 />} label="全景预览" disabled={!canOpenPreview} onClick={() => runAction(onViewMedia)} />
-                                            <MenuButton icon={<Tags />} label="资产分类" chevron onClick={() => setCategoryOpen(true)} />
-                                            <MenuButton icon={<Copy />} label="复制节点" shortcut="⌘C" onClick={() => runAction(onCopyNode)} />
-                                        </>
-                                    )}
+                                    <MenuButton icon={<Maximize2 />} label="全景预览" disabled={!canOpenPreview} onClick={() => runAction(onViewMedia)} />
+                                    <MenuButton icon={<Download />} label="下载" disabled={!hasNodeContent} onClick={() => runAction(onDownload)} />
+                                    <MenuButton icon={<FolderPlus />} label={isProjectLinked ? "保存到项目资产" : "保存到我的素材"} disabled={!canSaveAsset} onClick={() => runAction(onSaveAsset)} />
+                                    <MenuButton icon={<Tags />} label="资产分类" chevron onClick={() => setCategoryOpen(true)} />
+                                    <MenuDivider />
+                                    <MenuButton icon={<Copy />} label="复制节点" shortcut="⌘C" onClick={() => runAction(onCopyNode)} />
+                                    {isImage ? <MenuButton icon={<ImageIcon />} label="复制图片" disabled={!canCopyImage} onClick={() => runAction(onCopyContent)} /> : null}
+                                    <MenuButton icon={<Layers3 />} label="创建副本" onClick={() => runAction(onCreateGenerationCopy)} />
+                                    <MenuButton icon={<Clipboard />} label="粘贴" shortcut="⌘V" disabled={!canPaste} onClick={() => runAction(onPaste)} />
+                                    <MenuButton icon={<Link2 />} label={isImage ? "复制图片地址到剪贴板" : "复制视频地址到剪贴板"} disabled={!canCopyMediaUrl} onClick={() => runAction(onCopyMediaUrl)} />
                                     <MenuButton icon={<Trash2 />} label="删除节点" danger onClick={() => runAction(onDelete)} />
                                 </>
                             ) : (

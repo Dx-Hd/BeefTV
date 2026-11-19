@@ -15,7 +15,6 @@ import { useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { isCanvasImageSourceNode } from "@/lib/canvas/canvas-image-source";
 import { canOpenCanvasNodePromptPanel, isCanvasMediaResultNode } from "@/lib/canvas/canvas-node-semantics";
 import { resolveRenderedCanvasConnections } from "@/lib/canvas/canvas-connection-policy";
-import { nanoid } from "nanoid";
 import { summarizeCanvasContext } from "@/lib/canvas/canvas-context-summary";
 import { DEFAULT_DRAWING_ENGINE } from "@/lib/canvas/canvas-drawing-engine";
 import { useAssetStore } from "@/stores/use-asset-store";
@@ -24,15 +23,17 @@ import { flushCanvasStorePersistence, useCanvasStore } from "@/stores/canvas/use
 import { createCanvasPageUiStore } from "@/stores/canvas/use-canvas-page-ui-store";
 import { useCanvasThemeScope } from "@/stores/canvas/use-canvas-theme-store";
 import { useUserStore } from "@/stores/use-user-store";
-import { App, Button } from "antd";
+import { Alert, App, Button } from "antd";
 import { ArrowLeftRight } from "lucide-react";
 import { AppModal } from "@/components/ui/product/app-modal";
 import { CanvasDeleteConfirmation } from "@/components/canvas/canvas-delete-confirmation";
 import { CanvasActiveTaskPanel } from "@/components/canvas/canvas-active-task-panel";
 import { CanvasAssetTray } from "@/components/canvas/canvas-asset-tray";
 import { CanvasProjectSidebar } from "@/components/canvas/canvas-project-sidebar";
+import { CanvasTimelineReadOnlyDialog } from "@/components/canvas/canvas-timeline-readonly-dialog";
 import { CanvasNodeToolbar } from "@/components/canvas/canvas-node-toolbar";
 import { useCanvasUpscaleBatch } from "./use-canvas-upscale-batch";
+import { useTeamUpscale } from "./use-team-upscale";
 import { CanvasVideoInlineTrimOverlay } from "@/components/canvas/canvas-video-inline-trim";
 import { CanvasNodeAnglePanel } from "@/components/canvas/canvas-node-angle-dialog";
 import { CanvasNodeLightingPanel } from "@/components/canvas/canvas-node-lighting-dialog";
@@ -57,7 +58,7 @@ import { CanvasVersionHistory, useCanvasVersionHistory } from "./canvas-version-
 import { CanvasVersionPreview } from "./canvas-version-preview";
 import { CanvasTopBar } from "./canvas-project-top-bar";
 import { CanvasFocusModeBar } from "@/components/canvas/canvas-focus-mode-bar";
-import { CanvasProjectContextMenu } from "./canvas-project-context-menu";
+import { CanvasProjectContextMenu, downloadSelectedCanvasMedia } from "./canvas-project-context-menu";
 import { starterAssistantHandler, useCanvasStarterNavigation } from "./use-canvas-starter-navigation";
 import { useCanvasImport } from "./use-canvas-import";
 import { useCanvasNodeReferences } from "./use-canvas-node-references";
@@ -83,6 +84,8 @@ import { useCanvasStyleWorkflow } from "./use-canvas-style-workflow";
 import { useCanvasDirector } from "./use-canvas-director";
 import { useCanvasHistory } from "./use-canvas-history";
 import { canvasKeyboardEnabled, useCanvasKeyboard } from "./use-canvas-keyboard";
+import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
+import { useTeamCanvasManagement } from "./use-team-canvas-management";
 import { useCanvasMediaTools } from "./use-canvas-media-tools";
 import { useCanvasNodeEditor } from "./use-canvas-node-editor";
 import { useCanvasNodeOperations } from "./use-canvas-node-operations";
@@ -114,7 +117,6 @@ import { useCanvasProjectDialogs } from "./use-canvas-project-dialogs";
 import { useCanvasResourceHandoff } from "./use-canvas-resource-handoff";
 import { CanvasNodeType, type CanvasAssistantSession, type CanvasConnection, type CanvasNodeData, type CanvasWorkspaceMode, type Position } from "@/types/canvas";
 
-
 export default function CanvasPage() {
     useCanvasThemeScope();
     const [mounted, setMounted] = useState(false);
@@ -124,10 +126,8 @@ export default function CanvasPage() {
     }, []);
 
     if (!mounted) return <CanvasRefreshShell />;
-
     return <InfiniteCanvasPage />;
 }
-
 function InfiniteCanvasPage() {
     // 命令式确认必须走 App.useApp().modal；静态 Modal.confirm 拿不到主题和 App 上下文。
     const { message, modal } = App.useApp();
@@ -135,11 +135,11 @@ function InfiniteCanvasPage() {
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
     const projectId = params.id || "";
-    const readOnly = searchParams.get("readonly") === "1" || searchParams.get("mode") === "readonly";
+    const teamSession = getTeamCanvasSession();
+    const readOnly = teamSession?.auth.member.role === "viewer" || searchParams.get("readonly") === "1" || searchParams.get("mode") === "readonly";
     const [projectLoaded, setProjectLoaded] = useState(false);
     const viewportState = useCanvasViewportState(projectId, projectLoaded);
     const { containerRef, viewport, viewportRef, setViewport, virtualizationViewport, setVirtualizationViewport, size } = viewportState;
-
     const config = useConfigStore((state) => state.config);
     const effectiveConfig = useEffectiveConfig();
     const assets = usePersonalAssetLibrary();
@@ -233,7 +233,7 @@ function InfiniteCanvasPage() {
         setGenerationHistoryOpen,
         setTapNowImportOpen,
         setNodeSearchOpen,
-        setStylePickerOpen,
+        setStylePickerOpen, viewerTimelineOpen, setViewerTimelineOpen,
         setLibTVImportOpen,
         textEditorNodeId,
         setDrawingNodeId,
@@ -296,6 +296,7 @@ function InfiniteCanvasPage() {
         adoptNodes,
         projectId,
         projectLoaded,
+        readOnly,
         nodes,
         connections,
         chatSessions,
@@ -324,7 +325,6 @@ function InfiniteCanvasPage() {
         cleanupAssetImages,
         cleanupCanvasFiles,
     });
-
     useCanvasLibTvVisualFixtures({
         pageUi,
         projectId,
@@ -341,7 +341,6 @@ function InfiniteCanvasPage() {
         setViewport,
         saveCanvasProject,
     });
-
     const readLiveCanvasContent = useCallback(() => ({
         nodes: nodesRef.current,
         connections: connectionsRef.current,
@@ -358,12 +357,13 @@ function InfiniteCanvasPage() {
         renameCurrentProject,
         deleteCurrentProject,
     });
-
-    const versions = useCanvasVersionHistory(projectId, restoreCanvasProjectVersion, currentProject);
+    const teamCanvasAccess = useMemo(() => ({ save: () => saveCanvasProject(), readLive: readLiveCanvasContent }), [readLiveCanvasContent, saveCanvasProject]);
+    const teamCanvases = useTeamCanvasManagement(teamSession, readOnly, teamCanvasAccess);
+    const versions = useCanvasVersionHistory(projectId, restoreCanvasProjectVersion, currentProject, readOnly);
     const internalAssistantEnabled = !isEmbeddedRuntime();
     // 画布右侧只有一个栏位：助手和版本记录互斥，谁被打开另一个就让位。
     const assistant = useCanvasAssistant({
-        canvasId: projectId,
+        canvasId: projectId, enabled: internalAssistantEnabled,
         onCanvasChanged: (canvasId, changedNodeIds) => {
             if (canvasId !== projectId) return;
             void refreshLocalCanvasProjectIfChanged(canvasId).then(() => highlightAssistantNodes(containerRef.current, changedNodeIds));
@@ -371,7 +371,7 @@ function InfiniteCanvasPage() {
     });
     const canvasMainRef = useRef<HTMLElement>(null);
     const assistantDockable = useCanvasAssistantDockable(canvasMainRef);
-    const rightPanel = resolveCanvasRightPanel(assistant.open, versions.open);
+    const rightPanel = resolveCanvasRightPanel(internalAssistantEnabled && assistant.open, versions.open);
     const openVersions = () => { workflowsRef.current?.closeLibrary(); assistant.setOpen(false); setVersionCompareRootId(null); versions.show(); };
     const toggleVersions = () => {
         if (!versions.open) { workflowsRef.current?.closeLibrary(); assistant.setOpen(false); }
@@ -404,7 +404,7 @@ function InfiniteCanvasPage() {
     const linkedProjectId = shortDramaEnabled ? currentProject?.projectId || "" : "";
     // 助手只接受属于当前画布的选中项：切画布那一帧仍可能残留旧 id，这里做硬约束，
     // 不让跨画布的 id 进入请求（后端会按画布校验并拒绝整个回合）。
-    const { selectedIds: assistantSelectedNodeIds, askSelectedNodes } = useCanvasSelectionContext(projectId, currentProject?.title, nodes, selectedNodeIds, projectLoaded, openAssistant);
+    const { selectedIds: assistantSelectedNodeIds } = useCanvasSelectionContext(projectId, currentProject?.title, nodes, selectedNodeIds, projectLoaded, openAssistant);
     // 助手的 @ 菜单覆盖整张画布，而不是只覆盖能当生成输入的资源节点。
     const assistantMentionReferences = useMemo(() => buildCanvasAgentMentionReferences(nodes), [nodes]);
     // 扩展节点（对比/图表/调色）要读自己的上游才能渲染，经 Context 下发；
@@ -494,12 +494,12 @@ function InfiniteCanvasPage() {
     });
 
     const generation = useCanvasGenerationOrchestration({
-        pageUi,
-        projectId,
+        pageUi, projectId,
         linkedProjectId,
         domainProjectId: currentProject?.projectId,
         projectLoaded,
         localOnly,
+        readLiveCanvasContent, saveCanvasProject: () => saveCanvasProject({ requireRemote: true }),
         addedSkills,
         assets,
         nodes,
@@ -527,7 +527,7 @@ function InfiniteCanvasPage() {
         generateImageFromTextNode,
     } = generation;
 
-    const assistantContinuation = useCanvasAssistantContinuation(assistant, !readOnly && internalAssistantEnabled);
+    const assistantContinuation = useCanvasAssistantContinuation(assistant, !teamSession && !readOnly && internalAssistantEnabled);
     const { runAssistantProposal, assistantProposalFeedback, runningProposalIds } = useCanvasAssistantProposal({
         projectId,
         addedSkills,
@@ -543,7 +543,7 @@ function InfiniteCanvasPage() {
 
     const uploads = useCanvasUpload({
         pageUi,
-        canvasId: projectId,
+        canvasId: projectId, readOnly,
         domainProjectId: linkedProjectId,
         nodesRef,
         connectionsRef,
@@ -571,7 +571,7 @@ function InfiniteCanvasPage() {
         handleProjectAssetsInsert,
         handleProjectChapterInsert,
         handleUploadFiles,
-        handleUploadRequest,
+        handleUploadRequest, handleVideoReferenceUploadRequest,
         imageInputRef,
         openAssetsAtPosition,
         pasteSystemClipboard,
@@ -626,13 +626,13 @@ function InfiniteCanvasPage() {
         nodesRef,
         connectionsRef,
         selectedNodeIdsRef,
-        setNodes,
-        setConnections,
+        setNodes, setConnections,
         setRunningNodeId,
         startUploadStatus,
         startGenerationRequest,
         finishGenerationRequest,
         bindGenerationTask,
+        generateTeamImage: (nodeId, prompt) => handleGenerateNode(nodeId, "image", prompt),
     });
     const {
         prepareUpscaleResource,
@@ -662,8 +662,6 @@ function InfiniteCanvasPage() {
         generateEmotionNode,
         maskEditImageNode,
         maskEditNodeId,
-        mergeSelectedVideos,
-        mergeVideoProgress,
         saveAnnotatedImageNode,
         segmentRunningMode,
         inlineTrimNodeId,
@@ -685,16 +683,15 @@ function InfiniteCanvasPage() {
         upscaleNodeId,
         clearDeletedNodes: clearDeletedMediaToolNodes,
     } = mediaTools;
-
     const bindUpscaleTask = useCallback((task: GenerationTask, nodeId: string) => bindGenerationTask(nodeId, task), [bindGenerationTask]);
     const { startUpscaleBatch } = useCanvasUpscaleBatch({
-        pageUi,
-        projectId, nodesRef, connectionsRef, setNodes, setConnections,
+        pageUi, projectId, nodesRef, connectionsRef, setNodes, setConnections,
         prepareResource: prepareUpscaleResource, observeTask: observeAIUpscale, bindTask: bindUpscaleTask,
     });
+    const { startTeamUpscale, startTeamUpscaleBatch, recoverTeamUpscaleNode } = useTeamUpscale({ projectId, projectLoaded, nodesRef, connectionsRef, setNodes, setConnections, readLiveCanvasContent, saveCanvasProject, retrieveTaskResult: generation.retrieveTaskResult });
     const createUpscaleProcessingNode = useCallback((source: CanvasNodeData) => {
         if (!source.metadata?.content && !source.metadata?.storageKey) {
-            if (source.metadata?.workflowOperation?.id.endsWith(".ai-upscale")) void recoverAIUpscale(source).catch(error => message.error(generationErrorMessage(error)));
+            if (source.metadata?.workflowOperation?.id.endsWith(".ai-upscale") || (isTeamCanvasContext() && source.metadata?.generatedFromProcessingNodeId && source.metadata?.taskId)) void (isTeamCanvasContext() ? recoverTeamUpscaleNode(source) : recoverAIUpscale(source)).catch(error => { modal.warning({ title: "原任务待核对", content: generationErrorMessage(error), okText: "知道了" }); });
             else message.warning("请先选择可读取的图片或视频");
             return;
         }
@@ -705,8 +702,7 @@ function InfiniteCanvasPage() {
         setSelectedNodeIds(new Set([plan.processor.id]));
         setDialogNodeId(null);
         setToolbarNodeId(null);
-    }, [message, recoverAIUpscale, setConnections, setNodes]);
-
+    }, [message, modal, recoverAIUpscale, recoverTeamUpscaleNode, setConnections, setNodes, teamSession]);
     useEffect(() => {
         if (!projectLoaded) return;
         const controller = new AbortController();
@@ -733,7 +729,6 @@ function InfiniteCanvasPage() {
     );
 
     const {
-        alignSelectedNodes,
         autoArrangeCanvasNodes,
         arrangeSelectedNodes,
         spreadSelectedNodes,
@@ -743,7 +738,7 @@ function InfiniteCanvasPage() {
         createNode,
         createGenerationReplacement,
         createReferenceGroup,
-        createStoryboardGroup,
+        groupSelectedNodes,
         deleteConnection,
         deleteNodes,
         duplicateNode, duplicateNodesByDelta,
@@ -887,6 +882,7 @@ function InfiniteCanvasPage() {
         handleNodeTitleChange,
         openingBatchIds,
         saveNodeAsset,
+        saveSelectedAssets,
         setBatchPrimary,
         toggleBatchExpanded,
         toggleFrameCollapsed,
@@ -948,7 +944,7 @@ function InfiniteCanvasPage() {
         activeNodeId, angleNode, lightingNode, emotionNode, batchChildCountById, batchMotionById,
         canvasImageNodes, contextMenuNode, displayConnections, frameChildrenById, lodActive, lodEnterScale,
         lodNodes, maskEditNode, mentionReferencesByNodeId, nodeById, reduceMediaEffects, relatedHighlight,
-        resourceReferenceByNodeId, selectedNodeBounds, selectedVideoNodes, toolbarNode, visibleNodes,
+        resourceReferenceByNodeId, selectedNodeBounds, toolbarNode, visibleNodes,
     } = renderModel;
     lodActiveRef.current = lodActive;
     lodEnterScaleRef.current = lodEnterScale;
@@ -977,10 +973,10 @@ function InfiniteCanvasPage() {
             updateMediaNode: updateMediaNodeFromContent,
             openArtCritique,
             addPanoramaCaptureNode,
-            startUpscaleBatch,
-            recoverUpscaleResult: recoverAIUpscale,
+            startUpscaleBatch: isTeamCanvasContext() ? undefined : startUpscaleBatch, startTeamUpscale, startTeamUpscaleBatch,
+            recoverUpscaleResult: isTeamCanvasContext() ? recoverTeamUpscaleNode : recoverAIUpscale,
         }),
-        [addPanoramaCaptureNode, deleteNodeFromContent, downloadNodeImage, duplicateNodeFromContent, openArtCritique, replaceCanvasNodeMedia, updateMediaNodeFromContent, updateNodeFromContent, updateNodeMetadataFromContent, startUpscaleBatch, recoverAIUpscale],
+        [addPanoramaCaptureNode, deleteNodeFromContent, downloadNodeImage, duplicateNodeFromContent, openArtCritique, replaceCanvasNodeMedia, updateMediaNodeFromContent, updateNodeFromContent, updateNodeMetadataFromContent, startUpscaleBatch, startTeamUpscale, startTeamUpscaleBatch, recoverAIUpscale, recoverTeamUpscaleNode, teamSession],
     );
     const styles = useCanvasStyleWorkflow({
         pageUi,
@@ -1061,7 +1057,7 @@ function InfiniteCanvasPage() {
     useCanvasKeyboard({
         pageUi,
         projectId,
-        enabled: canvasKeyboardEnabled({ projectLoaded, previewActive: Boolean(versions.preview), directorNodeId, folderBrowserNodeId: nodeEditor.folderBrowserNodeId }),
+        enabled: !readOnly && !teamCanvases.busy && canvasKeyboardEnabled({ projectLoaded, previewActive: Boolean(versions.preview), directorNodeId, folderBrowserNodeId: nodeEditor.folderBrowserNodeId }),
         onToggleAssistant: focusMode || !internalAssistantEnabled ? undefined : toggleAssistant,
         nodesRef,
         selectedNodeIdsRef,
@@ -1086,6 +1082,8 @@ function InfiniteCanvasPage() {
         deleteNodes,
         deleteConnection,
         deselectCanvas,
+        duplicateSelectedNodes: () => duplicateNodesByDelta(Array.from(selectedNodeIdsRef.current), { x: 24, y: 24 }),
+        createReferenceGroup,
         zoomCanvasIn,
         zoomCanvasOut,
         autoArrangeCanvasNodes,
@@ -1144,9 +1142,9 @@ function InfiniteCanvasPage() {
             document={document} dialogs={dialogs} renderModel={renderModelRef.current} generation={generation}
             nodeEditor={nodeEditor} pageUi={pageUi} referenceActions={referenceActions}
             onFocusNode={focusCanvasNode} onCreateReplacement={createGenerationReplacement}
-            onNodeMouseDown={handleNodeMouseDown} />
+            onUploadVideoReference={handleVideoReferenceUploadRequest} onNodeMouseDown={handleNodeMouseDown} />
     ), [projectId, config.videoModel, document, dialogs, generation, nodeEditor, pageUi,
-        referenceActions, focusCanvasNode, createGenerationReplacement, handleNodeMouseDown]);
+        referenceActions, focusCanvasNode, createGenerationReplacement, handleVideoReferenceUploadRequest, handleNodeMouseDown]);
 
     const renderCanvasNodeContent = useCallback((node: CanvasNodeData) => (
         <CanvasProjectNodeContent node={node} projectId={projectId} readOnly={readOnly}
@@ -1163,6 +1161,7 @@ function InfiniteCanvasPage() {
 
     const retryCanvasNode = useCallback(
         (node: CanvasNodeData) => {
+            if (isTeamCanvasContext() && (node.metadata?.workflowOperation?.id.endsWith(".ai-upscale") || (node.metadata?.generatedFromProcessingNodeId && node.metadata?.taskId))) { void recoverTeamUpscaleNode(node).catch(error => { modal.warning({ title: "原任务待核对", content: generationErrorMessage(error), okText: "知道了" }); }); return; }
             if (node.metadata?.workflowOperation?.id.endsWith(".ai-upscale")) {
                 const processor = nodesRef.current.find(item => item.id === node.metadata?.generatedFromProcessingNodeId);
                 if (node.metadata.taskId) void recoverAIUpscale(node).catch(error => message.error(generationErrorMessage(error)));
@@ -1202,7 +1201,7 @@ function InfiniteCanvasPage() {
             }
             void handleRetryNode(node);
         },
-        [generateScriptRows, handleRetryNode, message, nodesRef, reconcileImageBatchRootNode, retryDepthCaptureNode, retryImageBatchChildren, setGenerationHistoryOpen, recoverAIUpscale, startUpscaleBatch],
+        [generateScriptRows, handleRetryNode, message, modal, nodesRef, reconcileImageBatchRootNode, retryDepthCaptureNode, retryImageBatchChildren, setGenerationHistoryOpen, recoverAIUpscale, recoverTeamUpscaleNode, startUpscaleBatch, teamSession],
     );
 
     // 改动卡片的「在画布上查看」：选中这些节点并把视野带过去，再点亮一下。
@@ -1329,12 +1328,13 @@ function InfiniteCanvasPage() {
             </main>
         );
     if (!projectLoaded) return <CanvasRefreshShell />;
-
     return (
         <>
             {projectMenu.deletingCanvas ? <CanvasDeleteConfirmation title="删除画布？"
-                description={`将删除「${projectMenu.deletingCanvasTitle}」，里面的节点和连线也会一起移除。`}
+                description={teamSession ? `将删除「${currentProject?.title || "该画布"}」及其中的节点和连线；团队素材和任务记录会保留，其他成员尚未保存的草稿无法自动恢复。` : `将删除「${projectMenu.deletingCanvasTitle}」，里面的节点和连线也会一起移除。`}
                 onCancel={projectMenu.cancelDeleteCanvas} onConfirm={projectMenu.confirmDeleteCanvas} /> : null}
+            {teamCanvases.pendingDeletion ? <CanvasDeleteConfirmation title="删除画布？" description={`将删除「${teamCanvases.pendingDeletion.title}」及其中的节点和连线；团队素材和任务记录会保留，其他成员尚未保存的草稿无法自动恢复。`} onCancel={teamCanvases.cancelDeleteCanvas} onConfirm={teamCanvases.confirmDeleteCanvas} /> : null}
+            {teamSession?.auth.member.role === "viewer" && viewerTimelineOpen ? <CanvasTimelineReadOnlyDialog open title={currentProject?.title || "成片"} nodes={nodes} timeline={currentProject?.timeline || null} onClose={() => setViewerTimelineOpen(false)} /> : null}
             <a
                 href="#canvas-main"
                 onClick={(event) => {
@@ -1345,9 +1345,11 @@ function InfiniteCanvasPage() {
             >
                 跳转到画布主内容
             </a>
-            <main ref={canvasMainRef} id="canvas-main" data-canvas-readonly={readOnly ? "true" : "false"} data-libtv-readonly-dense={searchParams.get("fixture") === "libtv-readonly-dense" ? "true" : "false"} tabIndex={-1} className="flex h-full min-h-0 overflow-hidden outline-none" style={{ background: resolvedCanvasAppearance.background, color: theme.node.text }}>
+            {teamCanvases.feedback || teamCanvases.listError ? <div className="pointer-events-none fixed left-1/2 top-16 z-[var(--z-toast)] w-[32rem] max-w-[calc(100vw-2rem)] -translate-x-1/2" data-canvas-no-zoom><Alert showIcon closable styles={{ close: { pointerEvents: "auto" } }} type={teamCanvases.feedback?.type ?? "error"} title={teamCanvases.feedback?.text || teamCanvases.listError} onClose={teamCanvases.clearFeedback} /></div> : null}
+            {teamCanvases.busy ? <div role="status" className="fixed inset-0 z-[var(--z-toast)] flex items-center justify-center bg-black/20 text-white">正在处理团队画布…</div> : null}
+            <main ref={canvasMainRef} id="canvas-main" inert={teamCanvases.busy} aria-busy={teamCanvases.busy} data-canvas-readonly={readOnly ? "true" : "false"} data-team-canvas={teamSession ? "true" : undefined} data-libtv-readonly-dense={searchParams.get("fixture") === "libtv-readonly-dense" ? "true" : "false"} tabIndex={-1} className="flex h-full min-h-0 overflow-hidden outline-none" style={{ background: resolvedCanvasAppearance.background, color: theme.node.text }}>
                 {!focusMode && !versions.preview && shortDramaEnabled && currentProject?.projectId ? (
-                    <CanvasProjectSidebar projectId={currentProject.projectId} detail={linkedProjectQuery.data} onAddChapter={handleProjectChapterInsert} onLocateStyle={locateProjectStyleNode} onOpenAssets={() => openProjectAssets()} />
+                    <CanvasProjectSidebar projectId={currentProject.projectId} detail={linkedProjectQuery.data} onAddChapter={handleProjectChapterInsert} onLocateStyle={locateProjectStyleNode} onEditStyle={teamSession && !readOnly ? () => setStylePickerOpen(true) : undefined} onOpenAssets={() => openProjectAssets()} />
                 ) : null}
                 <CanvasOverlayLayerProvider>
                     <div className="canvas-editor-shell relative flex min-w-0 flex-1" data-canvas-editor-panel-open={dialogNode || textEditorNodeId ? "true" : "false"} data-canvas-toolbar-node={toolbarNode?.id || undefined}>
@@ -1370,12 +1372,14 @@ function InfiniteCanvasPage() {
                                         setScriptEditorNodeId(null);
                                     }
                                 }}
-                                syncStatus={<CanvasSyncStatus projectId={projectId} onLoadLatest={reloadLatestCanvasProject} onOpenVersions={openVersions} />}
+                                syncStatus={teamSession?.auth.member.role === "viewer" ? <span>团队只读 <Button type="link" size="small" disabled={!projectLoaded} onClick={() => setViewerTimelineOpen(true)}>查看时间线</Button></span> : teamSession && readOnly ? <span>团队只读</span> : <CanvasSyncStatus projectId={projectId} onLoadLatest={reloadLatestCanvasProject} onOpenVersions={openVersions} />}
                                 readOnly={readOnly}
-                                onDuplicateProject={projectMenu.duplicateCurrentProject}
+                                teamMode={Boolean(teamSession)} onExportTeamCanvases={teamSession ? teamCanvases.exportCanvases : undefined}
+                                {...(teamSession ? { onImportTeamCanvases: teamCanvases.importCanvases, repeatTeamImport: Boolean(teamCanvases.repeatImport), onConfirmRepeatTeamImport: () => { if (teamCanvases.repeatImport) void teamCanvases.importCanvases(teamCanvases.repeatImport.archive, teamCanvases.repeatImport); }, onCancelRepeatTeamImport: teamCanvases.cancelRepeatImport } : {})}
+                                onDuplicateProject={teamSession ? undefined : projectMenu.duplicateCurrentProject}
                                 versionsOpen={versions.open}
                                 onToggleVersions={toggleVersions}
-                                onOpenWorkflows={readOnly ? undefined : () => workflowsRef.current?.toggleLibrary()}
+                                onOpenWorkflows={readOnly && !teamSession ? undefined : () => workflowsRef.current?.toggleLibrary()}
                                 workflowsOpen={workflowLibraryOpen}
                                 assistantOpen={rightPanel === "assistant"}
                                 onToggleAssistant={internalAssistantEnabled ? toggleAssistant : undefined}
@@ -1390,15 +1394,15 @@ function InfiniteCanvasPage() {
                                 onCancelTitleEditing={projectMenu.cancelTitleEditing}
                                 canUndo={historyState.canUndo}
                                 canRedo={historyState.canRedo}
-                                onCreateCanvas={createAndOpenCanvas}
-                                projectCanvases={canvasProjects}
+                                onCreateCanvas={teamSession ? () => void teamCanvases.createCanvas() : createAndOpenCanvas}
+                                projectCanvases={teamSession ? (teamCanvases.canvases.length ? teamCanvases.canvases.map((canvas) => canvas.id === projectId ? { ...canvas, title: currentProject?.title || canvas.title } : canvas) : [{ id: projectId, title: currentProject?.title || "未命名画布" }]) : canvasProjects}
                                 currentCanvasId={projectId}
-                                onSwitchCanvas={(id) => navigate(`/canvas/${id}`)}
-                                onOpenCanvasInNewWindow={projectMenu.openCanvasInNewWindow}
-                                onRenameCanvas={projectMenu.renameCanvas}
-                                onDuplicateCanvas={projectMenu.duplicateCanvas}
-                                onDeleteCanvas={projectMenu.requestDeleteCanvas}
-                                onDeleteProject={() => projectMenu.requestDeleteCanvas(projectId)}
+                                onSwitchCanvas={(id) => { if (teamSession) void teamCanvases.switchCanvas(id); else navigate(`/canvas/${id}`); }}
+                                onOpenCanvasInNewWindow={teamSession ? undefined : projectMenu.openCanvasInNewWindow}
+                                onRenameCanvas={teamSession ? (id, title) => { if (id === projectId) return renameCurrentProject(title); return teamCanvases.renameCanvas(id, title); } : projectMenu.renameCanvas}
+                                onDuplicateCanvas={teamSession ? (id) => void teamCanvases.duplicateCanvas(id) : projectMenu.duplicateCanvas}
+                                onDeleteCanvas={teamSession ? (teamSession.auth.member.role === "admin" ? (id) => { if (id === projectId) projectMenu.requestDeleteCanvas(id); else void teamCanvases.requestDeleteCanvas(id); } : undefined) : projectMenu.requestDeleteCanvas}
+                                onDeleteProject={teamSession && teamSession.auth.member.role !== "admin" ? undefined : () => projectMenu.requestDeleteCanvas(projectId)}
                                 onSave={() => void saveCanvasProject()}
                                 onForceSave={confirmForceSaveCanvas}
                                 localOnly={localOnly}
@@ -1433,7 +1437,7 @@ function InfiniteCanvasPage() {
                         <div className="relative flex min-h-0 min-w-0 flex-1">
                             <div className="relative min-w-0 flex-1 overflow-hidden">
                                 <InfiniteCanvas
-                                    interactive={!versions.preview && !readOnly}
+                                    interactive={!versions.preview}
                                     containerRef={containerRef}
                                     viewport={viewport}
                                     appearance={canvasAppearance}
@@ -1475,15 +1479,15 @@ function InfiniteCanvasPage() {
                                     }
                                     onViewportChange={handleViewportChange}
                                     onViewportPreviewChange={handleViewportPreviewChange}
-                                    onCanvasMouseDown={handleCanvasMouseDown}
-                                    boxSelectEnabled={canvasTool === "box-select"}
-                                    onCanvasDoubleClick={handleCanvasDoubleClick}
+                                    onCanvasMouseDown={readOnly ? undefined : handleCanvasMouseDown}
+                                    boxSelectEnabled={!readOnly && canvasTool === "box-select"}
+                                    onCanvasDoubleClick={readOnly ? undefined : handleCanvasDoubleClick}
                                     onCanvasDeselect={deselectCanvas}
-                                    onContextMenu={handleCanvasContextMenu}
-                                    onDrop={handleDrop}
-                                    onFileDragEnter={handleFileDragEnter}
-                                    onFileDragLeave={handleFileDragLeave}
-                                    onFileDragOver={handleFileDragOver}
+                                    onContextMenu={readOnly ? undefined : handleCanvasContextMenu}
+                                    onDrop={readOnly ? undefined : handleDrop}
+                                    onFileDragEnter={readOnly ? undefined : handleFileDragEnter}
+                                    onFileDragLeave={readOnly ? undefined : handleFileDragLeave}
+                                    onFileDragOver={readOnly ? undefined : handleFileDragOver}
                                 >
                                     <CanvasNodeActionContext.Provider value={canvasNodeActions}>
                                         <CanvasNodeGraphContext.Provider value={nodeGraphContext}>
@@ -1491,7 +1495,7 @@ function InfiniteCanvasPage() {
                                                 containerRef={containerRef}
                                                 connectionApproach={connectionApproach}
                                                 projectId={projectId} readOnly={readOnly}
-                                                viewportScale={viewport.k}
+                                                viewportScale={viewport.k} readOnlyViewport={{ ...(virtualizationViewport ?? viewport), ...size }} readOnlyConnections={connections}
                                                 displayConnections={renderedConnections} spotlightConnections={!showConnections}
                                                 selectedConnectionId={selectedConnectionId}
                                                 relatedConnectionIds={relatedHighlight.connectionIds}
@@ -1530,6 +1534,7 @@ function InfiniteCanvasPage() {
                                                 onConnectionSelect={handleConnectionSelect}
                                                 onConnectionContextMenu={handleConnectionContextMenu}
                                                 onNodeMouseDown={handleNodeMouseDown}
+                                                onReadOnlyNodeSelect={(id) => { setSelectedNodeIds(new Set([id])); setSelectedConnectionId(null); }}
                                                 onNodeHoverStart={handleCanvasNodeHoverStart}
                                                 onNodeHoverEnd={handleCanvasNodeHoverEnd}
                                                 onConnectStart={handleConnectStart}
@@ -1570,11 +1575,11 @@ function InfiniteCanvasPage() {
                                     </CanvasNodeActionContext.Provider>
                                 </InfiniteCanvas>
 
-                                <CanvasActiveTaskPanel tasks={activeTasks} onCancelTask={cancelCanvasTask} topInset={focusMode ? "var(--space-3)" : "var(--canvas-topbar-offset)"} />
+                                {!readOnly ? <CanvasActiveTaskPanel tasks={activeTasks} onCancelTask={cancelCanvasTask} topInset={focusMode ? "var(--space-3)" : "var(--canvas-topbar-offset)"} /> : null}
 
                                 {focusMode ? (
                                     <CanvasFocusModeBar
-                                        syncStatus={<CanvasSyncStatus projectId={projectId} onLoadLatest={reloadLatestCanvasProject} onOpenVersions={openVersions} />}
+                                        syncStatus={teamSession?.auth.member.role === "viewer" ? <span>团队只读 <Button type="link" size="small" disabled={!projectLoaded} onClick={() => setViewerTimelineOpen(true)}>查看时间线</Button></span> : teamSession && readOnly ? <span>团队只读</span> : <CanvasSyncStatus projectId={projectId} onLoadLatest={reloadLatestCanvasProject} onOpenVersions={openVersions} />}
                                         versionsOpen={versions.open}
                                         onToggleVersions={toggleVersions}
                                         dockRevealed={focusDockRevealed}
@@ -1703,7 +1708,7 @@ function InfiniteCanvasPage() {
                                 node={dialogNode}
                                 viewport={viewport}
                                 containerRef={containerRef}
-                                panelHeight={dialogNode.type === CanvasNodeType.Text ? 148 : undefined}
+                                panelHeight={dialogNode.type === CanvasNodeType.Text ? 148 : dialogNode.type === CanvasNodeType.Video ? 238 : undefined}
                                 allowOverflow={dialogNode.type !== CanvasNodeType.Config}
                                 // Media composers follow the LibTV layout: keep the prompt
                                 // panel attached below the node instead of flipping above it
@@ -1749,21 +1754,18 @@ function InfiniteCanvasPage() {
                                 anchorRef={selectionBoundsElementRef}
                                 containerRef={containerRef}
                                 count={selectedNodeBounds.count}
-                                selectedVideoCount={selectedVideoNodes.length}
-                                mergingVideos={Boolean(mergeVideoProgress)}
-                                onAlign={alignSelectedNodes}
-                                onArrange={arrangeSelectedNodes} onPackToFolder={packSelectedIntoFolder}
-                                onCreateStoryboard={createStoryboardGroup}
-                                onCreateReferenceGroup={createReferenceGroup}
-                                onBatchConnect={() => beginBatchConnectionMode(Array.from(selectedNodeIds))}
-                                onMergeVideos={() => void mergeSelectedVideos()}
-                                onAskAssistant={askSelectedNodes}
-                                onSaveWorkflow={readOnly ? undefined : () => workflowsRef.current?.saveSelection()}
+                                readOnly={readOnly || Boolean(versions.preview)}
+                                isProjectLinked={Boolean(currentProject?.projectId)} nodes={nodes} selectedNodeIds={selectedNodeIds}
+                                onArrange={arrangeSelectedNodes}
+                                onSaveAssets={saveSelectedAssets}
+                                onDuplicate={() => { duplicateNodesByDelta(Array.from(selectedNodeIdsRef.current), { x: 24, y: 24 }); }}
+                                onGroup={groupSelectedNodes}
+                                onDownload={(downloadable) => downloadSelectedCanvasMedia(downloadable, message)}
                             />
                         ) : null}
 
                         <CanvasNodeToolbar
-                            node={isCanvasNodeMoving || nodeImageSettingsOpen || annotationNodeId || maskEditNodeId || emotionNodeId || angleNodeId || (dialogNode && !isCanvasMediaResultNode(dialogNode)) || textEditorNodeId ? null : toolbarNode}
+                            node={readOnly || isCanvasNodeMoving || nodeImageSettingsOpen || annotationNodeId || maskEditNodeId || emotionNodeId || angleNodeId || (dialogNode && !isCanvasMediaResultNode(dialogNode)) || textEditorNodeId ? null : toolbarNode}
                             workspaceMode={workspaceMode}
                             viewport={viewport}
                             containerRef={containerRef}
@@ -1821,7 +1823,7 @@ function InfiniteCanvasPage() {
                                 <CanvasAssetTray
                                     libraryAssets={assets.filter((asset): asset is Extract<typeof asset, { kind: "image" | "video" | "audio" | "text" }> => ["image", "video", "audio", "text"].includes(asset.kind))}
                                     canvasImages={canvasImageNodes}
-                                    showLibrary={!currentProject?.projectId}
+                                    showLibrary={!currentProject?.projectId} libraryLabel={teamSession ? "团队素材库" : undefined}
                                     activeNodeId={selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null}
                                     onInsertAsset={(asset) => void handleAssetsInsert([localAssetToInsertPayload(asset)])}
                                     onFocusCanvasImage={focusCanvasImageNode}
@@ -1832,7 +1834,7 @@ function InfiniteCanvasPage() {
                                     containerRef={containerRef}
                                     onScaleChange={setZoomScale}
                                     onFitContent={fitCanvasContent}
-                                    onAutoArrange={autoArrangeCanvasNodes}
+                                    onAutoArrange={readOnly ? undefined : autoArrangeCanvasNodes}
                                     snapToGrid={snapToGrid}
                                     onSnapToGridChange={changeSnapToGrid}
                                     showConnections={showConnections}
@@ -1883,7 +1885,7 @@ function InfiniteCanvasPage() {
                             onDuplicate={duplicateNode}
                             onDeleteNode={(nodeId) => deleteNodes(new Set([nodeId]))}
                             onDeleteConnection={deleteConnection}
-                            onSaveAsset={(node) => void saveNodeAsset(node)}
+                            onSaveAsset={(node) => void saveNodeAsset(node)} onDownload={downloadNodeImage}
                             onViewMedia={(node) => setPreviewNodeId(node.id)}
                             onEditText={openTextNodeEditor}
                             onOpenDrawing={openDrawingNode}

@@ -47,13 +47,14 @@ type CanvasAssetTrayProps = {
     libraryAssets: TrayAsset[];
     canvasImages: CanvasNodeData[];
     showLibrary?: boolean;
+    libraryLabel?: string;
     activeNodeId?: string | null;
     onInsertAsset: (asset: TrayAsset) => void;
     onFocusCanvasImage: (nodeId: string) => void;
     libtvReadonlyDense?: boolean;
 };
 
-export function CanvasAssetTray({ libraryAssets, canvasImages, showLibrary = true, activeNodeId, onInsertAsset, onFocusCanvasImage, libtvReadonlyDense = false }: CanvasAssetTrayProps) {
+export function CanvasAssetTray({ libraryAssets, canvasImages, showLibrary = true, libraryLabel = "个人资产库", activeNodeId, onInsertAsset, onFocusCanvasImage, libtvReadonlyDense = false }: CanvasAssetTrayProps) {
     const theme = canvasThemes[useActiveTheme()];
     const reducedMotion = useReducedMotion();
     const { bringToFront, zIndex } = useCanvasOverlayLayer("asset-tray", "var(--z-panel)");
@@ -215,7 +216,7 @@ export function CanvasAssetTray({ libraryAssets, canvasImages, showLibrary = tru
                         </div>
 
                         <div className={cn("relative grid gap-1 rounded-[var(--r-lg)] p-0.5", showLibrary ? "grid-cols-2" : "grid-cols-1")} style={{ background: theme.spatial.surface }}>
-                            {showLibrary ? <TrayTabButton active={tab === "library"} label={`个人资产库 ${libraryAssets.length}`} theme={theme} onClick={() => setTab("library")} /> : null}
+                            {showLibrary ? <TrayTabButton active={tab === "library"} label={`${libraryLabel} ${libraryAssets.length}`} theme={theme} onClick={() => setTab("library")} /> : null}
                             <TrayTabButton active={tab === "canvas"} label={`当前画布 ${canvasImages.length}`} theme={theme} onClick={() => setTab("canvas")} />
                         </div>
 

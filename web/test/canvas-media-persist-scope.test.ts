@@ -252,7 +252,7 @@ describe("persistOwnedCanvasMediaNodes interior ownership", () => {
                 },
                 error: (text) => { errors.push(text); },
             }))).rejects.toThrow("flush failed");
-            expect(errors).toEqual(["媒体结果已生成，但本地画布保存失败：flush failed"]);
+            expect(errors).toEqual(["媒体节点保存到本地画布失败：flush failed"]);
         } finally {
             restore();
         }
@@ -455,7 +455,9 @@ describe("recoverOwnedDepthCaptureNodes ownership", () => {
 describe("owned canvas persist and recover callbacks", () => {
     test("reopening a stale failure restores running state then records the real local failure", async () => {
         const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-        Object.defineProperty(globalThis, "window", { configurable: true, value: { setTimeout: (callback: () => void) => { queueMicrotask(callback); return 0; }, clearTimeout: () => {} } });
+        const testWindow = { setTimeout: (callback: () => void) => { queueMicrotask(callback); return 0; }, clearTimeout: () => {}, parent: undefined as unknown, location: { search: "" } };
+        testWindow.parent = testWindow;
+        Object.defineProperty(globalThis, "window", { configurable: true, value: testWindow });
         const restore = switchScope("owner-a");
         const node = depthNode("depth-1", { status: "error", errorDetails: "任务执行超时，请稍后重试" });
         const nodesRef = { current: [node] };

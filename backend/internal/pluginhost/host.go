@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"infinite-canvas/backend/internal/assistantruntime"
+	"infinite-canvas/backend/internal/outbound"
 )
 
 const (
@@ -74,6 +75,9 @@ func UseCommandForTesting(node, script string) func() {
 }
 
 func (h *Host) Do(ctx context.Context, call Call, out any) error {
+	if outbound.IsPersonalEgress(ctx) {
+		return errors.New("个人工作区暂不支持插件脚本生成接口")
+	}
 	if timeout, ok := methodTimeouts[call.Method]; ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)

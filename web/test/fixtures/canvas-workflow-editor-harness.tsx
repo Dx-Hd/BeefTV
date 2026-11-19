@@ -3,6 +3,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App, ConfigProvider } from "antd";
 import { CanvasWorkflowEditor } from "@/pages/canvas/canvas-workflow-editor";
 import type { CanvasWorkflow, WorkflowOperation } from "@/services/api/canvas-workflows";
+import { startTeamCanvasSession } from "@/services/team-canvas-session";
+import type { TeamSession } from "@/services/api/team-member";
+
+if (new URLSearchParams(window.location.search).has("team")) {
+    startTeamCanvasSession({ session: "synthetic-session", member: { id: "member", teamId: "team", role: "editor", active: true } } as TeamSession, "canvas");
+}
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
@@ -23,8 +29,10 @@ const operations: WorkflowOperation[] = [
         name: "生成图片",
         outputType: "image",
         fields: [
+            { key: "modelOption", label: "生成模型", type: "select", options: [{ value: "fixture::image", label: "图片模型" }] },
             { key: "prompt", label: "提示词", type: "textarea" },
-            { key: "size", label: "比例", type: "select", options: [{ value: "1:1", label: "1:1" }] },
+            { key: "size", label: "尺寸", type: "string" },
+            { key: "quality", label: "质量", type: "string" },
         ],
         inputs: [],
     },

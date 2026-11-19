@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,8 +11,10 @@ import (
 	"testing"
 
 	"infinite-canvas/backend/internal/beeftv"
+	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/modelcatalog"
+	"infinite-canvas/backend/internal/taskruntime"
 )
 
 const portraitTestQuote = `{"currency":"CNY","mode":"tokens","rates":{"720p":{"output":69,"reference_video":42}}}`
@@ -112,7 +115,7 @@ func TestPortraitQuoteManagedAdmission(t *testing.T) {
 	}
 }
 
-func TestPortraitQuoteRetryChecksCurrentCatalogEvenWithOldProviderID(t *testing.T) {
+func TestPortraitQuoteRetryRequiresCurrentCatalogAndUnsentRequest(t *testing.T) {
 	for _, providerID := range []string{"", "previously-accepted-provider-task"} {
 		t.Run(providerID, func(t *testing.T) {
 			s, db, _, _ := creationTestService(t)
@@ -121,7 +124,11 @@ func TestPortraitQuoteRetryChecksCurrentCatalogEvenWithOldProviderID(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := db.Model(&model.Task{}).Where("id = ?", created.ID).Updates(map[string]any{"status": model.TaskStatusFailed, "error": "rate limit exceeded", "provider_request_id": providerID}).Error; err != nil {
+			stage := taskruntime.StageRequestNotSent
+			if providerID != "" {
+				stage = "任务失败"
+			}
+			if err := db.Model(&model.Task{}).Where("id = ?", created.ID).Updates(map[string]any{"status": model.TaskStatusFailed, "stage": stage, "error": "rate limit exceeded", "provider_request_id": providerID}).Error; err != nil {
 				t.Fatal(err)
 			}
 			savePortraitTestCatalog(t, s, "custom", "seedance-2.0-portrait", "")
@@ -134,6 +141,17 @@ func TestPortraitQuoteRetryChecksCurrentCatalogEvenWithOldProviderID(t *testing.
 			}
 			savePortraitTestCatalog(t, s, "custom", "seedance-2.0-portrait", portraitTestQuote)
 			retried, err := s.TaskService().Retry("user", created.ID)
+			if providerID != "" {
+				var conflict *kernel.AppError
+				if !errors.As(err, &conflict) || conflict.Code != kernel.CodeConflict {
+					t.Fatalf("accepted task retry must conflict: %v", err)
+				}
+				after, err := s.repo.Task(created.ID)
+				if err != nil || after.Status != stored.Status || after.ProviderRequestID != providerID || after.RouteRun != stored.RouteRun {
+					t.Fatalf("accepted task changed after retry: %v", err)
+				}
+				return
+			}
 			if err != nil || retried.Status != model.TaskStatusQueued || retried.ProviderRequestID != "" {
 				t.Fatalf("fresh retry failed: %v", err)
 			}

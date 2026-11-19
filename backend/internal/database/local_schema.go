@@ -9,13 +9,14 @@ import (
 	"strings"
 	"time"
 
+	"infinite-canvas/backend/internal/artcritique"
 	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/model"
 
 	"gorm.io/gorm"
 )
 
-const CurrentSchemaVersion int64 = 29
+const CurrentSchemaVersion int64 = 58
 
 type localSchemaMigration struct {
 	Version   int64 `gorm:"primaryKey;autoIncrement:false"`
@@ -38,12 +39,12 @@ type SchemaStatus struct {
 	Ready    bool  `json:"ready"`
 }
 
-// LocalModels is the complete native-app persistence surface. SaaS identity,
-// billing, payments, object-storage settings, announcements, public shares,
-// and managed model catalogs are deliberately absent.
+// LocalModels is the native workspace persistence surface, including team membership and points.
+// Hosted payments, announcements, public shares, and managed catalogs remain separate.
 func LocalModels() []any {
 	return []any{
 		&model.Workspace{}, &model.IDSequence{}, &model.SystemSetting{}, &model.UserDailyActivity{},
+		&model.Team{}, &model.TeamMember{}, &model.TeamInvitation{}, &model.TeamSession{}, &model.TeamGroup{}, &model.TeamGroupMember{}, &model.TeamPointAccount{}, &model.TeamPointEvent{}, &model.TeamGenerationCharge{}, &model.TeamGenerationBatch{}, &model.TeamMemberPointLimit{},
 		&model.ModelChannel{}, &model.ChannelModel{}, &model.ChannelModelVariant{}, &model.ApiCallLog{},
 		&model.LogicalModel{}, &model.LogicalModelRevision{}, &model.LogicalModelRoute{}, &model.RouteAttempt{},
 		&model.ImageSubmission{},
@@ -64,6 +65,9 @@ func LocalModels() []any {
 		&model.CreationConversation{},
 		&model.CanvasLibraryFolder{}, &model.CanvasDrawing{},
 		&model.CanvasWorkflow{}, &model.CanvasWorkflowRun{}, &model.CanvasWorkflowResource{}, &model.CanvasWorkflowRevision{},
+		&model.TeamCanvasWorkflow{}, &model.TeamCanvasWorkflowRevision{}, &model.TeamTextSubmission{}, &model.TeamCanvasWorkflowRun{}, &model.TeamCanvasWorkflowRunStep{},
+		&model.TeamAssistantTurn{}, &model.TeamAssistantOperation{}, &model.TeamAssistantReceipt{}, &model.TeamAssistantModelProposal{}, &model.TeamAssistantModelCall{}, &model.TeamCanvasImport{}, &model.TeamCanvasCopyReceipt{}, &model.TeamCanvasStoryboardRun{}, &model.TeamUpscaleSubmission{}, &model.TeamTranscriptionQuote{}, &model.TeamTranscriptionSubmission{},
+		&artcritique.Run{}, &artcritique.Stage{}, &model.TeamSkillGrant{},
 		&model.PromptTemplate{}, &model.UserPromptCustomization{},
 		&model.Task{}, &model.CreationRun{}, &model.CreationSubmission{}, &model.TaskTextDelta{}, &model.TaskLog{}, &model.Result{},
 	}
@@ -145,6 +149,136 @@ func canonicalLocalMigrations() []localMigration {
 		// 失败类目在失败那一刻算一次并随任务保存；旧任务留空，读取时仍按旧文案归类。
 		{version: 29, name: "task-failure-category", apply: func(tx *gorm.DB) error {
 			return ensureSQLiteColumn(tx, "tasks", "error_code", "TEXT")
+		}},
+		{version: 30, name: "team-membership", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.Team{}, &model.TeamMember{}, &model.TeamInvitation{}, &model.TeamSession{}, &model.TeamGroup{}, &model.TeamGroupMember{}, &model.TeamPointAccount{}, &model.TeamPointEvent{})
+		}},
+		{version: 31, name: "team-generation-charges", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamGenerationCharge{})
+		}},
+		{version: 32, name: "team-member-point-limits", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamMemberPointLimit{})
+		}},
+		{version: 33, name: "team-image-generation-charges", apply: func(tx *gorm.DB) error {
+			if err := ensureSQLiteColumn(tx, "dxtv_team_generation_charges", "kind", "TEXT NOT NULL DEFAULT 'video'"); err != nil {
+				return err
+			}
+			return ensureSQLiteColumn(tx, "dxtv_team_generation_charges", "quality", "TEXT NOT NULL DEFAULT ''")
+		}},
+		{version: 34, name: "team-audio-generation-charges", apply: func(tx *gorm.DB) error {
+			for _, column := range []struct{ name, definition string }{
+				{"audio_voice", "TEXT NOT NULL DEFAULT ''"},
+				{"audio_format", "TEXT NOT NULL DEFAULT ''"},
+				{"text_characters", "INTEGER NOT NULL DEFAULT 0"},
+				{"points_per_thousand", "INTEGER NOT NULL DEFAULT 0"},
+				{"api_cost_micros_per_thousand", "INTEGER NOT NULL DEFAULT 0"},
+			} {
+				if err := ensureSQLiteColumn(tx, "dxtv_team_generation_charges", column.name, column.definition); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{version: 35, name: "team-video-aspect-ratio", apply: func(tx *gorm.DB) error {
+			return ensureSQLiteColumn(tx, "dxtv_team_generation_charges", "aspect_ratio", "TEXT NOT NULL DEFAULT ''")
+		}},
+		{version: 36, name: "team-image-reference", apply: func(tx *gorm.DB) error {
+			return ensureSQLiteColumn(tx, "dxtv_team_generation_charges", "image_reference_key", "TEXT NOT NULL DEFAULT ''")
+		}},
+		{version: 37, name: "team-video-audio", apply: func(tx *gorm.DB) error {
+			return ensureSQLiteColumn(tx, "dxtv_team_generation_charges", "generate_audio", "INTEGER NOT NULL DEFAULT 0")
+		}},
+		{version: 38, name: "team-image-reference-snapshots", apply: func(tx *gorm.DB) error {
+			var charges []struct {
+				ID                string
+				ImageReferenceKey string
+			}
+			if err := tx.Table("dxtv_team_generation_charges").Select("id", "image_reference_key").Where("image_reference_key LIKE ?", "resource:%").Find(&charges).Error; err != nil {
+				return err
+			}
+			for _, charge := range charges {
+				if err := tx.Table("dxtv_team_generation_charges").Where("id = ?", charge.ID).Update("image_reference_key", model.TeamImageReferenceSnapshot([]string{charge.ImageReferenceKey})).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{version: 39, name: "team-media-reference-snapshots", apply: func(tx *gorm.DB) error {
+			return ensureSQLiteColumn(tx, "dxtv_team_generation_charges", "media_reference_snapshot", "TEXT NOT NULL DEFAULT ''")
+		}},
+		{version: 40, name: "team-image-advanced-options", apply: func(tx *gorm.DB) error {
+			if err := ensureSQLiteColumn(tx, "dxtv_team_generation_charges", "has_mask", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+				return err
+			}
+			return ensureSQLiteColumn(tx, "dxtv_team_generation_charges", "transparent_background", "INTEGER NOT NULL DEFAULT 0")
+		}},
+		{version: 41, name: "team-generation-batches", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamGenerationBatch{})
+		}},
+		{version: 42, name: "team-audio-advanced-options", apply: func(tx *gorm.DB) error {
+			for _, column := range []string{"audio_speed", "audio_pitch", "audio_volume"} {
+				if err := ensureSQLiteColumn(tx, "dxtv_team_generation_charges", column, "TEXT NOT NULL DEFAULT ''"); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{version: 43, name: "team-image-send-fence", apply: func(tx *gorm.DB) error {
+			if err := ensureSQLiteColumn(tx, "image_submissions", "team_send_token", "TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+			if err := ensureSQLiteColumn(tx, "image_submissions", "team_send_expires_at", "DATETIME"); err != nil {
+				return err
+			}
+			if err := ensureSQLiteColumn(tx, "image_submissions", "team_send_state", "TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+			return markLegacyTeamSendsUncertain(tx)
+		}},
+		{version: 44, name: "team-self-registration", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamUser{}, &model.TeamUserSession{}, &model.TeamMember{})
+		}},
+		{version: 45, name: "team-canvas-workflow-templates", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamCanvasWorkflow{}, &model.TeamCanvasWorkflowRevision{})
+		}},
+		{version: 46, name: "team-text-send-fence", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamTextSubmission{})
+		}},
+		{version: 47, name: "team-canvas-workflow-runs", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamCanvasWorkflowRun{})
+		}},
+		{version: 48, name: "team-canvas-workflow-run-steps", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamCanvasWorkflowRunStep{})
+		}},
+		{version: 49, name: "team-assistant-calls", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamAssistantTurn{}, &model.TeamAssistantOperation{}, &model.TeamAssistantReceipt{}, &model.TeamAssistantModelProposal{}, &model.TeamAssistantModelCall{})
+		}},
+		{version: 50, name: "team-canvas-imports", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamCanvasImport{})
+		}},
+		{version: 51, name: "team-canvas-copy-receipts", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamCanvasCopyReceipt{})
+		}},
+		{version: 52, name: "team-canvas-storyboard-runs", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamCanvasStoryboardRun{})
+		}},
+		{version: 53, name: "team-upscale-submissions", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamUpscaleSubmission{})
+		}},
+		{version: 54, name: "team-transcription-submissions", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamTranscriptionQuote{}, &model.TeamTranscriptionSubmission{})
+		}},
+		{version: 55, name: "team-art-critique-runs", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&artcritique.Run{}, &artcritique.Stage{})
+		}},
+		{version: 56, name: "team-skill-grants", apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&model.TeamSkillGrant{})
+		}},
+		{version: 57, name: "team-media-skill-proof", apply: func(tx *gorm.DB) error {
+			return ensureSQLiteColumn(tx, "dxtv_team_generation_charges", "media_skill_proof_hash", "TEXT NOT NULL DEFAULT ''")
+		}},
+		{version: 58, name: "team-media-character-proof", apply: func(tx *gorm.DB) error {
+			return ensureSQLiteColumn(tx, "dxtv_team_generation_charges", "media_character_proof_hash", "TEXT NOT NULL DEFAULT ''")
 		}},
 	}
 }
@@ -470,6 +604,13 @@ func RequireLocalSchema(db *gorm.DB) error {
 			return fmt.Errorf("本地任务结构缺失列 %s", col)
 		}
 	}
+	for _, col := range []string{"team_send_token", "team_send_expires_at", "team_send_state"} {
+		if has, err := sqliteHasColumn(db, "image_submissions", col); err != nil {
+			return err
+		} else if !has {
+			return fmt.Errorf("本地图片提交结构缺失列 %s", col)
+		}
+	}
 	if err := requireAssistantContinuations(db); err != nil {
 		return err
 	}
@@ -480,6 +621,10 @@ func RequireLocalSchema(db *gorm.DB) error {
 }
 
 func requireReconciledSchema(db *gorm.DB) error {
+	version, err := currentSchemaVersion(db)
+	if err != nil {
+		return err
+	}
 	if err := requireSQLitePrimaryKey(db, "tasks", []string{"id"}); err != nil {
 		return err
 	}
@@ -508,6 +653,9 @@ func requireReconciledSchema(db *gorm.DB) error {
 			return err
 		}
 		for _, column := range stmt.Schema.DBNames {
+			if stmt.Schema.Table == "image_submissions" && version < 43 && (column == "team_send_token" || column == "team_send_expires_at" || column == "team_send_state") {
+				continue
+			}
 			has, err := sqliteHasColumn(db, stmt.Schema.Table, column)
 			if err != nil {
 				return err
@@ -528,10 +676,6 @@ func requireReconciledSchema(db *gorm.DB) error {
 		if !valid {
 			return fmt.Errorf("本地数据库索引 %s 定义不完整", index.name)
 		}
-	}
-	version, err := currentSchemaVersion(db)
-	if err != nil {
-		return err
 	}
 	if version >= 10 {
 		if err := requireAssistantTurnsSchema(db); err != nil {
@@ -592,6 +736,11 @@ func requireReconciledSchema(db *gorm.DB) error {
 	if version >= 24 {
 		if !db.Migrator().HasTable(&model.CanvasWorkflowRevision{}) || !db.Migrator().HasColumn(&model.CanvasWorkflow{}, "revision") || !db.Migrator().HasColumn(&model.CanvasWorkflowRun{}, "template_revision") {
 			return fmt.Errorf("本地工作流版本结构缺失，请启用自动迁移")
+		}
+	}
+	if version >= 30 {
+		if err := requireTeamSchema(db, version); err != nil {
+			return err
 		}
 	}
 	return nil

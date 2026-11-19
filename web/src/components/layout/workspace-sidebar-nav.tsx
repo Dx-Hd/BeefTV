@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Home, Plug, Plus, Settings2, HardDrive, Sun, Moon } from "lucide-react";
+import { ChevronLeft, ChevronRight, Coins, Home, Plug, Plus, Settings2, HardDrive, Sun, Moon, Users } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
 import { useEffect, useMemo, useRef, useState, type ComponentType, type CSSProperties } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
@@ -15,6 +15,7 @@ import { syncActiveClientPlugins } from "@/lib/plugins/plugin-client-loader";
 import { usePluginSlot } from "@/lib/plugins/slot-registry";
 import { cn } from "@/lib/utils";
 import { preloadWorkspaceRoute } from "@/lib/workspace-route-modules";
+import { isPersonalAccountWorkspace } from "@/lib/runtime-mode";
 import { useUserStore, type FeatureAvailability } from "@/stores/use-user-store";
 import { useAppearanceStore } from "@/stores/use-appearance-store";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -44,7 +45,7 @@ function toolItem(slug: NavigationToolSlug, to: string): WorkspaceNavItem {
     return { id: slug, title: tool?.label ?? slug, icon: tool?.icon, to };
 }
 
-function buildNav(features: FeatureAvailability): { groups: WorkspaceNavGroup[]; footer: WorkspaceNavItem[] } {
+function buildNav(features: FeatureAvailability, personal: boolean): { groups: WorkspaceNavGroup[]; footer: WorkspaceNavItem[] } {
     const groups: WorkspaceNavGroup[] = [
         {
             items: [
@@ -60,7 +61,12 @@ function buildNav(features: FeatureAvailability): { groups: WorkspaceNavGroup[];
                 ...(features.pluginCenterEnabled ? [{ ...toolItem("plugins", "/plugins"), title: "插件" }] : []),
                 { id: "settings:channels", title: "模型配置", icon: Settings2, to: "/settings?section=channels" },
                 { id: "settings:storage", title: "存储设置", icon: HardDrive, to: "/settings?section=storage" },
-                { id: "agents", title: "BeefTV MCP", icon: Plug, to: "/agents" },
+                ...(personal ? [] : [
+                    { id: "teams", title: "团队空间", icon: Users, to: "/teams" },
+                    { id: "settings:points", title: "积分定价", icon: Coins, to: "/settings?section=points" },
+                    { id: "settings:team", title: "团队管理", icon: Users, to: "/settings?section=team" },
+                    { id: "agents", title: "BeefTV MCP", icon: Plug, to: "/agents" },
+                ]),
             ],
         },
     ];
@@ -269,7 +275,8 @@ export function WorkspaceSidebarNav({ collapsed, onNavigate, onOpenSearch, onExp
         syncActiveClientPlugins();
     }, []);
     const pluginSidebarEntries = usePluginSlot("app.sidebar");
-    const { groups: baseGroups, footer } = useMemo(() => buildNav(features), [features]);
+    const personal = isPersonalAccountWorkspace();
+    const { groups: baseGroups, footer } = useMemo(() => buildNav(features, personal), [features, personal]);
     const groups = useMemo(() => {
         if (!pluginSidebarEntries.length) return baseGroups;
         return [

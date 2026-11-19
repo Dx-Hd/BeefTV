@@ -6,6 +6,7 @@ import (
 
 	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/resource"
 	"infinite-canvas/backend/internal/task"
 )
 
@@ -21,7 +22,7 @@ func TestSpecializedTaskAdmissionPreservesValidationErrors(t *testing.T) {
 		{"invalid-input", "", `{`, task.TaskInputInvalidMessage},
 	} {
 		t.Run(test.id, func(t *testing.T) {
-			err := s.createTaskWithinStorageQuota(&model.Task{ID: test.id, UserID: "owner", ProjectID: test.project, Type: model.TaskTypeTimelineRender, Status: model.TaskStatusQueued, InputJSON: test.input}, policy)
+			err := resource.CreateTaskWithinStorageQuota(s.repo, &s.storageMu, &model.Task{ID: test.id, UserID: "owner", ProjectID: test.project, Type: model.TaskTypeTimelineRender, Status: model.TaskStatusQueued, InputJSON: test.input}, policy)
 			var appErr *kernel.AppError
 			if !errors.As(err, &appErr) || appErr.Status != 400 || appErr.Message != test.message {
 				t.Fatalf("validation should stay actionable, got %#v", err)

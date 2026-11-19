@@ -340,6 +340,64 @@ test("production restore remaps media and timeline, preserves drawings, and igno
     expect(drawings).toEqual(["imported-1:sketch"]);
 });
 
+test("restored drawings update nodes using each actual receipt and persist them again", async () => {
+    const data = archiveData();
+    data.projects[0].project.nodes[1] = { ...drawingNode(), metadata: { drawingId: "sketch", drawingRevision: 17 } };
+    data.projects[0].project.nodes.push({ ...drawingNode(), id: "n-second", metadata: { drawingId: "second", drawingRevision: 23 } });
+    const document = data.projects[0].drawingDocuments[0];
+    data.projects[0].drawingDocuments = [
+        { ...document, revision: 17, previewPath: "drawings/first-preview.png", generationRender: { path: "drawings/first-render.png", pageId: "page-a", width: 8, height: 9, mimeType: "image/png", background: "white" } },
+        { ...document, drawingId: "second", revision: 23, snapshot: { elements: [{ id: "second-shape" }] }, previewPath: "drawings/second-preview.png", generationRender: { path: "drawings/second-render.png", pageId: "page-b", width: 10, height: 11, mimeType: "image/png", background: "white" } },
+    ];
+    const zip = await createZip([
+        { name: "projects.json", data: JSON.stringify(data) },
+        { name: "projects/old-canvas/files/clip.mp4", data: new Uint8Array([1, 2, 3, 4]) },
+        { name: "projects/old-canvas/files/voice.wav", data: "voice" },
+        { name: "drawings/first-preview.png", data: "preview-a" }, { name: "drawings/first-render.png", data: "render-a" },
+        { name: "drawings/second-preview.png", data: "preview-b" }, { name: "drawings/second-render.png", data: "render-b" },
+    ]);
+    const state = memoryHost();
+    const saved = new Map<string, { revision: number; snapshot: unknown; preview?: string; render?: string; pageId?: string }>();
+    const persisted: CanvasProject[] = [];
+    state.host.persistProject = async (id) => {
+        const project = state.projects.find((item) => item.id === id)!;
+        const readback = structuredClone(project);
+        assertRestoredCanvasMatches(project, readback);
+        persisted.push(readback);
+    };
+    state.host.saveDrawing = async (_projectId, drawingId, _engine, snapshot, _previous, preview, render) => {
+        const revision = drawingId === "sketch" ? 4 : 7;
+        saved.set(drawingId, { revision, snapshot, preview: await preview?.text(), render: await render?.blob.text(), pageId: render?.pageId });
+        return { version: 2, engine: "excalidraw", snapshot, revision, updatedAt: `saved-${drawingId}`, shapeCount: drawingId === "sketch" ? 2 : 5, pageCount: 1 };
+    };
+    state.host.loadDrawing = async (_projectId, drawingId) => {
+        const item = saved.get(drawingId)!;
+        return { drawingId, revision: item.revision, snapshot: item.snapshot, previewResourceId: "preview", renderResourceId: "render" };
+    };
+    await restoreCanvasArchive(zip, state.host);
+    expect(persisted).toHaveLength(2);
+    expect(saved.get("sketch")).toMatchObject({ preview: "preview-a", render: "render-a", pageId: "page-a" });
+    expect(saved.get("second")).toMatchObject({ preview: "preview-b", render: "render-b", pageId: "page-b" });
+    expect(state.projects[0].nodes.find((node) => node.id === "n-drawing")?.metadata).toMatchObject({ drawingId: "sketch", drawingEngine: "excalidraw", drawingRevision: 4, drawingUpdatedAt: "saved-sketch", drawingShapeCount: 2, drawingPageCount: 1 });
+    expect(state.projects[0].nodes.find((node) => node.id === "n-second")?.metadata).toMatchObject({ drawingId: "second", drawingEngine: "excalidraw", drawingRevision: 7, drawingUpdatedAt: "saved-second", drawingShapeCount: 5, drawingPageCount: 1 });
+    expect(persisted[1].nodes.find((node) => node.id === "n-second")?.metadata?.drawingRevision).toBe(7);
+});
+
+test("drawing readback or second project persist failure rolls back the imported canvas", async () => {
+    const mismatch = memoryHost({ loadDrawing: async (_projectId, drawingId) => ({ drawingId, revision: 2, snapshot: { elements: [] } }) });
+    await expect(restoreCanvasArchive(await validZip(), mismatch.host)).rejects.toThrow("画板未保存到工作区");
+    expect(mismatch.projects).toEqual([]);
+    expect(mismatch.deleted).toEqual(["imported-1"]);
+
+    const state = memoryHost();
+    let writes = 0;
+    state.host.persistProject = async () => { if (++writes === 2) throw new Error("绘图节点未保存"); };
+    await expect(restoreCanvasArchive(await validZip(), state.host)).rejects.toThrow("绘图节点未保存");
+    expect(writes).toBe(2);
+    expect(state.projects).toEqual([]);
+    expect(state.deleted).toEqual(["imported-1"]);
+});
+
 test("persist failure does not report saved and rolls back this attempt", async () => {
     const { host, folders, projects, deleted } = memoryHost({
         persistProject: async () => {

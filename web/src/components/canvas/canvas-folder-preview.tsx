@@ -1,9 +1,12 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { Dropdown } from "antd";
 import { FileAudio, FileText, MoreHorizontal, Pencil, Plus, SlidersHorizontal, Sparkles, Video } from "lucide-react";
 
 import { CANVAS_FOLDER_THEME_OPTIONS, resolveCanvasFolderTheme, resolveCanvasFolderThemeCover } from "@/lib/canvas/canvas-folder-theme";
 import { canvasNodeVideoPreviewUrl } from "@/lib/canvas/canvas-media-preview";
+import { CachedResourceImage } from "@/components/cached-resource-image";
+import { safeResourcePreviewFallback } from "@/services/api/resources";
+import { isTeamCanvasContext } from "@/services/team-canvas-session";
 import type { CanvasFolderStyle, CanvasFolderTheme, CanvasNodeData } from "@/types/canvas";
 import { CanvasNodeType } from "@/types/canvas";
 
@@ -68,6 +71,7 @@ export const CanvasFolderPreview = React.memo(function CanvasFolderPreview({
             },
         ],
         onClick: ({ key }: { key: string }) => {
+            if (readOnly) return;
             if (key === "open") onToggleCollapsed(data.id);
             if (key.startsWith("style:")) onStyleChange(data.id, key.slice(6) as CanvasFolderStyle);
             if (key.startsWith("theme:")) onThemeChange(data.id, key.slice(6) as CanvasFolderTheme);
@@ -75,16 +79,25 @@ export const CanvasFolderPreview = React.memo(function CanvasFolderPreview({
     };
 
     useEffect(() => setTitle(data.title), [data.title]);
+    useLayoutEffect(() => {
+        if (!readOnly) return;
+        setEditing(false);
+        setTitle(data.title);
+    }, [data.title, readOnly]);
 
     const commitTitle = () => {
+        setEditing(false);
+        if (readOnly) {
+            setTitle(data.title);
+            return;
+        }
         const next = title.trim() || "未命名文件夹";
         setTitle(next);
-        setEditing(false);
         onTitleChange(data.id, next);
     };
 
     return (
-        <div className={`canvas-folder-preview canvas-folder-preview-${style}${active ? " is-active" : ""}${isDropTarget ? " is-drop-target" : ""}`}>
+        <div className={`canvas-folder-preview canvas-folder-preview-${style}${readOnly && canOpen ? " pointer-events-auto" : ""}${active ? " is-active" : ""}${isDropTarget ? " is-drop-target" : ""}`}>
             <div className="canvas-folder-back" aria-hidden>
                 <FolderThemeMedia source={themeCover} />
             </div>
@@ -106,7 +119,7 @@ export const CanvasFolderPreview = React.memo(function CanvasFolderPreview({
                 <div className="canvas-folder-front-tint" aria-hidden />
 
                 <div className="canvas-folder-copy">
-                    {editing ? (
+                    {editing && !readOnly ? (
                         <input
                             autoFocus
                             className="canvas-folder-title-input"
@@ -147,8 +160,8 @@ export const CanvasFolderPreview = React.memo(function CanvasFolderPreview({
                     <button
                         type="button"
                         className="canvas-folder-action canvas-folder-add"
-                        aria-label={readOnly ? "打开素材文件夹" : "打开文件夹"}
-                        title={readOnly ? "打开素材文件夹" : "打开文件夹"}
+                        aria-label={data.metadata?.folder?.assetFolderId ? "打开素材文件夹" : "打开文件夹"}
+                        title={data.metadata?.folder?.assetFolderId ? "打开素材文件夹" : "打开文件夹"}
                         onMouseDown={(event) => event.stopPropagation()}
                         onClick={(event) => {
                             event.stopPropagation();
@@ -190,20 +203,25 @@ function canPreviewFolderNode(node: CanvasNodeData) {
     return node.type !== CanvasNodeType.Frame;
 }
 
+function FolderImage({ source, storageKey, eager = false }: { source: string; storageKey?: string; eager?: boolean }) {
+    if (isTeamCanvasContext() && (storageKey || safeResourcePreviewFallback(source) !== source)) return <CachedResourceImage src={source} storageKey={storageKey} eager={eager} alt="" loading={eager ? "eager" : "lazy"} decoding="async" draggable={false} style={{ width: "100%", height: "100%", objectFit: "cover" }} />;
+    return <img src={source} alt="" loading={eager ? "eager" : "lazy"} decoding="async" draggable={false} />;
+}
+
 function FolderThemeMedia({ source }: { source: string }) {
-    return <img src={source} alt="" loading="eager" decoding="async" draggable={false} />;
+    return <FolderImage source={source} eager />;
 }
 
 function FolderNodeMedia({ node }: { node?: CanvasNodeData }) {
-    if (node?.type === CanvasNodeType.Image && (node.metadata?.content || node.metadata?.previewContent)) {
-        return <img src={node.metadata.content || node.metadata.previewContent} alt="" loading="lazy" decoding="async" draggable={false} />;
+    if (node?.type === CanvasNodeType.Image && (node.metadata?.content || node.metadata?.previewContent || (isTeamCanvasContext() && node.metadata?.storageKey))) {
+        return <FolderImage source={node.metadata.content || node.metadata.previewContent || ""} storageKey={node.metadata.storageKey} />;
     }
     const videoPreview = node ? canvasNodeVideoPreviewUrl(node) : "";
     if (videoPreview) {
-        return <img src={videoPreview} alt="" loading="lazy" decoding="async" draggable={false} />;
+        return <FolderImage source={videoPreview} storageKey={node?.metadata?.videoPreview?.storageKey} />;
     }
     if (node?.type === CanvasNodeType.Drawing && (node.metadata?.drawingPreviewUrl || node.metadata?.content)) {
-        return <img src={node.metadata.drawingPreviewUrl || node.metadata.content} alt="" loading="lazy" decoding="async" draggable={false} />;
+        return <FolderImage source={node.metadata.drawingPreviewUrl || node.metadata.content || ""} storageKey={node.metadata.drawingPreviewStorageKey} />;
     }
     if (node?.type === CanvasNodeType.Video) return <Video className="canvas-folder-file-icon" />;
     if (node?.type === CanvasNodeType.Audio) return <FileAudio className="canvas-folder-file-icon" />;

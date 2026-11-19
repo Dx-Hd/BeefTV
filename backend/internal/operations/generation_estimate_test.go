@@ -2,147 +2,165 @@ package operations
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/modelcatalog"
+	"infinite-canvas/backend/internal/points"
 	"infinite-canvas/backend/internal/pricing"
+
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 type estimateProbe struct {
 	proposeProbe
 	catalog *modelcatalog.CatalogResponse
+	service *points.Service
 }
 
 func (p *estimateProbe) AgentModelCatalog() (*modelcatalog.CatalogResponse, error) {
 	return p.catalog, nil
 }
 
-func priceRow(t *testing.T, raw string) *pricing.Table {
+func testPointService(t *testing.T, rates ...points.Rate) *points.Service {
 	t.Helper()
-	table, ok := pricing.Normalize(json.RawMessage(raw))
-	if !ok {
-		t.Fatalf("invalid price row %s", raw)
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "points.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
 	}
-	return table
+	connection, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = connection.Close() })
+	if err := db.AutoMigrate(&model.SystemSetting{}); err != nil {
+		t.Fatal(err)
+	}
+	service := points.New(db)
+	if _, err := service.Save(0, rates, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	return service
 }
 
-// The rows are copied from BeefTV's 2026-11-03 price catalog.
 func estimateCatalog(t *testing.T) *modelcatalog.CatalogResponse {
 	t.Helper()
-	var h3Quote map[string]any
-	_ = json.Unmarshal([]byte(`{"currency":"CNY","mode":"seconds","free_reference_images":5,"reference_image":0.813768,"rates":{"768p":{"output":0.610326,"reference_video":0}}}`), &h3Quote)
-	image := map[string]any{"image": map[string]any{
-		"size":    map[string]any{"parameter": "size", "values": []any{"1024x1024", "2048x2048"}, "default": "1024x1024", "allowCustom": true},
-		"quality": map[string]any{"supported": true, "values": []any{"low", "medium", "high"}, "default": "low"},
-	}}
-	video := map[string]any{"video": map[string]any{"defaultResolution": "720p", "duration": map[string]any{"selection": "list", "values": []any{5, 10}, "default": 5}}}
-	response := modelcatalog.NewCatalogResponse(modelcatalog.CatalogSourceSystem, nil, []modelcatalog.PublicChannelCatalog{
-		{ID: "beeftv", Models: []modelcatalog.PublicChannelModel{
-			{ID: "gpt-image-2", ModelKey: "gpt-image-2", Capability: "image", CapabilityConfig: image,
-				Pricing: priceRow(t, `{"mode":"per_request","per_request_cny":0.35,"display_kind":"image","image_price_table":{"output":{"low":{"1K":0.35,"2K":0.7},"high":{"1K":2.2,"2K":4.4}},"reference":0.15,"default_quality":"low","default_size":"1K"}}`)},
-			{ID: "seedance-2.0", ModelKey: "seedance-2.0", Capability: "video", CapabilityConfig: video,
-				Pricing: priceRow(t, `{"mode":"video_tokens","display_kind":"video","video_token_rates":[{"resolution":"720p","output_cny":46,"input_cny":28}],"video_official":[{"resolution":"720p","output_per_second_cny":0.9936,"input_per_second_cny":0.6048}]}`)},
-			{ID: "minimax-h3", ModelKey: "minimax-h3", Capability: "video", VideoPricing: h3Quote},
-			{ID: "minimax-speech-2.8-hd", ModelKey: "minimax-speech-2.8-hd", Capability: "audio",
-				Pricing: priceRow(t, `{"mode":"tokens","input_cny":350,"output_cny":0,"display_kind":"audio"}`)},
-		}},
-		{ID: "custom", Models: []modelcatalog.PublicChannelModel{{ID: "my-video", ModelKey: "my-video", Capability: "video"}}},
-	})
+	table, ok := pricing.Normalize(json.RawMessage(`{"mode":"per_request","per_request_cny":0.35,"display_kind":"image"}`))
+	if !ok {
+		t.Fatal("invalid catalog price fixture")
+	}
+	response := modelcatalog.NewCatalogResponse(modelcatalog.CatalogSourceSystem, nil, []modelcatalog.PublicChannelCatalog{{
+		ID: "channel", Models: []modelcatalog.PublicChannelModel{
+			{ID: "video", ModelKey: "video", Capability: "video", Pricing: table, VideoPricing: map[string]any{"currency": "CNY", "rate": 0.55},
+				CapabilityConfig: map[string]any{"video": map[string]any{"ratios": []any{"16:9", "9:16"}, "defaultRatio": "16:9", "defaultResolution": "720p", "duration": map[string]any{"selection": "list", "values": []any{5, 15}, "default": 15}}}},
+			{ID: "image", ModelKey: "image", Capability: "image", Pricing: table},
+		},
+	}})
 	return &response
 }
 
-func TestGenerationEstimatePricesTargetsFromSavedCatalog(t *testing.T) {
-	probe := &estimateProbe{catalog: estimateCatalog(t)}
-	got := EstimateGenerationCost(probe, []EstimateTarget{
-		{ModelKey: "beeftv::gpt-image-2", Kind: "image", Parameters: map[string]string{"size": "1024x1024", "quality": "low", "count": "2"}, ReferenceImages: 1},
-		{ModelKey: "beeftv::seedance-2.0", Kind: "video"},
-		{ModelKey: "beeftv::minimax-h3", Kind: "video", Parameters: map[string]string{"vquality": "768p", "seconds": "6"}},
-		{ModelKey: "beeftv::minimax-speech-2.8-hd", Kind: "audio", Text: "你好，欢迎来到牛肉粉"},
-		{ModelKey: "custom::my-video", Kind: "video", Parameters: map[string]string{"vquality": "720p", "seconds": "5"}},
+func TestGenerationEstimateUsesPointsWithoutExposingCost(t *testing.T) {
+	service := testPointService(t,
+		points.Rate{ModelKey: "channel::video", Resolution: "480p", PointsPerSecond: 13, APICostMicros: 250000},
+		points.Rate{ModelKey: "channel::video", Resolution: "720p", PointsPerSecond: 27, APICostMicros: 550000},
+	)
+	probe := &estimateProbe{catalog: estimateCatalog(t), service: service}
+	got := EstimateGenerationCost(probe, probe.service, []EstimateTarget{
+		{ModelKey: "channel::video", Kind: "video", Parameters: map[string]string{"vquality": "480p", "seconds": "15"}},
+		{ModelKey: "channel::video", Kind: "video"},
+		{ModelKey: "channel::image", Kind: "image"},
 	})
-	want := []struct {
-		amount float64
-		basis  string
-	}{
-		{0.85, "1K 低质量 ¥0.35/张 × 2 张 + 参考图 1 张 × ¥0.15"},
-		{4.968, "720p ¥0.9936/秒 × 5 秒，按 Token 折算"},
-		{3.662, "768p ¥0.6103/秒 × 6 秒"},
-		{0.0035, "10 字 × ¥350/百万字"},
+	if *got.Items[0].Amount != 195 || *got.Items[1].Amount != 405 || got.Items[2].Amount != nil || got.Summary.Amount != 600 || got.Summary.Unknown != 1 {
+		t.Fatalf("estimates: %+v", got)
 	}
-	for i, item := range want {
-		if got.Items[i].Amount == nil || *got.Items[i].Amount != item.amount || got.Items[i].Basis != item.basis {
-			t.Fatalf("item %d: %+v, want %v %q", i, got.Items[i], item.amount, item.basis)
+	portrait := EstimateGenerationCost(probe, probe.service, []EstimateTarget{{ModelKey: "channel::video", Kind: "video", Parameters: map[string]string{"size": "9:16"}}})
+	if portrait.Summary.Unknown != 1 || portrait.Items[0].Amount != nil {
+		t.Fatalf("unpriced portrait used landscape default: %+v", portrait)
+	}
+	raw, _ := json.Marshal(got)
+	for _, forbidden := range []string{"CNY", "¥", "元", "250000", "550000", "0.55", "pricing"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("estimate exposed cost %q: %s", forbidden, raw)
 		}
-	}
-	if byok := got.Items[4]; byok.Amount != nil || byok.Basis != "自带 Key 的渠道暂无价格，按该渠道实际计费" {
-		t.Fatalf("a bring-your-own-key channel must stay unpriced: %+v", byok)
-	}
-	if got.Summary.Text != "预计费用：已知部分约 ¥9.48，另有 1 项暂无价格" {
-		t.Fatalf("summary: %+v", got.Summary)
 	}
 }
 
-func TestOpGenerationProposeCarriesEstimate(t *testing.T) {
-	node := imageNode("n1", "")
-	node["metadata"].(map[string]any)["size"] = "2048x2048"
-	node["metadata"].(map[string]any)["quality"] = "high"
-	probe := &estimateProbe{catalog: estimateCatalog(t)}
-	probe.doc = proposeCanvas(t, []map[string]any{node})
-	result, err := opCanvasGenerationPropose(&Context{UserID: "owner", Domain: probe}, json.RawMessage(`{"canvasId":"c1","nodeIds":["n1"],"kind":"image"}`))
+func TestOpGenerationProposeCarriesPoints(t *testing.T) {
+	probe := &estimateProbe{catalog: estimateCatalog(t), service: testPointService(t, points.Rate{ModelKey: "channel::video", Resolution: "480p", PointsPerSecond: 13, APICostMicros: 250000})}
+	probe.doc = proposeCanvas(t, []map[string]any{{"id": "n1", "type": "video", "title": "n1", "metadata": map[string]any{"prompt": "prompt", "vquality": "480p", "seconds": "15"}}})
+	probe.resolve = func(string, string) (AssistantGenerationModel, error) {
+		return AssistantGenerationModel{Display: "video", ModelKey: "channel::video", Revision: 1}, nil
+	}
+	result, err := opCanvasGenerationPropose(&Context{UserID: "owner", Domain: probe, Points: probe.service}, json.RawMessage(`{"canvasId":"c1","nodeIds":["n1"],"kind":"video"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	payload := result.(map[string]any)
-	if summary, ok := payload["estimate"].(pricing.Summary); !ok || summary.Text != "预计费用：¥4.4" {
-		t.Fatalf("proposal summary: %#v", payload["estimate"])
-	}
+	summary := payload["estimate"].(points.Summary)
 	targets := payload["targets"].([]map[string]any)
-	if item, ok := targets[0]["estimate"].(pricing.Estimate); !ok || item.Amount == nil || *item.Amount != 4.4 {
-		t.Fatalf("target estimate: %#v", targets[0]["estimate"])
+	item := targets[0]["estimate"].(points.Estimate)
+	if summary.Amount != 195 || item.Amount == nil || *item.Amount != 195 {
+		t.Fatalf("proposal: %#v", payload)
+	}
+	raw, _ := json.Marshal(payload)
+	for _, forbidden := range []string{"pricing", "CNY", "¥", "0.55", "250000"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("proposal exposed cost %q: %s", forbidden, raw)
+		}
 	}
 }
 
 func TestGenerationEstimateOpRejectsUnknownKinds(t *testing.T) {
 	registry := &Registry{}
 	registerGenerationEstimateOp(registry)
-	op, ok := registry.ops["generation.estimate"]
-	if !ok || !op.ReadOnly {
-		t.Fatal("generation.estimate must be a registered read-only operation")
-	}
-	if _, err := op.Handler(&Context{Domain: &estimateProbe{catalog: estimateCatalog(t)}}, json.RawMessage(`{"targets":[{"modelKey":"beeftv::gpt-image-2","kind":"text"}]}`)); err == nil {
+	op := registry.ops["generation.estimate"]
+	probe := &estimateProbe{catalog: estimateCatalog(t), service: testPointService(t)}
+	if _, err := op.Handler(&Context{Domain: probe}, json.RawMessage(`{"targets":[{"modelKey":"channel::image","kind":"text"}]}`)); err == nil {
 		t.Fatal("a text target was accepted")
 	}
 	large := make([]EstimateTarget, 250)
 	for i := range large {
-		large[i] = EstimateTarget{ModelKey: "beeftv::gpt-image-2", Kind: "image"}
+		large[i] = EstimateTarget{ModelKey: "channel::image", Kind: "image"}
 	}
-	rawLarge, _ := json.Marshal(map[string]any{"targets": large})
-	res, err := op.Handler(&Context{Domain: &estimateProbe{catalog: estimateCatalog(t)}}, rawLarge)
+	raw, _ := json.Marshal(map[string]any{"targets": large})
+	result, err := op.Handler(&Context{Domain: probe}, raw)
 	if err != nil {
-		t.Fatalf("250 targets should be accepted: %v", err)
+		t.Fatal(err)
 	}
-	if got := res.(GenerationEstimate); got.Summary.Priced != 250 || got.Summary.Text != "预计费用：¥87.5" {
-		t.Fatalf("250 targets summary: %+v", got.Summary)
+	if got := result.(GenerationEstimate); got.Summary.Unknown != 250 {
+		t.Fatalf("unconfigured rates: %+v", got.Summary)
 	}
 }
 
-func TestModelCatalogLeavesPriceRowsToTheEstimate(t *testing.T) {
-	probe := &estimateProbe{catalog: estimateCatalog(t)}
+func TestAdministratorCatalogReferenceRetainsPublishedPrice(t *testing.T) {
+	probe := &estimateProbe{catalog: estimateCatalog(t), service: testPointService(t)}
+	result := EstimatePublishedCatalogCost(probe, []EstimateTarget{{ModelKey: "channel::image", Kind: "image"}})
+	if result.Items[0].Amount == nil || *result.Items[0].Amount != 0.35 {
+		t.Fatalf("published reference: %+v", result)
+	}
+}
+
+func TestModelCatalogExcludesPrices(t *testing.T) {
+	probe := &estimateProbe{catalog: estimateCatalog(t), service: testPointService(t)}
 	registry := &Registry{}
 	registerModelCatalogOp(registry)
-	for _, params := range []string{`{}`, `{"capability":"image"}`} {
+	for _, params := range []string{`{}`, `{"capability":"video"}`} {
 		result, err := registry.ops["model.catalog"].Handler(&Context{Domain: probe}, json.RawMessage(params))
 		if err != nil {
 			t.Fatal(err)
 		}
 		raw, _ := json.Marshal(result)
-		if strings.Contains(string(raw), `"pricing"`) || !strings.Contains(string(raw), "gpt-image-2") {
-			t.Fatalf("catalog %s: %s", params, raw)
+		for _, forbidden := range []string{`"pricing"`, `"videoPricing"`, "CNY", "0.55"} {
+			if strings.Contains(string(raw), forbidden) {
+				t.Fatalf("catalog exposed cost %q: %s", forbidden, raw)
+			}
 		}
-	}
-	got := EstimateGenerationCost(probe, []EstimateTarget{{ModelKey: "beeftv::gpt-image-2", Kind: "image"}})
-	if got.Items[0].Amount == nil || *got.Items[0].Amount != 0.35 {
-		t.Fatalf("estimate lost the price row: %+v", got.Items[0])
+		if !strings.Contains(string(raw), "video") {
+			t.Fatalf("catalog lost video: %s", raw)
+		}
 	}
 }

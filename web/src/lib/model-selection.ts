@@ -406,6 +406,19 @@ export function maxModelInputCapacity(config: AiConfig, capability: "image" | "v
     }, 0);
 }
 
+export function maxModelTotalReferenceCapacity(config: AiConfig) {
+    const options = selectableModelsByCapability(config, "video");
+    if (!options.length) return null;
+    if (options.some((model) => !hasDeclaredModelCapability(config, model, "video"))) return null;
+    let maximum: number | null = null;
+    for (const model of options) {
+        const total = modelCapabilityConfigFor(config, model).video!.references.totalReferences;
+        if (total === undefined) return null;
+        maximum = Math.max(maximum ?? 0, total);
+    }
+    return maximum;
+}
+
 export function modelGroupReferenceLimits(config: AiConfig, selected: string, capability: ModelCapability, requirements?: ModelRequirements): ModelReferenceLimits | undefined {
     if (capability !== "image" && capability !== "video") return undefined;
     if (selected && !hasDeclaredModelCapability(config, selected, capability)) return undefined;

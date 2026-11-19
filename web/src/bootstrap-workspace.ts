@@ -5,7 +5,7 @@ import { getWorkspaceBootstrap } from "@/services/api/workspace";
 
 export async function startApplication() {
     await bootstrapDesktopRuntime();
-    if (isEmbeddedRuntime()) {
+    if (isEmbeddedRuntime() || document.querySelector('meta[name="dxtv-personal-account"]')) {
         const payload = await getWorkspaceBootstrap();
         // Store modules automatically hydrate on import. Select this document's
         // durable workspace before they can read another window's last scope.

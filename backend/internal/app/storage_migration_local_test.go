@@ -15,6 +15,11 @@ func TestLocalStorageMigrationCreatesBackupAndPreservesTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
 	if err := database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}
@@ -32,6 +37,7 @@ func TestLocalStorageMigrationCreatesBackupAndPreservesTask(t *testing.T) {
 	}
 
 	svc := NewLocal(repository.New(db), dataDir)
+	t.Cleanup(func() { _ = svc.Close() })
 	summary, err := svc.MigrateLegacyStorage()
 	if err != nil {
 		t.Fatal(err)

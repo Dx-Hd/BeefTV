@@ -41,6 +41,9 @@ func resolvePublicHost(ctx context.Context, host string) ([]net.IP, error) {
 }
 
 func ValidatePublicHTTPSURLContext(ctx context.Context, raw string) (*url.URL, error) {
+	if IsPersonalEgress(ctx) {
+		return validatePersonalURL(ctx, raw)
+	}
 	return validatePublicHTTPSURLContext(ctx, raw, resolvePublicHost)
 }
 
@@ -85,6 +88,12 @@ func RequestNetworkRoute(req *http.Request, transport http.RoundTripper) string 
 }
 
 func (outboundPolicyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if IsPersonalEgress(req.Context()) {
+		if _, err := validatePersonalURL(req.Context(), req.URL.String()); err != nil {
+			return nil, err
+		}
+		return personalTransport.RoundTrip(req)
+	}
 	if !requiresPublicHTTPS(req.Context()) {
 		return outboundTransport.RoundTrip(req)
 	}

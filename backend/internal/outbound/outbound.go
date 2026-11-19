@@ -54,6 +54,9 @@ func ValidateOutboundURL(rawURL string) (*url.URL, error) {
 // ValidateOutboundURLContext keeps DNS safety checks inside the caller's
 // cancellation/deadline, including reference-upload recovery budgets.
 func ValidateOutboundURLContext(ctx context.Context, rawURL string) (*url.URL, error) {
+	if IsPersonalEgress(ctx) {
+		return validatePersonalURL(ctx, rawURL)
+	}
 	if requiresPublicHTTPS(ctx) {
 		return ValidatePublicHTTPSURLContext(ctx, rawURL)
 	}
@@ -124,7 +127,7 @@ func OutboundHTTPClient(timeout time.Duration) *http.Client {
 
 func CustomRelayHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Transport: customRelayTransport,
+		Transport: personalRelayTransport{},
 		Timeout:   timeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return errors.New("自定义渠道中转不允许重定向")

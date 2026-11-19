@@ -1,8 +1,10 @@
 package repository
 
 import (
+	"context"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"infinite-canvas/backend/internal/assets"
 	"infinite-canvas/backend/internal/model"
@@ -573,6 +575,29 @@ func guardTaskResourceReferences(tx *gorm.DB, userID string, resourceIDs []strin
 	return nil
 }
 
+type immediateTransactionKey struct{}
+
+type immediateTransactionWitness struct {
+	pool   gorm.ConnPool
+	active atomic.Bool
+}
+
+// IsAtomicTransaction accepts GORM transactions and this repository's
+// connection-bound BEGIN IMMEDIATE transaction while the callback is running.
+func IsAtomicTransaction(tx *gorm.DB) bool {
+	if tx == nil || tx.Statement == nil {
+		return false
+	}
+	if _, ok := tx.Statement.ConnPool.(gorm.TxCommitter); ok {
+		return true
+	}
+	if tx.Statement.Context == nil {
+		return false
+	}
+	witness, _ := tx.Statement.Context.Value(immediateTransactionKey{}).(*immediateTransactionWitness)
+	return witness != nil && witness.active.Load() && tx.Statement.ConnPool == witness.pool
+}
+
 func withImmediateTransaction(db *gorm.DB, fn func(*gorm.DB) error) error {
 	if db == nil {
 		return gorm.ErrInvalidDB
@@ -594,7 +619,13 @@ func withImmediateTransaction(db *gorm.DB, fn func(*gorm.DB) error) error {
 				_ = tx.Exec("ROLLBACK").Error
 			}
 		}()
-		if err := fn(tx); err != nil {
+		witness := &immediateTransactionWitness{pool: tx.Statement.ConnPool}
+		witness.active.Store(true)
+		defer witness.active.Store(false)
+		marked := tx.WithContext(context.WithValue(tx.Statement.Context, immediateTransactionKey{}, witness))
+		err := fn(marked)
+		witness.active.Store(false)
+		if err != nil {
 			return err
 		}
 		if err := tx.Exec("COMMIT").Error; err != nil {

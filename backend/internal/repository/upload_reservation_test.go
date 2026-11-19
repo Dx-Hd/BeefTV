@@ -12,12 +12,22 @@ import (
 	"gorm.io/gorm"
 )
 
+func closeRepositoryTestDB(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+}
+
 func newUploadReservationRepo(t *testing.T) *Repository {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "upload.db")+"?_busy_timeout=5000&_foreign_keys=on"), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeRepositoryTestDB(t, db)
 	if err := db.AutoMigrate(&model.Resource{}, &model.UserDailyUploadUsage{}, &model.UserUploadReservation{}); err != nil {
 		t.Fatal(err)
 	}
@@ -157,6 +167,7 @@ func TestDeleteResourceWithoutReservationTableFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeRepositoryTestDB(t, db)
 	if err := db.AutoMigrate(&model.Resource{}); err != nil {
 		t.Fatal(err)
 	}
@@ -181,6 +192,7 @@ func TestClaimFailedThenReserveAfterReopen(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		closeRepositoryTestDB(t, db)
 		if err := db.AutoMigrate(&model.Resource{}, &model.UserDailyUploadUsage{}, &model.UserUploadReservation{}); err != nil {
 			t.Fatal(err)
 		}
@@ -229,6 +241,7 @@ func TestClaimFailedSettledThenReserveAfterReopen(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		closeRepositoryTestDB(t, db)
 		if err := db.AutoMigrate(&model.Resource{}, &model.UserDailyUploadUsage{}, &model.UserUploadReservation{}); err != nil {
 			t.Fatal(err)
 		}

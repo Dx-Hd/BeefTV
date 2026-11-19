@@ -57,6 +57,7 @@ export function useCanvasProjectDialogs(pageUi: CanvasPageUiStoreHook) {
     const [infoNodeId, setInfoNodeId] = useState<string | null>(null);
     const [subtitleNodeId, setSubtitleNodeId] = useState<string | null>(null);
     const [timelineNodeId, setTimelineNodeId] = useState<string | null>(null);
+    const [viewerTimelineOpen, setViewerTimelineOpen] = useState(false);
     const [previewNodeId, setPreviewNodeId] = useState<string | null>(null);
     const [scriptEditorNodeId, setScriptEditorNodeId] = useState<string | null>(null);
     const [artCritiqueNodeId, setArtCritiqueNodeId] = useState<string | null>(null);
@@ -148,6 +149,8 @@ export function useCanvasProjectDialogs(pageUi: CanvasPageUiStoreHook) {
         setSubtitleNodeId,
         timelineNodeId,
         setTimelineNodeId,
+        viewerTimelineOpen,
+        setViewerTimelineOpen,
         previewNodeId,
         setPreviewNodeId,
         scriptEditorNodeId,

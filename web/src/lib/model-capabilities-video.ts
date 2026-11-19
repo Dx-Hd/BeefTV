@@ -32,6 +32,7 @@ export type VideoCapabilityConfig = {
         minVideoPixels?: number;
         maxVideoPixels?: number;
         maxAudios: number;
+        totalReferences?: number;
         maxAudioBytes: number;
         maxAudioDurationSeconds: number;
         minAudioDurationSeconds?: number;
@@ -60,7 +61,10 @@ export type VideoCapabilityConfig = {
     operations: string[];
     defaultOperation: string;
     operationReferences?: Record<string, Partial<Pick<VideoCapabilityConfig["references"], "minImages" | "maxImages" | "maxVideos" | "maxAudios">>>;
+    operationFrameRoles?: Partial<Record<"image_to_video" | "reference_to_video", string[]>>;
 };
+
+const videoFrameRoleCombinations = new Set(["first", "last", "middle", "first,last", "first,middle", "last,middle", "first,last,middle"]);
 
 const catalogIntBounds: Record<string, [number, number]> = {
     promptMaxChars: [0, 1_000_000],
@@ -69,6 +73,7 @@ const catalogIntBounds: Record<string, [number, number]> = {
     maxImages: [0, 100],
     maxVideos: [0, 100],
     maxAudios: [0, 100],
+    totalReferences: [0, 200],
     maxVideoDurationSeconds: [0, Number.MAX_SAFE_INTEGER],
     minVideoDurationSeconds: [0, Number.MAX_SAFE_INTEGER],
     maxAudioDurationSeconds: [0, Number.MAX_SAFE_INTEGER],
@@ -246,6 +251,16 @@ export function sanitizeServerVideoCapability(value: unknown): VideoCapabilityCo
             video.operationReferences[operation] = counts;
         }
     }
+    if ("operationFrameRoles" in object) {
+        const byOperation = catalogObject(object.operationFrameRoles);
+        if (!byOperation) return null;
+        video.operationFrameRoles = {};
+        for (const [operation, raw] of Object.entries(byOperation)) {
+            if ((operation !== "image_to_video" && operation !== "reference_to_video") || !operations.includes(operation)) return null;
+            if (!Array.isArray(raw) || new Set(raw).size !== raw.length || raw.some((item) => typeof item !== "string" || !videoFrameRoleCombinations.has(item))) return null;
+            video.operationFrameRoles[operation] = [...raw];
+        }
+    }
     if ("durationSupported" in object) {
         if (typeof object.durationSupported !== "boolean") return null;
         video.durationSupported = object.durationSupported;
@@ -316,6 +331,7 @@ export function defaultVideoCapabilityConfig(protocol?: ModelProtocol, model = "
         video.references.maxImages = is25 ? 30 : 9;
         video.references.maxVideos = is25 ? 10 : 3;
         video.references.maxAudios = is25 ? 10 : 3;
+        video.references.totalReferences = is25 ? 50 : 12;
         video.references.maxVideoBytes = 100_000_000;
         video.references.maxAudioBytes = 100_000_000;
         video.references.minVideoDurationSeconds = 2;
@@ -521,6 +537,7 @@ function overlayOfficialSeedance2References(base: VideoCapabilityConfig["referen
         minVideoDurationSeconds: 2,
         maxVideoTotalDurationSeconds: is25 ? 30 : 15,
         maxAudios: is25 ? 10 : 3,
+        totalReferences: is25 ? 50 : 12,
         maxAudioBytes: 15 * 1024 * 1024,
         maxAudioDurationSeconds: is25 ? 30 : 15,
         minAudioDurationSeconds: 2,

@@ -99,7 +99,7 @@ func ValidateStructuredReplacementQuota(usage repository.UserStorageUsage, kind 
 	return ValidateStructuredStorageQuota(usage, kind, false, deltaBytes, policy)
 }
 
-func CreateTaskWithStorageQuota(repo *repository.Repository, task *model.Task, policy platform.RuntimePolicySetting) error {
+func CreateTaskWithStorageQuota(repo *repository.Repository, task *model.Task, policy platform.RuntimePolicySetting, guards ...repository.TaskAdmissionGuard) error {
 	usage, err := repo.UserStorageUsage(task.UserID)
 	if err != nil {
 		return TaskStorageError(err)
@@ -108,7 +108,11 @@ func CreateTaskWithStorageQuota(repo *repository.Repository, task *model.Task, p
 	if err := ValidateTaskStorageQuota(usage, incomingBytes, policy.Resource); err != nil {
 		return err
 	}
-	err = repo.CreateTaskWithActiveLimit(task, policy.Task.ActiveTaskLimit)
+	var guard repository.TaskAdmissionGuard
+	if len(guards) > 0 {
+		guard = guards[0]
+	}
+	err = repo.CreateTaskWithActiveLimitGuarded(task, policy.Task.ActiveTaskLimit, guard)
 	if err == nil || errors.Is(err, repository.ErrActiveTaskLimit) || errors.Is(err, repository.ErrLogicalModelUnavailable) {
 		return err
 	}
@@ -121,6 +125,10 @@ func TaskStorageError(cause error) error {
 	}
 	if mapped := localtask.AdmissionValidationError(cause); mapped != nil {
 		return mapped
+	}
+	var appErr *kernel.AppError
+	if errors.As(cause, &appErr) {
+		return cause
 	}
 	return &kernel.AppError{Status: 500, Code: 500, Reason: "local_storage_failed", Message: "本地任务保存失败，尚未提交生成。请重启 BeefTV 后重试；若仍失败，请更新应用并联系支持", Cause: cause}
 }
@@ -202,10 +210,10 @@ func FileStorageUsageWithLoader(repo *repository.Repository, loadPolicy func() (
 	return FileStorageUsage(repo, p, userID)
 }
 
-func CreateTaskWithinStorageQuota(repo *repository.Repository, mu *sync.Mutex, task *model.Task, policy platform.RuntimePolicySetting) error {
+func CreateTaskWithinStorageQuota(repo *repository.Repository, mu *sync.Mutex, task *model.Task, policy platform.RuntimePolicySetting, guards ...repository.TaskAdmissionGuard) error {
 	mu.Lock()
 	defer mu.Unlock()
-	return CreateTaskWithStorageQuota(repo, task, policy)
+	return CreateTaskWithStorageQuota(repo, task, policy, guards...)
 }
 
 func SaveTaskCompletionWithLoader(repo *repository.Repository, mu *sync.Mutex, loadPolicy func() (platform.RuntimePolicySetting, error), task *model.Task, resultJSON, opsJSON []byte, hasCanvasOps bool, completionInput func(model.Task, []byte) (string, error), captureSource func(model.Task) (string, error)) error {

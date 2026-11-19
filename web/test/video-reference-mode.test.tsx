@@ -113,6 +113,23 @@ describe("togglePromptFirstFrameMention", () => {
     });
 });
 
+describe("video generation operation", () => {
+    test("follows actual media inputs and preserves draft and explicit reference operations", async () => {
+        const { buildVideoGenerationMetadata } = await import("../src/lib/canvas/canvas-project-generation");
+        const { CanvasNodeType } = await import("../src/types/canvas");
+        const node = { id: "video", type: CanvasNodeType.Video, title: "视频", position: { x: 0, y: 0 }, width: 100, height: 100, metadata: {} };
+        const empty = { referenceImages: [], referenceVideos: [], referenceAudios: [] };
+        const image = { id: "image", name: "image.png", type: "image/png", dataUrl: "" };
+        const audio = { id: "audio", name: "audio.mp3", type: "audio/mpeg", dataUrl: "" };
+        expect(buildVideoGenerationMetadata(node, empty).videoEditOperation).toBe("text_to_video");
+        expect(buildVideoGenerationMetadata(node, { ...empty, referenceImages: [image] }).videoEditOperation).toBe("image_to_video");
+        expect(buildVideoGenerationMetadata(node, { ...empty, referenceAudios: [audio] }).videoEditOperation).toBe("audio_to_video");
+        expect(buildVideoGenerationMetadata({ ...node, metadata: { videoEditOperation: "reference_to_video" } }, { ...empty, referenceImages: [image] }).videoEditOperation).toBe("reference_to_video");
+        expect(buildVideoGenerationMetadata({ ...node, metadata: { videoEditOperation: "reference_to_video" } }, empty).videoEditOperation).toBe("text_to_video");
+        expect(buildVideoGenerationMetadata({ ...node, metadata: { videoDraftTaskId: "draft" } }, empty).videoEditOperation).toBe("draft_to_final");
+    });
+});
+
 describe("buildVideoGenerationMetadata default frame roles", () => {
     test("首尾帧模式未显式写入节点 ID 时默认按连接顺序补齐首帧与尾帧，角色图/音频参考或断开旧帧时不误设", async () => {
         const { buildVideoGenerationMetadata } = await import("../src/lib/canvas/canvas-project-generation");

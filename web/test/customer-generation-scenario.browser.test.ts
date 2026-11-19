@@ -18,7 +18,11 @@ afterAll(async () => { for (const state of runtime.contexts.values()) state.rele
 async function open(scenario: CustomerGenerationScenario, options = "") {
     const { id, state } = runtime.create(scenario);
     if (options.includes("decoy")) state.project.nodes.push({ id: "unrelated-target", type: "video" as any, title: "另一个已选节点", position: { x: 400, y: 300 }, width: 320, height: 180, metadata: { status: "idle", composerContent: "不要修改这个节点" } });
-    const context = await browser.newContext();
+    const context = await browser.newContext({ serviceWorkers: "block" });
+    await context.route("**/*", (route) => {
+        const origin = new URL(route.request().url()).origin;
+        return origin === server.url.origin || origin === runtime.mediaOrigin ? route.continue() : route.abort();
+    });
     await context.addCookies([{ name: "scenario", value: id, url: server.url.toString() }]);
     const page = await context.newPage();
     const errors: string[] = [];

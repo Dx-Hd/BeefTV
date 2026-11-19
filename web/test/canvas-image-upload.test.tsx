@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { createImageUploadPlaceholder, createFileUploadPlaceholder, interruptFileUpload, readUploadImageSize, uploadNodeType, uploadPercent, uploadVeilOpacity } from "../src/lib/canvas/canvas-file-upload";
+import { createImageUploadPlaceholder, createFileUploadPlaceholder, createTimelineMediaAssetNode, createUploadedFileNode, interruptFileUpload, readUploadImageSize, uploadNodeType, uploadPercent, uploadVeilOpacity } from "../src/lib/canvas/canvas-file-upload";
 import { CanvasNodeType } from "../src/types/canvas";
 import { isCanvasImageSourceNode } from "../src/lib/canvas/canvas-image-source";
 import { CanvasFileUploadContent } from "../src/components/canvas/canvas-file-upload-content";
@@ -87,13 +87,42 @@ describe("图片上传占位", () => {
         const create = hook.slice(hook.indexOf("const createFileNode"), hook.indexOf("const createImageAssetNode"));
         expect(create.indexOf("createFileUploadPlaceholder")).toBeLessThan(create.indexOf("await uploadImage(file,"));
         expect(create).toContain("if (!currentNode)");
-        expect(create).toContain("fileUpload: undefined");
         const replace = hook.slice(hook.indexOf('const replaceNodeMedia'), hook.indexOf("const pasteSystemClipboard"));
         expect(replace).toContain("await createFileNode(file, currentNode.position, nodeId)");
         expect(create).toContain("original?.metadata?.content");
         expect(read("components/canvas/canvas-upload-modal.tsx")).toContain("onClose();\n            await pendingUpload;");
         expect(read("styles/globals.css")).toContain("prefers-reduced-motion: reduce");
     });
+});
+
+test("上传完成保留节点位置中心并清理替换资源的生成状态", () => {
+    const current = {
+        ...placeholder(),
+        metadata: { fileUpload: "uploading" as const, fileUploadProgress: 50, assetId: "old", taskId: "old-task", prompt: "keep" },
+    };
+    const videoPlaceholder = { ...current, type: CanvasNodeType.Video };
+    const metadata = { content: "video-url", naturalWidth: 1920, naturalHeight: 1080, status: "success" as const };
+    const node = createUploadedFileNode(current, videoPlaceholder, metadata, true);
+    expect(node.type).toBe(CanvasNodeType.Video);
+    expect(node.position.x + node.width / 2).toBe(current.position.x + current.width / 2);
+    expect(node.position.y + node.height / 2).toBe(current.position.y + current.height / 2);
+    expect(node.metadata?.content).toBe("video-url");
+    expect(node.metadata?.fileUpload).toBeUndefined();
+    expect(node.metadata?.fileUploadProgress).toBeUndefined();
+    expect(node.metadata?.assetId).toBeUndefined();
+    expect(node.metadata?.taskId).toBeUndefined();
+    expect(node.metadata?.prompt).toBe("keep");
+    expect(createUploadedFileNode(current, videoPlaceholder, metadata, false).metadata?.assetId).toBe("old");
+    const text = createUploadedFileNode(current, { ...current, type: CanvasNodeType.Text, title: "文档标题" }, { content: "正文" }, false);
+    expect(text.title).toBe("文档标题");
+});
+
+test("时间线媒体转换为资产节点时保留媒体元数据和默认尺寸", () => {
+    const node = createTimelineMediaAssetNode({ id: "audio-1", kind: "audio", title: "音频", url: "audio-url", storageKey: "resource:1", durationMs: 1200, bytes: 50, mimeType: "audio/mpeg" });
+    expect(node.type).toBe(CanvasNodeType.Audio);
+    expect(node.width).toBeGreaterThan(0);
+    expect(node.height).toBeGreaterThan(0);
+    expect(node.metadata).toEqual({ content: "audio-url", storageKey: "resource:1", naturalWidth: undefined, naturalHeight: undefined, durationMs: 1200, bytes: 50, mimeType: "audio/mpeg" });
 });
 
 test("真实进度与遮罩浓度反向关联，不生成未知进度", () => {

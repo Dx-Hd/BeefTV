@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { buildLibTVImagePreviewUrl, buildLibTVVideoSourceUrl } from "@/lib/canvas/libtv-import";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { ownedResourceIdFromMediaRef, resourceIdFromStorageKey, resourceStorageKey, safeResourcePreviewFallback } from "@/services/api/resources";
+import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
 import { cacheResourceImagePreviewObjectUrl, cacheResourceObjectUrl, getCachedResourceObjectUrl, peekCachedResourceObjectUrl } from "@/services/resource-blob-cache";
 import { resolveImageUrl } from "@/services/image-storage";
 import { recordDiagnosticEvent } from "@/services/diagnostics/client-diagnostics";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 export function useNodeResourceUrl(node: CanvasNodeData, eager: boolean, previewSize?: number) {
-    const storageKey = node.metadata?.storageKey || "";
+    const teamContext = isTeamCanvasContext();
+    const teamSession = getTeamCanvasSession();
+    const originalStorageKey = node.metadata?.storageKey || "";
     const rawContent = node.metadata?.content || "";
     const content = node.type === CanvasNodeType.Video && node.metadata?.importSource?.provider === "libtv"
         ? buildLibTVVideoSourceUrl(rawContent)
@@ -19,6 +22,8 @@ export function useNodeResourceUrl(node: CanvasNodeData, eager: boolean, preview
         ? content
         : node.metadata?.previewContent
             || (node.type === CanvasNodeType.Image && node.metadata?.importSource?.provider === "libtv" ? buildLibTVImagePreviewUrl(content) : content);
+    const legacyId = teamContext && !originalStorageKey ? ownedResourceIdFromMediaRef(undefined, fallback) : "";
+    const storageKey = originalStorageKey || (legacyId ? resourceStorageKey(legacyId) : "");
     const resourceId = resourceIdFromStorageKey(storageKey);
     const isRemoteResource = Boolean(resourceId);
     // 远程资源接口受登录/桌面令牌保护，原生 `<img>` 无法附带该令牌。
@@ -28,8 +33,12 @@ export function useNodeResourceUrl(node: CanvasNodeData, eager: boolean, preview
     // still expensive. Images must wait for the same viewport gate as remote
     // resources; otherwise DOM virtualization does not reduce image work.
     const isLazyVisual = node.type === CanvasNodeType.Image;
-    const initialUrl = synchronousUrl || (isRemoteResource || isLazyVisual ? "" : fallback);
-    const [url, setUrl] = useState(() => initialUrl);
+    const initialUrl = synchronousUrl || (isRemoteResource || isLazyVisual ? "" : safeResourcePreviewFallback(fallback));
+    const [resolved, setResolved] = useState(() => ({ url: initialUrl, session: teamSession, teamContext, storageKey, fallback }));
+    const setUrl = (url: string) => setResolved({ url, session: teamSession, teamContext, storageKey, fallback });
+    const url = teamContext
+        ? teamSession && resolved.teamContext && resolved.session === teamSession && resolved.storageKey === storageKey && resolved.fallback === fallback ? safeResourcePreviewFallback(resolved.url) : ""
+        : resolved.url;
     const [loading, setLoading] = useState(() => !initialUrl && isRemoteResource && eager);
     const [error, setError] = useState(false);
     const [attempt, setAttempt] = useState(0);
@@ -76,7 +85,7 @@ export function useNodeResourceUrl(node: CanvasNodeData, eager: boolean, preview
             return () => { cancelled = true; };
         }
         if (!isRemoteResource) {
-            setUrl(isLazyVisual && !eager ? "" : fallback);
+            setUrl(isLazyVisual && !eager ? "" : safeResourcePreviewFallback(fallback));
             setLoading(false);
             return;
         }
@@ -107,7 +116,7 @@ export function useNodeResourceUrl(node: CanvasNodeData, eager: boolean, preview
             if (!cancelled) setLoading(false);
         });
         return () => { cancelled = true; };
-    }, [eager, fallback, isLazyVisual, isRemoteResource, storageKey, attempt, reportImageEvent, previewSize]);
+    }, [eager, fallback, isLazyVisual, isRemoteResource, storageKey, attempt, reportImageEvent, previewSize, teamContext, teamSession]);
 
     return { url, loading, error, retry, fail };
 }

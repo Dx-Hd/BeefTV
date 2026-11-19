@@ -7,6 +7,8 @@ import (
 	"infinite-canvas/backend/internal/app"
 	"infinite-canvas/backend/internal/eagle"
 	"infinite-canvas/backend/internal/modelcatalog"
+	"infinite-canvas/backend/internal/points"
+	"infinite-canvas/backend/internal/team"
 
 	"github.com/gin-gonic/gin"
 )
@@ -55,6 +57,14 @@ func registerDesktopCanvasAPI(api *gin.RouterGroup, svc *app.Service, dependenci
 	api.Use(SupportTracingMiddleware(svc))
 	RegisterOpenAPIRoutes(api)
 	RegisterWorkspaceRoutes(api, svc)
+	if db := svc.Database(); db != nil {
+		RegisterPointRoutes(api, svc, points.New(db))
+		RegisterUpscalePointRoutes(api, svc, points.New(db))
+		RegisterArtCritiqueRateRoutes(api, svc, points.New(db))
+		RegisterTeamTranscriptionPricingRoutes(api, svc, team.NewTeamTranscriptionPricing(db, svc))
+		RegisterTeamAdminRoutes(api, svc, team.New(db))
+	}
+	RegisterReferenceStorageRoutes(api, svc)
 	RegisterBeefTVConnectionRoutes(api, svc)
 	RegisterDesktopAppearanceRoutes(api, svc)
 	RegisterDesktopFeatureAvailabilityRoutes(api, svc)

@@ -1,6 +1,6 @@
 import { nanoid } from "nanoid";
 import { removeCanvasNodes } from "./canvas-project-domain";
-import { isFrameNode } from "./canvas-frame";
+import { getFrameChildIds, isFrameNode } from "./canvas-frame";
 
 import { getNodeSpec } from "@/constant/canvas";
 import { getNodeDefinition } from "./node-registry";
@@ -347,9 +347,10 @@ export function applyCanvasOperations(snapshot: CanvasSnapshot, ops?: CanvasOper
             const nextPosition = op.patch?.position;
             const dx = current && isFrameNode(current) && nextPosition ? nextPosition.x - current.position.x : 0;
             const dy = current && isFrameNode(current) && nextPosition ? nextPosition.y - current.position.y : 0;
+            const descendants = current && (dx || dy) ? getFrameChildIds(current.id, nodes) : new Set<string>();
             nodes = nodes.map((node) => {
                 if (node.id === op.id) return { ...node, ...op.patch, metadata: { ...node.metadata, ...op.patch?.metadata, ...op.metadata } };
-                if (node.parentId === op.id && (dx || dy)) return { ...node, position: { x: node.position.x + dx, y: node.position.y + dy } };
+                if (descendants.has(node.id)) return { ...node, position: { x: node.position.x + dx, y: node.position.y + dy } };
                 return node;
             });
         }

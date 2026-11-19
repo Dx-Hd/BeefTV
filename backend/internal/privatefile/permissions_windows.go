@@ -22,11 +22,11 @@ func ownerOnlyDescriptor() (*windows.SECURITY_DESCRIPTOR, error) {
 func Check(name string, _ os.FileInfo) error {
 	wanted, err := ownerOnlyDescriptor()
 	if err != nil {
-		return errors.New("无法核对投稿状态文件的 Windows 权限")
+		return errors.New("无法核对文件的 Windows 权限")
 	}
 	actual, err := windows.GetNamedSecurityInfo(name, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return errors.New("无法读取投稿状态文件的 Windows 权限")
+		return errors.New("无法读取文件的 Windows 权限")
 	}
 	owner, _, err := actual.Owner()
 	wantedOwner, _, wantedErr := wanted.Owner()
@@ -45,7 +45,7 @@ func Check(name string, _ os.FileInfo) error {
 		return tail[i:]
 	}
 	if err != nil || wantedErr != nil || controlErr != nil || owner == nil || owner.String() != wantedOwner.String() || control&windows.SE_DACL_PROTECTED == 0 || aces(wanted) == "" || aces(actual) != aces(wanted) {
-		return errors.New("投稿状态文件必须仅允许当前 Windows 用户访问")
+		return errors.New("文件必须仅允许当前 Windows 用户访问")
 	}
 	return nil
 }
@@ -63,7 +63,21 @@ func Protect(file *os.File) error {
 	if err != nil {
 		return err
 	}
-	if err = windows.SetNamedSecurityInfo(file.Name(), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, owner, nil, dacl, nil); err != nil {
+	actual, err := windows.GetNamedSecurityInfo(file.Name(), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	currentOwner, _, err := actual.Owner()
+	if err != nil || currentOwner == nil {
+		return errors.New("无法读取文件的 Windows 所有者")
+	}
+	flags := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	if currentOwner.String() != owner.String() {
+		flags |= windows.OWNER_SECURITY_INFORMATION
+	} else {
+		owner = nil
+	}
+	if err = windows.SetNamedSecurityInfo(file.Name(), windows.SE_FILE_OBJECT, flags, owner, nil, dacl, nil); err != nil {
 		return err
 	}
 	return Check(file.Name(), nil)

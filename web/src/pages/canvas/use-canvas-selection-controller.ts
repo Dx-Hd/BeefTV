@@ -207,7 +207,18 @@ export function useCanvasSelectionController({
             return;
         }
 
-        const draggedNodeIds = currentNodes.filter((node) => nextSelected.has(node.id) && !node.metadata?.locked && !(node.parentId && nextSelected.has(node.parentId))).map((node) => node.id);
+        const nodesById = new Map(currentNodes.map((node) => [node.id, node]));
+        const hasSelectedAncestor = (node: CanvasNodeData) => {
+            const seen = new Set<string>([node.id]);
+            let parentId = node.parentId;
+            while (parentId && !seen.has(parentId)) {
+                if (nextSelected.has(parentId)) return true;
+                seen.add(parentId);
+                parentId = nodesById.get(parentId)?.parentId;
+            }
+            return false;
+        };
+        const draggedNodeIds = currentNodes.filter((node) => nextSelected.has(node.id) && !node.metadata?.locked && !hasSelectedAncestor(node)).map((node) => node.id);
         const dragIds = new Set(nextSelected);
         currentNodes.forEach((node) => {
             if (nextSelected.has(node.id)) node.metadata?.batchChildIds?.forEach((childId) => dragIds.add(childId));
@@ -220,7 +231,7 @@ export function useCanvasSelectionController({
         if (!initialSelectedNodes.length) return;
 
         frameDropIndexRef.current = buildCanvasFrameDropIndex(currentNodes);
-        draggedNodesRef.current = currentNodes.filter((node) => dragIds.has(node.id) && !node.metadata?.locked);
+        draggedNodesRef.current = currentNodes.filter((node) => dragIds.has(node.id));
         const draggedRenderNodeIds = initialSelectedNodes.map((item) => item.id);
         const draggedRenderNodeIdSet = new Set(draggedRenderNodeIds);
         dragRef.current = { isDraggingNode: true, hasMoved: false, altDuplicate: isAltDuplicate, openPanelOnClick: !isMultiSelectClick, startX: event.clientX, startY: event.clientY, draggedNodeIds, draggedRenderNodeIds, draggedRenderNodeIdSet, initialSelectedNodes };

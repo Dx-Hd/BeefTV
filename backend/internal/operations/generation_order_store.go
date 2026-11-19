@@ -213,7 +213,6 @@ func MarkGenerationOrderSubmittedInTx(
 			Kind:           kind,
 			Model:          modelDisplay,
 			ModelKey:       modelKey,
-			Pricing:        ResolveModelPricing(domain, modelKey),
 			NodeIDs:        nodeIDs,
 			Targets:        targets,
 			TargetViews:    BuildGenerationOrderTargetViews(domain, targets),

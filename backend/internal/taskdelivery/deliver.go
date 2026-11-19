@@ -33,6 +33,10 @@ func (d *Deliverer) Deliver(task model.Task) error {
 	if task.Stage == "delivery_paused" || task.Stage == "delivery_timed_out" {
 		return nil
 	}
+	spec, err := emotionSpec(task)
+	if err != nil {
+		return err
+	}
 	stored, loadErr := d.loadedOutputs(task.ID)
 	if loadErr == nil && localtask.DeliveryComplete(task.ResultJSON, stored, task.Type) {
 		return nil
@@ -87,6 +91,9 @@ func (d *Deliverer) Deliver(task model.Task) error {
 		}
 		outputs[i].ResourceID = resource.ID
 		outputs[i].ProviderArtifactRef = "resource:" + resource.ID
+	}
+	if err := d.compositeEmotion(task, spec, outputs); err != nil {
+		return errors.Join(err, persistErr)
 	}
 	binding := localtask.TargetBindingFromInput(task.InputJSON)
 	now := time.Now()
@@ -219,7 +226,14 @@ func (d *Deliverer) deliverOne(tx Store, task model.Task, output localtask.Canon
 	item.Result.URL = assets.FileURL(resource.ID)
 	if existingAsset != nil {
 		if existingAsset.PrimaryVersionID != "" {
-			versionID = existingAsset.PrimaryVersionID
+			version, versionErr := tx.AssetVersion(existingAsset.PrimaryVersionID)
+			if versionErr != nil && !errors.Is(versionErr, ErrNotFound) {
+				return versionErr
+			}
+			if version == nil || version.AssetID != assetID {
+				return d.commitRecorded(tx, output, item, localtask.MaterializeErrorPersistFailed)
+			}
+			versionID = version.ID
 		} else {
 			item.Version = generationOutputVersion(task, assetID, versionID, now)
 		}

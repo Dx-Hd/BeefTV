@@ -18,7 +18,7 @@ export function isCanvasFolderNode(node?: CanvasNodeData | null) {
 
 export function canFrameContain(node: CanvasNodeData) {
     if (node.metadata?.workflowSlot || node.metadata?.reusableWorkflow) return true;
-    return node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Text || node.type === CanvasNodeType.Drawing || node.type === CanvasNodeType.Script || node.type === CanvasNodeType.Video;
+    return node.type === CanvasNodeType.Frame || node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Text || node.type === CanvasNodeType.Drawing || node.type === CanvasNodeType.Script || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio;
 }
 
 export function canFolderContain(node: CanvasNodeData) {
@@ -34,46 +34,127 @@ export function getFrameChildren(frameId: string, nodes: CanvasNodeData[]) {
 }
 
 export function getFrameChildIds(frameId: string, nodes: CanvasNodeData[]) {
-    return new Set(getFrameChildren(frameId, nodes).map((node) => node.id));
+    const childrenByParent = new Map<string, string[]>();
+    for (const node of nodes) {
+        if (!node.parentId) continue;
+        const children = childrenByParent.get(node.parentId) || [];
+        children.push(node.id);
+        childrenByParent.set(node.parentId, children);
+    }
+    const result = new Set<string>();
+    const pending = [frameId];
+    while (pending.length) {
+        const parentId = pending.pop()!;
+        for (const childId of childrenByParent.get(parentId) || []) {
+            if (childId === frameId || result.has(childId)) continue;
+            result.add(childId);
+            pending.push(childId);
+        }
+    }
+    return result;
+}
+
+export function createCollapsedFrameLookup(nodesById: Map<string, CanvasNodeData>) {
+    const cache = new Map<string, CanvasNodeData | null>();
+    return (node: CanvasNodeData): CanvasNodeData | null => {
+        const path: CanvasNodeData[] = [];
+        const seen = new Set<string>();
+        let current: CanvasNodeData | undefined = node;
+        while (current && !cache.has(current.id) && !seen.has(current.id)) {
+            seen.add(current.id);
+            path.push(current);
+            const parent: CanvasNodeData | undefined = current.parentId ? nodesById.get(current.parentId) : undefined;
+            current = isFrameNode(parent) ? parent : undefined;
+        }
+        if (current && seen.has(current.id)) {
+            path.forEach((item) => cache.set(item.id, null));
+            return null;
+        }
+        let collapsed = current ? cache.get(current.id) || null : null;
+        for (let index = path.length - 1; index >= 0; index--) {
+            const item = path[index];
+            const parent = item.parentId ? nodesById.get(item.parentId) : undefined;
+            collapsed = collapsed || (isFrameNode(parent) && parent.metadata?.frame?.collapsed ? parent : null);
+            cache.set(item.id, collapsed);
+        }
+        return cache.get(node.id) || null;
+    };
 }
 
 export function getCollapsedParentFrame(node: CanvasNodeData, nodes: CanvasNodeData[]) {
-    if (!node.parentId) return null;
-    const frame = nodes.find((item) => item.id === node.parentId && isFrameNode(item));
-    return frame?.metadata?.frame?.collapsed ? frame : null;
+    return createCollapsedFrameLookup(new Map(nodes.map((item) => [item.id, item])))(node);
 }
 
 export function isNodeHiddenByCollapsedFrame(node: CanvasNodeData, nodes: CanvasNodeData[]) {
     return Boolean(getCollapsedParentFrame(node, nodes));
 }
 
+export function orderCanvasFrameNodes(nodes: CanvasNodeData[]) {
+    const frames = nodes.filter(isFrameNode);
+    const frameIds = new Set(frames.map((node) => node.id));
+    const children = new Map<string, CanvasNodeData[]>();
+    const roots: CanvasNodeData[] = [];
+    for (const frame of frames) {
+        if (frame.parentId && frameIds.has(frame.parentId) && frame.parentId !== frame.id) {
+            const siblings = children.get(frame.parentId) || [];
+            siblings.push(frame);
+            children.set(frame.parentId, siblings);
+        } else roots.push(frame);
+    }
+    const result: CanvasNodeData[] = [];
+    const visited = new Set<string>();
+    const append = (root: CanvasNodeData) => {
+        const pending = [root];
+        while (pending.length) {
+            const node = pending.pop()!;
+            if (visited.has(node.id)) continue;
+            visited.add(node.id);
+            result.push(node);
+            const descendants = children.get(node.id) || [];
+            for (let index = descendants.length - 1; index >= 0; index--) pending.push(descendants[index]);
+        }
+    };
+    roots.forEach(append);
+    frames.forEach(append);
+    return result;
+}
+
+function visibleFrameNodes(nodes: CanvasNodeData[]) {
+    const collapsedParent = createCollapsedFrameLookup(new Map(nodes.map((node) => [node.id, node])));
+    return orderCanvasFrameNodes(nodes.filter((node) => isFrameNode(node) && !collapsedParent(node)));
+}
+
 export function findFrameDropTarget(nodes: CanvasNodeData[], draggedNodeIds: Set<string>) {
     const dragged = nodes.filter((node) => draggedNodeIds.has(node.id));
     if (!dragged.length) return null;
+    const excludedIds = new Set(draggedNodeIds);
+    for (const node of dragged) if (isFrameNode(node)) getFrameChildIds(node.id, nodes).forEach((id) => excludedIds.add(id));
 
     return (
-        [...nodes]
+        visibleFrameNodes(nodes)
             .reverse()
-            .find((frame) => isValidFrameDropTarget(frame, dragged, draggedNodeIds))?.id || null
+            .find((frame) => isValidFrameDropTarget(frame, dragged, excludedIds))?.id || null
     );
 }
 
 export type CanvasFrameDropIndex = CanvasSpatialIndex<CanvasNodeData>;
 
 export function buildCanvasFrameDropIndex(nodes: CanvasNodeData[]): CanvasFrameDropIndex {
-    return buildCanvasSpatialIndex(nodes.filter(isFrameNode).map((node) => ({ id: node.id, bounds: canvasNodeBounds(node), value: node })));
+    return buildCanvasSpatialIndex(visibleFrameNodes(nodes).map((node) => ({ id: node.id, bounds: canvasNodeBounds(node), value: node })));
 }
 
 /** Finds a drop target using the drag preview offset without rebuilding all node positions. */
 export function findFrameDropTargetFromIndex(index: CanvasFrameDropIndex, draggedNodes: CanvasNodeData[], draggedNodeIds: Set<string>, offset: Position) {
-    if (!draggedNodes.length) return null;
-    const left = Math.min(...draggedNodes.map((node) => node.position.x + offset.x)) - 0.01;
-    const top = Math.min(...draggedNodes.map((node) => node.position.y + offset.y)) - 0.01;
-    const right = Math.max(...draggedNodes.map((node) => node.position.x + offset.x + node.width)) + 0.01;
-    const bottom = Math.max(...draggedNodes.map((node) => node.position.y + offset.y + node.height)) + 0.01;
+    const dragged = draggedNodes.filter((node) => draggedNodeIds.has(node.id));
+    if (!dragged.length) return null;
+    const excludedIds = new Set(draggedNodes.map((node) => node.id));
+    const left = Math.min(...dragged.map((node) => node.position.x + offset.x)) - 0.01;
+    const top = Math.min(...dragged.map((node) => node.position.y + offset.y)) - 0.01;
+    const right = Math.max(...dragged.map((node) => node.position.x + offset.x + node.width)) + 0.01;
+    const bottom = Math.max(...dragged.map((node) => node.position.y + offset.y + node.height)) + 0.01;
     return [...index.query({ left, top, right, bottom })]
         .reverse()
-        .find((frame) => isValidFrameDropTarget(frame, draggedNodes, draggedNodeIds, offset))?.id || null;
+        .find((frame) => isValidFrameDropTarget(frame, dragged, excludedIds, offset))?.id || null;
 }
 
 function isValidFrameDropTarget(frame: CanvasNodeData, dragged: CanvasNodeData[], draggedNodeIds: Set<string>, offset: Position = { x: 0, y: 0 }) {
@@ -107,6 +188,25 @@ function isValidFrameDropTarget(frame: CanvasNodeData, dragged: CanvasNodeData[]
     });
 }
 
+export function groupCanvasNodes(
+    nodes: CanvasNodeData[],
+    selectedNodeIds: ReadonlySet<string>,
+    createFrameNode: (position: Position, width: number, height: number) => CanvasNodeData,
+) {
+    const selected = nodes.filter((node) => selectedNodeIds.has(node.id));
+    if (selected.length < 2 || selected.some((node) => node.metadata?.locked || node.parentId || node.metadata?.workflowSlot || node.metadata?.reusableWorkflow || node.metadata?.batchRootId || node.metadata?.batchChildIds?.length || !canFrameContain(node))) return null;
+    const left = Math.min(...selected.map((node) => node.position.x)) - FRAME_PADDING;
+    const top = Math.min(...selected.map((node) => node.position.y)) - FRAME_HEADER_HEIGHT - FRAME_PADDING;
+    const right = Math.max(...selected.map((node) => node.position.x + node.width)) + FRAME_PADDING;
+    const bottom = Math.max(...selected.map((node) => node.position.y + node.height)) + FRAME_PADDING;
+    const frame = createFrameNode({ x: left, y: top }, right - left, bottom - top);
+    return {
+        nodes: [...nodes.map((node) => selectedNodeIds.has(node.id) ? { ...node, parentId: frame.id } : node), frame],
+        frameId: frame.id,
+        count: selected.length,
+    };
+}
+
 export function packNodesIntoCollapsedFolder(
     nodes: CanvasNodeData[],
     selectedNodeIds: ReadonlySet<string>,
@@ -125,6 +225,15 @@ export function packNodesIntoCollapsedFolder(
 
 export function applyFrameDrop(nodes: CanvasNodeData[], draggedNodeIds: Set<string>, frameId: string | null) {
     const target = frameId ? nodes.find((node) => node.id === frameId && isFrameNode(node)) : null;
+    if (frameId && !target) return nodes;
+    const nodesById = new Map(nodes.map((node) => [node.id, node]));
+    const visited = new Set<string>();
+    let ancestor: CanvasNodeData | undefined | null = target;
+    while (ancestor) {
+        if (draggedNodeIds.has(ancestor.id) || visited.has(ancestor.id)) return nodes;
+        visited.add(ancestor.id);
+        ancestor = ancestor.parentId ? nodesById.get(ancestor.parentId) : undefined;
+    }
     const canContain = target?.metadata?.folder?.assetFolderId ? canLinkedFolderArchive : target && isCanvasFolderNode(target) ? canFolderContain : canFrameContain;
     const droppedIntoFrame: CanvasNodeData[] = [];
     const remaining: CanvasNodeData[] = [];
@@ -245,7 +354,7 @@ export function unpackCanvasFolder(nodes: CanvasNodeData[], folderId: string) {
             if (index === undefined) return node;
             return {
                 ...node,
-                parentId: undefined,
+                parentId: folder.parentId,
                 position: folderGridPosition(folder.position, grid, index, node),
             };
         });
@@ -260,7 +369,7 @@ export function extractNodeFromCanvasFolder(nodes: CanvasNodeData[], nodeId: str
         x: folder.position.x + folder.width + 36,
         y: folder.position.y + Math.max(0, (folder.height - child.height) / 2),
     };
-    const detached = nodes.map((node) => (node.id === nodeId ? { ...node, parentId: undefined, position: nextPosition } : node));
+    const detached = nodes.map((node) => (node.id === nodeId ? { ...node, parentId: folder.parentId, position: nextPosition } : node));
     return {
         nodes: layoutCollapsedFolderChildren(detached, folder),
         folderId: folder.id,

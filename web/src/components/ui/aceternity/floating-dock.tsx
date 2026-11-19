@@ -43,6 +43,8 @@ export type FloatingDockEntry = FloatingDockCommand | FloatingDockSwitch | { kin
 type FloatingDockProps = {
     items: FloatingDockEntry[];
     size?: "default" | "compact" | "libtv";
+    /** vertical 用于 dx 风格的左侧建节点竖排：分隔线转横向、提示转右侧、矮屏纵向滚动。 */
+    orientation?: "horizontal" | "vertical";
     embedded?: boolean;
     className?: string;
     style?: CSSProperties;
@@ -97,12 +99,14 @@ function useSafeReducedMotion() {
     return reduced;
 }
 
-export const FloatingDock = forwardRef<HTMLDivElement, FloatingDockProps>(function FloatingDock({ items, size = "default", embedded = false, className, style, ariaLabel = "画布工具", showLabels = false }, forwardedRef) {
+export const FloatingDock = forwardRef<HTMLDivElement, FloatingDockProps>(function FloatingDock({ items, size = "default", orientation = "horizontal", embedded = false, className, style, ariaLabel = "画布工具", showLabels = false }, forwardedRef) {
     const mouseX = useMotionValue(Number.POSITIVE_INFINITY);
     const reducedMotion = useSafeReducedMotion();
+    const vertical = orientation === "vertical";
     const [coarsePointer, setCoarsePointer] = useState(() => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches);
     // 窄屏下 dock 按钮总宽易超出可用宽度：此时允许横向滚动并禁用放大（放大依赖 overflow-visible，与滚动互斥）
     const [narrow, setNarrow] = useState(() => (typeof window !== "undefined" ? window.innerWidth < 768 : false));
+    const [viewportHeight, setViewportHeight] = useState(() => (typeof window !== "undefined" ? window.innerHeight : 0));
 
     useEffect(() => {
         if (typeof window.matchMedia !== "function") return;
@@ -114,14 +118,17 @@ export const FloatingDock = forwardRef<HTMLDivElement, FloatingDockProps>(functi
     }, []);
 
     useEffect(() => {
-        const update = () => setNarrow(window.innerWidth < 768);
+        const update = () => {
+            setNarrow(window.innerWidth < 768);
+            setViewportHeight(window.innerHeight);
+        };
         window.addEventListener("resize", update);
         return () => window.removeEventListener("resize", update);
     }, []);
 
-    // scrollable 场景（触屏或窄屏）禁用放大并允许横向滚动，保证按钮始终可达
-    const scrollable = coarsePointer || narrow;
-    const motionEnabled = !reducedMotion && !scrollable;
+    // scrollable 场景禁用放大并允许滚动，保证按钮始终可达；竖排只在矮屏纵向滚动。
+    const scrollable = vertical ? viewportHeight < items.length * 38 + 120 : coarsePointer || narrow;
+    const motionEnabled = !reducedMotion && !scrollable && !vertical && size !== "libtv";
     const metrics = coarsePointer ? TOUCH_DOCK_METRICS[size] : DOCK_METRICS[size];
 
     return (
@@ -129,12 +136,20 @@ export const FloatingDock = forwardRef<HTMLDivElement, FloatingDockProps>(functi
             ref={forwardedRef}
             role="toolbar"
             aria-label={ariaLabel}
+            aria-orientation={orientation}
+            data-orientation={orientation}
             className={cn(
                 "aceternity-floating-dock flex",
-                scrollable ? "overflow-x-auto" : "overflow-visible",
-                showLabels ? "items-center" : "items-end",
-                embedded ? "shadow-none" : "border backdrop-blur-2xl",
-                showLabels
+                vertical && cn(
+                    "w-11 max-h-[calc(100dvh-120px)] flex-col items-center gap-0.5 rounded-[var(--dock-radius)] px-1 py-1.5",
+                    scrollable ? "overflow-y-auto" : "overflow-visible",
+                    embedded ? "shadow-none" : "border backdrop-blur-2xl",
+                ),
+                !vertical && scrollable && "overflow-x-auto",
+                !vertical && !scrollable && "overflow-visible",
+                !vertical && (showLabels ? "items-center" : "items-end"),
+                !vertical && (embedded ? "shadow-none" : "border backdrop-blur-2xl"),
+                !vertical && (showLabels
                     ? embedded
                         ? size === "compact"
                             ? "h-9 gap-0.5 px-0.5"
@@ -156,7 +171,7 @@ export const FloatingDock = forwardRef<HTMLDivElement, FloatingDockProps>(functi
                             : "h-9 gap-0.5 px-0.5 pb-0.5"
                         : size === "compact"
                           ? "h-8 gap-0.5 rounded-[var(--r-lg)] px-1 pb-1"
-                          : "h-10 gap-0.5 rounded-[var(--dock-radius)] px-1.5 pb-1",
+                          : "h-10 gap-0.5 rounded-[var(--dock-radius)] px-1.5 pb-1"),
                 className,
             )}
             style={style}
@@ -165,7 +180,7 @@ export const FloatingDock = forwardRef<HTMLDivElement, FloatingDockProps>(functi
             }}
             onPointerLeave={() => mouseX.set(Number.POSITIVE_INFINITY)}
         >
-            {renderDockItems(items, { mouseX, metrics, motionEnabled: motionEnabled && !showLabels, compact: size === "compact", showLabel: showLabels })}
+            {renderDockItems(items, { mouseX, metrics, motionEnabled: motionEnabled && !showLabels, compact: size === "compact", showLabel: showLabels, vertical })}
         </motion.div>
     );
 });
@@ -176,6 +191,7 @@ type DockItemRenderProps = {
     motionEnabled: boolean;
     compact: boolean;
     showLabel: boolean;
+    vertical: boolean;
 };
 
 /**
@@ -191,9 +207,9 @@ function renderDockItems(items: FloatingDockEntry[], props: DockItemRenderProps)
         if (!dangerGroup.length) return;
         const groupKey = `danger-group-${index}`;
         result.push(
-            <span key={groupKey} className="aceternity-dock-danger-group flex shrink-0 items-end gap-0.5 rounded-[calc(var(--dock-item-radius)+2px)] px-0.5">
+            <span key={groupKey} className={cn("aceternity-dock-danger-group flex shrink-0 gap-0.5 rounded-[calc(var(--dock-item-radius)+2px)]", props.vertical ? "flex-col items-center py-0.5" : "items-end px-0.5")}>
                 {dangerGroup.map((command) => (
-                    <DockCommandButton key={command.id} command={command} mouseX={props.mouseX} metrics={props.metrics} motionEnabled={props.motionEnabled} compact={props.compact} showLabel={props.showLabel} />
+                    <DockCommandButton key={command.id} command={command} mouseX={props.mouseX} metrics={props.metrics} motionEnabled={props.motionEnabled} compact={props.compact} showLabel={props.showLabel} vertical={props.vertical} />
                 ))}
             </span>,
         );
@@ -203,12 +219,12 @@ function renderDockItems(items: FloatingDockEntry[], props: DockItemRenderProps)
     for (const item of items) {
         if (item.kind === "separator") {
             flushDangerGroup();
-            result.push(<DockSeparator key={item.id} compact={props.compact} labeled={props.showLabel} />);
+            result.push(<DockSeparator key={item.id} compact={props.compact} labeled={props.showLabel} vertical={props.vertical} />);
             continue;
         }
         if (item.kind === "switch") {
             flushDangerGroup();
-            result.push(<DockSwitch key={item.id} entry={item} compact={props.compact} showLabel={props.showLabel} motionEnabled={props.motionEnabled} metrics={props.metrics} />);
+            result.push(<DockSwitch key={item.id} entry={item} compact={props.compact} showLabel={props.showLabel} motionEnabled={props.motionEnabled} metrics={props.metrics} vertical={props.vertical} />);
             index += 1;
             continue;
         }
@@ -218,14 +234,14 @@ function renderDockItems(items: FloatingDockEntry[], props: DockItemRenderProps)
             continue;
         }
         flushDangerGroup();
-        result.push(<DockCommandButton key={item.id} command={item} mouseX={props.mouseX} metrics={props.metrics} motionEnabled={props.motionEnabled} compact={props.compact} showLabel={props.showLabel} />);
+        result.push(<DockCommandButton key={item.id} command={item} mouseX={props.mouseX} metrics={props.metrics} motionEnabled={props.motionEnabled} compact={props.compact} showLabel={props.showLabel} vertical={props.vertical} />);
         index += 1;
     }
     flushDangerGroup();
     return result;
 }
 
-function DockCommandButton({ command, mouseX, metrics, motionEnabled, compact, showLabel }: { command: FloatingDockCommand; mouseX: MotionValue<number>; metrics: DockMetrics; motionEnabled: boolean; compact: boolean; showLabel: boolean }) {
+function DockCommandButton({ command, mouseX, metrics, motionEnabled, compact, showLabel, vertical }: { command: FloatingDockCommand; mouseX: MotionValue<number>; metrics: DockMetrics; motionEnabled: boolean; compact: boolean; showLabel: boolean; vertical: boolean }) {
     const ref = useRef<HTMLSpanElement>(null);
     const [focused, setFocused] = useState(false);
     const [hovered, setHovered] = useState(false);
@@ -297,27 +313,14 @@ function DockCommandButton({ command, mouseX, metrics, motionEnabled, compact, s
                     {command.icon}
                 </motion.span>
                 <AnimatePresence>
-                    {showTooltip ? (
-                        <motion.span
-                            initial={{ opacity: 0, y: 7, scale: 0.94 }}
-                            animate={{ opacity: 1, y: 0, scale: 1 }}
-                            exit={{ opacity: 0, y: 4, scale: 0.96, transition: { duration: 0 } }}
-                            transition={{ duration: aceternityMotion.duration.instant, ease: aceternityMotion.easing.enter }}
-                            className={cn(
-                                "aceternity-dock-tooltip pointer-events-none absolute left-1/2 z-[var(--dock-tooltip-z)] -translate-x-1/2 whitespace-nowrap border font-medium shadow-xl backdrop-blur-xl",
-                                compact ? "-top-7 rounded-md px-1.5 py-0.5 text-[var(--fs-micro)]" : "-top-8 rounded-md px-2 py-1 text-[var(--fs-tiny)]",
-                            )}
-                        >
-                            {command.label}
-                        </motion.span>
-                    ) : null}
+                    {showTooltip ? <DockTooltip label={command.label} compact={compact} vertical={vertical} /> : null}
                 </AnimatePresence>
             </motion.button>
         </motion.span>
     );
 }
 
-function DockSwitch({ entry, compact, showLabel, motionEnabled, metrics }: { entry: FloatingDockSwitch; compact: boolean; showLabel: boolean; motionEnabled: boolean; metrics: DockMetrics }) {
+function DockSwitch({ entry, compact, showLabel, motionEnabled, metrics, vertical }: { entry: FloatingDockSwitch; compact: boolean; showLabel: boolean; motionEnabled: boolean; metrics: DockMetrics; vertical: boolean }) {
     const reducedMotion = useSafeReducedMotion();
     const [hoveredId, setHoveredId] = useState<string | null>(null);
     const [focusedId, setFocusedId] = useState<string | null>(null);
@@ -326,31 +329,36 @@ function DockSwitch({ entry, compact, showLabel, motionEnabled, metrics }: { ent
     const slot = touch ? 32 : compact ? 24 : 26;
     const gap = touch ? 10 : compact ? 8 : 10;
     const padX = touch ? 7 : compact ? 6 : 7;
+    const padY = touch ? 4 : 3;
+    const forwardKey = vertical ? "ArrowDown" : "ArrowRight";
+    const backwardKey = vertical ? "ArrowUp" : "ArrowLeft";
+    const thumbOffset = selectedIndex * (slot + gap);
 
     return (
         <span
             role="radiogroup"
             aria-label={entry.label}
-            className="aceternity-dock-switch relative flex shrink-0 self-end items-center"
+            aria-orientation={vertical ? "vertical" : "horizontal"}
+            className={cn("aceternity-dock-switch relative flex shrink-0 items-center", vertical ? "self-center" : "self-end")}
             onKeyDown={(event) => {
-                if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+                if (event.key !== forwardKey && event.key !== backwardKey) return;
                 event.preventDefault();
-                const direction = event.key === "ArrowRight" ? 1 : -1;
+                const direction = event.key === forwardKey ? 1 : -1;
                 const next = entry.options[(selectedIndex + direction + entry.options.length) % entry.options.length];
                 if (next) entry.onChange(next.value);
             }}
         >
             <span
-                className="aceternity-dock-switch-track relative inline-flex items-center"
-                style={{ gap, padding: `${touch ? 4 : 3}px ${padX}px` }}
+                className={cn("aceternity-dock-switch-track relative inline-flex items-center", vertical && "flex-col")}
+                style={{ gap, padding: vertical ? `${padX}px ${padY}px` : `${padY}px ${padX}px` }}
             >
                 <motion.span
                     aria-hidden
-                    className="aceternity-dock-switch-thumb pointer-events-none absolute top-1/2 rounded-full"
+                    className={cn("aceternity-dock-switch-thumb pointer-events-none absolute rounded-full", vertical ? "left-1/2" : "top-1/2")}
                     initial={false}
-                    animate={{ x: selectedIndex * (slot + gap), y: "-50%" }}
+                    animate={vertical ? { x: "-50%", y: thumbOffset } : { x: thumbOffset, y: "-50%" }}
                     transition={reducedMotion || !motionEnabled ? { duration: 0 } : aceternityMotion.spring.dock}
-                    style={{ width: slot, height: slot, left: padX }}
+                    style={vertical ? { width: slot, height: slot, top: padX } : { width: slot, height: slot, left: padX }}
                 />
                 {entry.options.map((option) => {
                     const checked = option.value === entry.value;
@@ -379,20 +387,7 @@ function DockSwitch({ entry, compact, showLabel, motionEnabled, metrics }: { ent
                                 <span className={cn("grid place-items-center", touch ? "[&_svg]:size-4" : "[&_svg]:size-[15px]")}>{option.icon}</span>
                             </button>
                             <AnimatePresence>
-                                {showTooltip ? (
-                                    <motion.span
-                                        initial={{ opacity: 0, y: 7, scale: 0.94 }}
-                                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                                        exit={{ opacity: 0, y: 4, scale: 0.96, transition: { duration: 0 } }}
-                                        transition={{ duration: aceternityMotion.duration.instant, ease: aceternityMotion.easing.enter }}
-                                        className={cn(
-                                            "aceternity-dock-tooltip pointer-events-none absolute left-1/2 z-[var(--dock-tooltip-z)] -translate-x-1/2 whitespace-nowrap border font-medium shadow-xl backdrop-blur-xl",
-                                            compact ? "-top-7 rounded-md px-1.5 py-0.5 text-[var(--fs-micro)]" : "-top-8 rounded-md px-2 py-1 text-[var(--fs-tiny)]",
-                                        )}
-                                    >
-                                        {option.label}
-                                    </motion.span>
-                                ) : null}
+                                {showTooltip ? <DockTooltip label={option.label} compact={compact} vertical={vertical} /> : null}
                             </AnimatePresence>
                         </span>
                     );
@@ -402,7 +397,29 @@ function DockSwitch({ entry, compact, showLabel, motionEnabled, metrics }: { ent
     );
 }
 
-function DockSeparator({ compact, labeled }: { compact: boolean; labeled: boolean }) {
+/** 横排提示浮在按钮上方，竖排提示浮在按钮右侧——dx 左侧工具栏的可读性依赖右侧提示。 */
+function DockTooltip({ label, compact, vertical }: { label: string; compact: boolean; vertical: boolean }) {
+    return (
+        <motion.span
+            initial={vertical ? { opacity: 0, x: -6, scale: 0.94 } : { opacity: 0, y: 7, scale: 0.94 }}
+            animate={vertical ? { opacity: 1, x: 0, scale: 1 } : { opacity: 1, y: 0, scale: 1 }}
+            exit={vertical ? { opacity: 0, x: -4, scale: 0.96, transition: { duration: 0 } } : { opacity: 0, y: 4, scale: 0.96, transition: { duration: 0 } }}
+            transition={{ duration: aceternityMotion.duration.instant, ease: aceternityMotion.easing.enter }}
+            className={cn(
+                "aceternity-dock-tooltip pointer-events-none absolute z-[var(--dock-tooltip-z)] whitespace-nowrap border font-medium shadow-xl backdrop-blur-xl",
+                vertical ? "left-full top-1/2 ml-2 -translate-y-1/2" : "left-1/2 -translate-x-1/2",
+                compact
+                    ? cn("rounded-md px-1.5 py-0.5 text-[var(--fs-micro)]", !vertical && "-top-7")
+                    : cn("rounded-md px-2 py-1 text-[var(--fs-tiny)]", !vertical && "-top-8"),
+            )}
+        >
+            {label}
+        </motion.span>
+    );
+}
+
+function DockSeparator({ compact, labeled, vertical }: { compact: boolean; labeled: boolean; vertical: boolean }) {
+    if (vertical) return <span aria-hidden className={cn("aceternity-dock-separator shrink-0 self-center", compact ? "my-0.5 h-px w-3.5" : "my-1 h-px w-5")} />;
     return <span aria-hidden className={cn("aceternity-dock-separator shrink-0 self-center", labeled ? "mx-1.5 h-6 w-px" : compact ? "mx-0.5 mb-0.5 h-3.5 w-px" : "mx-0.5 mb-0.5 h-4 w-px")} />;
 }
 

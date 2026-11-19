@@ -1,4 +1,6 @@
 import { beforeEach, expect, mock, test } from "bun:test";
+import { endTeamCanvasSession, startTeamCanvasSession } from "@/services/team-canvas-session";
+import type { TeamSession } from "@/services/api/team-member";
 
 let release: () => void;
 let rejected = false;
@@ -26,4 +28,13 @@ test("assistant admission waits for the backend save acknowledgement", async () 
 test("an editor change still unconfirmed after saving blocks assistant admission", async () => {
     rejected = true; release();
     await expect(saveCanvasForAssistant("canvas")).rejects.toThrow("画布还有未保存的修改");
+});
+
+test("switching team sessions while saving prevents assistant admission", async () => {
+    const session = startTeamCanvasSession({ session: "synthetic", member: { id: "member", teamId: "team", role: "editor" } } as TeamSession, "canvas");
+    const save = saveCanvasForAssistant("canvas", session);
+    await Promise.resolve();
+    endTeamCanvasSession(session);
+    release();
+    await expect(save).rejects.toThrow("团队已切换");
 });

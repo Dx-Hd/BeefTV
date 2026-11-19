@@ -1,0 +1,365 @@
+{
+  "texts": {
+    "analyze_art_scene": "请理解这张图片的场景上下文，不要寻找缺陷。图片名称：fixture",
+    "review_art_composition": "请只检查你负责的维度。图片名称：fixture\n\n场景上下文（只作为参考，不要盲从）：\n\n{\"imageType\":\"other\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"未确定\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"未确定\",\"estimatedIntent\":\"未确定\",\"sceneDepth\":\"medium\"}",
+    "review_art_color": "请只检查你负责的维度。图片名称：fixture\n\n场景上下文（只作为参考，不要盲从）：\n\n{\"imageType\":\"other\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"未确定\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"未确定\",\"estimatedIntent\":\"未确定\",\"sceneDepth\":\"medium\"}",
+    "review_art_lighting": "请只检查你负责的维度。图片名称：fixture\n\n场景上下文（只作为参考，不要盲从）：\n\n{\"imageType\":\"other\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"未确定\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"未确定\",\"estimatedIntent\":\"未确定\",\"sceneDepth\":\"medium\"}",
+    "review_art_structure": "请只检查你负责的维度。图片名称：fixture\n\n场景上下文（只作为参考，不要盲从）：\n\n{\"imageType\":\"other\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"未确定\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"未确定\",\"estimatedIntent\":\"未确定\",\"sceneDepth\":\"medium\"}",
+    "aggregate_art_critique": "请聚合这张图片的批改结果。图片名称：fixture\n\n场景上下文：\n\n{\"imageType\":\"landscape\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"风景\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"平静\",\"estimatedIntent\":\"空间感\",\"sceneDepth\":\"medium\"}\n\nReviewer 候选：\n\n[{\"id\":\"c1\",\"checkId\":\"visual-balance\",\"kind\":\"issue\",\"category\":\"composition\",\"title\":\"画面失衡\",\"observation\":\"左侧重量明显\",\"reason\":\"影响视觉平衡\",\"evidence\":[\"左侧占据画面\"],\"severity\":0.8,\"confidence\":0.9,\"targetDescription\":\"左侧\",\"reviewer\":\"composition\"},{\"id\":\"c2\",\"checkId\":\"palette\",\"kind\":\"issue\",\"category\":\"color\",\"title\":\"色彩过重\",\"observation\":\"右侧颜色突出\",\"reason\":\"干扰视觉层次\",\"evidence\":[\"右侧色块明显\"],\"severity\":0.6,\"confidence\":0.85,\"targetDescription\":\"右侧色块\",\"reviewer\":\"color\"},{\"id\":\"c3\",\"checkId\":\"light-direction\",\"kind\":\"option\",\"category\":\"lighting\",\"title\":\"柔和光线\",\"observation\":\"光线比较锐利\",\"reason\":\"可尝试另一种氛围\",\"evidence\":[\"边缘光比较明显\"],\"severity\":0.3,\"confidence\":0.8,\"targetDescription\":\"主体\",\"reviewer\":\"lighting\"}]",
+    "ground_art_critique_issues": "请定位这张图片中的已有批改问题。图片名称：fixture\n\n场景上下文：\n\n{\"imageType\":\"landscape\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"风景\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"平静\",\"estimatedIntent\":\"空间感\",\"sceneDepth\":\"medium\"}\n\n已有问题（只能处理这些）：\n\n[{\"id\":\"i1\",\"category\":\"composition\",\"title\":\"画面失衡\",\"explanation\":\"左侧过重\",\"severity\":\"high\",\"confidence\":0.9,\"target\":{\"type\":\"global\",\"points\":[]},\"targetDescription\":\"左侧\",\"targetSource\":\"global\",\"suggestion\":{\"goal\":\"改善平衡\",\"actions\":[\"调整左侧\"],\"preserve\":[\"保留主体\"],\"expectedEffect\":\"视觉更平衡\"},\"sourceCandidateIds\":[\"c1\"]},{\"id\":\"i2\",\"category\":\"color\",\"title\":\"色彩过重\",\"explanation\":\"右侧过于鲜艳\",\"severity\":\"medium\",\"confidence\":0.85,\"target\":{\"type\":\"global\",\"points\":[]},\"targetDescription\":\"右侧色块\",\"targetSource\":\"global\",\"suggestion\":{\"goal\":\"平衡色彩\",\"actions\":[\"降低右侧饱和度\"],\"preserve\":[\"保留主体色调\"],\"expectedEffect\":\"视觉更统一\"},\"sourceCandidateIds\":[\"c2\"]}]",
+    "verify_art_critique": "请复核这张图片的批改结果。图片名称：fixture\n\n场景上下文：\n\n{\"imageType\":\"landscape\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"风景\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"平静\",\"estimatedIntent\":\"空间感\",\"sceneDepth\":\"medium\"}\n\n待复核问题：\n\n[{\"id\":\"i1\",\"category\":\"composition\",\"title\":\"画面失衡\",\"explanation\":\"左侧过重\",\"severity\":\"high\",\"confidence\":0.9,\"target\":{\"type\":\"box\",\"points\":[{\"x\":0.1,\"y\":0.1},{\"x\":0.4,\"y\":0.6}]},\"targetDescription\":\"左侧\",\"targetSource\":\"model\",\"suggestion\":{\"goal\":\"改善平衡\",\"actions\":[\"调整左侧\"],\"preserve\":[\"保留主体\"],\"expectedEffect\":\"视觉更平衡\"},\"sourceCandidateIds\":[\"c1\"],\"groundingConfidence\":0.9},{\"id\":\"i2\",\"category\":\"color\",\"title\":\"色彩过重\",\"explanation\":\"右侧过于鲜艳\",\"severity\":\"medium\",\"confidence\":0.85,\"target\":{\"type\":\"box\",\"points\":[{\"x\":0.6,\"y\":0.2},{\"x\":0.9,\"y\":0.7}]},\"targetDescription\":\"右侧色块\",\"targetSource\":\"model\",\"suggestion\":{\"goal\":\"平衡色彩\",\"actions\":[\"降低右侧饱和度\"],\"preserve\":[\"保留主体色调\"],\"expectedEffect\":\"视觉更统一\"},\"sourceCandidateIds\":[\"c2\"],\"groundingConfidence\":0.85}]",
+    "generate_art_edit_prompts": "请为以下已定位的批改问题生成局部编辑提示词。图片名称：fixture\n\n场景上下文：\n\n{\"imageType\":\"landscape\",\"style\":[],\"subjects\":[],\"intendedFocus\":\"风景\",\"compositionType\":[],\"lightingType\":[],\"mood\":\"平静\",\"estimatedIntent\":\"空间感\",\"sceneDepth\":\"medium\"}\n\n问题与已定位区域（只能处理这些问题）：\n\n[{\"id\":\"i1\",\"category\":\"composition\",\"title\":\"画面失衡\",\"explanation\":\"左侧过重\",\"severity\":\"high\",\"confidence\":0.9,\"target\":{\"type\":\"box\",\"points\":[{\"x\":0.1,\"y\":0.1},{\"x\":0.4,\"y\":0.6}]},\"targetDescription\":\"左侧\",\"targetSource\":\"model\",\"suggestion\":{\"goal\":\"改善平衡\",\"actions\":[\"调整左侧\"],\"preserve\":[\"保留主体\"],\"expectedEffect\":\"视觉更平衡\"},\"sourceCandidateIds\":[\"c1\"],\"groundingConfidence\":0.9},{\"id\":\"i2\",\"category\":\"color\",\"title\":\"色彩过重\",\"explanation\":\"右侧过于鲜艳\",\"severity\":\"medium\",\"confidence\":0.85,\"target\":{\"type\":\"box\",\"points\":[{\"x\":0.6,\"y\":0.2},{\"x\":0.9,\"y\":0.7}]},\"targetDescription\":\"右侧色块\",\"targetSource\":\"model\",\"suggestion\":{\"goal\":\"平衡色彩\",\"actions\":[\"降低右侧饱和度\"],\"preserve\":[\"保留主体色调\"],\"expectedEffect\":\"视觉更统一\"},\"sourceCandidateIds\":[\"c2\"],\"groundingConfidence\":0.85}]"
+  },
+  "responses": {
+    "analyze_art_scene": {
+      "scene": {
+        "imageType": "landscape",
+        "style": [],
+        "subjects": [],
+        "intendedFocus": "风景",
+        "compositionType": [],
+        "lightingType": [],
+        "mood": "平静",
+        "estimatedIntent": "空间感",
+        "sceneDepth": "medium"
+      }
+    },
+    "review_art_composition": {
+      "candidates": [
+        {
+          "id": "c1",
+          "checkId": "visual-balance",
+          "kind": "issue",
+          "category": "composition",
+          "title": "画面失衡",
+          "observation": "左侧重量明显",
+          "reason": "影响视觉平衡",
+          "evidence": [
+            "左侧占据画面"
+          ],
+          "severity": 0.8,
+          "confidence": 0.9,
+          "targetDescription": "左侧"
+        }
+      ]
+    },
+    "review_art_color": {
+      "candidates": [
+        {
+          "id": "c2",
+          "checkId": "palette",
+          "kind": "issue",
+          "category": "color",
+          "title": "色彩过重",
+          "observation": "右侧颜色突出",
+          "reason": "干扰视觉层次",
+          "evidence": [
+            "右侧色块明显"
+          ],
+          "severity": 0.6,
+          "confidence": 0.85,
+          "targetDescription": "右侧色块"
+        }
+      ]
+    },
+    "review_art_lighting": {
+      "candidates": [
+        {
+          "id": "c3",
+          "checkId": "light-direction",
+          "kind": "option",
+          "category": "lighting",
+          "title": "柔和光线",
+          "observation": "光线比较锐利",
+          "reason": "可尝试另一种氛围",
+          "evidence": [
+            "边缘光比较明显"
+          ],
+          "severity": 0.3,
+          "confidence": 0.8,
+          "targetDescription": "主体"
+        }
+      ]
+    },
+    "review_art_structure": {
+      "candidates": []
+    },
+    "aggregate_art_critique": {
+      "summary": "需要调整",
+      "strengths": [
+        "主体清楚"
+      ],
+      "issues": [
+        {
+          "id": "i2",
+          "category": "color",
+          "title": "色彩过重",
+          "explanation": "右侧过于鲜艳",
+          "severity": "medium",
+          "confidence": 0.85,
+          "targetDescription": "右侧色块",
+          "suggestion": {
+            "goal": "平衡色彩",
+            "actions": [
+              "降低右侧饱和度"
+            ],
+            "preserve": [
+              "保留主体色调"
+            ],
+            "expectedEffect": "视觉更统一"
+          },
+          "sourceCandidateIds": [
+            "c2"
+          ]
+        },
+        {
+          "id": "i1",
+          "category": "composition",
+          "title": "画面失衡",
+          "explanation": "左侧过重",
+          "severity": "high",
+          "confidence": 0.9,
+          "targetDescription": "左侧",
+          "suggestion": {
+            "goal": "改善平衡",
+            "actions": [
+              "调整左侧"
+            ],
+            "preserve": [
+              "保留主体"
+            ],
+            "expectedEffect": "视觉更平衡"
+          },
+          "sourceCandidateIds": [
+            "c1"
+          ]
+        }
+      ],
+      "options": [
+        {
+          "id": "o1",
+          "category": "lighting",
+          "title": "柔和光线",
+          "explanation": "可以尝试柔和光线",
+          "confidence": 0.8,
+          "suggestion": {
+            "goal": "调整氛围",
+            "actions": [
+              "柔化边缘光"
+            ],
+            "preserve": [
+              "保留主体"
+            ],
+            "expectedEffect": "气氛柔和"
+          },
+          "sourceCandidateIds": [
+            "c3"
+          ]
+        }
+      ]
+    },
+    "ground_art_critique_issues": {
+      "targets": [
+        {
+          "issueId": "i2",
+          "target": {
+            "type": "box",
+            "points": [
+              {
+                "x": 0.6,
+                "y": 0.2
+              },
+              {
+                "x": 0.9,
+                "y": 0.7
+              }
+            ]
+          },
+          "groundingConfidence": 0.85
+        },
+        {
+          "issueId": "i1",
+          "target": {
+            "type": "box",
+            "points": [
+              {
+                "x": 0.1,
+                "y": 0.1
+              },
+              {
+                "x": 0.4,
+                "y": 0.6
+              }
+            ]
+          },
+          "groundingConfidence": 0.9
+        }
+      ]
+    },
+    "verify_art_critique": {
+      "decisions": [
+        {
+          "issueId": "i2",
+          "verdict": "uncertain",
+          "confidence": 0.8,
+          "reason": "可能属于风格"
+        },
+        {
+          "issueId": "i1",
+          "verdict": "confirmed",
+          "confidence": 0.9,
+          "reason": "证据清楚"
+        }
+      ]
+    },
+    "generate_art_edit_prompts": {
+      "prompts": [
+        {
+          "issueId": "i2",
+          "editPrompt": "仅降低右侧色块饱和度。"
+        },
+        {
+          "issueId": "i1",
+          "editPrompt": "只调整左侧布局并保留主体。"
+        }
+      ]
+    }
+  },
+  "report": {
+    "schemaVersion": 1,
+    "rubricVersion": "2026-08-v1",
+    "summary": "需要调整",
+    "strengths": [
+      "主体清楚"
+    ],
+    "issues": [
+      {
+        "id": "i1",
+        "category": "composition",
+        "title": "画面失衡",
+        "explanation": "左侧过重",
+        "severity": "high",
+        "confidence": 0.9,
+        "target": {
+          "type": "box",
+          "points": [
+            {
+              "x": 0.1,
+              "y": 0.1
+            },
+            {
+              "x": 0.4,
+              "y": 0.6
+            }
+          ]
+        },
+        "targetDescription": "左侧",
+        "targetSource": "model",
+        "suggestion": {
+          "goal": "改善平衡",
+          "actions": [
+            "调整左侧"
+          ],
+          "preserve": [
+            "保留主体"
+          ],
+          "expectedEffect": "视觉更平衡"
+        },
+        "sourceCandidateIds": [
+          "c1"
+        ],
+        "groundingConfidence": 0.9,
+        "verification": {
+          "verdict": "confirmed",
+          "confidence": 0.9,
+          "reason": "证据清楚"
+        },
+        "editPrompt": "只调整左侧布局并保留主体。"
+      },
+      {
+        "id": "i2",
+        "category": "color",
+        "title": "色彩过重",
+        "explanation": "右侧过于鲜艳",
+        "severity": "medium",
+        "confidence": 0.85,
+        "target": {
+          "type": "box",
+          "points": [
+            {
+              "x": 0.6,
+              "y": 0.2
+            },
+            {
+              "x": 0.9,
+              "y": 0.7
+            }
+          ]
+        },
+        "targetDescription": "右侧色块",
+        "targetSource": "model",
+        "suggestion": {
+          "goal": "平衡色彩",
+          "actions": [
+            "降低右侧饱和度"
+          ],
+          "preserve": [
+            "保留主体色调"
+          ],
+          "expectedEffect": "视觉更统一"
+        },
+        "sourceCandidateIds": [
+          "c2"
+        ],
+        "groundingConfidence": 0.85,
+        "verification": {
+          "verdict": "uncertain",
+          "confidence": 0.8,
+          "reason": "可能属于风格"
+        },
+        "editPrompt": "仅降低右侧色块饱和度。"
+      }
+    ],
+    "options": [
+      {
+        "id": "o1",
+        "category": "lighting",
+        "title": "柔和光线",
+        "explanation": "可以尝试柔和光线",
+        "confidence": 0.8,
+        "suggestion": {
+          "goal": "调整氛围",
+          "actions": [
+            "柔化边缘光"
+          ],
+          "preserve": [
+            "保留主体"
+          ],
+          "expectedEffect": "气氛柔和"
+        },
+        "sourceCandidateIds": [
+          "c3"
+        ]
+      }
+    ],
+    "sourceFingerprint": "fixture",
+    "createdAt": "2026-01-01T00:00:00Z",
+    "scene": {
+      "imageType": "landscape",
+      "style": [],
+      "subjects": [],
+      "intendedFocus": "风景",
+      "compositionType": [],
+      "lightingType": [],
+      "mood": "平静",
+      "estimatedIntent": "空间感",
+      "sceneDepth": "medium"
+    },
+    "verificationSummary": {
+      "checked": 2,
+      "confirmed": 1,
+      "uncertain": 1,
+      "rejected": 0
+    }
+  }
+}

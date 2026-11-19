@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { Columns2 } from "lucide-react";
 
+import { useTeamCanvasMediaUrl } from "@/components/cached-resource-image";
 import { useUpstreamNodes } from "@/components/canvas/canvas-node-graph-context";
 import { getNodeResourceKind } from "@/lib/canvas/node-registry";
 import type { CanvasTheme } from "@/lib/canvas-theme";
@@ -25,8 +26,8 @@ export function CompareNodeContent({ node, theme }: CompareNodeContentProps) {
     const hostRef = useRef<HTMLDivElement | null>(null);
     const draggingRef = useRef(false);
 
-    const before = images[0]?.metadata?.content || "";
-    const after = images[1]?.metadata?.content || "";
+    const before = useTeamCanvasMediaUrl(images[0]?.metadata?.storageKey, images[0]?.metadata?.content || "");
+    const after = useTeamCanvasMediaUrl(images[1]?.metadata?.storageKey, images[1]?.metadata?.content || "");
 
     if (!before || !after) {
         return (

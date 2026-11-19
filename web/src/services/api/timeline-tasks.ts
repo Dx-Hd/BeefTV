@@ -4,6 +4,7 @@ import type { GenerationTask } from "@/services/api/task-center";
 import type { TimelineProject } from "@/types/timeline";
 import type { ChannelModelCatalogItem } from "@/lib/channel-model-catalog";
 import { BeefTVConnectionChangedError, getBeefTVConnectionEpoch } from "@/services/api/beeftv-connection";
+import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
 
 // The local backend may spend 30 seconds fetching the managed catalog before
 // admitting a cloud task. Keep a response margin without retrying submissions.
@@ -98,7 +99,15 @@ export async function compileTimelineRenderPlan(
     payload: TimelineRenderPlanCompileRequest,
     signal?: AbortSignal,
 ): Promise<CanonicalTimelinePlan> {
-    const plan = await http.post<CanonicalTimelinePlan>("/timeline/render-plan", payload, { signal });
+    const session = getTeamCanvasSession();
+    if (isTeamCanvasContext() && !session) throw new Error("团队画布尚未准备好，请重新进入");
+    const plan = await http.post<CanonicalTimelinePlan>(session ? "/team/timeline/render-plan" : "/timeline/render-plan", payload, {
+        signal,
+        ...(session ? { headers: { Authorization: `Bearer ${session.auth.session}` } } : {}),
+    });
+    if (session) requireCurrentTeamCanvasSession(session);
+    else if (isTeamCanvasContext()) throw new Error("画布会话已切换，请重新打开");
+    signal?.throwIfAborted();
     assertCanonicalPlan(plan);
     return plan;
 }

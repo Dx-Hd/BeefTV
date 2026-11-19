@@ -22,7 +22,7 @@ export type CanvasVersionPreviewState = {
     error?: string;
 };
 
-export function useCanvasVersionHistory(projectId: string, onRestore: (snapshotId: string, revision: number) => Promise<void>, projectFromEditor?: CanvasProject) {
+export function useCanvasVersionHistory(projectId: string, onRestore: (snapshotId: string, revision: number) => Promise<void>, projectFromEditor?: CanvasProject, readOnly = false) {
     const { message, modal } = App.useApp();
     const desktop = Boolean(Grid.useBreakpoint().lg);
     const contextRef = useRef({ projectId });
@@ -133,7 +133,7 @@ export function useCanvasVersionHistory(projectId: string, onRestore: (snapshotI
 
     const restore = () => {
         const selected = preview?.snapshot;
-        if (!selected || !preview.project || currentRevision === undefined || restoring || confirming) return;
+        if (readOnly || !selected || !preview.project || currentRevision === undefined || restoring || confirming) return;
         setConfirming(true);
         modal.confirm({
             title: `恢复${preview.label}的内容？`,
@@ -237,6 +237,7 @@ export function useCanvasVersionHistory(projectId: string, onRestore: (snapshotI
             if (!restoring && !confirming) returnToCurrent();
         },
         restore,
+        readOnly,
         download,
     };
 }
@@ -343,7 +344,7 @@ export function CanvasVersionHistory({ history }: { history: CanvasVersionHistor
                         ) : null}
                         {(preview.project?.nodes || []).some((node) => node.type === "drawing") ? <p className="canvas-version-hint">绘图仅保留已上传的预览，不含本机历史笔画。</p> : null}
                         <div className="canvas-version-actions">
-                            {preview.kind === "cloud" ? <Button block type="primary" loading={restoring} disabled={!preview.project || currentRevision === undefined || loading} onClick={history.restore}>
+                            {preview.kind === "cloud" && !history.readOnly ? <Button block type="primary" loading={restoring} disabled={!preview.project || currentRevision === undefined || loading} onClick={history.restore}>
                                     恢复此版本
                             </Button> : null}
                             <Button block type={preview.kind === "draft" ? "primary" : "default"} icon={<Download size={14} />} loading={exporting} disabled={!preview.project || restoring} onClick={() => void history.download()}>

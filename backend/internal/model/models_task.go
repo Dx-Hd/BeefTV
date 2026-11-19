@@ -38,6 +38,7 @@ type Task struct {
 	LeaseOwner                string                  `json:"-" gorm:"index;size:120"`
 	LeaseExpiresAt            *time.Time              `json:"-" gorm:"index;index:idx_tasks_claim,priority:2"`
 	InputJSON                 string                  `json:"inputJson" gorm:"type:text"`
+	RetryInputHash            string                  `json:"retryInputHash,omitempty" gorm:"-"`
 	ResultJSON                string                  `json:"resultJson" gorm:"type:text"`
 	TextDraft                 string                  `json:"textDraft,omitempty" gorm:"type:text"`
 	Error                     string                  `json:"error"`

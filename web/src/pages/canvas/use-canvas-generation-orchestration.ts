@@ -8,13 +8,14 @@ import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
 import { modelCompatibilityError } from "@/lib/model-selection";
 
 import { promoteLegacyBatchTableSize } from "@/lib/canvas/canvas-batch-table";
-import { persistCanvasDocument } from "@/services/local-workspace-repository";
+import { persistCanvasDocument, refreshLocalCanvasProjectIfChanged } from "@/services/local-workspace-repository";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import { cancelGenerationTask, type GenerationTask } from "@/services/api/task-center";
 import { canvasTaskConfirmation } from "./canvas-task-confirmation";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import type { Skill } from "@/services/api/skills";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
-import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { selectableModelsByCapability, useEffectiveConfig } from "@/stores/use-config-store";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type Position } from "@/types/canvas";
 
@@ -45,6 +46,8 @@ type UseCanvasGenerationOrchestrationOptions = {
     domainProjectId?: string;
     projectLoaded: boolean;
     localOnly: boolean;
+    readLiveCanvasContent(): Pick<CanvasProject, "nodes" | "connections" | "chatSessions" | "activeChatId">;
+    saveCanvasProject(): Promise<boolean>;
     addedSkills: Skill[];
     assets: Asset[];
     nodes: CanvasNodeData[];
@@ -64,6 +67,8 @@ export function useCanvasGenerationOrchestration({
     domainProjectId,
     projectLoaded,
     localOnly,
+    readLiveCanvasContent,
+    saveCanvasProject,
     addedSkills,
     assets,
     nodes,
@@ -105,6 +110,7 @@ export function useCanvasGenerationOrchestration({
         nodes,
         nodesRef,
         setNodes,
+        readLiveCanvasContent,
     });
 
     const handleGenerateNode = useCanvasGenerationExecutor({
@@ -187,6 +193,9 @@ export function useCanvasGenerationOrchestration({
     } = useCanvasStoryboard({
         pageUi,
         projectId,
+        projectLoaded,
+        readLiveCanvasContent,
+        saveCanvasProject,
         addedSkills,
         nodesRef,
         connectionsRef,
@@ -211,17 +220,19 @@ export function useCanvasGenerationOrchestration({
         bindGenerationTask,
         applyGenerationTaskResult,
         regenerateImageBatch: async (nodeId, prompt) => { await handleGenerateNode(nodeId, "image", prompt); },
+        regenerateTeamNode: async (nodeId, mode, prompt) => { await handleGenerateNode(nodeId, mode, prompt); },
     });
 
     const cancelCanvasTask = useCallback(
         (task: GenerationTask) => {
+            const team = getTeamCanvasSession();
             const deliveryOnly = task.status === "succeeded";
             const owner = lifetime.capture(projectId);
             const isCurrent = () => lifetime.matches(owner, projectIdRef.current);
             modal.confirm({
                 ...canvasTaskConfirmation,
                 title: deliveryOnly ? "停止取回结果？" : "取消生成任务？",
-                content: deliveryOnly ? "已生成的结果会保留，之后可以继续取回。" : localOnly ? "任务会立即停止本地执行。" : "任务会立即停止本地执行；如果已经提交到上游，系统会继续核对取消结果和积分状态。",
+                content: team ? "取消请求会交由团队服务处理，积分是否退还取决于任务状态。" : deliveryOnly ? "已生成的结果会保留，之后可以继续取回。" : localOnly ? "任务会立即停止本地执行。" : "任务会立即停止本地执行；如果已经提交到上游，系统会继续核对取消结果和积分状态。",
                 okText: deliveryOnly ? "停止取回" : "取消任务",
                 cancelText: "继续等待",
                 onOk: async () => {
@@ -230,11 +241,12 @@ export function useCanvasGenerationOrchestration({
                         const next = await cancelGenerationTask(task.id);
                         if (!isCurrent()) return;
                         const node = nodesRef.current.find((item) => item.metadata?.taskId === task.id);
-                        if (node) bindGenerationTask(node.id, next);
+                        if (team) await refreshLocalCanvasProjectIfChanged(projectId);
+                        else if (node) bindGenerationTask(node.id, next);
                         setTaskDetail((current) => (current?.id === task.id ? next : current));
                         await queryClient.invalidateQueries({ queryKey: ["canvas-active-tasks", projectId] });
                         if (!isCurrent()) return;
-                        message.success(deliveryOnly ? "已停止取回" : "任务已取消");
+                        message.success(team ? "已提交取消请求，请查看任务及积分状态" : deliveryOnly ? "已停止取回" : "任务已取消");
                     } catch (error) {
                         if (!isCurrent()) return;
                         message.error(error instanceof Error ? error.message : "取消任务失败");

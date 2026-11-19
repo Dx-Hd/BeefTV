@@ -1,5 +1,7 @@
 import { cacheResourceObjectUrl } from "@/services/resource-blob-cache";
 import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { resolveLocalMediaUrl } from "@/services/local-media-repository";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 
 export type CanvasAudioSource = {
     nodeId: string;
@@ -256,9 +258,12 @@ function sameSource(left: CanvasAudioSource, right: CanvasAudioSource) {
 
 async function resolveAudioSource(source: CanvasAudioSource) {
     if (source.storageKey && resourceIdFromStorageKey(source.storageKey)) {
+        const team = getTeamCanvasSession();
         const cached = await cacheResourceObjectUrl(source.storageKey).catch(() => "");
-        return cached || source.content;
+        if (team && getTeamCanvasSession() !== team) return "";
+        return cached || (team ? "" : source.content);
     }
+    if (source.storageKey) return resolveLocalMediaUrl(source.storageKey, source.content).catch(() => source.content);
     return source.content;
 }
 

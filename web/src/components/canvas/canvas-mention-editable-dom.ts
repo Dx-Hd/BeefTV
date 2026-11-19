@@ -1,5 +1,6 @@
 import { canvasResourceDisplayName, canvasResourceMentionToken, hasCanvasMentionBoundary as hasMentionBoundary, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import type { CanvasReferenceIssue } from "@/lib/canvas/canvas-reference-issues";
+import { safeResourcePreviewFallback } from "@/services/api/resources";
 import { CanvasNodeType } from "@/types/canvas";
 
 export type EditableSelection = {
@@ -99,13 +100,27 @@ export function resolveEditableMentionRemoval(
     };
 }
 
-export function createInlineMentionChip(reference: CanvasResourceReference, token: string) {
+/** Keep connected node labels intact and number explicit library assets after them. */
+export function numberedCanvasResourceReferences(references: CanvasResourceReference[]) {
+    const counts: Record<CanvasResourceReference["kind"], number> = { image: 0, video: 0, audio: 0, text: 0, skill: 0, character: 0 };
+    const prefixes: Record<CanvasResourceReference["kind"], string> = { image: "图片", video: "视频", audio: "音频", text: "文本", skill: "技能", character: "角色" };
+    return references.map((reference) => {
+        if (!reference.assetId) {
+            const match = new RegExp(`^${prefixes[reference.kind]}(\\d+)$`).exec(reference.label);
+            if (match) counts[reference.kind] = Math.max(counts[reference.kind], Number(match[1]));
+            return reference;
+        }
+        return { ...reference, label: `${prefixes[reference.kind]}${++counts[reference.kind]}` };
+    });
+}
+
+export function createInlineMentionChip(reference: CanvasResourceReference, token: string, numbered = false) {
     const chip = document.createElement("span");
     chip.contentEditable = "false";
     chip.dataset.mentionToken = token;
     chip.dataset.mentionReferenceId = reference.id;
     chip.className = `canvas-resource-inline-mention ${reference.kind === "skill" ? "is-skill" : reference.kind === "text" ? "is-node" : ""}`;
-    chip.title = `${canvasResourceDisplayName(reference)} · 双击放大预览`;
+    chip.title = numbered && reference.kind !== "skill" ? `${reference.label} · 点击替换` : `${canvasResourceDisplayName(reference)} · 双击放大预览`;
     if (reference.kind === "skill") chip.style.setProperty("--canvas-skill-mention-color", skillMentionColor(reference));
 
     const prefix = document.createElement("span");
@@ -114,14 +129,15 @@ export function createInlineMentionChip(reference: CanvasResourceReference, toke
     // command token in the serialized value, but render the chip as a normal
     // icon + label so it remains readable after selection and submission.
     prefix.textContent = reference.kind === "skill" ? "✦" : reference.kind === "text" ? "▤" : "@";
-    chip.appendChild(prefix);
+    if (!numbered || reference.kind === "skill") chip.appendChild(prefix);
 
     // Skill chip 的前缀已经承担图标职责，不再追加 fallback preview，避免出现两个星标。
     if (reference.kind !== "skill" && reference.kind !== "text") chip.appendChild(createInlinePreview(reference));
+    if (numbered && reference.kind === "text") chip.appendChild(createInlinePreview(reference));
 
     const label = document.createElement("span");
     label.className = "canvas-resource-inline-label";
-    label.textContent = canvasResourceDisplayName(reference);
+    label.textContent = numbered && reference.kind !== "skill" ? reference.label : canvasResourceDisplayName(reference);
     chip.appendChild(label);
 
     return chip;
@@ -137,21 +153,23 @@ export function skillMentionColor(reference: CanvasResourceReference) {
 }
 
 export function referencePreviewUrl(reference: CanvasResourceReference) {
-    return reference.previewUrl || (reference.kind === "video" ? reference.mediaUrl : "") || "";
+    return safeResourcePreviewFallback(reference.previewUrl || "") || (reference.kind === "video" ? safeResourcePreviewFallback(reference.mediaUrl || "") : "");
 }
 
 export function createInlinePreview(reference: CanvasResourceReference) {
-    if ((reference.kind === "image" || reference.kind === "video" || reference.kind === "character") && reference.previewUrl) {
+    const previewUrl = safeResourcePreviewFallback(reference.previewUrl || "");
+    const mediaUrl = safeResourcePreviewFallback(reference.mediaUrl || "");
+    if ((reference.kind === "image" || reference.kind === "video" || reference.kind === "character") && previewUrl) {
         const media = document.createElement("img");
         media.className = `canvas-resource-inline-preview is-${reference.kind}`;
-        media.setAttribute("src", reference.previewUrl);
+        media.setAttribute("src", previewUrl);
         media.setAttribute("alt", "");
         return media;
     }
-    if (reference.kind === "video" && reference.mediaUrl) {
+    if (reference.kind === "video" && mediaUrl) {
         const media = document.createElement("video");
         media.className = "canvas-resource-inline-preview is-video";
-        media.setAttribute("src", reference.mediaUrl);
+        media.setAttribute("src", mediaUrl);
         media.setAttribute("aria-hidden", "true");
         media.muted = true;
         media.playsInline = true;
@@ -161,7 +179,7 @@ export function createInlinePreview(reference: CanvasResourceReference) {
     }
     const fallback = document.createElement("span");
     fallback.className = "canvas-resource-inline-preview is-fallback";
-    fallback.textContent = reference.sourceType === CanvasNodeType.Drawing ? "✎" : reference.kind === "audio" ? "♪" : reference.kind === "video" ? "▶" : reference.kind === "image" ? "□" : reference.kind === "skill" ? "✦" : "";
+    fallback.textContent = reference.sourceType === CanvasNodeType.Drawing ? "✎" : reference.kind === "audio" ? "♪" : reference.kind === "video" ? "▶" : reference.kind === "image" ? "□" : reference.kind === "text" ? "▤" : reference.kind === "skill" ? "✦" : "";
     return fallback;
 }
 
@@ -182,14 +200,16 @@ export function splitMentionText(value: string, references: CanvasResourceRefere
     references.forEach((reference) => {
         const serializedToken = canvasResourceMentionToken(reference);
         referenceByToken.set(serializedToken, { reference, serializedToken });
-        referenceByToken.set(`@${reference.label}`, { reference, serializedToken: `@${reference.label}` });
+        if (reference.id !== reference.mentionToken || reference.nodeId || reference.assetId) {
+            referenceByToken.set(`@${reference.label}`, { reference, serializedToken: `@${reference.label}` });
+        }
         if (reference.nodeId && !reference.assetId) referenceByToken.set(`@[node:${reference.nodeId}]`, { reference, serializedToken });
     });
     const tokens = [...referenceByToken.keys()].sort((a, b) => b.length - a.length);
     const parts: MentionTextPart[] = [];
     let index = 0;
     while (index < value.length) {
-        const token = tokens.find((item) => value.startsWith(item, index) && hasMentionBoundary(value, index + item.length));
+        const token = tokens.find((item) => value.startsWith(item, index) && hasEditableMentionBoundary(value, index + item.length, item));
         if (!token) {
             const nextTokenIndex = findNextMentionIndex(value, tokens, index + 1);
             const end = nextTokenIndex < 0 ? value.length : nextTokenIndex;
@@ -204,16 +224,24 @@ export function splitMentionText(value: string, references: CanvasResourceRefere
     return parts;
 }
 
-export function renderEditableContent(editor: HTMLElement, value: string, references: CanvasResourceReference[], issues: CanvasReferenceIssue[]) {
-    const invalid = issues.map((issue): CanvasResourceReference => ({ id: issue.token, nodeId: "", kind: "text", title: issue.title, label: issue.title, mentionToken: issue.token, active: false }));
+export function renderEditableContent(editor: HTMLElement, value: string, references: CanvasResourceReference[], issues: CanvasReferenceIssue[], numbered = false, availableReferences: CanvasResourceReference[] = []) {
+    const invalid = issues.map((issue): CanvasResourceReference => {
+        const source = numbered && issue.nodeId ? availableReferences.find((reference) => reference.nodeId === issue.nodeId) : undefined;
+        const label = numbered ? source?.label || (/^(图片|视频|音频|文本|角色|绘图)\d+$/.test(issue.title) ? issue.title : "引用失效") : issue.title;
+        return { ...source, id: issue.token, nodeId: "", assetId: undefined, kind: source?.kind || "text", title: issue.title, label, mentionToken: issue.token, active: false };
+    });
     const parts = splitMentionText(value, [...references, ...invalid]);
     const nodes = parts.map((part) => {
         if (part.type !== "mention") return document.createTextNode(part.text);
-        const chip = createInlineMentionChip(part.reference, part.token);
         const issue = issues.find((item) => item.token === part.token);
+        const chip = createInlineMentionChip(part.reference, part.token, numbered);
         if (issue) {
             chip.classList.add("is-invalid");
-            if (chip.firstElementChild) chip.firstElementChild.textContent = "!";
+            if (numbered) {
+                const marker = document.createElement("span");
+                marker.textContent = "!";
+                chip.prepend(marker);
+            } else if (chip.firstElementChild) chip.firstElementChild.textContent = "!";
             chip.title = issue.reason;
             chip.setAttribute("aria-label", `${issue.title}，${issue.reason}`);
         }
@@ -222,11 +250,18 @@ export function renderEditableContent(editor: HTMLElement, value: string, refere
     editor.replaceChildren(...nodes);
 }
 
+function hasEditableMentionBoundary(value: string, end: number, token: string) {
+    if (/^@\[(?:node|asset|skill):[^\]]+\]$/.test(token)) return true;
+    if (/^@(图片|视频|音频|文本|角色|绘图)\d+$/.test(token)) return !value[end] || !/[A-Za-z0-9_]/.test(value[end]);
+    return hasMentionBoundary(value, end);
+}
+
 function findNextMentionIndex(value: string, tokens: string[], fromIndex: number) {
     let next = -1;
     tokens.forEach((token) => {
-        const index = value.indexOf(token, fromIndex);
-        if (index >= 0 && hasMentionBoundary(value, index + token.length) && (next < 0 || index < next)) next = index;
+        let index = value.indexOf(token, fromIndex);
+        while (index >= 0 && !hasEditableMentionBoundary(value, index + token.length, token)) index = value.indexOf(token, index + 1);
+        if (index >= 0 && (next < 0 || index < next)) next = index;
     });
     return next;
 }
@@ -422,23 +457,41 @@ export function clamp(value: number, min: number, max: number) {
 }
 
 /** Resource URLs resolve independently of prompt text; keep chips fresh without replacing the editable selection. */
-export function syncInlineMentionPreviews(editor: HTMLElement, references: CanvasResourceReference[]) {
+export function syncInlineMentionPreviews(editor: HTMLElement, references: CanvasResourceReference[], numbered = false) {
     const byId = new Map(references.map((reference) => [reference.id, reference]));
     editor.querySelectorAll<HTMLElement>("[data-mention-reference-id]").forEach((chip) => {
         const reference = byId.get(chip.dataset.mentionReferenceId || "");
         if (!reference) return;
-        const preview = chip.querySelector(".canvas-resource-inline-preview");
-        const hasImage = ["image", "video", "character"].includes(reference.kind) && Boolean(reference.previewUrl);
-        const hasVideo = !hasImage && reference.kind === "video" && Boolean(reference.mediaUrl);
+        const prefix = chip.querySelector(".canvas-resource-inline-at");
+        if (numbered && reference.kind !== "skill") prefix?.remove();
+        else if (!numbered && reference.kind !== "skill" && !prefix) {
+            const nextPrefix = document.createElement("span");
+            nextPrefix.className = "canvas-resource-inline-at";
+            nextPrefix.textContent = reference.kind === "text" ? "▤" : "@";
+            chip.prepend(nextPrefix);
+        }
+        let preview = chip.querySelector(".canvas-resource-inline-preview");
+        if (reference.kind === "text" && numbered && !preview) {
+            preview = createInlinePreview(reference);
+            chip.prepend(preview);
+        } else if (reference.kind === "text" && !numbered) {
+            preview?.remove();
+            preview = null;
+        }
+        const previewUrl = safeResourcePreviewFallback(reference.previewUrl || "");
+        const mediaUrl = safeResourcePreviewFallback(reference.mediaUrl || "");
+        const hasImage = ["image", "video", "character"].includes(reference.kind) && Boolean(previewUrl);
+        const hasVideo = !hasImage && reference.kind === "video" && Boolean(mediaUrl);
         const tag = hasImage ? "IMG" : hasVideo ? "VIDEO" : "SPAN";
         const className = `canvas-resource-inline-preview is-${hasImage || hasVideo ? reference.kind : "fallback"}`;
-        const src = hasImage ? reference.previewUrl : hasVideo ? reference.mediaUrl : null;
+        const src = hasImage ? previewUrl : hasVideo ? mediaUrl : null;
         if (preview && (preview.tagName !== tag || preview.className !== className || preview.getAttribute("src") !== src)) {
             preview.replaceWith(createInlinePreview(reference));
         }
         const label = chip.querySelector(".canvas-resource-inline-label");
         const displayName = canvasResourceDisplayName(reference);
-        if (label && label.textContent !== displayName) label.textContent = displayName;
-        chip.title = `${displayName} · 双击放大预览`;
+        const labelText = numbered && reference.kind !== "skill" ? reference.label : displayName;
+        if (label && label.textContent !== labelText) label.textContent = labelText;
+        chip.title = numbered && reference.kind !== "skill" ? `${reference.label} · 点击替换` : `${displayName} · 双击放大预览`;
     });
 }

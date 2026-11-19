@@ -11,6 +11,8 @@ import { ExpandableSearch } from "@/components/layout/expandable-search";
 import { WorkspaceLoadingState, WorkspaceState } from "@/components/layout/workspace-state";
 
 import { CanvasFolderCard } from "@/components/canvas/canvas-folder-card";
+import { CachedResourceImage } from "@/components/cached-resource-image";
+import { projectPreviewMediaCandidates } from "@/components/canvas/canvas-project-card";
 import { CanvasDeleteConfirmation } from "@/components/canvas/canvas-delete-confirmation";
 import { RecycleBinDialog } from "@/components/canvas/recycle-bin-dialog";
 import { LibraryCardShell } from "@/components/canvas/library-card-shell";
@@ -184,6 +186,17 @@ export default function CanvasPage() {
     // tile again makes an empty folder look like it contains itself.
     const visibleFolders = folderFilter === "all" ? folders : [];
     const activeFolder = folderFilter === "all" ? undefined : folders.find((folder) => folder.id === folderFilter);
+    // 文件夹没设手动封面时，用夹内画布的第一张图（含视频海报）自动推导封面，复用画布卡片同一套预览推导。
+    const folderAutoCovers = useMemo(() => {
+        const covers = new Map<string, { url: string; storageKey?: string }>();
+        for (const folder of folders) {
+            if (folder.coverDataUrl) continue;
+            const nodes = projects.filter((project) => project.folderId === folder.id).flatMap((project) => project.previewNodes || []);
+            const media = projectPreviewMediaCandidates(nodes).find((candidate) => candidate.kind === "image");
+            if (media) covers.set(folder.id, { url: media.url, storageKey: media.storageKey });
+        }
+        return covers;
+    }, [folders, projects]);
     const projectFilterItems = useMemo(() => [{ key: "all", label: "全部画布" }, { key: "independent", label: "自由画布" }, ...(projectQuery.data?.projects || []).map(({ project }) => ({ key: project.id, label: project.name }))], [projectQuery.data]);
     const saveFolderRename = () => {
         const nextName = folderName.trim() || "未命名文件夹";
@@ -398,7 +411,7 @@ export default function CanvasPage() {
                             </article>
                             <p className="libtv-create-project-subtitle">创建新的视频项目</p>
                         </div>
-                        {visibleFolders.map((folder) => <CanvasLibraryFolderTile key={folder.id} folder={folder} onOpen={() => setFolderFilter(folder.id)} onRename={() => { setFolderName(folder.name); setEditingFolderId(folder.id); setFolderDialogOpen(true); } } onExport={() => void exportFolderProjects(folder)} onDelete={() => setDeletingFolder({ id: folder.id, name: folder.name })} onCoverChange={(dataUrl) => {
+                        {visibleFolders.map((folder) => <CanvasLibraryFolderTile key={folder.id} folder={folder} autoCover={folderAutoCovers.get(folder.id)} onOpen={() => setFolderFilter(folder.id)} onRename={() => { setFolderName(folder.name); setEditingFolderId(folder.id); setFolderDialogOpen(true); } } onExport={() => void exportFolderProjects(folder)} onDelete={() => setDeletingFolder({ id: folder.id, name: folder.name })} onCoverChange={(dataUrl) => {
                             void persistCanvasFolderCover(folder.id, dataUrl).then(() => {
                                 message.success("文件夹封面已更新");
                             }).catch((error) => {
@@ -502,7 +515,7 @@ export default function CanvasPage() {
     );
 }
 
-function CanvasLibraryFolderTile({ folder, onOpen, onRename, onExport, onDelete, onCoverChange }: { folder: { id: string; name: string; updatedAt: string; coverDataUrl?: string; unsaved?: boolean; saveError?: string }; onOpen: () => void; onRename: () => void; onExport: () => void; onDelete: () => void; onCoverChange: (dataUrl: string) => void }) {
+function CanvasLibraryFolderTile({ folder, autoCover, onOpen, onRename, onExport, onDelete, onCoverChange }: { folder: { id: string; name: string; updatedAt: string; coverDataUrl?: string; unsaved?: boolean; saveError?: string }; autoCover?: { url: string; storageKey?: string }; onOpen: () => void; onRename: () => void; onExport: () => void; onDelete: () => void; onCoverChange: (dataUrl: string) => void }) {
     const { message } = App.useApp();
     const coverInputRef = useRef<HTMLInputElement>(null);
     const chooseCover = (event: ChangeEvent<HTMLInputElement>) => {
@@ -535,7 +548,9 @@ function CanvasLibraryFolderTile({ folder, onOpen, onRename, onExport, onDelete,
             updatedAt={folder.updatedAt}
             onOpen={onOpen}
             title={folder.saveError ? `${folder.name} · 保存失败` : folder.unsaved ? `${folder.name} · 未保存` : folder.name}
-            cover={<div className={cn("libtv-folder-cover-art", folder.coverDataUrl && "has-custom-cover")} style={folder.coverDataUrl ? { backgroundImage: `url(${folder.coverDataUrl})`, backgroundSize: "cover", backgroundPosition: "center" } : undefined} />}
+            cover={<div className={cn("libtv-folder-cover-art", (folder.coverDataUrl || autoCover) && "has-custom-cover")} style={folder.coverDataUrl ? { backgroundImage: `url(${folder.coverDataUrl})`, backgroundSize: "cover", backgroundPosition: "center" } : undefined}>
+                {!folder.coverDataUrl && autoCover ? <CachedResourceImage className="libtv-folder-cover-image" src={autoCover.url} storageKey={autoCover.storageKey} alt="" eager /> : null}
+            </div>}
             actions={<>
                 <Dropdown
                 trigger={["click"]}

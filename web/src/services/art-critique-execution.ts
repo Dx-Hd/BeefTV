@@ -5,8 +5,10 @@ import { artCritiqueSourceFingerprint, isArtCritiqueImageInput } from "@/lib/art
 import type { CanvasNodeData } from "@/types/canvas";
 import type { AiConfig } from "@/stores/use-config-store";
 import { getActiveUserScope } from "@/lib/user-scope";
+import { isTeamCanvasContext } from "@/services/team-canvas-session";
 
 export const ART_CRITIQUE_MAX_MODEL_CALLS = 9;
+export const TEAM_ART_CRITIQUE_UNAVAILABLE = "团队审美批改暂不可用：团队计费暂不支持带图片的多阶段分析，无法提交新任务。";
 
 // One execution boundary for manual UI and future approved Agent runs.
 // The executor may be replaced by an approval-aware task submitter; parsing stays in the pipeline.
@@ -21,10 +23,11 @@ export async function executeArtCritique(input: {
     onDraftReport?: ArtCritiquePipelineOptions["onDraftReport"];
     submitStage?: typeof runBackendToolGenerationTask;
 }, dependencies = { inspectImage: inspectAgentImage, runTask: runBackendToolGenerationTask, runPipeline: runArtCritiquePipeline }) {
+    if (isTeamCanvasContext()) throw new Error(TEAM_ART_CRITIQUE_UNAVAILABLE);
     if (!input.nodeId || !input.runId || !isArtCritiqueImageInput(input.source)) throw new Error("分析需要真实目标节点、执行标识和已有图片");
     const scope = getActiveUserScope();
     const assertLive = () => {
-        if (input.signal.aborted || getActiveUserScope() !== scope) throw new DOMException("分析已停止或账号已切换", "AbortError");
+        if (input.signal.aborted || getActiveUserScope() !== scope || isTeamCanvasContext()) throw new DOMException("分析已停止或账号已切换", "AbortError");
     };
     assertLive();
     const content = input.source.metadata?.content || input.source.metadata?.previewContent || "";

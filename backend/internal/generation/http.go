@@ -30,6 +30,7 @@ var ErrVideoJSONRequestTooLarge = errors.New("video request body exceeds the 64 
 type submissionKeyContext struct{}
 type binaryNoRedirectContext struct{}
 type providerDownloadContext struct{}
+type teamTextDispatchContext struct{}
 
 func doBinaryWithoutRedirect(req *http.Request) ([]byte, string, error) {
 	return DoBinary(req.WithContext(context.WithValue(req.Context(), binaryNoRedirectContext{}, true)))
@@ -248,6 +249,9 @@ func DoJSON(req *http.Request, target interface{}) error {
 }
 
 func DoBinary(req *http.Request) ([]byte, string, error) {
+	if handled, data, mimeType, err := interceptTeamTextFromRuntime(req, nil); handled || err != nil {
+		return data, mimeType, err
+	}
 	var protocolErr error
 	req, protocolErr = NegotiateImageReplay(req)
 	if protocolErr != nil {
@@ -264,24 +268,48 @@ func DoBinary(req *http.Request) ([]byte, string, error) {
 		}
 		return data, mimeType, err
 	}
+	if runtime, ok := RuntimeFromContext(req.Context()); ok && runtime.DirectMedia != nil {
+		handled, data, mimeType, err := runtime.DirectMedia.InterceptDirect(req)
+		if handled {
+			return data, mimeType, err
+		}
+	}
 	if runtime, ok := RuntimeFromContext(req.Context()); ok && runtime.Images != nil {
 		handled, data, mimeType, err := runtime.Images.Intercept(req)
 		if handled {
 			return data, mimeType, err
 		}
 	}
-	return DoBinaryWithConsumer(req, nil)
+	return doBinaryWithConsumer(req, nil)
 }
 
 func DoBinaryWithConsumer(req *http.Request, onChunk func(string, []byte)) ([]byte, string, error) {
+	if handled, data, mimeType, err := interceptTeamTextFromRuntime(req, onChunk); handled || err != nil {
+		return data, mimeType, err
+	}
+	return doBinaryWithConsumer(req, onChunk)
+}
+
+func interceptTeamTextFromRuntime(req *http.Request, onChunk func(string, []byte)) (bool, []byte, string, error) {
+	if req == nil {
+		return false, nil, "", ErrTeamTextFence
+	}
+	runtime, ok := RuntimeFromContext(req.Context())
+	marked, _ := req.Context().Value(teamTextDispatchContext{}).(bool)
+	if !ok || runtime.TeamPricing == nil || (!marked && !strings.HasPrefix(strings.TrimSpace(runtime.Call.TaskType), "canvas_text")) {
+		return false, nil, "", nil
+	}
+	return InterceptTeamText(req, runtime.TeamPricing.repo, onChunk)
+}
+
+func doBinaryWithConsumer(req *http.Request, onChunk func(string, []byte)) ([]byte, string, error) {
 	if partial, _ := req.Context().Value(videoDownloadPartialContext{}).(string); partial != "" && req.Method == http.MethodGet && onChunk == nil {
 		return getResumableVideoBinary(req, partial)
 	}
 	return doBinaryWithAdmission(req, onChunk, nil)
 }
 
-// DoBinaryWithDispatchAdmission fences a paid send after local preflight and
-// channel admission, immediately before transport can make its outcome unknown.
+// DoBinaryWithDispatchAdmission fences the send immediately before transport.
 func DoBinaryWithDispatchAdmission(req *http.Request, admit func() error) ([]byte, string, error) {
 	// 冻结图片提交的幂等合同只属于原端点；重定向不能把 POST 带到未核实的渠道。
 	req = req.WithContext(context.WithValue(req.Context(), binaryNoRedirectContext{}, true))

@@ -1,3 +1,51 @@
+import type { App } from "antd";
+import { TeamGenerationUncertainError, teamCanvasGeneration } from "@/services/team-canvas-generation";
+import { requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
+import { assertCanvasSaveOwner, captureCanvasSaveOwner } from "@/services/canvas-backend-save-owner";
+import type { TeamGenerationCharge } from "@/services/api/team-member";
+
+type CanvasModal = ReturnType<typeof App.useApp>["modal"];
+type RecoverySync = (session: TeamCanvasSession, charges: TeamGenerationCharge[], assertCurrent: () => void) => Promise<void>;
+
+export function showTeamGenerationFeedback(modal: CanvasModal, session: TeamCanvasSession | undefined, error: unknown, fallback: string, title = "团队生成提示", recoverySync?: RecoverySync) {
+    const content = error instanceof Error ? error.message : fallback;
+    if (!(error instanceof TeamGenerationUncertainError) || !session) {
+        return modal.warning({ title, content, okText: "知道了", centered: true });
+    }
+    const owner = captureCanvasSaveOwner();
+    return modal.confirm({
+        title,
+        content,
+        okText: "核对原操作",
+        cancelText: "稍后",
+        centered: true,
+        onOk: async () => {
+            try {
+                const assertCurrent = () => {
+                    requireCurrentTeamCanvasSession(session);
+                    if (owner.team !== session) throw new DOMException("Aborted", "AbortError");
+                    assertCanvasSaveOwner(owner, session.canvasId);
+                };
+                assertCurrent();
+                const sync = recoverySync ?? (await import("./team-canvas-generation-executor")).syncTeamGenerationCanvas;
+                assertCurrent();
+                const charges = await teamCanvasGeneration.restore(session, async (_document, items) => sync(session, items, assertCurrent));
+                assertCurrent();
+                modal.info({ title: "已核对原生成操作", content: charges.length ? "已恢复上次团队生成，请查看画布任务状态；本次没有重新生成。" : "当前没有待核对的生成操作，请查看画布任务状态。", okText: "知道了", centered: true });
+            } catch (cause) {
+                try {
+                    requireCurrentTeamCanvasSession(session);
+                    if (owner.team !== session) return;
+                    assertCanvasSaveOwner(owner, session.canvasId);
+                } catch {
+                    return;
+                }
+                showTeamGenerationFeedback(modal, session, cause, "原生成操作尚未确认，请稍后核对，暂勿重新生成。", "原生成操作待核对", recoverySync);
+            }
+        },
+    });
+}
+
 /** Only wraps preparation reads, never task creation or paid generation. A late
  * read may finish, but its result cannot resume the submission that timed out. */
 export function waitForCanvasPreparation<T>(read: () => Promise<T>, signal: AbortSignal, timeoutMs = 60_000): Promise<T> {

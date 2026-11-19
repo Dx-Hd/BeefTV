@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/modelcatalog"
 	"infinite-canvas/backend/internal/outbound"
 )
@@ -26,24 +27,26 @@ type VideoBooleanConfig = modelcatalog.VideoBooleanConfig
 
 // Input 是画布生成任务的统一输入合同。
 type Input struct {
-	Upscale          *UpscaleOptions        `json:"upscale,omitempty"`
-	Mode             string                 `json:"mode"`
-	Prompt           string                 `json:"prompt"`
-	Config           Config                 `json:"config"`
-	ReferenceImages  []Media                `json:"referenceImages"`
-	ReferenceVideos  []Media                `json:"referenceVideos"`
-	ReferenceAudios  []Media                `json:"referenceAudios"`
-	TextHistory      []TextMessage          `json:"textHistory"`
-	Mask             *Media                 `json:"mask"`
-	Metadata         map[string]interface{} `json:"metadata"`
-	AgentRequests    *AgentToolRequests     `json:"agentRequests"`
-	TextOptions      TextOptions            `json:"textOptions"`
-	ImageCapability  *ImageCapabilityConfig `json:"-"`
-	StreamText       bool                   `json:"-"`
-	MaxOutputTokens  int                    `json:"-"`
-	OnTextDelta      func(string)           `json:"-"`
-	OnReasoningDelta func(string)           `json:"-"`
-	VideoCapability  *VideoCapabilityConfig `json:"-"`
+	Upscale              *UpscaleOptions                  `json:"upscale,omitempty"`
+	Mode                 string                           `json:"mode"`
+	Prompt               string                           `json:"prompt"`
+	TeamSkillContext     *model.TeamMediaSkillContext     `json:"teamSkillContext,omitempty"`
+	TeamCharacterContext *model.TeamMediaCharacterContext `json:"teamCharacterContext,omitempty"`
+	Config               Config                           `json:"config"`
+	ReferenceImages      []Media                          `json:"referenceImages"`
+	ReferenceVideos      []Media                          `json:"referenceVideos"`
+	ReferenceAudios      []Media                          `json:"referenceAudios"`
+	TextHistory          []TextMessage                    `json:"textHistory"`
+	Mask                 *Media                           `json:"mask"`
+	Metadata             map[string]interface{}           `json:"metadata"`
+	AgentRequests        *AgentToolRequests               `json:"agentRequests"`
+	TextOptions          TextOptions                      `json:"textOptions"`
+	ImageCapability      *ImageCapabilityConfig           `json:"-"`
+	StreamText           bool                             `json:"-"`
+	MaxOutputTokens      int                              `json:"-"`
+	OnTextDelta          func(string)                     `json:"-"`
+	OnReasoningDelta     func(string)                     `json:"-"`
+	VideoCapability      *VideoCapabilityConfig           `json:"-"`
 }
 
 type TextOptions struct {

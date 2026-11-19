@@ -56,6 +56,11 @@ func newAssistantTestEnv(t *testing.T, host func(env *assistantTestEnv) http.Han
 	if err != nil {
 		t.Fatal(err)
 	}
+	connection, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = connection.Close() })
 	if err := database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +69,7 @@ func newAssistantTestEnv(t *testing.T, host func(env *assistantTestEnv) http.Han
 	}
 	dataDir := t.TempDir()
 	service := app.NewLocal(repository.New(db), dataDir)
+	t.Cleanup(func() { _ = service.Close() })
 	owner, err := service.LocalWorkspaceOwner()
 	if err != nil {
 		t.Fatal(err)

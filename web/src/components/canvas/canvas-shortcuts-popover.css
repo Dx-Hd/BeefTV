@@ -1,8 +1,10 @@
 .canvas-shortcuts-popover {
     position: absolute;
-    bottom: var(--canvas-dock-popover-offset);
+    top: 50%;
+    left: calc(var(--canvas-rail-width) + var(--canvas-rail-popover-gap));
+    translate: 0 -50%;
     width: 360px;
-    max-width: 100%;
+    max-width: calc(100vw - var(--canvas-rail-width) - 48px);
     overflow: hidden;
     border: 1px solid;
     border-radius: var(--r-xl);

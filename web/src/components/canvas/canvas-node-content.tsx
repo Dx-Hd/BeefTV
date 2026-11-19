@@ -13,6 +13,7 @@ import { useOperationProgress } from "@/stores/use-operation-progress";
 import { canvasRichTextHTML } from "@/lib/canvas/canvas-rich-text";
 import { fitImageNodeToDecodedSize, fitNodeSize } from "@/lib/canvas/canvas-node-size";
 import { loadCanvasDrawingPreview } from "@/lib/canvas/canvas-drawing-storage";
+import { requireTeamDrawingContext, teamDrawingContext } from "@/lib/canvas/canvas-drawing-guard";
 import { prewarmCanvasLodThumbnails } from "@/lib/canvas/canvas-lod-thumbnails";
 import { canvasNodeVideoPreviewUrl, inferVideoHasAudio } from "@/lib/canvas/canvas-media-preview";
 import { bindCanvasVideoHoverPreview } from "@/lib/canvas/canvas-video-hover-preview";
@@ -21,8 +22,9 @@ import { buildLibTVVideoSourceUrl } from "@/lib/canvas/libtv-import";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import type { CanvasTheme } from "@/lib/canvas-theme";
 import { formatBytes } from "@/lib/image-utils";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
-import { scheduleResourceBlobCache } from "@/services/resource-blob-cache";
+import { ownedResourceIdFromMediaRef, resourceIdFromStorageKey, resourceStorageKey } from "@/services/api/resources";
+import { cacheResourceObjectUrl, scheduleResourceBlobCache } from "@/services/resource-blob-cache";
+import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
 import { canvasImagePreviewSize } from "@/lib/canvas/canvas-image-preview-blob";
 import { resolveMediaUrl } from "@/services/file-storage";
 import { useResourceVideoPlayback } from "@/hooks/use-resource-video-playback";
@@ -38,7 +40,7 @@ import { ART_CRITIQUE_NODE_TYPE } from "@/lib/art-critique/contracts";
 import { createDefaultSubtitleStyle } from "@/types/timeline";
 import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textarea";
 import { CanvasAudioPlayer } from "./canvas-audio-player";
-import { useCanvasNodeActions } from "./canvas-node-action-context";
+import { CanvasNodeActionContext, useCanvasNodeActions } from "./canvas-node-action-context";
 import { CanvasSubtitleOverlay } from "./canvas-subtitle-overlay";
 import { CanvasFileUploadContent } from "./canvas-file-upload-content";
 import { useNodeResourceUrl } from "./use-node-resource-url";
@@ -54,6 +56,7 @@ import { SvgNodeContent } from "./nodes/svg-node";
 import { ArtCritiqueNodeContent } from "./nodes/ai-art-critique-node";
 import { MediaConversionNodeContent } from "./nodes/media-conversion-node";
 import { UpscaleNodeContent } from "./nodes/upscale-node";
+import { TeamUpscaleNodeContent } from "./nodes/team-upscale-node";
 import { MEDIA_CONVERSION_NODE_TYPE } from "@/lib/media-conversion/contracts";
 
 class PluginCanvasNodeErrorBoundary extends Component<
@@ -83,6 +86,7 @@ class PluginCanvasNodeErrorBoundary extends Component<
 export type CanvasNodeContentProps = {
     node: CanvasNodeData;
     theme: CanvasTheme;
+    readOnly?: boolean;
     isEditingContent: boolean;
     textareaRef: RefObject<HTMLTextAreaElement | null>;
     isBatchRoot: boolean;
@@ -109,13 +113,27 @@ export type CanvasNodeContentProps = {
 };
 
 export function CanvasNodeContent(props: CanvasNodeContentProps) {
+    const actions = useCanvasNodeActions();
+    const safeActions = useMemo(() => props.readOnly ? { download: actions.download } : actions, [actions, props.readOnly]);
+    const contentProps = props.readOnly ? { ...props, isEditingContent: false, onContentChange: ignoreContentChange, onRetry: undefined, onReloadResource: undefined, onCancelTask: undefined, onToggleBatch: undefined } : props;
+    return <CanvasNodeActionContext.Provider value={safeActions}><CanvasNodeContentBody {...contentProps} /></CanvasNodeActionContext.Provider>;
+}
+
+function ignoreContentChange() {}
+
+function CanvasNodeContentBody(props: CanvasNodeContentProps) {
     usePluginSlot("canvas.node");
-    const { updateMetadata } = useCanvasNodeActions();
+    const { updateMetadata, startTeamUpscale, startTeamUpscaleBatch } = useCanvasNodeActions();
     const pluginInstallations = usePluginStore((state) => state.installations);
     const pluginStates = usePluginStore((state) => state.pluginStates);
     const runtimeStatuses = usePluginStore((state) => state.runtimeStatuses);
     const operation = useOperationProgress(state => canvasNodeOperation(state.entries, props.projectId, props.node.id, props.node.metadata?.taskId));
-    if (props.node.type === CanvasNodeType.Upscale) return <UpscaleNodeContent node={props.node} theme={props.theme} />;
+    if (props.node.type === CanvasNodeType.Upscale) {
+        const team = getTeamCanvasSession();
+        if (team) return <TeamUpscaleNodeContent node={props.node} theme={props.theme} session={team} readOnly={props.readOnly} onStart={startTeamUpscale} onStartBatch={startTeamUpscaleBatch} />;
+        if (isTeamCanvasContext()) return null;
+        return <UpscaleNodeContent node={props.node} theme={props.theme} readOnly={props.readOnly} />;
+    }
     if (props.node.metadata?.fileUpload) return <CanvasFileUploadContent node={props.node} theme={props.theme} reduceMotion={props.reduceMediaEffects} />;
     if (operation) return <CanvasNodeGenerationProgress node={props.node} theme={props.theme} operation={operation} onOpenTaskDetails={props.onOpenTaskDetails} onCancelTask={props.onCancelTask} />;
     const hasCustomContent = usesCanvasCustomNodeContent(props.node, props.isEditingContent);
@@ -154,6 +172,7 @@ export function CanvasNodeContent(props: CanvasNodeContentProps) {
                         nodeId={props.node.id}
                         projectId={props.projectId}
                         selected={false}
+                        readOnly={Boolean(props.readOnly)}
                         theme={props.theme.canvas.background === "#f0f0f0" ? "light" : "dark"}
                         data={props.node.metadata?.pluginData ?? {}}
                         updateData={handleUpdatePluginData}
@@ -167,7 +186,7 @@ export function CanvasNodeContent(props: CanvasNodeContentProps) {
     }
 
     if (props.node.type === ART_CRITIQUE_NODE_TYPE) return <ArtCritiqueNodeContent node={props.node} />;
-    if (props.node.type === MEDIA_CONVERSION_NODE_TYPE) return <MediaConversionNodeContent node={props.node} theme={props.theme} />;
+    if (props.node.type === MEDIA_CONVERSION_NODE_TYPE) return <MediaConversionNodeContent node={props.node} theme={props.theme} readOnly={props.readOnly} />;
     if (props.isBatchRoot) return <ImageNodeContent {...props} />;
     if (props.node.metadata?.status === "loading") return <CanvasNodeGenerationProgress node={props.node} theme={props.theme} onOpenTaskDetails={props.onOpenTaskDetails} onCancelTask={props.onCancelTask} />;
     if (props.node.metadata?.status === "error") return <ErrorContent node={props.node} theme={props.theme} onRetry={props.onRetry} onReloadResource={props.onReloadResource} onOpenTaskDetails={props.onOpenTaskDetails} />;
@@ -215,29 +234,53 @@ const nodeContentRenderers: Partial<Record<string, (props: CanvasNodeContentProp
 function DrawingContent({ node, theme, drawingProjectId }: CanvasNodeContentProps) {
     const shapeCount = node.metadata?.drawingShapeCount || 0;
     const pageCount = node.metadata?.drawingPageCount || 1;
-    const [previewUrl, setPreviewUrl] = useState(node.metadata?.drawingPreviewUrl || "");
+    const drawingId = node.metadata?.drawingId;
+    const revision = node.metadata?.drawingRevision;
+    const fallbackPreview = node.metadata?.drawingPreviewUrl || "";
+    const previewStorageKey = node.metadata?.drawingPreviewStorageKey;
+    const teamContext = isTeamCanvasContext();
+    const teamSession = getTeamCanvasSession();
+    const [preview, setPreview] = useState(() => ({ url: teamContext ? "" : fallbackPreview, session: teamSession, projectId: drawingProjectId, drawingId, revision, fallbackPreview, previewStorageKey }));
+    const previewUrl = teamContext
+        ? teamSession && preview.session === teamSession && preview.projectId === drawingProjectId && preview.drawingId === drawingId && preview.revision === revision && preview.fallbackPreview === fallbackPreview && preview.previewStorageKey === previewStorageKey ? preview.url : ""
+        : preview.session ? fallbackPreview : preview.url;
 
     useEffect(() => {
-        const drawingId = node.metadata?.drawingId;
-        const fallbackPreview = node.metadata?.drawingPreviewUrl || "";
-        setPreviewUrl(fallbackPreview);
-        if (!drawingProjectId || !drawingId) return;
         let active = true;
         let objectUrl = "";
-        void loadCanvasDrawingPreview(drawingProjectId, drawingId).then((preview) => {
+        const update = (url: string) => {
+            if (active) setPreview({ url, session: teamSession, projectId: drawingProjectId, drawingId, revision, fallbackPreview, previewStorageKey });
+        };
+        update(teamContext ? "" : fallbackPreview);
+        void (async () => {
+            if (teamContext && !teamSession) return;
+            if (teamSession) requireCurrentTeamCanvasSession(teamSession);
+            const team = teamSession ? teamDrawingContext(drawingProjectId || teamSession.canvasId) : undefined;
+            if (teamSession && team?.session !== teamSession) return;
+            const saved = drawingProjectId && drawingId ? await loadCanvasDrawingPreview(drawingProjectId, drawingId) : null;
+            if (team) requireTeamDrawingContext(team);
             if (!active) return;
-            if (!preview) {
-                setPreviewUrl(fallbackPreview);
+            if (saved) {
+                objectUrl = URL.createObjectURL(saved);
+                update(objectUrl);
                 return;
             }
-            objectUrl = URL.createObjectURL(preview);
-            setPreviewUrl(objectUrl);
-        }).catch((error) => console.warn("读取绘图节点预览失败", error));
+            if (!team) return;
+            if (previewStorageKey && !resourceIdFromStorageKey(previewStorageKey)) return;
+            const resourceId = ownedResourceIdFromMediaRef(previewStorageKey, fallbackPreview);
+            if (resourceId) {
+                const url = await cacheResourceObjectUrl(resourceStorageKey(resourceId));
+                requireTeamDrawingContext(team);
+                update(url);
+            } else if (!previewStorageKey && /^data:image\//i.test(fallbackPreview)) {
+                update(fallbackPreview);
+            }
+        })().catch((error) => { if (active) console.warn("读取绘图节点预览失败", error); });
         return () => {
             active = false;
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [drawingProjectId, node.metadata?.drawingId, node.metadata?.drawingPreviewUrl, node.metadata?.drawingRevision]);
+    }, [drawingProjectId, drawingId, revision, fallbackPreview, previewStorageKey, teamContext, teamSession]);
 
     return (
         <div className="relative h-full w-full overflow-hidden" style={{ background: theme.node.panel, color: theme.node.text }}>
@@ -299,7 +342,7 @@ function ErrorContent({ node, theme, onRetry, onReloadResource, onOpenTaskDetail
                     retryLabel={upscaleAction ? node.metadata?.taskId ? "取回原结果" : "重试未提交项" : explanation.category === "result_target_unavailable" ? "生成历史" : localDepthAction && node.metadata?.taskStatus === "succeeded" ? "恢复结果" : node.metadata?.isBatchRoot ? "重新生成失败项" : "重新生成"}
                 />
             </div>
-            {canReload ? (
+            {canReload && onReloadResource ? (
                 <button
                     type="button"
                     className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] px-3 text-xs font-medium transition-colors"
@@ -432,7 +475,7 @@ function ImageNodeContent(props: CanvasNodeContentProps) {
         return <BatchFrame batchPreviewNodes={props.batchPreviewNodes} batchCount={props.batchCount} batchExpanded={props.batchExpanded} batchOpening={props.batchOpening} batchRecovering={props.batchRecovering} theme={props.theme} onToggleBatch={props.onToggleBatch}>{content}</BatchFrame>;
     }
     if (!props.node.metadata?.content) return <EmptyImageContent {...props} />;
-    return <ImageContent scale={props.scale} batchPreviewNodes={props.batchPreviewNodes} node={props.node} theme={props.theme} isBatchRoot={props.isBatchRoot} batchCount={props.batchCount} batchExpanded={props.batchExpanded} batchOpening={props.batchOpening} batchRecovering={props.batchRecovering} onToggleBatch={props.onToggleBatch} />;
+    return <ImageContent scale={props.scale} readOnly={props.readOnly} batchPreviewNodes={props.batchPreviewNodes} node={props.node} theme={props.theme} isBatchRoot={props.isBatchRoot} batchCount={props.batchCount} batchExpanded={props.batchExpanded} batchOpening={props.batchOpening} batchRecovering={props.batchRecovering} onToggleBatch={props.onToggleBatch} />;
 }
 
 function EmptyImageContent({ node, theme, isBatchRoot, batchCount, batchPreviewNodes, batchExpanded, batchOpening, batchRecovering, onToggleBatch }: CanvasNodeContentProps) {
@@ -452,9 +495,9 @@ function EmptyImageContent({ node, theme, isBatchRoot, batchCount, batchPreviewN
     return content;
 }
 
-function VideoNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest }: CanvasNodeContentProps) {
+function VideoNodeContent({ node, theme, readOnly = false, mediaActive = false, onMediaPlayRequest }: CanvasNodeContentProps) {
     if (node.metadata?.workflowKind === "video_retake") {
-        return <VideoRetakeNodeContent node={node} theme={theme} mediaActive={mediaActive} onMediaPlayRequest={onMediaPlayRequest} />;
+        return <VideoRetakeNodeContent node={node} theme={theme} readOnly={readOnly} mediaActive={mediaActive} onMediaPlayRequest={onMediaPlayRequest} />;
     }
     const playerBoxRef = useRef<HTMLDivElement>(null);
     const { updateMediaNode } = useCanvasNodeActions();
@@ -553,7 +596,7 @@ function VideoNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest
     );
 }
 
-function VideoRetakeNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest }: Pick<CanvasNodeContentProps, "node" | "theme" | "mediaActive" | "onMediaPlayRequest">) {
+function VideoRetakeNodeContent({ node, theme, readOnly = false, mediaActive = false, onMediaPlayRequest }: Pick<CanvasNodeContentProps, "node" | "theme" | "readOnly" | "mediaActive" | "onMediaPlayRequest">) {
     const [progress, setProgress] = useState(0);
     const { updateMetadata } = useCanvasNodeActions();
     const count = Math.min(5, Math.max(0, node.metadata?.videoRetakeCount || 0));
@@ -566,7 +609,7 @@ function VideoRetakeNodeContent({ node, theme, mediaActive = false, onMediaPlayR
     return (
         <div className="flex h-full w-full flex-col overflow-hidden rounded-[var(--node-radius)] bg-black text-white">
             <div className="relative min-h-0 flex-[0.78] overflow-hidden">
-                <VideoNodeContent {...({ node: playbackNode, theme, mediaActive, onMediaPlayRequest } as CanvasNodeContentProps)} />
+                <VideoNodeContent {...({ node: playbackNode, theme, readOnly, mediaActive, onMediaPlayRequest } as CanvasNodeContentProps)} />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[var(--node-z-overlay)] space-y-1 bg-gradient-to-t from-black/85 to-transparent px-3 pb-2 pt-8 text-[var(--fs-tiny)]">
                     <div className="flex items-center justify-between"><span>回放进度</span><span>{Math.round(progress)}s</span></div>
                     <input aria-label="回放进度" className="pointer-events-auto h-1 w-full accent-white" type="range" min={0} max={Math.max(1, Math.round((node.metadata?.durationMs || 1000) / 1000))} value={Math.min(progress, Math.max(1, Math.round((node.metadata?.durationMs || 1000) / 1000)))} onChange={(event) => setProgress(Number(event.target.value))} />
@@ -575,26 +618,26 @@ function VideoRetakeNodeContent({ node, theme, mediaActive = false, onMediaPlayR
             <div className="min-h-0 flex-1 space-y-2 overflow-auto border-t border-white/10 bg-[#171717] px-3 py-2 text-[var(--fs-tiny)]" onPointerDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()}>
                 <div className="flex items-center justify-between"><span className="font-medium">{count}/5 个片段</span><span className="opacity-60">片段重拍</span></div>
                 <div className="flex items-center gap-1">
-                    {(["reference", "mark", "character"] as const).map((mode) => <button key={mode} type="button" className={`rounded px-2 py-1 ${referenceMode === mode ? "bg-white/16 text-white" : "text-white/65 hover:bg-white/8"}`} onClick={() => updateMetadata?.(node.id, { videoRetakeReferenceMode: mode })}>{mode === "reference" ? "参考" : mode === "mark" ? "标记" : "角色库"}</button>)}
+                    {(["reference", "mark", "character"] as const).map((mode) => <button key={mode} type="button" disabled={readOnly} className={`rounded px-2 py-1 ${referenceMode === mode ? "bg-white/16 text-white" : "text-white/65 hover:bg-white/8"}`} onClick={() => updateMetadata?.(node.id, { videoRetakeReferenceMode: mode })}>{mode === "reference" ? "参考" : mode === "mark" ? "标记" : "角色库"}</button>)}
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                     {segments.length ? segments.slice(0, 5).map((segment, index) => <button key={`${segment.startMs}-${segment.endMs}`} type="button" className="rounded bg-white/10 px-1.5 py-0.5 text-white/85" onClick={() => setProgress(Math.round(segment.startMs / 1000))}>{index + 1} {((segment.endMs - segment.startMs) / 1000).toFixed(1)}s</button>) : <span className="rounded bg-white/10 px-1.5 py-0.5 text-white/70">1 {((node.metadata?.durationMs || 0) / 1000).toFixed(1)}s</span>}
                 </div>
-                <textarea aria-label="片段重拍提示词" className="min-h-10 w-full resize-none rounded border border-white/10 bg-black/20 px-2 py-1.5 text-[var(--fs-tiny)] text-white outline-none placeholder:text-white/40 focus:border-white/30" placeholder="留空＝原样重跑一次；也可以写要改什么，例如：把黄色台灯换成白色台灯" value={node.metadata?.prompt || ""} onChange={(event) => updateMetadata?.(node.id, { prompt: event.target.value })} />
+                <textarea readOnly={readOnly} aria-label="片段重拍提示词" className="min-h-10 w-full resize-none rounded border border-white/10 bg-black/20 px-2 py-1.5 text-[var(--fs-tiny)] text-white outline-none placeholder:text-white/40 focus:border-white/30" placeholder="留空＝原样重跑一次；也可以写要改什么，例如：把黄色台灯换成白色台灯" value={node.metadata?.prompt || ""} onChange={(event) => updateMetadata?.(node.id, { prompt: event.target.value })} />
                 <div className="flex items-center gap-1.5"><button type="button" className="rounded bg-white/10 px-2 py-1" onClick={() => undefined}>2.5</button><button type="button" className="rounded bg-white/10 px-2 py-1" onClick={() => undefined}>720P · 1个 ·</button><span className="ml-auto text-white/55">1380</span></div>
                 <button type="button" className="text-white/70" onClick={() => undefined}>高级设置</button>
                 <div className="space-y-1 border-t border-white/10 pt-1.5">
-                    <ToggleLine label="联网搜索" value={webSearch} onChange={(value) => updateMetadata?.(node.id, { videoRetakeWebSearch: value })} />
-                    <ToggleLine label="自动校验素材" value={autoValidate} onChange={(value) => updateMetadata?.(node.id, { videoRetakeAutoValidate: value })} />
-                    <ToggleLine label="智能引用 AutoLink" value={autoLink} onChange={(value) => updateMetadata?.(node.id, { videoRetakeAutoLink: value })} />
+                    <ToggleLine label="联网搜索" value={webSearch} disabled={readOnly} onChange={(value) => updateMetadata?.(node.id, { videoRetakeWebSearch: value })} />
+                    <ToggleLine label="自动校验素材" value={autoValidate} disabled={readOnly} onChange={(value) => updateMetadata?.(node.id, { videoRetakeAutoValidate: value })} />
+                    <ToggleLine label="智能引用 AutoLink" value={autoLink} disabled={readOnly} onChange={(value) => updateMetadata?.(node.id, { videoRetakeAutoLink: value })} />
                 </div>
             </div>
         </div>
     );
 }
 
-function ToggleLine({ label, value, onChange }: { label: string; value: boolean; onChange: (value: boolean) => void }) {
-    return <label className="flex items-center justify-between text-white/65"><span>{label}</span><button type="button" role="switch" aria-checked={value} className={`relative h-4 w-7 rounded-full ${value ? "bg-white/70" : "bg-white/20"}`} onClick={() => onChange(!value)}><span className={`absolute top-0.5 size-3 rounded-full bg-black transition-transform ${value ? "translate-x-3.5" : "translate-x-0.5"}`} /></button></label>;
+function ToggleLine({ label, value, disabled, onChange }: { label: string; value: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
+    return <label className="flex items-center justify-between text-white/65"><span>{label}</span><button type="button" role="switch" disabled={disabled} aria-checked={value} className={`relative h-4 w-7 rounded-full ${value ? "bg-white/70" : "bg-white/20"}`} onClick={() => onChange(!value)}><span className={`absolute top-0.5 size-3 rounded-full bg-black transition-transform ${value ? "translate-x-3.5" : "translate-x-0.5"}`} /></button></label>;
 }
 
 function AudioNodeContent({ node, theme }: CanvasNodeContentProps) {
@@ -606,9 +649,11 @@ export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true,
     const previewRef = useRef<HTMLDivElement>(null);
     const nearViewport = useNearViewport(previewRef);
     const sourceKey = canvasDerivedPreviewSourceKey(node);
-    const [derivedPreview, setDerivedPreview] = useState<{ sourceKey: string; content: string }>();
+    const teamContext = isTeamCanvasContext();
+    const teamSession = getTeamCanvasSession();
+    const [derivedPreview, setDerivedPreview] = useState<{ sourceKey: string; content: string; teamContext: boolean; session: typeof teamSession }>();
     const persistedPreviewUrl = canvasNodeVideoPreviewUrl(node);
-    const derivedPreviewUrl = derivedPreview?.sourceKey === sourceKey ? derivedPreview.content : "";
+    const derivedPreviewUrl = derivedPreview?.sourceKey === sourceKey && derivedPreview.teamContext === teamContext && (!teamContext || Boolean(teamSession && derivedPreview.session === teamSession)) ? derivedPreview.content : "";
     const previewNeedsHydration = canvasVideoPreviewNeedsHydration(node);
     const previewUrl = previewNeedsHydration ? derivedPreviewUrl || persistedPreviewUrl : persistedPreviewUrl;
     const [hydrating, setHydrating] = useState(false);
@@ -623,7 +668,7 @@ export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true,
     }, [hoverEnabled, node.metadata?.content, node.metadata?.storageKey, node.metadata?.importSource?.provider]);
 
     useEffect(() => {
-        if (!previewNeedsHydration || !nearViewport || (!node.metadata?.storageKey && !node.metadata?.content)) {
+        if (!previewNeedsHydration || !nearViewport || (!node.metadata?.storageKey && !node.metadata?.content) || (teamContext && !teamSession)) {
             setHydrating(false);
             return;
         }
@@ -633,8 +678,8 @@ export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true,
         setHydrating(true);
         void lease.promise
             .then((videoPreview) => {
-                if (active && videoPreview) {
-                    setDerivedPreview({ sourceKey, content: videoPreview.content });
+                if (active && videoPreview && isTeamCanvasContext() === teamContext && getTeamCanvasSession() === teamSession) {
+                    setDerivedPreview({ sourceKey, content: videoPreview.content, teamContext, session: teamSession });
                     prewarmCanvasLodThumbnails([node]);
                 }
             })
@@ -643,7 +688,7 @@ export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true,
                 if (active) setHydrating(false);
             });
         return () => { active = false; lease.release(); };
-    }, [nearViewport, sourceKey, previewNeedsHydration]);
+    }, [nearViewport, sourceKey, previewNeedsHydration, teamContext, teamSession]);
 
     if (previewUrl) {
         return <div ref={previewRef} className="group/video-preview relative size-full overflow-hidden rounded-[var(--node-radius)] bg-black">
@@ -688,7 +733,7 @@ function EmptyAudioContent({ theme }: { theme: CanvasTheme }) {
     return <div className="flex h-full w-full items-center justify-center" style={{ color: theme.node.muted }}><Music2 className="canvas-node-empty-audio-mark size-14 opacity-30" strokeWidth={1.25} aria-hidden /></div>;
 }
 
-function ImageContent({ node, theme, scale = 1, isBatchRoot, batchCount, batchPreviewNodes, batchExpanded, batchOpening, batchRecovering, onToggleBatch }: Pick<CanvasNodeContentProps, "node" | "theme" | "scale" | "isBatchRoot" | "batchCount" | "batchPreviewNodes" | "batchExpanded" | "batchOpening" | "batchRecovering" | "onToggleBatch">) {
+function ImageContent({ node, theme, scale = 1, readOnly, isBatchRoot, batchCount, batchPreviewNodes, batchExpanded, batchOpening, batchRecovering, onToggleBatch }: Pick<CanvasNodeContentProps, "node" | "theme" | "scale" | "readOnly" | "isBatchRoot" | "batchCount" | "batchPreviewNodes" | "batchExpanded" | "batchOpening" | "batchRecovering" | "onToggleBatch">) {
     const imageContainerRef = useRef<HTMLDivElement>(null);
     const nearViewport = useNearViewport(imageContainerRef);
     const [pixelRatio, setPixelRatio] = useState(() => typeof window === "undefined" ? 1 : window.devicePixelRatio || 1);
@@ -719,7 +764,7 @@ function ImageContent({ node, theme, scale = 1, isBatchRoot, batchCount, batchPr
      */
     const fitToImage = (element: HTMLImageElement) => {
         // LibTV 已提供原图尺寸和节点尺寸；960px 缩略图不能反向覆盖这些数据。
-        if (importedFromLibTV) return;
+        if (readOnly || !updateMediaNode || importedFromLibTV) return;
         const naturalWidth = previewSize ? node.metadata!.naturalWidth! : element.naturalWidth;
         const naturalHeight = previewSize ? node.metadata!.naturalHeight! : element.naturalHeight;
         if (!naturalWidth || !naturalHeight) return;
@@ -741,7 +786,7 @@ function ImageContent({ node, theme, scale = 1, isBatchRoot, batchCount, batchPr
                             </button>
                         </div>
                     </div>
-                ) : url ? <img src={url} alt={node.title} loading="lazy" decoding="async" draggable={false} onDragStart={(event) => event.preventDefault()} onError={fail} onLoad={(event) => fitToImage(event.currentTarget)} className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`} /> : <div role="status" aria-label="正在加载图片" className="grid size-full place-items-center" style={{ background: theme.node.fill, color: theme.node.muted }}><span data-canvas-live-scale style={{ transform: "scale(var(--canvas-live-inverse-scale, 1))" }}>{loading ? <LoaderCircle className="size-5 animate-spin" /> : <ImageIcon className="size-5" />}</span></div>}
+                ) : url ? <img key={readOnly ? "readonly" : "editable"} src={url} alt={node.title} loading="lazy" decoding="async" draggable={false} onDragStart={(event) => event.preventDefault()} onError={fail} onLoad={(event) => fitToImage(event.currentTarget)} className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`} /> : <div role="status" aria-label="正在加载图片" className="grid size-full place-items-center" style={{ background: theme.node.fill, color: theme.node.muted }}><span data-canvas-live-scale style={{ transform: "scale(var(--canvas-live-inverse-scale, 1))" }}>{loading ? <LoaderCircle className="size-5 animate-spin" /> : <ImageIcon className="size-5" />}</span></div>}
             </div>
         </BatchFrame>
     );

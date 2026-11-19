@@ -1,0 +1,511 @@
+import { Alert, App, Button, Input, Select } from "antd";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+
+import { ApiError } from "@/services/api/request";
+import { assignTeamCanvasProject, createAccountTeam, createTeamAsset, createTeamCanvas, createTeamProject, deleteTeamCanvas, deleteTeamProject, editTeamAsset, enterAccountTeam, joinAccountTeam, joinTeam, loginTeam, loginTeamAccount, logoutTeam, logoutTeamAccount, readTeamMedia, registerTeamAccount, renameTeamProject, teamAccountMe, teamAsset, teamAssets, teamCanvas, teamCanvases, teamMedia, teamPoints, teamPointUsage, teamProjects, uploadTeamMedia, type TeamAccountSession, type TeamAccountTeam, type TeamAsset, type TeamCanvas, type TeamMedia, type TeamProject, type TeamSession } from "@/services/api/team-member";
+import { formatTeamPointUsage, type TeamPoints, type TeamPointUsage } from "@/services/api/team";
+import { hasAccountSession, markAccountSession } from "@/services/team-account-session";
+import { TeamMemberAdmin } from "./member-admin";
+import { TeamCanvasHost } from "./team-canvas-host";
+import "./member-page.css";
+
+const roles = { admin: "管理员", editor: "编辑成员", viewer: "查看成员" };
+
+type AuthMode = "account-login" | "register" | "login" | "join";
+
+export default function TeamMemberPage() {
+    const [auth, setAuth] = useState<TeamSession>();
+    const [account, setAccount] = useState<TeamAccountSession>();
+    const [restoring, setRestoring] = useState(hasAccountSession);
+    const [mode, setMode] = useState<AuthMode>("account-login");
+    const [teamId, setTeamId] = useState("");
+    const [invitation, setInvitation] = useState("");
+    const [login, setLogin] = useState("");
+    const [displayName, setDisplayName] = useState("");
+    const [password, setPassword] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const submitting = useRef(false);
+
+    useEffect(() => {
+        // 会话 Cookie 不区分端口：主界面登录后直接打开团队入口也应免重复登录。
+        const expected = hasAccountSession();
+        const controller = new AbortController();
+        teamAccountMe("", controller.signal)
+            .then(result => {
+                if (controller.signal.aborted) return;
+                markAccountSession(true);
+                setAccount({ ...result, session: "" });
+            })
+            .catch((cause: unknown) => {
+                if (controller.signal.aborted) return;
+                if (cause instanceof ApiError && cause.status === 401) markAccountSession(false);
+                else if (expected) setError("账号状态读取失败，请重新登录后重试。");
+            })
+            .finally(() => { if (!controller.signal.aborted) setRestoring(false); });
+        return () => controller.abort();
+    }, []);
+
+    const submit = async (event: FormEvent) => {
+        event.preventDefault();
+        if (submitting.current) return;
+        submitting.current = true; setBusy(true); setError("");
+        try {
+            if (mode === "register") {
+                const result = await registerTeamAccount(login.trim(), displayName.trim(), password);
+                markAccountSession(true); setPassword(""); setAccount({ ...result, session: "" });
+            } else if (mode === "account-login") {
+                const result = await loginTeamAccount(login.trim(), password);
+                markAccountSession(true); setPassword(""); setAccount({ ...result, session: "" });
+            } else {
+                const result = mode === "join"
+                    ? await joinTeam(invitation.trim(), login.trim(), displayName.trim(), password)
+                    : await loginTeam(teamId.trim(), login.trim(), password);
+                setPassword(""); setInvitation(""); setAuth(result);
+            }
+        } catch (cause) {
+            setError(cause instanceof Error ? cause.message : "登录失败，请检查后重试");
+        } finally { submitting.current = false; setBusy(false); }
+    };
+    const switchMode = (next: AuthMode) => { setMode(next); setPassword(""); setInvitation(""); setError(""); };
+    const leaveTeam = async () => {
+        if (!auth) return;
+        const token = auth.session;
+        setAuth(undefined); setPassword(""); setError("");
+        if (!account) setMode("login");
+        try { await logoutTeam(token); }
+        catch { setError("退出结果未确认，请联系团队管理员停用该会话。"); }
+    };
+    const leaveAccount = async () => {
+        if (!account || busy) return;
+        const token = account.session;
+        setBusy(true); setAccount(undefined); setMode("account-login"); setPassword(""); setError("");
+        try {
+            await logoutTeamAccount(token, account.user.id);
+            try {
+                const remaining = await teamAccountMe("");
+                markAccountSession(true);
+                setAccount({ ...remaining, session: "" });
+            } catch (cause) {
+                if (cause instanceof ApiError && cause.status === 401) markAccountSession(false);
+                else setError("账号状态读取失败，请重新登录后重试。");
+            }
+        } catch { setError("退出结果未确认，请重新登录后核对。"); }
+        finally { setBusy(false); }
+    };
+    const expired = useCallback(() => {
+        setAuth(undefined); setPassword("");
+        if (account) setError("团队会话已失效，请重新进入团队。");
+        else { setMode("login"); setError("登录已失效，请重新登录。"); }
+    }, [account]);
+    if (restoring) return <main className="team-member-page team-member-auth"><div className="team-member-card team-member-login">正在恢复账号…</div></main>;
+    if (auth) return <TeamDashboard key={auth.member.id} auth={auth} onLeave={() => void leaveTeam()} onExpired={expired} />;
+    if (account) return <TeamAccountHome account={account} onEntered={next => { setAuth(next); setError(""); }} onLeave={() => void leaveAccount()} onExpired={() => { markAccountSession(false); setAccount(undefined); setMode("account-login"); setPassword(""); setError("账号登录已失效，请重新登录。"); }} />;
+
+    const accountMode = mode === "account-login" || mode === "register";
+    return <main className="team-member-page team-member-auth">
+        <div className="team-member-card team-member-login">
+            <div className="team-member-brand">DXTV <span>团队空间</span></div>
+            <h1>{mode === "register" ? "注册账号" : mode === "join" ? "加入团队" : mode === "login" ? "登录团队" : "登录"}</h1>
+            <p className="team-member-muted">{mode === "register" ? "注册后即可使用个人工作台，也可创建或加入团队。" : mode === "account-login" ? "登录后使用个人工作台或管理团队。" : mode === "join" ? "使用管理员提供的一次性邀请码创建成员账号。" : "输入团队编号和成员账号。"}</p>
+            {error ? <Alert type="error" showIcon title={error} /> : null}
+            <form onSubmit={event => void submit(event)} className="team-member-form">
+                {mode === "join" ? <label>邀请码<Input aria-label="邀请码" value={invitation} autoComplete="off" required disabled={busy} onChange={event => setInvitation(event.target.value)} /></label> : null}
+                {mode === "login" ? <label>团队编号<Input aria-label="团队编号" value={teamId} autoComplete="organization" required disabled={busy} onChange={event => setTeamId(event.target.value)} /></label> : null}
+                <label>{accountMode ? "账号" : "成员账号"}<Input aria-label={accountMode ? "账号" : "成员账号"} value={login} autoComplete="username" required disabled={busy} onChange={event => setLogin(event.target.value)} /></label>
+                {mode === "register" || mode === "join" ? <label>显示名称<Input aria-label="显示名称" value={displayName} required disabled={busy} onChange={event => setDisplayName(event.target.value)} /></label> : null}
+                <label>密码<Input.Password aria-label="密码" value={password} autoComplete={mode === "register" || mode === "join" ? "new-password" : "current-password"} required disabled={busy} onChange={event => setPassword(event.target.value)} /></label>
+                {mode === "register" || mode === "join" ? <span className="team-member-muted">密码至少 12 个字节。</span> : null}
+                <Button type="primary" htmlType="submit" loading={busy} block>{mode === "register" ? "注册并登录" : mode === "join" ? "加入团队" : "登录"}</Button>
+                {mode === "account-login" ? <>
+                    <Button type="text" disabled={busy} onClick={() => switchMode("register")}>注册账号</Button>
+                    <Button type="text" disabled={busy} onClick={() => switchMode("login")}>按团队编号登录</Button>
+                    <Button type="text" disabled={busy} onClick={() => switchMode("join")}>直接用邀请码加入</Button>
+                </> : null}
+                {mode === "register" ? <Button type="text" disabled={busy} onClick={() => switchMode("account-login")}>已有账号，登录</Button> : null}
+                {mode === "login" ? <>
+                    <Button type="text" disabled={busy} onClick={() => switchMode("account-login")}>账号登录</Button>
+                    <Button type="text" disabled={busy} onClick={() => switchMode("join")}>使用邀请码加入</Button>
+                </> : null}
+                {mode === "join" ? <>
+                    <Button type="text" disabled={busy} onClick={() => switchMode("account-login")}>已有账号，登录</Button>
+                    <Button type="text" disabled={busy} onClick={() => switchMode("login")}>按团队编号登录</Button>
+                </> : null}
+            </form>
+        </div>
+    </main>;
+}
+
+function TeamAccountHome({ account, onEntered, onLeave, onExpired }: { account: TeamAccountSession; onEntered: (next: TeamSession) => void; onLeave: () => void; onExpired: () => void }) {
+    const [teams, setTeams] = useState<TeamAccountTeam[]>(account.teams);
+    const [teamName, setTeamName] = useState("");
+    const [joinCode, setJoinCode] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    const action = useRef(false);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        teamAccountMe(account.session, controller.signal, account.user.id)
+            .then(result => { if (!controller.signal.aborted) setTeams(result.teams); })
+            .catch((cause: unknown) => {
+                if (controller.signal.aborted) return;
+                if (cause instanceof ApiError && cause.status === 401) onExpired();
+                else setError(cause instanceof Error ? cause.message : "团队列表读取失败");
+            });
+        return () => controller.abort();
+    }, [account.session, account.user.id, onExpired]);
+
+    const run = async (operation: () => Promise<void>) => {
+        if (action.current) return;
+        action.current = true; setBusy(true); setError("");
+        try { await operation(); }
+        catch (cause) {
+            if (cause instanceof ApiError && cause.status === 401) onExpired();
+            else setError(cause instanceof Error ? cause.message : "操作失败，请重试");
+        } finally { action.current = false; setBusy(false); }
+    };
+    const enter = (item: TeamAccountTeam) => void run(async () => { onEntered(await enterAccountTeam(account.session, item.teamId, account.user.id)); });
+    const create = () => {
+        const name = teamName.trim();
+        if (!name) return;
+        void run(async () => {
+            const result = await createAccountTeam(account.session, name, account.user.id);
+            setTeamName("");
+            onEntered({ member: result.member, session: result.session });
+        });
+    };
+    const join = () => {
+        const code = joinCode.trim();
+        if (!code) return;
+        void run(async () => {
+            const result = await joinAccountTeam(account.session, code, account.user.id);
+            setJoinCode("");
+            onEntered(result);
+        });
+    };
+
+    return <main className="team-member-page team-member-auth">
+        <div className="team-member-card team-member-login">
+            <div className="team-member-brand">DXTV <span>团队空间</span></div>
+            <h1>你好，{account.user.displayName}</h1>
+            <p className="team-member-muted">账号 {account.user.login} · 在个人工作区创作，或与团队协作。</p>
+            {error ? <Alert type="error" showIcon title={error} /> : null}
+            <Button type="primary" href={`/?account=${encodeURIComponent(account.user.id)}`} disabled={busy} block>进入个人工作台</Button>
+            <section className="team-member-form" aria-label="我的团队">
+                <strong>我的团队</strong>
+                {teams.length === 0 ? <span className="team-member-muted">还没有团队，创建一个或凭邀请码加入。</span> : null}
+                {teams.map(item => <div key={item.teamId} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{item.teamName} <span className="team-member-muted">（{roles[item.role]}）</span></span>
+                    <Button size="small" disabled={busy || !item.active} onClick={() => enter(item)}>{item.active ? "进入团队" : "已停用"}</Button>
+                </div>)}
+            </section>
+            <form className="team-member-form" onSubmit={event => { event.preventDefault(); create(); }}>
+                <label>创建团队<Input aria-label="新团队名称" value={teamName} placeholder="团队名称" required disabled={busy} onChange={event => setTeamName(event.target.value)} /></label>
+                <Button htmlType="submit" loading={busy} block>创建团队</Button>
+            </form>
+            <form className="team-member-form" onSubmit={event => { event.preventDefault(); join(); }}>
+                <label>加入团队<Input aria-label="团队邀请码" value={joinCode} placeholder="管理员提供的一次性邀请码" autoComplete="off" required disabled={busy} onChange={event => setJoinCode(event.target.value)} /></label>
+                <Button htmlType="submit" loading={busy} block>使用邀请码加入</Button>
+            </form>
+            <Button type="text" disabled={busy} onClick={onLeave}>退出登录</Button>
+        </div>
+    </main>;
+}
+
+function TeamDashboard({ auth, onLeave, onExpired }: { auth: TeamSession; onLeave: () => void; onExpired: () => void }) {
+    const { modal } = App.useApp();
+    const [points, setPoints] = useState<TeamPoints>();
+    const [usage, setUsage] = useState<TeamPointUsage[]>([]);
+    const [canvases, setCanvases] = useState<TeamCanvas[]>([]);
+    const [projects, setProjects] = useState<TeamProject[]>([]);
+    const [projectName, setProjectName] = useState("");
+    const [editingProject, setEditingProject] = useState("");
+    const [renameProjectName, setRenameProjectName] = useState("");
+    const [activeCanvasId, setActiveCanvasId] = useState("");
+    const [canvasName, setCanvasName] = useState("");
+    const [canvasUncertain, setCanvasUncertain] = useState(false);
+    const canvasIntent = useRef<{ id: string; title: string } | null>(null);
+    const [assets, setAssets] = useState<TeamAsset[]>([]);
+    const [editingAsset, setEditingAsset] = useState<TeamAsset>();
+    const [editAssetTitle, setEditAssetTitle] = useState("");
+    const [editAssetContent, setEditAssetContent] = useState("");
+    const [media, setMedia] = useState<TeamMedia[]>([]);
+    const [file, setFile] = useState<File>();
+    const [uploadUncertain, setUploadUncertain] = useState(false);
+    const uploadIntent = useRef<{ file: File; operationId: string } | null>(null);
+    const [assetTitle, setAssetTitle] = useState("");
+    const [textContent, setTextContent] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState("");
+    const [notice, setNotice] = useState("");
+    const [refresh, setRefresh] = useState(0);
+    const [preview, setPreview] = useState<{ url: string; type: string; id: string }>();
+    const action = useRef(false);
+    const editable = auth.member.role !== "viewer";
+
+    useEffect(() => {
+        const controller = new AbortController();
+        setLoading(true); setError("");
+        void Promise.all([teamPoints(auth.session, controller.signal).then(async account => ({ account, usage: await teamPointUsage(auth.session, controller.signal) })), teamCanvases(auth.session, controller.signal), teamProjects(auth.session, controller.signal), teamAssets(auth.session, controller.signal), teamMedia(auth.session, controller.signal)])
+            .then(([accounting, nextCanvases, nextProjects, nextAssets, nextMedia]) => {
+                if (controller.signal.aborted) return;
+                setPoints(accounting.account); setUsage(accounting.usage); setCanvases(nextCanvases); setProjects(nextProjects); setAssets(nextAssets); setMedia(nextMedia);
+            })
+            .catch((cause: unknown) => {
+                if (controller.signal.aborted) return;
+                if (cause instanceof ApiError && cause.status === 401) { onExpired(); return; }
+                setError(cause instanceof Error ? cause.message : "团队内容读取失败");
+            })
+            .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+        return () => controller.abort();
+    }, [auth.session, onExpired, refresh]);
+    useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
+
+    const run = async (operation: () => Promise<void>, success: string) => {
+        if (action.current) return;
+        action.current = true; setBusy(true); setError(""); setNotice("");
+        try { await operation(); setNotice(success); setRefresh(value => value + 1); }
+        catch (cause) {
+            if (cause instanceof ApiError && cause.status === 401) onExpired();
+            else setError(cause instanceof Error ? cause.message : "操作结果未确认，请刷新后核对");
+        } finally { action.current = false; setBusy(false); }
+    };
+    const createProject = () => {
+        const name = projectName.trim();
+        if (!name) return;
+        void run(async () => {
+            try { await createTeamProject(auth.session, name); }
+            catch (cause) {
+                if (cause instanceof ApiError && cause.status && cause.status < 500) throw cause;
+                setRefresh(value => value + 1);
+                throw new Error("项目创建结果未确认，请刷新项目列表后核对。");
+            }
+            setProjectName("");
+        }, "项目已创建。");
+    };
+    const renameProject = (item: TeamProject) => {
+        const name = renameProjectName.trim();
+        if (!name) return;
+        void run(async () => {
+            try { await renameTeamProject(auth.session, item.id, name, item.revision); }
+            catch (cause) {
+                if (cause instanceof ApiError && cause.status && cause.status < 500) {
+                    if (cause.status === 409) setRefresh(value => value + 1);
+                    throw cause;
+                }
+                try {
+                    const current = await teamProjects(auth.session);
+                    if (current.some(project => project.id === item.id && project.name === name)) { setEditingProject(""); return; }
+                } catch (readError) {
+                    if (readError instanceof ApiError && readError.status === 401) throw readError;
+                }
+                setRefresh(value => value + 1);
+                throw new Error("项目改名结果未确认，请刷新列表后核对。");
+            }
+            setEditingProject("");
+        }, "项目名称已更新。");
+    };
+    const removeProject = (item: TeamProject) => modal.confirm({
+        title: `删除项目“${item.name}”？`,
+        content: "项目内的章节、分镜等数据会被删除；团队画布和素材会保留，画布将移出项目。进行中的任务完成或取消后才能删除。",
+        okText: "删除项目", cancelText: "取消",
+        onOk: () => run(async () => {
+            try { await deleteTeamProject(auth.session, item.id, item.revision); }
+            catch (cause) {
+                if (cause instanceof ApiError && cause.status && cause.status < 500) {
+                    if (cause.status === 409) setRefresh(value => value + 1);
+                    throw cause;
+                }
+                try {
+                    const current = await teamProjects(auth.session);
+                    if (!current.some(project => project.id === item.id)) return;
+                } catch (readError) {
+                    if (readError instanceof ApiError && readError.status === 401) throw readError;
+                }
+                setRefresh(value => value + 1);
+                throw new Error("项目删除结果未确认，请刷新列表后核对。");
+            }
+        }, "项目已删除，关联画布和素材已保留。"),
+    });
+    const assignCanvas = (item: TeamCanvas, projectId: string) => {
+        if (!Number.isSafeInteger(item.revision) || !item.revision) { setError("画布版本无效，请刷新后重试。"); return; }
+        void run(async () => {
+            try { await assignTeamCanvasProject(auth.session, item.id, projectId, item.revision!); }
+            catch (cause) {
+                if (cause instanceof ApiError && cause.status && cause.status < 500) {
+                    if (cause.status === 409) setRefresh(value => value + 1);
+                    throw cause;
+                }
+                try {
+                    const current = await teamCanvas(auth.session, item.id);
+                    if ((current.projectId || "") === projectId) return;
+                } catch (readError) {
+                    if (readError instanceof ApiError && readError.status === 401) throw readError;
+                }
+                setRefresh(value => value + 1);
+                throw new Error("画布项目归属未确认，请刷新列表后核对。");
+            }
+        }, "画布项目归属已更新。");
+    };
+    const removeCanvas = (item: TeamCanvas) => {
+        if (!Number.isSafeInteger(item.revision) || !item.revision) { setError("画布版本无效，请刷新后重试。"); return; }
+        modal.confirm({
+            title: `删除画布“${item.title || "未命名画布"}”？`,
+            content: "画布和其中的节点将被删除，团队素材和已完成的任务记录会保留。其他成员尚未保存的草稿无法自动恢复；存在进行中或待结算任务时不能删除。",
+            okText: "删除画布", cancelText: "取消",
+            onOk: () => run(async () => {
+                try { await deleteTeamCanvas(auth.session, item.id, item.revision!); }
+                catch (cause) {
+                    if (cause instanceof ApiError && cause.status && cause.status < 500 && cause.status !== 408) {
+                        if (cause.status === 409) {
+                            try { setCanvases(await teamCanvases(auth.session)); }
+                            catch (readError) { if (readError instanceof ApiError && readError.status === 401) throw readError; }
+                        }
+                        throw cause;
+                    }
+                    try { await teamCanvas(auth.session, item.id); }
+                    catch (readError) {
+                        if (readError instanceof ApiError && readError.status === 404) return;
+                        if (readError instanceof ApiError && readError.status === 401) throw readError;
+                    }
+                    throw new Error("画布删除结果未确认，请刷新列表后核对。");
+                }
+            }, "画布已删除，团队素材和任务记录已保留。"),
+        });
+    };
+    const createCanvas = () => {
+        const intent = canvasIntent.current || (canvasName.trim() ? { id: crypto.randomUUID(), title: canvasName.trim() } : null);
+        if (!intent) return;
+        canvasIntent.current = intent;
+        void run(async () => {
+            try { await createTeamCanvas(auth.session, intent.id, intent.title); }
+            catch (cause) {
+                if (cause instanceof ApiError && cause.status === 401) throw cause;
+                if (cause instanceof ApiError && [400, 403].includes(cause.status || 0)) { canvasIntent.current = null; setCanvasUncertain(false); throw cause; }
+                try {
+                    const existing = await teamCanvas(auth.session, intent.id);
+                    if (existing.id !== intent.id) throw new Error("画布编号不匹配");
+                } catch {
+                    setCanvasUncertain(true);
+                    throw new Error("画布创建结果未确认，请使用“核对并重试”或刷新列表查看。");
+                }
+            }
+            canvasIntent.current = null; setCanvasUncertain(false); setCanvasName(""); setActiveCanvasId(intent.id);
+        }, "画布已创建。");
+    };
+    const upload = () => {
+        if (!file) return;
+        const intent = uploadIntent.current || { file, operationId: crypto.randomUUID() };
+        uploadIntent.current = intent;
+        void run(async () => {
+            try { await uploadTeamMedia(auth.session, intent.file, intent.operationId); }
+            catch (cause) {
+                if (cause instanceof ApiError && cause.status && cause.status < 500 && cause.status !== 408) throw cause;
+                setUploadUncertain(true);
+                throw new Error("文件上传结果未确认，请使用“核对并重试”继续原上传。");
+            }
+            uploadIntent.current = null; setUploadUncertain(false); setFile(undefined);
+        }, "文件已上传，可在下方保存为素材。");
+    };
+    const saveMedia = (item: TeamMedia) => {
+        const title = assetTitle.trim();
+        if (!title) { setError("请填写素材名称。"); return; }
+        if (item.kind !== "image" && item.kind !== "video" && item.kind !== "audio") { setError("此文件类型暂不能保存为媒体素材。"); return; }
+        void run(async () => {
+            await createTeamAsset(auth.session, { id: `team-${item.id}`, kind: item.kind, title, coverUrl: "", tags: [], data: { storageKey: `resource:${item.id}`, width: item.width, height: item.height, bytes: item.size, mimeType: item.mimeType } });
+            setAssetTitle("");
+        }, "素材已保存。");
+    };
+    const saveText = () => {
+        const title = assetTitle.trim();
+        if (!title || !textContent.trim()) { setError("请填写素材名称和文字内容。"); return; }
+        void run(async () => {
+            await createTeamAsset(auth.session, { id: crypto.randomUUID(), kind: "text", title, coverUrl: "", tags: [], data: { content: textContent } });
+            setAssetTitle(""); setTextContent("");
+        }, "文字素材已保存。");
+    };
+    const saveAssetEdit = () => {
+        if (!editingAsset) return;
+        const title = editAssetTitle.trim();
+        const content = editingAsset.kind === "text" ? editAssetContent : undefined;
+        if (!title || (content !== undefined && !content.trim())) return;
+        void run(async () => {
+            try { await editTeamAsset(auth.session, editingAsset, title, content); }
+            catch (cause) {
+                if (cause instanceof ApiError && cause.status && cause.status < 500 && cause.status !== 408) {
+                    if (cause.status === 409) {
+                        try { setAssets(await teamAssets(auth.session)); }
+                        catch (readError) {
+                            if (readError instanceof ApiError && readError.status === 401) throw readError;
+                            throw new Error("素材已被其他成员修改，请刷新列表后重新编辑。");
+                        }
+                    }
+                    throw cause;
+                }
+                try {
+                    const current = await teamAsset(auth.session, editingAsset.id);
+                    setAssets(items => items.map(item => item.id === current.id ? current : item));
+                    if (current.title === title && (content === undefined || current.data?.content === content)) { setEditingAsset(undefined); return; }
+                } catch (readError) {
+                    if (readError instanceof ApiError && readError.status === 401) throw readError;
+                }
+                throw new Error("素材修改结果未确认，请刷新后核对。");
+            }
+            setEditingAsset(undefined);
+        }, "素材已更新。");
+    };
+    const showMedia = (item: TeamMedia) => {
+        void run(async () => {
+            const blob = await readTeamMedia(auth.session, item.id);
+            setPreview({ url: URL.createObjectURL(blob), type: blob.type, id: item.id });
+        }, "文件已读取。");
+    };
+
+    if (activeCanvasId) return <TeamCanvasHost key={activeCanvasId} auth={auth} id={activeCanvasId} onExpired={onExpired} onSwitch={setActiveCanvasId} onClose={() => { setActiveCanvasId(""); setRefresh(value => value + 1); }} />;
+
+    return <main className="team-member-page">
+        <header className="team-member-header">
+            <div><div className="team-member-brand">DXTV <span>团队空间</span></div><p className="team-member-muted">{auth.member.displayName} · {roles[auth.member.role]}</p></div>
+            <div className="team-member-actions"><Button disabled={loading || busy} onClick={() => setRefresh(value => value + 1)}>刷新</Button><Button disabled={busy} onClick={onLeave}>退出</Button></div>
+        </header>
+        <div className="team-member-content">
+            <Alert type="info" showIcon title="团队画布支持文字、图片和音视频素材，并可生成图片、视频和配音；视频参考素材需要管理员配置对应积分。" />
+            {error ? <Alert type="error" showIcon title={error} /> : null}
+            {notice ? <Alert type="success" showIcon title={notice} /> : null}
+            {auth.member.role === "admin" ? <TeamMemberAdmin auth={auth} usage={usage} onExpired={onExpired} /> : null}
+            <div className="team-member-grid">
+                <section className="team-member-card"><h2>团队积分</h2><strong className="team-member-balance">{points?.account.balance ?? "—"} <small>积分</small></strong>
+                    <p className="team-member-muted">团队编号：{auth.member.teamId}</p>
+                    {usage.find(item => item.memberId === auth.member.id) ? <p className="team-member-muted">我的生成：{formatTeamPointUsage(usage.find(item => item.memberId === auth.member.id)!)}</p> : null}
+                    {points?.events.length ? <ul className="team-member-list">{points.events.map(event => <li key={event.id}>{({ grant: "发放", reserve: "预留", settled: "结算", refunded: "退还", limit: "成员上限调整" } as Record<string, string>)[event.kind] || event.kind}{event.amount ? ` ${event.amount > 0 ? "+" : ""}${event.amount} 积分` : ""} · {new Date(event.createdAt).toLocaleString()}</li>)}</ul> : <p className="team-member-muted">暂无积分记录</p>}
+                </section>
+                <section className="team-member-card"><h2>团队项目</h2>
+                    {projects.length ? <ul className="team-member-list">{projects.map(item => <li key={item.id}><strong>{item.name}</strong><div className="team-member-actions"><span className="team-member-muted">{item.canvasCount} 个画布{item.status === "archived" ? " · 已归档" : ""}</span>{editable && editingProject === item.id ? <><Input aria-label="项目新名称" className="team-member-group-name" value={renameProjectName} maxLength={80} disabled={busy} onChange={event => setRenameProjectName(event.target.value)} /><Button size="small" disabled={busy || !renameProjectName.trim()} onClick={() => renameProject(item)}>保存名称</Button><Button size="small" disabled={busy} onClick={() => setEditingProject("")}>取消</Button></> : editable ? <Button size="small" disabled={busy || loading} onClick={() => { setEditingProject(item.id); setRenameProjectName(item.name); }}>重命名项目</Button> : null}{auth.member.role === "admin" ? <Button size="small" disabled={busy || loading} onClick={() => removeProject(item)}>删除项目</Button> : null}</div></li>)}</ul> : <p className="team-member-muted">暂无团队项目</p>}
+                    {editable ? <div className="team-member-actions"><Input aria-label="新项目名称" className="team-member-group-name" value={projectName} maxLength={80} disabled={busy || loading} onChange={event => setProjectName(event.target.value)} /><Button disabled={busy || loading || !projectName.trim()} onClick={createProject}>创建项目</Button></div> : null}
+                </section>
+                <section className="team-member-card"><h2>团队画布</h2>
+                    {canvases.length ? <ul className="team-member-list">{canvases.map(item => <li key={item.id}><strong>{item.title || "未命名画布"}</strong><div className="team-member-actions"><span className="team-member-muted">版本 {item.revision ?? "—"} · {item.nodes?.length ?? 0} 个节点</span>{editable ? <Select aria-label={`${item.title || "未命名画布"}所属项目`} className="team-member-project-select" value={item.projectId || ""} disabled={busy || loading} options={[{ value: "", label: "未归入项目" }, ...projects.map(project => ({ value: project.id, label: project.name, disabled: project.status === "archived" }))]} onChange={value => assignCanvas(item, value)} /> : <span className="team-member-muted">{projects.find(project => project.id === item.projectId)?.name || "未归入项目"}</span>}<Button size="small" disabled={busy} onClick={() => setActiveCanvasId(item.id)}>打开</Button>{auth.member.role === "admin" ? <Button size="small" disabled={busy || loading} onClick={() => removeCanvas(item)}>删除画布</Button> : null}</div></li>)}</ul> : <p className="team-member-muted">暂无团队画布</p>}
+                    {editable ? <div className="team-member-actions"><Input aria-label="新画布名称" className="team-member-group-name" value={canvasName} maxLength={120} disabled={busy || canvasUncertain} onChange={event => setCanvasName(event.target.value)} /><Button disabled={busy || (!canvasName.trim() && !canvasUncertain)} onClick={createCanvas}>{canvasUncertain ? "核对并重试" : "创建画布"}</Button></div> : null}
+                </section>
+                <section className="team-member-card"><h2>团队素材</h2>
+                    {assets.length ? <ul className="team-member-list">{assets.map(item => <li key={item.id}>
+                        {item.kind === "text" && item.data?.content ? <details><summary>{item.title || "未命名素材"}</summary><p className="team-member-text">{item.data.content}</p></details> : <strong>{item.title || "未命名素材"}</strong>}
+                        <div className="team-member-actions"><span className="team-member-muted">{item.kind}</span>{editable && editingAsset?.id !== item.id ? <Button size="small" disabled={busy || loading || !!editingAsset} onClick={() => { setEditingAsset(item); setEditAssetTitle(item.title); setEditAssetContent(item.data?.content || ""); }}>编辑素材</Button> : null}</div>
+                        {editable && editingAsset?.id === item.id ? <div className="team-member-form team-member-asset-edit"><label>素材新名称<Input aria-label="素材新名称" value={editAssetTitle} maxLength={120} disabled={busy} onChange={event => setEditAssetTitle(event.target.value)} /></label>{item.kind === "text" ? <label>修改文字内容<Input.TextArea aria-label="修改文字内容" value={editAssetContent} maxLength={50000} rows={3} disabled={busy} onChange={event => setEditAssetContent(event.target.value)} /></label> : null}<div className="team-member-actions"><Button disabled={busy || !editAssetTitle.trim() || (item.kind === "text" && !editAssetContent.trim())} onClick={saveAssetEdit}>保存修改</Button><Button disabled={busy} onClick={() => setEditingAsset(undefined)}>取消编辑</Button></div></div> : null}
+                    </li>)}</ul> : <p className="team-member-muted">暂无团队素材</p>}
+                    {editable ? <div className="team-member-form"><label>素材名称<Input aria-label="素材名称" value={assetTitle} maxLength={120} disabled={busy} onChange={event => setAssetTitle(event.target.value)} /></label><label>文字素材内容<Input.TextArea aria-label="文字素材内容" value={textContent} maxLength={50000} rows={3} disabled={busy} onChange={event => setTextContent(event.target.value)} /></label><Button disabled={busy || !assetTitle.trim() || !textContent.trim()} onClick={saveText}>保存文字素材</Button></div> : null}
+                </section>
+                <section className="team-member-card"><h2>团队文件</h2>
+                    {editable ? <div className="team-member-upload"><label>选择文件<input aria-label="选择文件" type="file" disabled={busy} onChange={event => { setFile(event.currentTarget.files?.[0]); uploadIntent.current = null; setUploadUncertain(false); event.currentTarget.value = ""; }} /></label><Button type="primary" disabled={!file || busy} loading={busy} onClick={upload}>{uploadUncertain ? "核对并重试" : "上传文件"}</Button>{file ? <span className="team-member-muted">{file.name}</span> : null}</div> : null}
+                    {media.length ? <ul className="team-member-list">{media.map(item => {
+                        const saved = assets.some(asset => asset.data?.storageKey === `resource:${item.id}`);
+                        return <li key={item.id}><span className="team-member-file">{item.kind} · {item.id}</span><div className="team-member-actions"><Button size="small" disabled={busy} onClick={() => showMedia(item)}>查看</Button>{editable && item.kind !== "file" && !saved ? <Button size="small" disabled={busy} onClick={() => saveMedia(item)}>保存为素材</Button> : null}</div></li>;
+                    })}</ul> : <p className="team-member-muted">暂无团队文件</p>}
+                    {preview ? <div className="team-member-preview">{preview.type.startsWith("image/") ? <img src={preview.url} alt="团队文件预览" /> : preview.type.startsWith("video/") ? <video src={preview.url} controls /> : preview.type.startsWith("audio/") ? <audio src={preview.url} controls /> : null}<a href={preview.url} download={preview.id}>下载文件</a></div> : null}
+                </section>
+            </div>
+        </div>
+    </main>;
+}

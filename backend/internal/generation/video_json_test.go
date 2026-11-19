@@ -1,6 +1,7 @@
 package generation
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -72,6 +73,87 @@ func TestExternalVideoJSONCreatePollAndDownload(t *testing.T) {
 			_, data, decodeErr := DecodeProviderDataURL(stringField(video, "dataUrl"))
 			if decodeErr != nil || strings.TrimSpace(string(data)) != "original video" || polls != 1 || downloads != 1 {
 				t.Fatalf("result=%+v decode=%v polls=%d downloads=%d", result, decodeErr, polls, downloads)
+			}
+		})
+	}
+}
+
+func TestNewAPIChannel2TwoInlineReferencesDoNotConflict(t *testing.T) {
+	t.Setenv("CANVAS_ALLOWED_PRIVATE_UPSTREAM_HOSTS", "127.0.0.1")
+	first, second := "data:image/png;base64,Zmlyc3Q=", "data:image/png;base64,c2Vjb25k"
+	videoPayload := unifiedVideoPayload(t)
+	creates, polls, downloads, wrongDownloads := 0, 0, 0, 0
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/video/generations":
+			creates++
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if body["image"] != nil || body["image_url"] != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"code":"invalid_references","message":"image_url cannot be combined with another reference field for the same media type"}}`))
+				return
+			}
+			images, _ := body["image_urls"].([]any)
+			if len(images) != 2 || images[0] != first || images[1] != second {
+				t.Errorf("unexpected references: %#v", images)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"local-task","status":"pending"}`))
+		case "/v1/video/generations/local-task":
+			polls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"status": "SUCCESS", "result_url": server.URL + "/page",
+				"data": map[string]any{"metadata": map[string]any{"url": server.URL + "/result.mp4"}},
+			}})
+		case "/page":
+			wrongDownloads++
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<!DOCTYPE html><html>not a video</html>"))
+		case "/result.mp4":
+			downloads++
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(videoPayload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	adapter := unifiedVideoAdapter(t, "newapi-video-generations-v1")
+	registry, err := protocol.NewRegistry(adapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithProtocolRegistry(context.Background(), registry)
+	policy := DefaultVideoPollPolicy()
+	policy.Sleep = func(context.Context, time.Duration) error { return nil }
+	result, err := RunVideoTaskWithPolicy(ctx, Input{
+		Mode: "video", Prompt: "move", Config: Config{BaseURL: server.URL, APIKey: "test-key", InterfaceType: "newapi-channel-2", Model: "seedance-2.0-gz", VideoSeconds: "5", Size: "16:9", VQuality: "720p", ReferenceMediaTransport: map[string]string{"image": "inline"}},
+		ReferenceImages: []Media{{DataURL: first}, {DataURL: second}},
+	}, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	video, _ := result["video"].(map[string]any)
+	_, payload, err := DecodeProviderDataURL(stringField(video, "dataUrl"))
+	if err != nil || !bytes.Equal(payload, videoPayload) || creates != 1 || polls != 1 || downloads != 1 || wrongDownloads != 0 {
+		t.Fatalf("result bytes=%d err=%v creates=%d polls=%d downloads=%d wrongDownloads=%d", len(payload), err, creates, polls, downloads, wrongDownloads)
+	}
+}
+
+func TestProtocolVideoResultRejectsHTML(t *testing.T) {
+	for _, mime := range []string{"text/html", "video/mp4"} {
+		t.Run(mime, func(t *testing.T) {
+			result := &protocol.Result{Videos: []protocol.MediaReference{{DataURL: DataURL(mime, []byte("<!DOCTYPE html><html>not a video</html>"))}}}
+			_, err := FinishProtocolResult(context.Background(), Config{}, "video", "task", result, DefaultVideoPollPolicy())
+			if err == nil || !strings.Contains(err.Error(), "视频结果无效") {
+				t.Fatalf("HTML result was not rejected: %v", err)
 			}
 		})
 	}

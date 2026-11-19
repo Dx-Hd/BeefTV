@@ -23,6 +23,7 @@ import { createNativePartStore } from './native-part-store.mjs';
 import { fetchModelWithProgressIdle } from './model-stream-idle.mjs';
 import { createDispatchDiagnostics } from './dispatch-diagnostics.mjs';
 import { createPluginPackageController } from './plugin-packages.mjs';
+import { createTeamAssistantRuntime, isTeamAssistantModelURL } from './team-assistant-runtime.mjs';
 
 // SDK imports install npm undici's direct dispatcher. Restore Node's public env
 // proxy support after imports, before any SDK/ops request or fetch wrapper runs.
@@ -54,16 +55,18 @@ const MAX_TOOL_STEPS_PER_TURN = Number(process.env.BEEFTV_AGENT_MAX_TOOL_STEPS_P
 const LIFETIME_REQUEST_BUDGET = Number(process.env.BEEFTV_AGENT_TOTAL_REQUEST_BUDGET || 0);
 const MAX_BODY_BYTES = 64 * 1024;
 const READ_ONLY_MODE = process.env.BEEFTV_AGENT_READ_ONLY === '1';
+const TEAM_ONLY_MODE = process.env.BEEFTV_AGENT_TEAM_ONLY === '1';
 const PROVIDER_ID = 'beeftv';
 
 for (const [name, value] of Object.entries({ BEEFTV_AGENT_HOST_TOKEN: HOST_TOKEN,
   BEEFTV_AGENT_DATA_DIR: DATA_DIR })) {
   if (!value) { console.error(`agent-host: 缺少 ${name}（由产品启动链注入）`); process.exit(2); }
 }
-const SESSION_ROOT = path.join(DATA_DIR, 'sessions');
+const PERSONAL_DATA_DIR = TEAM_ONLY_MODE ? path.join(DATA_DIR, 'team-host-unused-personal') : DATA_DIR;
+const SESSION_ROOT = path.join(PERSONAL_DATA_DIR, 'sessions');
 const RUN_ID = crypto.randomUUID();
-const AGENT_DIR = path.join(DATA_DIR, 'pi-agent');
-const WORKSPACE_ROOT = path.join(DATA_DIR, 'workspace');
+const AGENT_DIR = path.join(PERSONAL_DATA_DIR, 'pi-agent');
+const WORKSPACE_ROOT = path.join(PERSONAL_DATA_DIR, 'workspace');
 fs.mkdirSync(SESSION_ROOT, { recursive: true });
 fs.mkdirSync(AGENT_DIR, { recursive: true });
 fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
@@ -93,19 +96,26 @@ async function initializeModel() {
 }
 
 const outbound = [];
-const ledgerPath = path.join(DATA_DIR, 'agent-requests.jsonl');
+const ledgerPath = path.join(PERSONAL_DATA_DIR, 'agent-requests.jsonl');
 const dispatchDiagnostics = createDispatchDiagnostics(ledgerPath, RUN_ID);
 let dispatched = 0;
 
-const lifetimeBudgetPath = path.join(DATA_DIR, 'agent-request-budget.json');
+const lifetimeBudgetPath = path.join(PERSONAL_DATA_DIR, 'agent-request-budget.json');
 const lifetimeBudget = createDurableRequestBudget({ limit: LIFETIME_REQUEST_BUDGET, file: lifetimeBudgetPath });
 
 const turnBudgetContext = new AsyncLocalStorage();
-const nativePartStore = createNativePartStore({directory:path.join(DATA_DIR,'native-parts')});
+const nativePartStore = createNativePartStore({directory:path.join(PERSONAL_DATA_DIR,'native-parts')});
+let teamAssistant = null;
+let teamAssistantBaseUrl = '';
+let teamAssistantBridgeToken = '';
 
 const BASE_ORIGIN = BASE_URL ? new URL(BASE_URL).origin : '';
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, options = {}) => {
+  if (isTeamAssistantModelURL(input) || teamAssistant?.inModelContext()) {
+    if (!teamAssistant || !isTeamAssistantModelURL(input)) throw new Error('team_model_binding_missing');
+    return teamAssistant.handleModel(input, options);
+  }
   const raw = typeof input === 'string' ? input : input.url;
   let parsed = null;
   try { parsed = new URL(raw); } catch { parsed = null; }
@@ -331,11 +341,11 @@ function authorized(req) {
   return { ok: true };
 }
 
-async function readBody(req) {
+async function readBody(req, limit = MAX_BODY_BYTES) {
   let size = 0; const chunks = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) { const error = new Error('body too large'); error.tooLarge = true; throw error; }
+    if (size > limit) { const error = new Error('body too large'); error.tooLarge = true; throw error; }
     chunks.push(chunk);
   }
   return Buffer.concat(chunks).toString('utf8');
@@ -367,9 +377,66 @@ function respondStoreError(res, error) {
   return false;
 }
 
+let teamRequests = 0;
+let personalAdmissions = 0;
+let draining = false;
+let drainTimer;
 function anySessionBusy() {
   for (const entry of durable.sessions.values()) if (entry.busy) return true;
-  return false;
+  return teamRequests > 0 || personalAdmissions > 0 || Boolean(teamAssistant?.busy());
+}
+
+async function teamRequest(req, res, url) {
+  let started = false;
+  try {
+    const body = JSON.parse((await readBody(req, url.pathname === '/team-assistant/chat' ? 6 * 1024 * 1024 : MAX_BODY_BYTES)) || '{}');
+    const teamBaseUrl = typeof body.teamBaseUrl === 'string' ? body.teamBaseUrl : '';
+    const bridgeToken = typeof body.teamBridgeToken === 'string' ? body.teamBridgeToken : '';
+    if (!teamBaseUrl || new URL(teamBaseUrl).pathname !== '/api/team' || !/^[0-9a-f]{32}$/.test(bridgeToken) ||
+        (teamAssistant && (teamAssistantBaseUrl !== teamBaseUrl || teamAssistantBridgeToken !== bridgeToken))) throw new Error('team_service_unavailable');
+    if (!teamAssistant) {
+      const teamFetch = (input, options = {}) => {
+        const headers = new Headers(options.headers);
+        headers.set('X-Beeftv-Team-Bridge', bridgeToken);
+        return realFetch(input, { ...options, headers });
+      };
+      teamAssistant = createTeamAssistantRuntime({ dataDir: DATA_DIR, baseUrl: teamBaseUrl, fetchImpl: teamFetch,
+        maxRequests: MAX_REQUESTS_PER_TURN, maxToolSteps: MAX_TOOL_STEPS_PER_TURN });
+      teamAssistantBaseUrl = teamBaseUrl;
+      teamAssistantBridgeToken = bridgeToken;
+    }
+    if (url.pathname === '/team-assistant/chat') {
+      await teamAssistant.chat(body.auth, body.input || {}, value => {
+        if (res.destroyed) return;
+        if (!started) { res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' }); started = true; }
+        sendLine(res, value);
+      });
+      if (!res.destroyed) res.end();
+      return;
+    }
+    const action = body.action;
+    let value;
+    if (action === 'status') value = await teamAssistant.status(body.auth);
+    else if (action === 'sessions') value = await teamAssistant.sessions(body.auth);
+    else if (action === 'create') value = await teamAssistant.createSession(body.auth);
+    else if (action === 'activate') value = await teamAssistant.activateSession(body.auth, body.sessionId);
+    else if (action === 'history') value = await teamAssistant.history(body.auth, body.sessionId);
+    else if (action === 'cancel') value = await teamAssistant.cancel(body.auth, body.target || {});
+    else if (action === 'confirm') value = await teamAssistant.decide(body.auth, body.quote, body.accepted);
+    else throw Object.assign(new Error('team_request_invalid'), { reason: 'team_request_invalid' });
+    respond(res, 200, value);
+  } catch (error) {
+    if (started) {
+      if (!res.destroyed) { sendLine(res, { type: 'observer_error', reason: 'interrupted' }); res.end(); }
+      return;
+    }
+    const known = new Set(['team_scope_invalid', 'team_authorization_failed', 'team_request_invalid', 'session_not_found', 'session_busy',
+      'session_not_current', 'team_session_busy', 'team_confirmation_changed', 'team_service_unavailable', 'team_model_catalog_invalid']);
+    const reason = known.has(error?.reason) ? error.reason : 'team_service_unavailable';
+    const status = ['team_scope_invalid', 'team_authorization_failed'].includes(reason) ? 403 : reason === 'session_not_found' ? 404 :
+      ['session_busy', 'session_not_current', 'team_session_busy', 'team_confirmation_changed'].includes(reason) ? 409 : reason === 'team_request_invalid' ? 400 : 503;
+    respond(res, status, { code: status, reason });
+  }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -383,7 +450,7 @@ const server = http.createServer(async (req, res) => {
     if (!instanceOK(req)) { respond(res, 403, { code: 403, reason: 'instance_mismatch' }); return; }
     const persistenceSummary = durable.sessions.size === 0 ? 'ok' : [...new Set([...durable.sessions.values()].map((entry) => entry.persistence))].join(',');
     const proof = instanceProof();
-    respond(res, 200, { ok: !providerReason, reason: providerReason || undefined,
+    respond(res, 200, { ok: TEAM_ONLY_MODE || !providerReason, reason: providerReason || undefined,
       sessions: durable.sessions.size, busy: anySessionBusy(), model: MODEL?.id || MODEL_ID, api: MODEL_API,
       baseUrl: MODEL?.baseUrl || BASE_URL, persistence: persistenceSummary, runId: RUN_ID,
       instance: proof || undefined,
@@ -392,6 +459,23 @@ const server = http.createServer(async (req, res) => {
       operations: ops.descriptors.size, readOnly: READ_ONLY_MODE, lastOutbound: outbound.at(-1) || null });
     return;
   }
+  if (req.method === 'POST' && ['/host/prepare-idle-restart', '/host/prepare-team-idle-stop'].includes(url.pathname)) {
+    const busy = url.pathname === '/host/prepare-idle-restart' ? anySessionBusy() : teamRequests > 0 || Boolean(teamAssistant?.busy());
+    if (draining || busy) { respond(res, 409, { reason: 'host_busy' }); return; }
+    draining = true;
+    clearTimeout(drainTimer);
+    drainTimer = setTimeout(() => { draining = false; }, 30000);
+    drainTimer.unref();
+    respond(res, 200, { ready: true });
+    return;
+  }
+  if (draining) { respond(res, 503, { reason: 'host_starting' }); return; }
+  if (req.method === 'POST' && (url.pathname === '/team-assistant/control' || url.pathname === '/team-assistant/chat')) {
+    teamRequests++;
+    try { await teamRequest(req, res, url); } finally { teamRequests--; }
+    return;
+  }
+  if (TEAM_ONLY_MODE) { respond(res, 404, { code: 404, reason: 'not_found' }); return; }
   if (req.method === 'GET' && url.pathname === '/tools') {
     const synced = await pluginController.syncIfChanged().catch(() => ({ changed: false }));
     if (synced.changed) {
@@ -407,6 +491,9 @@ const server = http.createServer(async (req, res) => {
     });
     return;
   }
+  const personalAdmission = (req.method === 'POST' && ['/chat', '/events', '/sessions/activate'].includes(url.pathname)) ||
+    (req.method === 'GET' && ['/history', '/active'].includes(url.pathname));
+  if (personalAdmission) personalAdmissions++;
   try {
     if (req.method === 'GET' && url.pathname === '/plugins') {
       respond(res, 200, {
@@ -749,6 +836,8 @@ const server = http.createServer(async (req, res) => {
         res.end();
       }
     }
+  } finally {
+    if (personalAdmission) personalAdmissions--;
   }
 });
 
@@ -757,6 +846,7 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   try {
+    await teamAssistant?.dispose();
     const released = await durable.disposeAll();
     console.error(`agent-host: 关闭，释放 ${released} 个会话`);
   } catch (error) {
@@ -774,13 +864,15 @@ if (LIFETIME_STDIN) {
 }
 
 await initializeModel();
-try {
-  const count = await ops.loadDescriptors();
-  console.error(`agent-host: 载入 ${count} 个操作（readOnly=${READ_ONLY_MODE}）`);
-  // Same sync every turn uses: a Go without plugin packages just leaves the list empty.
-  await pluginController.syncIfChanged();
+if (!TEAM_ONLY_MODE) {
+  try {
+    const count = await ops.loadDescriptors();
+    console.error(`agent-host: 载入 ${count} 个操作（readOnly=${READ_ONLY_MODE}）`);
+    // Same sync every turn uses: a Go without plugin packages just leaves the list empty.
+    await pluginController.syncIfChanged();
+  }
+  catch (error) { console.error(`agent-host: 能力发现失败（稍后可重试）：${error?.message || error}`); }
 }
-catch (error) { console.error(`agent-host: 能力发现失败（稍后可重试）：${error?.message || error}`); }
 function onListen() {
   const bound = server.address();
   const port = bound && typeof bound === 'object' ? bound.port : PORT;

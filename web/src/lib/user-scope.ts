@@ -34,11 +34,11 @@ export function onStorageNamespaceChange(listener: () => void) {
     };
 }
 
-export function setActiveUserScope(userId?: string | null) {
+export function setActiveUserScope(userId?: string | null, options?: { persist?: boolean }) {
     const next = userId || GUEST_SCOPE;
     const changed = next !== getActiveUserScope();
     memoryScope = next;
-    if (typeof window !== "undefined") {
+    if (options?.persist !== false && typeof window !== "undefined") {
         try {
             window.localStorage?.setItem(ACTIVE_USER_SCOPE_KEY, next);
         } catch {
@@ -52,11 +52,11 @@ export function setActiveUserScope(userId?: string | null) {
     }
 }
 
-export function setWorkspaceStorageScope(workspaceId: string) {
+export function setWorkspaceStorageScope(workspaceId: string, options?: { persist?: boolean }) {
     if (!workspaceId) throw new Error("本地工作区标识缺失");
     // Earlier embedded builds could mix cached documents before bootstrap.
     // Leave those keys intact and isolate new caches by durable workspace ID.
-    setActiveUserScope(isEmbeddedRuntime() ? `embedded-workspace-v1:${workspaceId}` : workspaceId);
+    setActiveUserScope(isEmbeddedRuntime() ? `embedded-workspace-v1:${workspaceId}` : workspaceId, options);
 }
 
 export function scopedStorageKey(name: string, scope = getActiveUserScope()) {

@@ -392,7 +392,8 @@ async function defaultAdoptConfirmedProjection(project: CanvasProject) {
 }
 
 function canonicalCanvasFromReceipt(canvasId: string, receipt: CanvasTaskBindReceipt): CanvasProject {
-    if (receipt.bindingStatus !== "bound" && receipt.bindingStatus !== "replaced" && receipt.bindingStatus !== "deleted") {
+    // cleared：用户清掉了媒体但保留 taskId；照原样采纳服务端当前文档，不恢复历史媒体。
+    if (receipt.bindingStatus !== "bound" && receipt.bindingStatus !== "replaced" && receipt.bindingStatus !== "deleted" && receipt.bindingStatus !== "cleared") {
         throw new CanvasBindProjectionAdoptionError();
     }
     if (typeof receipt.revision !== "number" || !Number.isInteger(receipt.revision) || receipt.revision < 1) {

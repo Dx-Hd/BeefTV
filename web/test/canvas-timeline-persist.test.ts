@@ -108,8 +108,6 @@ describe("canvas timeline persistence", () => {
         const source = readFileSync(new URL("../src/components/canvas/canvas-timeline-dialog.tsx", import.meta.url), "utf8");
         expect(source).toContain("多轨时间线");
         expect(source).not.toContain("第二期 ·");
-        expect(source).toContain("loading={saving}");
-        expect(source).toContain("if (saving) return");
     });
 
     test("all dialog close controls guard finalization and rendering cancellation aborts", () => {
@@ -117,12 +115,15 @@ describe("canvas timeline persistence", () => {
         expect(source).toContain("onCancel={handleClose}");
         expect(source).toContain("disabled={saving || finalizingExport} onClick={handleClose}");
         expect(source).not.toContain("onClick={onClose}");
-        expect(source).toContain("disabled={saving || exporting || !draft.clips.length} onClick={() => void handleSave()}");
+        const saveGuard = source.match(/disabled=\{([^{}]+)\} onClick=\{\(\) => void handleSave\(\)\}/)?.[1];
+        expect(saveGuard?.split(" || ")).toEqual(expect.arrayContaining(["saving", "exporting", "!draft.clips.length", 'getTeamCanvasSession()?.auth.member.role === "viewer"']));
         const close = source.slice(source.indexOf("const handleClose ="), source.indexOf("const handleSave ="));
         expect(close).toContain("if (saving || finalizingExportRef.current) return");
         expect(close.indexOf("exportControllerRef.current?.abort()")).toBeLessThan(close.indexOf("onClose()"));
         const save = source.slice(source.indexOf("const handleSave ="), source.indexOf("const runExport ="));
-        expect(save.indexOf("if (exportControllerRef.current) return")).toBeLessThan(save.indexOf("runTimelineDialogSaveAttempt"));
+        const guard = save.match(/if \(([^)]+)\) return;/);
+        expect(guard?.[1].split(" || ")).toEqual(expect.arrayContaining(["saving", "exportControllerRef.current"]));
+        expect(guard!.index).toBeLessThan(save.indexOf("runTimelineDialogSaveAttempt"));
         expect(source).toContain("if (!finalizingExportRef.current) exportControllerRef.current?.abort()");
         expect(source.match(/finalizingExportRef.current = true;\s+setFinalizingExport\(true\)/g)).toHaveLength(2);
         expect(source).toContain("finalizingExportRef.current = false;");

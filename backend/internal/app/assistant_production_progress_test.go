@@ -70,15 +70,16 @@ func completeProgressMaterial(t *testing.T, svc *Service, canvasID, nodeID strin
 		t.Fatal(err)
 	}
 	kind := task.Type[len("canvas_"):]
+	mimeType := map[string]string{"image": "image/png", "video": "video/mp4", "audio": "audio/wav"}[kind]
 	resourceID := "material-" + nodeID
-	if err := svc.Database().Create(&model.Resource{ID: resourceID, UserID: "local", Status: model.ResourceStatusReady}).Error; err != nil {
+	if err := svc.Database().Create(&model.Resource{ID: resourceID, UserID: "local", Kind: kind, MimeType: mimeType, Status: model.ResourceStatusReady}).Error; err != nil {
 		t.Fatal(err)
 	}
 	output, _ := json.Marshal(localtask.CanonicalOutput{OutputIndex: 0, MediaType: kind, ResourceID: resourceID, TargetBinding: &localtask.TargetBinding{NodeID: nodeID}})
 	if err := svc.Database().Create(&model.Result{ID: "result-" + nodeID, UserID: "local", TaskID: task.ID, Kind: localtask.ResultKindGenerationOutput, Payload: string(output)}).Error; err != nil {
 		t.Fatal(err)
 	}
-	asset, _ := json.Marshal(map[string]any{"id": "asset-" + nodeID, "title": nodeID, "kind": kind, "coverUrl": "", "tags": []any{}, "data": map[string]any{"storageKey": "resource:" + resourceID, "width": 1, "height": 1, "bytes": 1, "mimeType": "video/mp4"}})
+	asset, _ := json.Marshal(map[string]any{"id": "asset-" + nodeID, "title": nodeID, "kind": kind, "coverUrl": "", "tags": []any{}, "data": map[string]any{"storageKey": "resource:" + resourceID, "width": 1, "height": 1, "bytes": 1, "mimeType": mimeType}})
 	if _, err := svc.UpsertUserAsset("local", asset); err != nil {
 		t.Fatal(err)
 	}

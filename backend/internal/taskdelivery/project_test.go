@@ -32,6 +32,19 @@ func TestProjectNeverReadyForUnusableMediaResult(t *testing.T) {
 	}
 }
 
+func TestProjectKeepsMissingMediaResultUnconfirmed(t *testing.T) {
+	for _, taskType := range []string{"canvas_image", "canvas_video", "canvas_audio"} {
+		projection := Project(model.Task{Type: taskType, Status: model.TaskStatusSucceeded}, nil, nil, false)
+		if projection.ResultState != localtask.ResultStateFailedRetryable || projection.Outcome.Phase != "retrievable" || projection.Outcome.Regenerate != "blocked" {
+			t.Fatalf("%s missing result reported as ready: %+v", taskType, projection)
+		}
+	}
+	projection := Project(model.Task{Type: "canvas_text", Status: model.TaskStatusSucceeded}, nil, nil, false)
+	if projection.Outcome.Phase != "ready" {
+		t.Fatalf("text task without media should remain ready: %+v", projection)
+	}
+}
+
 func TestProjectNeverReadyOnUnreadableRecords(t *testing.T) {
 	task := model.Task{
 		ID:         "task-1",

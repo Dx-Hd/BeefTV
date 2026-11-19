@@ -1,5 +1,7 @@
 import axios, { type AxiosRequestConfig, type AxiosResponse } from "axios";
 
+import { isTeamCanvasContext } from "@/services/team-canvas-session";
+
 
 export type ApiParams = Record<string, string | string[] | number | number[] | undefined>;
 
@@ -51,6 +53,42 @@ export let apiBaseURL = import.meta.env.VITE_CANVAS_BACKEND_URL || "/api";
 // 本地预览和桌面模式都必须在后端暂不可用时尽快降级到本地工作区；
 // 没有超时会让启动水合一直停留在 loading，Playwright 和用户都看不到页面。
 export const apiClient = axios.create({ baseURL: apiBaseURL, withCredentials: true, timeout: 4_000 });
+
+function personalAccountId() {
+    if (typeof document === "undefined") return "";
+    return document.querySelector<HTMLMetaElement>('meta[name="dxtv-personal-account"]')?.content || "";
+}
+
+export function personalAccountHeadersFor(url: string): Record<string, string> {
+    const account = personalAccountId();
+    if (!account || typeof window === "undefined") return {};
+    const target = new URL(url, window.location.href);
+    return target.origin === window.location.origin && target.pathname.startsWith("/api/")
+        ? { "X-DXTV-Personal-Account": account }
+        : {};
+}
+
+export function personalResourceUrl(url: string) {
+    const account = personalAccountId();
+    if (!account || typeof window === "undefined") return url;
+    const target = new URL(url, window.location.href);
+    if (target.origin !== window.location.origin || !/^\/api\/resources\/[^/]+\/file$/u.test(target.pathname)) return url;
+    target.searchParams.set("account", account);
+    return url.startsWith("/") ? `${target.pathname}${target.search}${target.hash}` : target.href;
+}
+
+apiClient.interceptors.request.use((config) => {
+    const url = apiClient.getUri(config);
+    if (isTeamCanvasContext() && typeof window !== "undefined") {
+        const target = new URL(url, window.location.href);
+        if (target.origin !== window.location.origin || (target.pathname !== "/api/team" && !target.pathname.startsWith("/api/team/"))) {
+            throw new ApiError("该操作暂未接入团队工作区");
+        }
+    }
+    const headers = personalAccountHeadersFor(url);
+    for (const [name, value] of Object.entries(headers)) config.headers.set(name, value);
+    return config;
+});
 
 export function configureApiRuntime(baseURL: string, launchToken?: string, uiBootstrapToken?: string) {
     apiBaseURL = baseURL;

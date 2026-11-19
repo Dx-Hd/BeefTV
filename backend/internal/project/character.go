@@ -88,6 +88,32 @@ func (s *Service) ProjectCharacter(userID string, projectID string, assetID stri
 	return s.characterDetail(userID, projectID, asset)
 }
 
+// ProjectCharacterVersion reads a specific version only after checking that the
+// project, character, and historical version belong together.
+func (s *Service) ProjectCharacterVersion(userID, projectID, assetID, versionID string) (CharacterDetail, error) {
+	if _, err := s.Owned(userID, projectID); err != nil {
+		return CharacterDetail{}, err
+	}
+	asset, err := s.repo.ProjectCharacterAsset(userID, projectID, strings.TrimSpace(assetID))
+	if err != nil {
+		return CharacterDetail{}, err
+	}
+	versionID = strings.TrimSpace(versionID)
+	if asset.Status == model.AssetVersionStatusArchived || versionID == "" {
+		return CharacterDetail{}, kernel.BadAuthRequest("角色版本不可用")
+	}
+	card, err := s.characterVersionCard(userID, asset, versionID)
+	if err != nil {
+		return CharacterDetail{}, err
+	}
+	summary, err := s.assetSummaryFields(projectID, asset)
+	if err != nil {
+		return CharacterDetail{}, err
+	}
+	summary.Character = &card
+	return CharacterDetail{Asset: summary, Character: card}, nil
+}
+
 func (s *Service) UpdateProjectCharacter(userID string, projectID string, assetID string, req UpdateProjectCharacterRequest) (CharacterDetail, error) {
 	if _, err := s.Active(userID, projectID); err != nil {
 		return CharacterDetail{}, err
@@ -294,7 +320,7 @@ func (s *Service) prepareNextCharacterVersion(asset *model.Asset, name string, d
 	if asset == nil {
 		return model.Asset{}, model.AssetVersion{}, nil, nil, kernel.BadAuthRequest("角色资产不可用")
 	}
-	current, err := s.repo.AssetVersion(asset.PrimaryVersionID)
+	current, err := s.repo.AssetVersionForAsset(asset.ID, asset.PrimaryVersionID)
 	if err != nil || current == nil {
 		if err != nil {
 			return model.Asset{}, model.AssetVersion{}, nil, nil, err
@@ -374,9 +400,16 @@ func (s *Service) characterDetail(userID string, projectID string, asset *model.
 }
 
 func (s *Service) characterCard(userID string, asset *model.Asset) (CharacterCardSummary, error) {
-	version, err := s.repo.AssetVersion(asset.PrimaryVersionID)
+	return s.characterVersionCard(userID, asset, asset.PrimaryVersionID)
+}
+
+func (s *Service) characterVersionCard(userID string, asset *model.Asset, versionID string) (CharacterCardSummary, error) {
+	version, err := s.repo.AssetVersionForAsset(asset.ID, versionID)
 	if err != nil {
 		return CharacterCardSummary{}, err
+	}
+	if version.Status == model.AssetVersionStatusArchived {
+		return CharacterCardSummary{}, kernel.BadAuthRequest("角色版本已归档")
 	}
 	definition := map[string]any{}
 	if err := json.Unmarshal([]byte(version.DefinitionJSON), &definition); err != nil {

@@ -1,4 +1,8 @@
 import { nanoid } from "nanoid";
+import { createClientId } from "@/lib/client-id";
+import { persistCanvasDocument } from "@/services/local-workspace-repository";
+import { persistCanvasGenerationTarget } from "@/services/canvas-generation-target";
+import { canvasGenerationFailureMetadata } from "./canvas-generation-failure";
 
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
 import { canGenerateMediaInPlace } from "@/lib/canvas/canvas-generation-layout";
@@ -18,7 +22,17 @@ const NODE_STATUS_SUCCESS = "success" as const;
 
 export { clearInPlaceMediaOutputMetadata };
 
-export async function executeVideoGeneration({
+export class CanvasVideoPartialFailure extends Error {}
+
+export async function executeVideoGeneration(execution: CanvasGenerationExecution) {
+    if (execution.videoOutputCount === 2 || execution.videoOutputCount === 4) {
+        await executeMultipleVideos(execution, execution.videoOutputCount);
+        return;
+    }
+    await executeSingleVideoGeneration(execution);
+}
+
+async function executeSingleVideoGeneration({
     resolveReferenceLinks,
     nodeId,
     sourceNode,
@@ -169,6 +183,115 @@ export async function executeVideoGeneration({
     } finally {
         finishGenerationRequest(videoId, controller);
     }
+}
+
+async function executeMultipleVideos(execution: CanvasGenerationExecution, count: 2 | 4) {
+    const { nodeId, sourceNode, projectId, nodesRef, canvasConnections, generationConfig, generationContext, controller,
+        prompt, effectivePrompt, setNodes, setConnections, registerPendingNodeIds, startGenerationRequest,
+        finishGenerationRequest, bindGenerationTask, applyGenerationTaskResult, resolveReferenceLinks,
+        styleMetadata, skillMetadata, taskContext, showError } = execution;
+    const spec = nodeSizeFromRatio(generationConfig.size, NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
+    const reuseSource = canGenerateMediaInPlace(sourceNode, CanvasNodeType.Video);
+    const existingVideo = sourceNode?.type === CanvasNodeType.Video && Boolean(sourceNode.metadata?.content) && !reuseSource;
+    const rootId = existingVideo && sourceNode ? sourceNode.metadata?.versionOfNodeId || sourceNode.id : undefined;
+    const parent = sourceNode?.position || { x: 0, y: 0 };
+    const videoMetadata = buildVideoGenerationMetadata(sourceNode, generationContext, generationConfig);
+    const workingNodes = nodesRef.current;
+    if (!workingNodes.some(node => node.id === nodeId)) throw new Error("原节点已删除，未开始生成");
+    const project = useCanvasStore.getState().openProject(projectId);
+    if (!project) throw new Error("画布不存在，未开始生成");
+    let nextNodes = workingNodes;
+    const connections = [...(project.connections?.length ? project.connections : canvasConnections)];
+    const targets: Array<{ id: string; operationId: string }> = [];
+    for (let index = 0; index < count; index++) {
+        const reuse = reuseSource && index === 0;
+        const id = reuse ? nodeId : nanoid();
+        const operationId = `canvas:${createClientId()}`;
+        targets.push({ id, operationId });
+        const node: CanvasNodeData = {
+            id, type: CanvasNodeType.Video, title: effectivePrompt.slice(0, 32) || "Generated Video",
+            position: reuse ? sourceNode!.position : { x: parent.x + (sourceNode?.width || spec.width) + 96, y: parent.y + index * (spec.height + 48) },
+            width: reuse ? sourceNode!.width : spec.width, height: reuse ? sourceNode!.height : spec.height,
+            metadata: mediaResultMetadata("generated", {
+                ...(reuse ? resetGenerationTaskMetadata(sourceNode?.metadata, NODE_STATUS_LOADING) : {}),
+                ...canvasGenerationPromptMetadata(prompt, effectivePrompt), status: NODE_STATUS_LOADING,
+                model: generationConfig.model, size: generationConfig.size, seconds: generationConfig.videoSeconds,
+                vquality: generationConfig.vquality, generateAudio: generationConfig.videoGenerateAudio,
+                watermark: generationConfig.videoWatermark, draft: generationConfig.videoDraft,
+                references: generationReferenceUrls(generationContext), ...videoMetadata, ...styleMetadata, ...skillMetadata,
+                generatedFromNodeId: nodeId, taskClientOperationId: operationId, generationSubmissionState: "submitting",
+                taskStage: "提交结果待确认，请查询原任务",
+            }),
+        };
+        if (reuse) nextNodes = nextNodes.map(current => current.id === nodeId ? rebaseCanvasGenerationTarget(current, node, sourceNode) : current);
+        else {
+            if (rootId && sourceNode) {
+                const hasPrimary = nextNodes.some(current => (current.metadata?.versionOfNodeId || current.id) === rootId && current.metadata?.versionPrimary);
+                nextNodes = nextNodes.map(current => (current.metadata?.versionOfNodeId || current.id) === rootId
+                    ? { ...current, metadata: { ...current.metadata, versionOfNodeId: rootId, versionLabel: current.metadata?.versionLabel || "A", versionPrimary: current.metadata?.versionPrimary || (!hasPrimary && current.id === sourceNode.id) } } : current);
+                node.metadata = { ...node.metadata, versionOfNodeId: rootId, versionLabel: nextCanvasVersionLabel(rootId, nextNodes), versionPrimary: false };
+                connections.push(...connections.filter(connection => connection.toNodeId === nodeId).map(connection => ({ ...connection, id: nanoid(), toNodeId: id })));
+            } else connections.push({ id: nanoid(), fromNodeId: nodeId, toNodeId: id });
+            nextNodes = [...nextNodes, node];
+        }
+    }
+    if (!reuseSource && sourceNode && !sourceNode.metadata?.content) nextNodes = nextNodes.map(node => node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node);
+    registerPendingNodeIds(targets.map(target => target.id));
+    nodesRef.current = nextNodes;
+    setNodes(nextNodes);
+    setConnections(connections);
+    // 所有目标及各自的幂等编号必须在第一个请求之前共同持久化。
+    try {
+        await persistCanvasDocument(projectId, { nodes: nextNodes, connections });
+        controller.signal.throwIfAborted();
+    } catch (error) {
+        const ids = new Set(targets.map(target => target.id));
+        const failed = nodesRef.current.map(node => ids.has(node.id) ? { ...node, metadata: { ...node.metadata, generationSubmissionState: "rejected" as const } } : node);
+        nodesRef.current = failed;
+        setNodes(failed);
+        throw error;
+    }
+    // 每次目标保存串行，任务执行并行，避免并发画布提交互相覆盖。
+    let preparation = Promise.resolve();
+    const prepareTarget: typeof persistCanvasGenerationTarget = (input) => {
+        const next = preparation.then(() => persistCanvasGenerationTarget(input));
+        preparation = next.then(() => undefined, () => undefined);
+        return next;
+    };
+    let failures = 0;
+    await Promise.all(targets.map(async ({ id, operationId }) => {
+        startGenerationRequest(id, nodeId, nodeId, controller);
+        try {
+            await runCanvasGenerationTaskToConsumer({
+                projectId, nodeId: id, clientOperationId: operationId, mode: "video", resolveReferenceLinks,
+                prompt: effectivePrompt, config: generationConfig, referenceImages: generationContext.referenceImages,
+                referenceVideos: generationContext.referenceVideos, referenceAudios: generationContext.referenceAudios,
+                signal: controller.signal, metadata: { sourceNodeId: nodeId, ...taskContext,
+                    resolvedCharacterVersions: generationContext.resolvedCharacterVersions,
+                    resolvedCharacterVoices: generationContext.resolvedCharacterVoices,
+                    promptTemplateOperation: sourceNode?.metadata?.promptTemplateOperation,
+                    promptTemplateVariables: sourceNode?.metadata?.promptTemplateVariables,
+                    ...videoMetadata, ...styleMetadata, ...skillMetadata },
+            }, {
+                prepareTarget,
+                onSubmission: metadata => projectCanvasGenerationSubmission(nodesRef, setNodes, [id], metadata),
+                bindTask: task => bindGenerationTask(id, task),
+                consumeTask: task => applyGenerationTaskResult(id, task),
+            });
+        } catch (error) {
+            if (controller.signal.aborted) return;
+            failures++;
+            const failure = canvasGenerationFailureMetadata(error, { ...generationContext, mode: "video" });
+            const next = nodesRef.current.map(node => node.id === id ? { ...node, metadata: { ...node.metadata, status: "error" as const, ...failure } } : node);
+            nodesRef.current = next;
+            setNodes(next);
+            useCanvasStore.getState().updateProject(projectId, { nodes: next });
+            showError(failure.errorDetails);
+        } finally {
+            finishGenerationRequest(id, controller);
+        }
+    }));
+    if (failures) throw new CanvasVideoPartialFailure(`${failures}/${count} 份视频未完成，请查看各节点状态`);
 }
 
 export async function executeAudioGeneration({

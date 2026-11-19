@@ -68,6 +68,30 @@ async function assertCharacterWarning(page: Page) {
     expect(await panel.getByRole("button", { name: "9:16", exact: true }).isVisible()).toBe(true);
 }
 
+test("video mode status follows references and existing settings without changing them", async () => {
+    for (const [width, dark] of [[1280, false], [390, true]] as const) {
+        const page = await open(width, dark);
+        try {
+            const panel = page.getByTestId("product-panel");
+            await panel.getByRole("button", { name: "视频生成模式：图生视频" }).waitFor();
+            await page.getByRole("button", { name: "指定首帧", exact: true }).click();
+            await panel.getByRole("button", { name: "视频生成模式：图生视频" }).click();
+            await page.getByText("生成模式根据当前引用和视频设置自动确定；添加或移除素材可改变模式。最终模式以素材解析和模型校验为准。", { exact: true }).waitFor();
+            await panel.getByRole("button", { name: "视频生成模式：图生视频" }).click();
+            expect(await page.getByTestId("saved-size").textContent()).toBe("9:16");
+            await page.getByRole("button", { name: /高级设置：.*随首帧图片/ }).waitFor();
+            await page.getByRole("button", { name: "普通参考", exact: true }).click();
+            await panel.getByRole("button", { name: "视频生成模式：参考生成" }).waitFor();
+            await page.getByRole("button", { name: "断开图片", exact: true }).click();
+            await panel.getByRole("button", { name: "视频生成模式：文生视频" }).waitFor();
+            await page.getByRole("button", { name: "接入图片", exact: true }).click();
+            await panel.getByRole("button", { name: "视频生成模式：图生视频" }).waitFor();
+            expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+            expect(errors).toEqual([]);
+        } finally { await page.close(); }
+    }
+}, 30000);
+
 test("actual prompt panel updates keyframe hints, reconnects and changes H3 modes", async () => {
     const page = await open();
     try {

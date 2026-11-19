@@ -8,6 +8,8 @@ import { getResource, resourceFileUrl } from "@/services/api/resources";
 import { submissionAcceptanceUnknown } from "@/services/api/generation-submission";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import type { CanvasConnection, CanvasNodeData, Position } from "@/types/canvas";
+import { isTeamCanvasContext } from "@/services/team-canvas-session";
+import { useTeamCanvasWorkflowInstances } from "./use-team-canvas-workflow-instances";
 
 export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly, nodes, nodesRef, setNodes, connectionsRef, setConnections, getCanvasCenter, focusNode, persist, onError }: {
     canvasId: string; domainProjectId?: string; readOnly: boolean; nodes: CanvasNodeData[];
@@ -24,6 +26,7 @@ export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly
     const locks = useRef(new Set<string>());
     const uploads = useRef(new Set<string>());
     const syncing = useRef(new Set<string>());
+    const teamInstances = useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, nodesRef, connectionsRef, persist, onError });
     const config = {};
     useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, [canvasId]);
     useEffect(() => {
@@ -77,7 +80,7 @@ export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly
             const control = nodesRef.current.find(item => item.id === slot?.instanceId);
             const state = control?.metadata?.reusableWorkflow;
             const operation = state?.definition.nodes.find(item => item.id === slot?.nodeId);
-            if (node && control && state?.run && operation?.operationId === "image.select" && value.resourceId) {
+            if (!isTeamCanvasContext() && node && control && state?.run && operation?.operationId === "image.select" && value.resourceId) {
                 assertCurrent();
                 const run = await selectWorkflowImage(state.run.id, { nodeId:operation.id, resourceId:value.resourceId }, config);
                 assertCurrent();
@@ -119,6 +122,8 @@ export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly
         });
     };
     const action = async (instanceId: string, kind: WorkflowInstanceAction) => {
+        if (isTeamCanvasContext()) return teamInstances.action(instanceId, kind);
+        if (kind !== "start" && kind !== "retry" && kind !== "cancel") return;
         if (locks.current.has(instanceId)) return;
         locks.current.add(instanceId);
         try {
@@ -164,7 +169,7 @@ export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly
             }
         } finally { locks.current.delete(instanceId); }
     };
-    const runningKey = nodes.filter(node => node.metadata?.reusableWorkflow?.run && (!node.metadata.reusableWorkflow.runApplied || ["queued", "running"].includes(node.metadata.reusableWorkflow.run.status))).map(node => `${node.id}:${node.metadata!.reusableWorkflow!.run!.id}`).join("|");
+    const runningKey = isTeamCanvasContext() ? "" : nodes.filter(node => node.metadata?.reusableWorkflow?.run && (!node.metadata.reusableWorkflow.runApplied || ["queued", "running"].includes(node.metadata.reusableWorkflow.run.status))).map(node => `${node.id}:${node.metadata!.reusableWorkflow!.run!.id}`).join("|");
     useEffect(() => {
         if (readOnly || !runningKey) return;
         let cancelled = false;

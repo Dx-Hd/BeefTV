@@ -275,6 +275,7 @@ export type CanvasNodeMetadata = {
     size?: string;
     quality?: string;
     transparentBackground?: string;
+    imageMaskNodeId?: string;
     imageLayer?: Record<string, unknown>;
     seedreamMode?: string;
     seedreamMaxImages?: string;
@@ -282,6 +283,8 @@ export type CanvasNodeMetadata = {
     seedreamOptimize?: string;
     seedreamWatermark?: string;
     count?: number;
+    /** 视频生成的独立任务数；未设置时为一份。 */
+    videoOutputCount?: 1 | 2 | 4;
     textCount?: number;
     seconds?: string;
     vquality?: string;
@@ -521,6 +524,8 @@ export type CanvasNodeMetadata = {
     drawingPageCount?: number;
     emotionEdit?: {
         sourceNodeId: string;
+        cropNodeId?: string;
+        characterNodeId?: string;
         characterName: string;
         presetId: string;
         intimacy: number;

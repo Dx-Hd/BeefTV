@@ -1124,22 +1124,71 @@ func TestAgnesVideoPluginsAllowLocalReferenceMediaAndMapUnassignedImage(t *testi
 	}
 }
 
-func TestNewAPIVideoGenerationsIncludesSingularAndArrayImageFields(t *testing.T) {
-	adapter := officialPackageAdapter(t, "newapi-video-generations-v1.beeftv-plugin", "newapi-channel-2")
-	spec, err := adapter.BuildCreate(context.Background(), RequestContext{Request: GenerationRequest{
-		Model: "wan3.0-video", Prompt: "镜头拉远", Duration: 5, AspectRatio: "16:9", Resolution: "720p",
-		Images: []MediaReference{{URL: "https://cdn.example/frame1.png", Role: "first_frame"}},
-	}})
-	if err != nil {
-		t.Fatal(err)
+func TestNewAPIVideoGenerationsUsesOneImageReferenceField(t *testing.T) {
+	adapters := []struct {
+		name    string
+		adapter Adapter
+	}{
+		{"package", officialPackageAdapter(t, "newapi-video-generations-v1.beeftv-plugin", "newapi-channel-2")},
+		{"builtin", newAPIVideosAdapter()},
 	}
-	body := manifestTestBody(t, spec)
-	if body["image"] != "https://cdn.example/frame1.png" || body["image_url"] != "https://cdn.example/frame1.png" {
-		t.Fatalf("newapi-channel-2 singular image fields missing: %#v", body)
+	cases := []struct {
+		name   string
+		images []MediaReference
+		want   []any
+	}{
+		{"no images", nil, nil},
+		{"one inline image", []MediaReference{{DataURL: "data:image/png;base64,b25l", Role: "first_frame"}}, []any{"data:image/png;base64,b25l"}},
+		{"two references", []MediaReference{{DataURL: "data:image/png;base64,b25l", Role: "reference_image", Order: 0}, {DataURL: "data:image/png;base64,dHdv", Role: "reference_image", Order: 1}}, []any{"data:image/png;base64,b25l", "data:image/png;base64,dHdv"}},
+		{"one URL", []MediaReference{{URL: "https://cdn.example/frame1.png", Role: "first_frame"}}, []any{"https://cdn.example/frame1.png"}},
 	}
-	urls, _ := body["image_urls"].([]any)
-	if len(urls) != 1 || urls[0] != "https://cdn.example/frame1.png" {
-		t.Fatalf("newapi-channel-2 image_urls = %#v", body["image_urls"])
+	for _, adapter := range adapters {
+		for _, tc := range cases {
+			t.Run(adapter.name+"/"+tc.name, func(t *testing.T) {
+				spec, err := adapter.adapter.BuildCreate(context.Background(), RequestContext{Request: GenerationRequest{
+					Model: "wan3.0-video", Prompt: "镜头拉远", Duration: 5, AspectRatio: "16:9", Resolution: "720p", Images: tc.images,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				body := manifestTestBody(t, spec)
+				if _, exists := body["image"]; exists {
+					t.Fatal("image must not be combined with image_urls")
+				}
+				if _, exists := body["image_url"]; exists {
+					t.Fatal("image_url must not be combined with image_urls")
+				}
+				if got, _ := body["image_urls"].([]any); !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("image_urls = %#v, want %#v", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestNewAPIVideoGenerationsPrefersNestedVideoURL(t *testing.T) {
+	adapters := []struct {
+		name    string
+		adapter Adapter
+	}{
+		{"package", officialPackageAdapter(t, "newapi-video-generations-v1.beeftv-plugin", "newapi-channel-2")},
+		{"builtin", newAPIVideosAdapter()},
+	}
+	cases := []struct {
+		name, body, want string
+	}{
+		{"nested result", `{"data":{"status":"SUCCESS","result_url":"http://localhost:3000/v1/videos/task/content","data":{"metadata":{"url":"https://cdn.example/video.mp4"}}}}`, "https://cdn.example/video.mp4"},
+		{"ordinary result", `{"data":{"status":"SUCCESS","result_url":"https://cdn.example/fallback.mp4"}}`, "https://cdn.example/fallback.mp4"},
+	}
+	for _, adapter := range adapters {
+		for _, tc := range cases {
+			t.Run(adapter.name+"/"+tc.name, func(t *testing.T) {
+				result, err := adapter.adapter.ParsePoll(context.Background(), PollContext{TaskID: "task"}, []byte(tc.body))
+				if err != nil || result.Status != StatusSucceeded || result.Result == nil || len(result.Result.Videos) != 1 || result.Result.Videos[0].URL != tc.want {
+					t.Fatalf("poll = %#v, err = %v", result, err)
+				}
+			})
+		}
 	}
 }
 

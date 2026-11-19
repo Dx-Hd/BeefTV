@@ -17,12 +17,12 @@ import { withGenerationConsumersPaused } from "@/services/generation-consumer-li
  * Hydrate the one implicit local workspace. This is deliberately not an auth
  * session: it only selects the persistence namespace and restores local stores.
  */
-export async function applyUserSession(payload: WorkspaceBootstrapPayload) {
+export async function applyUserSession(payload: WorkspaceBootstrapPayload, options?: { persistScope?: boolean }) {
     // Drain old result writers before changing the persistence namespace or stores.
-    return withGenerationConsumersPaused(() => hydrateLocalWorkspace(payload));
+    return withGenerationConsumersPaused(() => hydrateLocalWorkspace(payload, options));
 }
 
-async function hydrateLocalWorkspace(payload: WorkspaceBootstrapPayload) {
+async function hydrateLocalWorkspace(payload: WorkspaceBootstrapPayload, options?: { persistScope?: boolean }) {
     useUserStore.getState().setHydrated(false);
     setWorkspaceCapabilitySnapshot({
         contractVersion: payload.contractVersion,
@@ -32,7 +32,7 @@ async function hydrateLocalWorkspace(payload: WorkspaceBootstrapPayload) {
 
     try {
         await Promise.all([flushCanvasStorePersistence(), flushAssetStorePersistence()]);
-        setWorkspaceStorageScope(payload.workspace.id);
+        setWorkspaceStorageScope(payload.workspace.id, { persist: options?.persistScope });
 
         const [persistedCanvas, persistedCanvasHistory, persistedAssets, persistedPlugins] = await Promise.all([
             localForageStorage.getItem(CANVAS_STORE_KEY),

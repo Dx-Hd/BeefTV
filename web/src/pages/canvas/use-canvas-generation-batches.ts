@@ -9,6 +9,7 @@ import { listGenerationTasks } from "@/services/api/task-center";
 import { useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
 import { workspaceCapabilities } from "@/services/workspace-mode";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import type { CanvasGenerationBatch, CanvasGenerationBatchItem, CanvasGenerationBatchMode, CanvasNodeData } from "@/types/canvas";
 
 import type { CanvasNodeGenerationOptions } from "./use-canvas-generation-executor";
@@ -60,6 +61,7 @@ export function useCanvasGenerationBatches({ projectId, projectLoaded, nodes, no
     );
 
     const reconcileBatches = useCallback(() => {
+        if (getTeamCanvasSession()) return;
         setNodes((current) => {
             const nodeById = new Map(current.map((node) => [node.id, node]));
             let changed = false;
@@ -122,7 +124,7 @@ export function useCanvasGenerationBatches({ projectId, projectLoaded, nodes, no
 
     // 仅查询当前画布的活跃任务来安排批次，跨画布并发仍由后端创建任务时原子校验。
     const scheduleWaitingItems = useCallback(async () => {
-        if (!workspaceCapabilities().providerCalls || !projectLoaded || schedulingRef.current) return;
+        if (getTeamCanvasSession() || !workspaceCapabilities().providerCalls || !projectLoaded || schedulingRef.current) return;
         schedulingRef.current = true;
         try {
             const scheduledProjectId = projectIdRef.current;
@@ -222,6 +224,7 @@ export function useCanvasGenerationBatches({ projectId, projectLoaded, nodes, no
 
     const enqueueGenerationBatch = useCallback(
         (sourceNodeId: string, mode: CanvasGenerationBatchMode, targets: BatchTarget[], options?: { concurrency?: number }) => {
+            if (getTeamCanvasSession()) { message.warning("当前批量流程暂不支持团队积分结算"); return; }
             const sourceNode = nodesRef.current.find((node) => node.id === sourceNodeId);
             if (!sourceNode || !targets.length) return;
             const activeNodeIds = new Set((sourceNode.metadata?.generationBatches || []).flatMap((batch) => batch.items.filter((item) => ["waiting", "submitting", "queued", "running"].includes(item.status)).map((item) => item.nodeId)));
@@ -263,27 +266,52 @@ export function useCanvasGenerationBatches({ projectId, projectLoaded, nodes, no
 
     const retryFailedBatchItems = useCallback(
         (sourceNodeId: string, batchId: string, itemId?: string) => {
+            if (getTeamCanvasSession()) { message.warning("团队批量任务请逐个核对后重新生成"); return; }
             const batch = findBatch(nodesRef.current, sourceNodeId, batchId);
             if (!batch) return;
             const failedItems = batch.items.filter((item) => item.status === "failed" && (!itemId || item.id === itemId));
             if (!failedItems.length) return message.info("没有需要重试的失败项");
             const nodeById = new Map(nodesRef.current.map((node) => [node.id, node]));
+            const taskCounts = new Map<string, number>();
+            for (const item of batch.items) {
+                const taskId = nodeById.get(item.nodeId)?.metadata?.taskId || item.taskId;
+                if (taskId) taskCounts.set(taskId, (taskCounts.get(taskId) || 0) + 1);
+            }
+            const sharedTask = failedItems.some((item) => {
+                const taskId = nodeById.get(item.nodeId)?.metadata?.taskId || item.taskId;
+                return Boolean(taskId && (taskCounts.get(taskId) || 0) > 1);
+            });
             const blockedItems = failedItems.filter((item) => {
                 const node = nodeById.get(item.nodeId);
-                return item.submissionUncertain || (node ? canvasNodeFailureView(node).regenerateBlocked : false);
+                const view = node ? canvasNodeFailureView(node) : undefined;
+                const taskId = node?.metadata?.taskId || item.taskId;
+                return !node || item.submissionUncertain || Boolean(view?.regenerateBlocked || view?.regenerateConfirm) || Boolean(item.taskId && node.metadata?.taskId && item.taskId !== node.metadata.taskId) || Boolean(taskId && (taskCounts.get(taskId) || 0) > 1);
             });
             const retryableItems = failedItems.filter((item) => !blockedItems.includes(item));
             if (blockedItems.length) message.warning(`${blockedItems.length} 个镜头需要先处理失败原因，请打开对应节点查看`);
+            if (sharedTask) message.warning("部分镜头共用同一个任务，请在画布中对该图片组单独重试");
             if (!retryableItems.length) return;
             const retry = async () => {
                 const retryContexts = new Map<string, Awaited<ReturnType<typeof createGenerationRetryContext>>>();
                 await Promise.all(
                     retryableItems.map(async (item) => {
                         const retryNode = nodeById.get(item.nodeId);
-                        if (!retryNode?.metadata?.taskId) return;
-                        retryContexts.set(item.nodeId, await createGenerationRetryContext(retryNode.metadata.taskId, retryNode.metadata.attemptGroupId));
+                        const originalTaskId = retryNode?.metadata?.taskId || item.taskId;
+                        if (!originalTaskId) return;
+                        retryContexts.set(item.nodeId, await createGenerationRetryContext(originalTaskId, retryNode?.metadata?.attemptGroupId));
                     }),
                 );
+                const latestBatch = findBatch(nodesRef.current, sourceNodeId, batchId);
+                if (!latestBatch || retryableItems.some((item) => {
+                    const latest = latestBatch.items.find((candidate) => candidate.id === item.id);
+                    const latestNode = nodesRef.current.find((node) => node.id === item.nodeId);
+                    const originalTaskId = retryContexts.get(item.nodeId)?.retryOf;
+                    return !latest || latest.status !== "failed" || !latestNode || Boolean(latestNode.metadata?.content || latestNode.metadata?.storageKey)
+                        || (latestNode.metadata?.taskId || latest.taskId) !== originalTaskId;
+                })) {
+                    message.warning("批次状态已变化，请刷新后再重试");
+                    return;
+                }
                 const retryItemIds = new Set(retryableItems.map((item) => item.id));
                 const retryNodeIds = new Set(retryableItems.map((item) => item.nodeId));
                 const nextNodes = nodesRef.current.map((node) => {
@@ -321,7 +349,7 @@ export function useCanvasGenerationBatches({ projectId, projectLoaded, nodes, no
                 void scheduleWaitingItems();
                 message.success(`已将 ${retryableItems.length} 个失败项重新加入等待队列`);
             };
-            retry();
+            void retry().catch((error) => message.error(error instanceof Error ? error.message : "无法准备批量重试"));
         },
         [message, nodesRef, scheduleWaitingItems, setNodes],
     );

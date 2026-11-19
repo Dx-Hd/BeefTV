@@ -54,9 +54,8 @@ func registerModelCatalogOp(r *Registry) {
 				models := []modelcatalog.PublicChannelModel{}
 				for _, item := range channel.Models {
 					if all || wanted[item.Capability] {
-						// Costs reach callers through generation.estimate and proposals;
-						// raw price rows would only enlarge every catalog read.
 						item.Pricing = nil
+						item.VideoPricing = nil
 						models = append(models, item)
 					}
 				}

@@ -242,7 +242,9 @@ func waitState(t *testing.T, svc *Service, want string) Summary {
 		time.Sleep(10 * time.Millisecond)
 	}
 	summary := svc.Status()
-	t.Fatalf("state = %q want %q error=%q", summary.State, want, summary.ErrorReason)
+	if summary.State != want {
+		t.Fatalf("state = %q want %q error=%q", summary.State, want, summary.ErrorReason)
+	}
 	return summary
 }
 

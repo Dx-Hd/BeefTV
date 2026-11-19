@@ -45,11 +45,16 @@ func TestMissingDomainBinderFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
 	if err := database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}
 	store := NewStore(db)
-	fn := func(domain Domain) ([]byte, error) {
+	fn := func(domain Domain, tx *gorm.DB) ([]byte, error) {
 		t.Fatal("缺少 Domain 不得执行 handler")
 		return nil, nil
 	}

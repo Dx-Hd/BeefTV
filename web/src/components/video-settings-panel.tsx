@@ -3,12 +3,14 @@ import type { VideoSettingsConstraints } from "@/lib/video-settings-constraints"
 import { Switch } from "@/components/ui/base/switch";
 
 import { ImageSettingsTheme } from "@/components/image-settings-panel";
-import { boolConfig, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceRatioOptions } from "@/lib/seedance-video";
+import { boolConfig, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution } from "@/lib/seedance-video";
 import { isVolcengineArkVideoProtocol } from "@/lib/model-protocols";
 import { type CanvasTheme } from "@/lib/canvas-theme";
 import { formatVideoResolutionLabel, isVideoResolutionMatch, normalizeVideoDuration, sortVideoResolutionOptions, videoDimensionsForRatioAndResolution, VIDEO_DURATION_MIN } from "@/lib/video-generation-options";
 import { modelCapabilityConfigFor, normalizeVideoValue, resolveVideoRatioValue, resolveVideoResolutionValue, videoDurationOptions, videoSupportsTaskTypeConstraints, type VideoCapabilityConfig } from "@/lib/model-capabilities";
 import { modelOptionName, resolveModelChannel, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
+import { teamCanvasModel, teamFixedVideoAudio } from "@/services/team-canvas-models";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 
 const sizeOptions = [
     { value: "1280x720", label: "横屏", width: 1280, height: 720 },
@@ -32,6 +34,8 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
     const capabilityConfig = modelCapabilityConfigFor(config, config.model);
     const profile = capabilityConfig.video!;
     const serverOwned = Boolean(resolveModelChannel(config, config.model).modelProfiles?.find((item) => item.model === modelOptionName(config.model))?.videoCapabilitiesVersion?.trim());
+    const team = getTeamCanvasSession();
+    const fixedTeamAudio = team ? teamFixedVideoAudio(teamCanvasModel(team, config.model)) : undefined;
     if (!serverOwned && resolveModelRequestConfig(config, config.model).interfaceType === "volcengine-jimeng-video") {
         return <JiMengVideoSettingsPanel config={config} profile={profile} onConfigChange={onConfigChange} theme={theme} showTitle={showTitle} className={className} />;
     }
@@ -56,22 +60,8 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
         <ImageSettingsTheme theme={theme}>
             <div className={className} style={{ color: theme.node.text }} onMouseDown={(event) => event.stopPropagation()}>
                 {showTitle ? <div className="text-sm font-semibold">视频设置</div> : null}
-                {configuredResolutions.length ? (
-                    <SettingGroup title="分辨率" color={theme.node.muted}>
-                        <div className="grid grid-cols-3 gap-1.5">
-                            {configuredResolutions.map((item) => (
-                                <OptionPill key={item.value} selected={isVideoResolutionMatch(resolution, item.value)} theme={theme} onClick={() => {
-                                    onConfigChange("vquality", item.value);
-                                    if (draft && !isVideoResolutionMatch(item.value, "480p")) onConfigChange("videoDraft", "false");
-                                }}>
-                                    {item.label}
-                                </OptionPill>
-                            ))}
-                        </div>
-                    </SettingGroup>
-                ) : null}
                 {sizeSupported ? (
-                    <SettingGroup title={taskConstraints?.ratioLabel ? "比例" : "尺寸"} color={theme.node.muted}>
+                    <SettingGroup title="比例" color={theme.node.text}>
                         {taskConstraints?.ratioLabel ? (
                             <div className="rounded-md px-2.5 py-2" style={{ background: theme.toolbar.itemHover }}>
                                 <p className="text-[length:var(--fs-body)] font-medium">{taskConstraints.ratioLabel}</p>
@@ -86,31 +76,35 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                                 <DimensionValue prefix="H" value={dimensions.height} theme={theme} />
                             </div>
                         ) : null}
-                        <div className="grid grid-cols-3 gap-1.5">
+                        <div className="grid grid-cols-[repeat(auto-fit,minmax(52px,1fr))] gap-1.5">
                             {profile.ratios.map((value) => (
-                                <button
-                                    key={value}
-                                    type="button"
-                                    className="flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-md px-1 text-[var(--fs-label)] font-medium transition-colors hover:brightness-110 focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-1"
-                                    style={{ background: ratio === value ? theme.toolbar.activeBg : "transparent", color: theme.node.text, outlineColor: theme.node.muted }}
-                                    onMouseDown={(event) => event.stopPropagation()}
-                                    onClick={() => onConfigChange("size", value)}
-                                >
-                                    <SizePreview width={ratioPreview(value).width} height={ratioPreview(value).height} color={theme.node.text} />
-                                    <span>{value}</span>
-                                </button>
+                                <RatioOption key={value} value={value} selected={ratio === value} theme={theme} onClick={() => onConfigChange("size", value)} />
                             ))}
                         </div>
                         </>}
                     </SettingGroup>
                 ) : null}
-                {profile.durationSupported !== false ? <SettingGroup title="秒数" color={theme.node.muted}>
+                {configuredResolutions.length ? (
+                    <SettingGroup title="分辨率" color={theme.node.text}>
+                        <div className="grid grid-cols-2 gap-1.5">
+                            {configuredResolutions.map((item) => (
+                                <OptionPill key={item.value} selected={isVideoResolutionMatch(resolution, item.value)} theme={theme} onClick={() => {
+                                    onConfigChange("vquality", item.value);
+                                    if (draft && !isVideoResolutionMatch(item.value, "480p")) onConfigChange("videoDraft", "false");
+                                }}>
+                                    {item.label}
+                                </OptionPill>
+                            ))}
+                        </div>
+                    </SettingGroup>
+                ) : null}
+                {profile.durationSupported !== false ? <SettingGroup title="视频时长" color={theme.node.text}>
                     {taskConstraints?.durationLocked ? <p className="text-sm">随原视频</p> : <VideoDurationControl profile={profile} value={Number(seconds)} theme={theme} onChange={(value) => onConfigChange("videoSeconds", String(value))} />}
                 </SettingGroup> : null}
-                {profile.generateAudio.supported || profile.watermark.supported || draftSupported || returnLastFrameSupported ? (
-                    <SettingGroup title="输出" color={theme.node.muted}>
+                {profile.generateAudio.supported ? <AudioControl checked={generateAudio} theme={theme} onChange={(checked) => onConfigChange("videoGenerateAudio", String(checked))} /> : fixedTeamAudio !== undefined ? <SettingGroup title="生成声音" color={theme.node.text}><p className="text-sm">{fixedTeamAudio ? "开启" : "关闭"}（模型固定）</p></SettingGroup> : null}
+                {profile.watermark.supported || draftSupported || returnLastFrameSupported ? (
+                    <SettingGroup title="输出" color={theme.node.text}>
                         <div className="grid grid-cols-2 gap-3 rounded-md px-2" style={{ background: theme.toolbar.itemHover }}>
-                            {profile.generateAudio.supported ? <SwitchRow label="生成声音" checked={generateAudio} theme={theme} onChange={(checked) => onConfigChange("videoGenerateAudio", String(checked))} /> : null}
                             {profile.watermark.supported ? <SwitchRow label="添加水印" checked={watermark} theme={theme} onChange={(checked) => onConfigChange("videoWatermark", String(checked))} /> : null}
                             {draftSupported ? <SwitchRow label="样片预览 (480P)" checked={draft} theme={theme} onChange={(checked) => {
                                 onConfigChange("videoDraft", String(checked));
@@ -131,16 +125,14 @@ function JiMengVideoSettingsPanel({ config, profile, onConfigChange, theme, show
         <ImageSettingsTheme theme={theme}>
             <div className={className} style={{ color: theme.node.text }} onMouseDown={(event) => event.stopPropagation()}>
                 {showTitle ? <div className="text-sm font-semibold">视频设置</div> : null}
-                <SettingGroup title="比例" color={theme.node.muted}>
-                    <div className="grid grid-cols-3 gap-1.5">
+                <SettingGroup title="比例" color={theme.node.text}>
+                    <div className="grid grid-cols-[repeat(auto-fit,minmax(52px,1fr))] gap-1.5">
                         {profile.ratios.map((value) => (
-                            <OptionPill key={value} selected={config.size === value} theme={theme} onClick={() => onConfigChange("size", value)}>
-                                {value}
-                            </OptionPill>
+                            <RatioOption key={value} value={value} selected={config.size === value} theme={theme} onClick={() => onConfigChange("size", value)} />
                         ))}
                     </div>
                 </SettingGroup>
-                <SettingGroup title="秒数" color={theme.node.muted}>
+                <SettingGroup title="视频时长" color={theme.node.text}>
                     <VideoDurationControl profile={profile} value={Number(seconds)} theme={theme} onChange={(value) => onConfigChange("videoSeconds", String(value))} />
                 </SettingGroup>
             </div>
@@ -171,50 +163,37 @@ function SeedanceVideoSettingsPanel({ config, profile, onConfigChange, theme, sh
                         首尾帧和延长模式的比例跟随素材；编辑模式还会跟随原视频时长。需要自由设置时，请选择参考生成。
                     </p>
                 ) : null}
-                <SettingGroup title="分辨率" color={theme.node.muted}>
-                    <div className="grid grid-cols-3 gap-1.5">
-                        {sortVideoResolutionOptions(profile.resolutions).map((value) => {
-                            const item = { value, label: value.toUpperCase() };
-                            return (
-                                <OptionPill key={item.value} selected={resolution === item.value} theme={theme} onClick={() => {
-                                    onConfigChange("vquality", item.value);
-                                    if (draft && !isVideoResolutionMatch(item.value, "480p")) onConfigChange("videoDraft", "false");
-                                }}>
-                                    {item.label}
-                                </OptionPill>
-                            );
-                        })}
+                <SettingGroup title="比例" color={theme.node.text}>
+                    {taskConstraints?.ratioLabel ? (
+                        <div className="rounded-md px-2.5 py-2" style={{ background: theme.toolbar.itemHover }}>
+                            <p className="text-[length:var(--fs-body)] font-medium">{taskConstraints.ratioLabel}</p>
+                            {taskConstraints.ratioHelp ? <p className="mt-1 text-[length:var(--fs-caption)] leading-relaxed" style={{ color: theme.node.muted }}>{taskConstraints.ratioHelp}</p> : null}
+                        </div>
+                    ) : <>
+                        {taskConstraints?.ratioHelp ? <p className="text-[length:var(--fs-caption)] leading-relaxed" style={{ color: theme.node.muted }}>{taskConstraints.ratioHelp}</p> : null}
+                        <div className="grid grid-cols-[repeat(auto-fit,minmax(52px,1fr))] gap-1.5">
+                            {profile.ratios.map((value) => <RatioOption key={value} value={value} selected={ratio === value} theme={theme} onClick={() => onConfigChange("size", value)} />)}
+                        </div>
+                    </>}
+                </SettingGroup>
+                <SettingGroup title="分辨率" color={theme.node.text}>
+                    <div className="grid grid-cols-2 gap-1.5">
+                        {sortVideoResolutionOptions(profile.resolutions).map((value) => (
+                            <OptionPill key={value} selected={resolution === value} theme={theme} onClick={() => {
+                                onConfigChange("vquality", value);
+                                if (draft && !isVideoResolutionMatch(value, "480p")) onConfigChange("videoDraft", "false");
+                            }}>
+                                {value.toUpperCase()}
+                            </OptionPill>
+                        ))}
                     </div>
                 </SettingGroup>
-                <SettingGroup title="比例" color={theme.node.muted}>
-                    <div className="grid grid-cols-4 gap-1.5">
-                        {(taskConstraints?.ratioLabel ? ["adaptive"] : profile.ratios).map((value) => {
-                            const item = { value, label: taskConstraints?.ratioLabel || value };
-                            return (
-                                <button
-                                    key={item.value}
-                                    type="button"
-                                    disabled={Boolean(taskConstraints?.ratioLabel)}
-                                    className="flex h-11 min-w-0 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-md px-1 text-[var(--fs-tiny)] font-medium leading-none transition-colors hover:brightness-110 focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-1"
-                                    style={{ background: ratio === item.value ? theme.toolbar.activeBg : "transparent", color: theme.node.text, outlineColor: theme.node.muted }}
-                                    onMouseDown={(event) => event.stopPropagation()}
-                                    onClick={() => onConfigChange("size", item.value)}
-                                >
-                                    <span className="grid h-4 place-items-center">
-                                        <SizePreview width={ratioPreview(item.value).width} height={ratioPreview(item.value).height} color={theme.node.text} />
-                                    </span>
-                                    <span className="whitespace-nowrap">{item.label}</span>
-                                </button>
-                            );
-                        })}
-                    </div>
-                </SettingGroup>
-                <SettingGroup title="时长" color={theme.node.muted}>
+                <SettingGroup title="视频时长" color={theme.node.text}>
                     {taskConstraints?.durationLocked ? <p className="text-sm">随原视频</p> : <VideoDurationControl profile={profile} value={duration} theme={theme} onChange={(value) => onConfigChange("videoSeconds", String(value))} />}
                 </SettingGroup>
-                <SettingGroup title="输出" color={theme.node.muted}>
+                {profile.generateAudio.supported ? <AudioControl checked={generateAudio} theme={theme} onChange={(checked) => onConfigChange("videoGenerateAudio", String(checked))} /> : null}
+                {profile.watermark.supported || draftSupported || returnLastFrameSupported ? <SettingGroup title="输出" color={theme.node.text}>
                     <div className="grid grid-cols-2 gap-3 rounded-md px-2" style={{ background: theme.toolbar.itemHover }}>
-                        {profile.generateAudio.supported ? <SwitchRow label="生成声音" checked={generateAudio} theme={theme} onChange={(checked) => onConfigChange("videoGenerateAudio", String(checked))} /> : null}
                         {profile.watermark.supported ? <SwitchRow label="添加水印" checked={watermark} theme={theme} onChange={(checked) => onConfigChange("videoWatermark", String(checked))} /> : null}
                         {draftSupported ? <SwitchRow label="样片预览 (480P)" checked={draft} theme={theme} onChange={(checked) => {
                             onConfigChange("videoDraft", String(checked));
@@ -222,7 +201,7 @@ function SeedanceVideoSettingsPanel({ config, profile, onConfigChange, theme, sh
                         }} /> : null}
                         {returnLastFrameSupported ? <SwitchRow label="返回无损尾帧" checked={returnLastFrame} theme={theme} onChange={(checked) => onConfigChange("videoReturnLastFrame", String(checked))} /> : null}
                     </div>
-                </SettingGroup>
+                </SettingGroup> : null}
                 {isArkSeedance ? (
                     <SettingGroup title="参考图" color={theme.node.muted}>
                         <div className="rounded-md px-2" style={{ background: theme.toolbar.itemHover }}>
@@ -260,14 +239,44 @@ export function normalizeVideoSizeValue(value: string) {
     return ["9:16", "2:3", "3:4"].includes(value) ? "720x1280" : "1280x720";
 }
 
+function RatioOption({ value, selected, theme, onClick }: { value: string; selected: boolean; theme: CanvasTheme; onClick: () => void }) {
+    const preview = ratioPreview(value);
+    return (
+        <button
+            type="button"
+            aria-pressed={selected}
+            className="flex h-16 min-w-0 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border px-1 text-xs font-medium transition-colors hover:brightness-110 focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-2"
+            style={{ background: selected ? theme.toolbar.activeBg : "transparent", borderColor: selected ? theme.node.activeStroke : theme.toolbar.border, color: theme.node.text, outlineColor: theme.node.activeStroke }}
+            onMouseDown={(event) => event.stopPropagation()}
+            onClick={onClick}
+        >
+            <span className="grid h-4 place-items-center" aria-hidden="true">
+                {preview.width && preview.height ? <SizePreview width={preview.width} height={preview.height} color={theme.node.text} /> : <span className="size-3 rounded-[2px] border border-dashed" style={{ borderColor: theme.node.text }} />}
+            </span>
+            <span className="max-w-full truncate" title={value}>{value === "adaptive" ? "自适应" : value}</span>
+        </button>
+    );
+}
+
+function AudioControl({ checked, theme, onChange }: { checked: boolean; theme: CanvasTheme; onChange: (checked: boolean) => void }) {
+    return (
+        <SettingGroup title="生成声音" color={theme.node.text}>
+            <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="生成声音">
+                <OptionPill selected={checked} theme={theme} onClick={() => onChange(true)}>开启</OptionPill>
+                <OptionPill selected={!checked} theme={theme} onClick={() => onChange(false)}>关闭</OptionPill>
+            </div>
+        </SettingGroup>
+    );
+}
+
 function OptionPill({ selected, disabled = false, theme, onClick, children }: { selected: boolean; disabled?: boolean; theme: CanvasTheme; onClick: () => void; children: ReactNode }) {
     return (
         <button
             type="button"
             disabled={disabled}
             aria-pressed={selected}
-            className="h-8 cursor-pointer whitespace-nowrap rounded-md px-1 text-[var(--fs-label)] font-medium leading-none transition-colors hover:brightness-110 focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-1 disabled:cursor-not-allowed disabled:opacity-35"
-            style={{ background: selected ? theme.toolbar.activeBg : "transparent", color: theme.node.text, outlineColor: theme.node.muted }}
+            className="h-8 cursor-pointer whitespace-nowrap rounded-lg border px-1 text-xs font-medium leading-none transition-colors hover:brightness-110 focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-35"
+            style={{ background: selected ? theme.toolbar.activeBg : "transparent", borderColor: selected ? theme.node.activeStroke : theme.toolbar.border, color: theme.node.text, outlineColor: theme.node.activeStroke }}
             onMouseDown={(event) => event.stopPropagation()}
             onClick={onClick}
         >
@@ -279,7 +288,7 @@ function OptionPill({ selected, disabled = false, theme, onClick, children }: { 
 function SettingGroup({ title, color, children }: { title: string; color: string; children: ReactNode }) {
     return (
         <div className="space-y-1.5">
-            <div className="text-[var(--fs-tiny)] font-semibold" style={{ color }}>
+            <div className="text-xs font-semibold" style={{ color }}>
                 {title}
             </div>
             {children}
@@ -413,13 +422,9 @@ function SizePreview({ width, height, color }: { width: number; height: number; 
 }
 
 function ratioPreview(ratio: string) {
-    if (ratio === "9:16") return { width: 9, height: 16 };
-    if (ratio === "1:1") return { width: 1, height: 1 };
-    if (ratio === "4:3") return { width: 4, height: 3 };
-    if (ratio === "3:4") return { width: 3, height: 4 };
-    if (ratio === "21:9") return { width: 21, height: 9 };
-    if (ratio === "adaptive") return { width: 0, height: 0 };
-    return { width: 16, height: 9 };
+    const match = /^(\d+)(?::|x)(\d+)$/.exec(ratio);
+    if (!match) return { width: 0, height: 0 };
+    return { width: Number(match[1]), height: Number(match[2]) };
 }
 
 function SwitchRow({ label, checked, theme, onChange }: { label: string; checked: boolean; theme: CanvasTheme; onChange: (checked: boolean) => void }) {

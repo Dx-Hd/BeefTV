@@ -717,6 +717,7 @@ describe("canvas drawing storage", () => {
         }
         (globalThis as { Image: typeof Image }).Image = FakeImage as unknown as typeof Image;
         globalThis.document = {
+            querySelector: () => null,
             createElement: (tag: string) => {
                 if (tag !== "canvas") throw new Error(`unexpected element ${tag}`);
                 return {

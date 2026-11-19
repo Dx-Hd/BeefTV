@@ -106,26 +106,25 @@ test("missing quote blocks portrait generation and never fabricates a price", ()
     expect(seedancePortraitLabel("beeftv::seedance-2.5-portrait")).toBe("Seedance 2.5");
 });
 
-test("selected portrait option offers account-sourced prices before generation", () => {
+test("selected portrait option does not expose the upstream price", () => {
     const config = fixture();
     config.channels[0].modelProfiles![1].displayName = "Seedance 2.0-Pro";
     const html = renderToStaticMarkup(createElement(ModelPicker, { config, value: config.models[1], capability: "video", onChange() {} }));
     expect(html).toContain("Seedance 2.0");
     expect(html).not.toContain("Seedance 2.0-Pro");
-    expect(html).toContain("视频参考单价");
-    expect(html).toContain('aria-label="视频参考单价"');
-    expect(html).toContain("¥69");
-    expect(html).toContain("¥42");
+    expect(html).not.toContain("视频参考单价");
+    expect(html).not.toContain("¥69");
+    expect(html).not.toContain("¥42");
     expect(html).not.toContain("必过");
 });
 
-test("canonical Seedance choice shows the returned official quote", () => {
+test("canonical Seedance choice does not expose the returned official quote", () => {
     const config = fixture();
     config.channels[0].modelProfiles![0].videoPricing!.rates["720p"] = { output: 46, reference_video: 28 };
     const html = renderToStaticMarkup(createElement(ModelPicker, { config, value: config.models[0], capability: "video", onChange() {} }));
     expect(html).toContain("Seedance 2.0");
-    expect(html).toContain("¥46");
-    expect(html).toContain("¥28");
+    expect(html).not.toContain("¥46");
+    expect(html).not.toContain("¥28");
 });
 
 

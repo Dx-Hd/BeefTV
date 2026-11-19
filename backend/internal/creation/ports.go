@@ -105,6 +105,7 @@ func (d Dependencies) newID() string {
 type HostConfig struct {
 	StorageLock      sync.Locker
 	PrepareTask      func(userID string, req localtask.CreateRequest) (*model.Task, error)
+	RetryGuard       repository.TaskAdmissionGuard
 	RuntimePolicy    func(repo *repository.Repository) (platform.RuntimePolicySetting, error)
 	ProtectSecrets   func(input any) error
 	ValidateDocument func(userID string, repo *repository.Repository, raw json.RawMessage) error
@@ -125,7 +126,7 @@ func (h configHost) Admit(_ string, repo *repository.Repository, task *model.Tas
 	if err != nil {
 		return nil, err
 	}
-	return task, resource.CreateTaskWithStorageQuota(repo, task, p)
+	return task, resource.CreateTaskWithStorageQuota(repo, task, p, h.cfg.RetryGuard)
 }
 func (h configHost) Protect(input map[string]any) error { return h.cfg.ProtectSecrets(input) }
 func (h configHost) ValidateCanvas(u string, repo *repository.Repository, creating bool, delta int64) error {

@@ -13,6 +13,7 @@ import {
     getEditableSelection,
     measureEditableContentHeight,
     mentionCaretRect,
+    numberedCanvasResourceReferences,
     referencePreviewUrl,
     renderEditableContent,
     resolveEditableMentionRemoval,
@@ -31,12 +32,16 @@ type MentionState = {
     start: number;
     end: number;
     query: string;
+    characterOnly?: boolean;
+    manual?: boolean;
 };
 
 type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "onChange" | "value"> & {
     value: string;
     references: CanvasResourceReference[];
     onSelectReference?: (reference: CanvasResourceReference) => CanvasResourceReference | undefined;
+    onReplaceReference?: (oldReference: CanvasResourceReference, sourceNodeId: string) => void;
+    numberedReferences?: boolean;
     onChange: (value: string) => void;
     onSubmit?: () => void;
     containerClassName?: string;
@@ -55,13 +60,14 @@ type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "onChange" | "val
     onReferenceActionHandled?: () => void;
     onSelectionRangeChange?: (range: { start: number; end: number }) => void;
     caretRequest?: { offset: number; key: number } | null;
+    mentionRequest?: { offset: number; key: number; characterOnly?: boolean } | null;
 };
 
 const EMPTY_ISSUES: CanvasReferenceIssue[] = [];
 const EMPTY_REFERENCES: CanvasResourceReference[] = [];
 
 export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Props>(function CanvasResourceMentionTextarea(
-    { value, references, onSelectReference, onChange, onSubmit, onKeyDown, className, containerClassName, style, highlightLabels = true, mentionMenuWidth = 320, sendOnEnter = true, onContentSizeChange, includeAssetLibrary = false, activeDropReferenceId, onReferenceFilesDrop, autoLinkEnabled = false, nodeSectionLabel = "画布节点", referenceIssues = EMPTY_ISSUES, selectedAssetReferences = EMPTY_REFERENCES, referenceAction, onReferenceActionHandled, onSelectionRangeChange, caretRequest, ...props },
+    { value, references, onSelectReference, onReplaceReference, numberedReferences = false, onChange, onSubmit, onKeyDown, className, containerClassName, style, highlightLabels = true, mentionMenuWidth = 320, sendOnEnter = true, onContentSizeChange, includeAssetLibrary = false, activeDropReferenceId, onReferenceFilesDrop, autoLinkEnabled = false, nodeSectionLabel = "画布节点", referenceIssues = EMPTY_ISSUES, selectedAssetReferences = EMPTY_REFERENCES, referenceAction, onReferenceActionHandled, onSelectionRangeChange, caretRequest, mentionRequest, ...props },
     forwardedRef,
 ) {
     const rawTheme = useActiveTheme();
@@ -75,9 +81,12 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
     const pendingScrollTopRef = useRef<number | null>(null);
     const lastRenderedValueRef = useRef("");
     const lastIssueKeyRef = useRef("");
+    const lastNumberedRef = useRef(numberedReferences);
     const handledActionRef = useRef<CanvasReferenceAction | null>(null);
     const handledCaretKeyRef = useRef<number | null>(null);
+    const handledMentionKeyRef = useRef<number | null>(null);
     const replacingTokenRef = useRef<string | null>(null);
+    const replacingReferenceRef = useRef<CanvasResourceReference | null>(null);
     const issueKey = JSON.stringify(referenceIssues);
     const interactingWithMenuRef = useRef(false);
     const interactingTimerRef = useRef<number | null>(null);
@@ -140,13 +149,21 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
     const candidates = useMemo(() => {
         if (!mention) return [];
         const query = mention.query.trim().toLowerCase();
-        if (!query) return onSelectReference ? canvasReferences : activeCanvasReferences;
+        if (replacingReferenceRef.current) return [...canvasReferences, ...assetReferences].filter((item) => (item.nodeId || item.assetId) && item.kind === replacingReferenceRef.current?.kind && `${item.label} ${item.title}`.toLowerCase().includes(query));
+        if (mention.characterOnly) return availableReferences.filter((item) => (item.kind === "character" || item.category === "character") && `${item.label} ${item.title} ${item.text || ""}`.toLowerCase().includes(query));
+        if (!query) return mention.manual ? availableReferences : onSelectReference ? canvasReferences : activeCanvasReferences;
         return availableReferences.filter((item) => `${item.label} ${item.title} ${item.kind} ${item.category || ""} ${item.text || ""}`.toLowerCase().includes(query));
-    }, [onSelectReference, canvasReferences, activeCanvasReferences, availableReferences, mention]);
+    }, [onSelectReference, canvasReferences, activeCanvasReferences, assetReferences, availableReferences, mention]);
     const activeReferences = useMemo(() => {
         if (!highlightLabels) return [];
-        return [...activeCanvasReferences, ...assetReferences.filter((item) => value.includes(canvasResourceMentionToken(item)))];
-    }, [activeCanvasReferences, assetReferences, highlightLabels, value]);
+        const assetsById = new Map(assetReferences.map((item) => [item.assetId, item]));
+        const selectedAssets = referencedAssetIdsInPrompt(value).flatMap((id) => {
+            const reference = assetsById.get(id);
+            return reference ? [reference] : [];
+        });
+        const active = [...activeCanvasReferences, ...selectedAssets];
+        return numberedReferences ? numberedCanvasResourceReferences(active) : active;
+    }, [activeCanvasReferences, assetReferences, highlightLabels, numberedReferences, value]);
     // Keep the same editing surface when the first/last mention changes.
     // Replacing textarea/contenteditable loses focus and leaks subsequent keys to the canvas.
     const useRichEditor = highlightLabels;
@@ -166,23 +183,24 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
         if (!editor || composingRef.current) return;
         const isFocused = document.activeElement === editor;
         const currentValue = serializeEditableValue(editor);
-        if (currentValue === value && lastRenderedValueRef.current === value && lastIssueKeyRef.current === issueKey) {
-            syncInlineMentionPreviews(editor, activeReferences);
+        if (currentValue === value && lastRenderedValueRef.current === value && lastIssueKeyRef.current === issueKey && lastNumberedRef.current === numberedReferences) {
+            syncInlineMentionPreviews(editor, activeReferences, numberedReferences);
             pendingSelectionRef.current = null;
             return;
         }
         const hasPendingSelection = pendingSelectionRef.current !== null;
         const selection = pendingSelectionRef.current ?? (isFocused ? getEditableSelection(editor)?.start ?? null : null);
         const scrollTop = pendingScrollTopRef.current;
-        renderEditableContent(editor, value, activeReferences, referenceIssues);
+        renderEditableContent(editor, value, activeReferences, referenceIssues, numberedReferences, canvasReferences);
         lastIssueKeyRef.current = issueKey;
         lastRenderedValueRef.current = value;
+        lastNumberedRef.current = numberedReferences;
         if ((isFocused || hasPendingSelection) && selection !== null) setEditableSelection(editor, selection);
         pendingSelectionRef.current = null;
         reportContentSize(editor);
         if (scrollTop !== null) editor.scrollTop = scrollTop;
         pendingScrollTopRef.current = null;
-    }, [activeReferences, reportContentSize, useRichEditor, value, issueKey]);
+    }, [activeReferences, canvasReferences, reportContentSize, useRichEditor, value, issueKey, numberedReferences]);
 
     useLayoutEffect(() => {
         const anchor = useRichEditor ? editorRef.current : textareaRef.current;
@@ -259,10 +277,22 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
         focusEditor(caretRequest.offset);
     }, [caretRequest, onSelectionRangeChange]);
 
+    useEffect(() => {
+        if (!mentionRequest || handledMentionKeyRef.current === mentionRequest.key) return;
+        handledMentionKeyRef.current = mentionRequest.key;
+        const offset = Math.max(0, Math.min(value.length, mentionRequest.offset));
+        replacingTokenRef.current = null;
+        replacingReferenceRef.current = null;
+        setMention({ start: offset, end: offset, query: "", characterOnly: mentionRequest.characterOnly, manual: true });
+        setActiveIndex(-1);
+        focusEditor(offset);
+    }, [mentionRequest, value.length]);
+
     const closeMention = () => {
         setMention(null);
         setActiveIndex(-1);
         replacingTokenRef.current = null;
+        replacingReferenceRef.current = null;
     };
 
     const syncMention = (nextValue: string, cursor: number) => {
@@ -283,6 +313,20 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
 
     const insertReference = (reference: CanvasResourceReference) => {
         if (!mention) return;
+        if (replacingReferenceRef.current && onReplaceReference) {
+            const oldReference = replacingReferenceRef.current;
+            const sameReference = reference.assetId ? reference.assetId === oldReference.assetId : reference.nodeId === oldReference.nodeId && !oldReference.assetId;
+            const source = reference.assetId ? canvasResourceMentionToken(reference) : reference.nodeId;
+            const cursor = mention.start + (sameReference ? mention.end - mention.start : canvasResourceMentionToken(reference).length);
+            closeMention();
+            if (source && !sameReference) {
+                pendingSelectionRef.current = cursor;
+                onSelectionRangeChange?.({ start: cursor, end: cursor });
+                onReplaceReference(oldReference, source);
+            }
+            focusEditor(cursor);
+            return;
+        }
         const selected = onSelectReference ? onSelectReference(reference) : reference;
         if (!selected) return;
         const replacement = replacingTokenRef.current;
@@ -307,6 +351,7 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
             textareaRef.current?.setSelectionRange(start, start + referenceAction.token.length);
         }
         if (referenceAction.type === "replace") {
+            replacingReferenceRef.current = null;
             replacingTokenRef.current = referenceAction.token;
             setMention({ start, end: start + referenceAction.token.length, query: "" });
             setActiveIndex(-1);
@@ -412,6 +457,11 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
             insertAutoLink(autoLinkMatch);
             return true;
         }
+        if (mention && event.key === "Escape") {
+            event.preventDefault();
+            closeMention();
+            return true;
+        }
         if (mention && candidates.length) {
             if (event.key === "ArrowDown") {
                 event.preventDefault();
@@ -426,11 +476,6 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
             if (event.key === "Enter" || event.key === "Tab") {
                 event.preventDefault();
                 insertReference(candidates[activeIndex < 0 ? 0 : Math.min(activeIndex, candidates.length - 1)]);
-                return true;
-            }
-            if (event.key === "Escape") {
-                event.preventDefault();
-                closeMention();
                 return true;
             }
         }
@@ -452,6 +497,7 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
     const menu = mention && menuAnchor ? (
         <MentionMenu
             replacing={Boolean(replacingTokenRef.current)}
+            showCandidates={mention.manual}
             nodeSectionLabel={nodeSectionLabel}
             anchor={menuAnchor}
             connectedReferences={activeCanvasReferences}
@@ -565,7 +611,29 @@ export const CanvasResourceMentionTextarea = forwardRef<HTMLTextAreaElement, Pro
                     }}
                     onMouseDown={(event) => props.onMouseDown?.(event as unknown as React.MouseEvent<HTMLTextAreaElement>)}
                     onPointerDown={(event) => props.onPointerDown?.(event as unknown as React.PointerEvent<HTMLTextAreaElement>)}
+                    onClick={(event) => {
+                        if (!onReplaceReference || props.disabled || props.readOnly) return;
+                        const chip = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-mention-reference-id]") : null;
+                        const token = chip?.dataset.mentionToken;
+                        const issue = referenceIssues.find((item) => item.token === token);
+                        const reference = chip && token && (activeReferences.find((item) => item.id === chip.dataset.mentionReferenceId)
+                            || canvasReferences.find((item) => canvasResourceMentionToken(item) === token || Boolean(issue?.nodeId && item.nodeId === issue.nodeId)));
+                        if (!chip || !reference || !token || (!reference.nodeId && !reference.assetId) || reference.kind === "skill") return;
+                        const range = document.createRange();
+                        range.setStart(event.currentTarget, 0);
+                        range.setEndBefore(chip);
+                        const holder = document.createElement("div");
+                        holder.appendChild(range.cloneContents());
+                        const start = serializeEditableValue(holder).length;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        replacingReferenceRef.current = reference;
+                        replacingTokenRef.current = token;
+                        setMention({ start, end: start + token.length, query: "", manual: true });
+                        setActiveIndex(-1);
+                    }}
                     onDoubleClick={(event) => {
+                        if (onReplaceReference) return;
                         const chip = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-mention-reference-id]") : null;
                         const reference = chip ? availableReferences.find((item) => item.id === chip.dataset.mentionReferenceId) : undefined;
                         if (!reference || !referencePreviewUrl(reference)) return;

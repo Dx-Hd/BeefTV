@@ -67,6 +67,13 @@ func runManagedImageTask(ctx context.Context, input Input) (map[string]any, erro
 	if runtime.ManagedMedia == nil || SubmissionKeyFromContext(ctx) == "" {
 		return nil, RequestPreparationError{Cause: errors.New("图片请求缺少持久化提交标识")}
 	}
+	sent, err := runtime.ManagedMedia.Sent(ctx)
+	if err != nil {
+		return nil, SubmissionUnknownError{Cause: err}
+	}
+	if sent {
+		return executeManagedMedia(ctx, client, beeftv.MediaRequest{TaskRef: SubmissionKeyFromContext(ctx), MediaType: "image"}, nil)
+	}
 	request := beeftv.MediaRequest{TaskRef: SubmissionKeyFromContext(ctx), MediaType: "image", Model: input.Config.Model, Operation: "generate", Options: managedImageOptions(input)}
 	request.Input.Prompt = WithSystemPrompt(input.Config, input.Prompt)
 	refs := make([]beeftv.LocalMediaReference, 0, len(input.ReferenceImages)+1)
@@ -83,6 +90,26 @@ func runManagedImageTask(ctx context.Context, input Input) (map[string]any, erro
 	}
 	if len(refs) > 0 {
 		request.Operation = "edit"
+	}
+	if runtime.TeamPricing != nil {
+		validated := &teamManagedImageReferences{}
+		checkCtx := context.WithValue(ctx, teamManagedImageReferencesKey{}, validated)
+		if err := runtime.TeamPricing.checkManagedImage(checkCtx, input.Config, request, refs); err != nil {
+			var unknown SubmissionUnknownError
+			if errors.As(err, &unknown) {
+				return nil, err
+			}
+			return nil, RequestPreparationError{Cause: err}
+		}
+		if validated.teamID != "" {
+			client.State = teamManagedMediaState{state: runtime.ManagedMedia, validate: validated.revalidate}
+		}
+		if len(validated.digests) != 0 {
+			client.Open = validated.open(runtime.Resources)
+		}
+	}
+	if err := protectTeamCharacterUploads(ctx, client, input, refs); err != nil {
+		return nil, RequestPreparationError{Cause: err}
 	}
 	return executeManagedMedia(ctx, client, request, refs)
 }

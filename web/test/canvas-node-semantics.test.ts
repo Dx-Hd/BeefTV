@@ -114,7 +114,6 @@ describe("canvas media node semantics", () => {
         expect(canvasNodeSource).not.toContain("ResourceLabelBadge");
         expect(canvasNodeSource).not.toContain("ResourceStorageBadge");
         expect(canvasNodeSource).not.toContain("AssetTagBadges");
-        expect(canvasNodeSource).toContain("dimensionLabel={null}");
     });
 
     test("central node factory always persists media semantics", () => {

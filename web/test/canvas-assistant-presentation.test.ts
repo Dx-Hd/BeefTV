@@ -151,7 +151,7 @@ describe("付费生成确认", () => {
     });
     test("说清数量、用哪个模型、谁扣款", () => {
         const text = assistantProposalText({ proposalId: "p1", kind: "image", nodeIds: ["a", "b"], model: "seedream-4", modelKey: "ch::seedream-4", note: "" });
-        expect(text).toBe("为 2 个节点生成图片 · seedream-4\n确认后开始，按所选渠道计费。");
+        expect(text).toBe("为 2 个节点生成图片 · seedream-4\n积分暂不可用\n确认后开始，按所选渠道计费。");
         // 不能把带渠道前缀的内部值显示出来。
         expect(text).not.toContain("ch::");
     });
@@ -159,20 +159,25 @@ describe("付费生成确认", () => {
     test("视频提议说的是视频", () => {
         const text = assistantProposalText({ proposalId: "p2", kind: "video", nodeIds: ["a"], model: "seedance-1", modelKey: "ch::seedance-1" });
         expect(text).toContain("为 1 个节点生成视频");
+        expect(text).toContain("每个节点生成 1 份视频");
+    });
+    test("整片视频明细不会将图片份数当成视频份数", () => {
+        const text = assistantProposalText({ proposalId: "p", kind: "video", nodeIds: ["v"], model: "video", modelKey: "custom::video", production: { targets: [{ nodeId: "v", title: "镜头", kind: "video", modelKey: "custom::video", prompt: "行走", parameters: { count: "4" }, referenceNodeIds: [] }] } });
+        expect(text).toContain("镜头 · video · 1 个");
+        expect(text).not.toContain("video · 4 个");
     });
     test("已提交或已结束的卡片不再提示确认生成和计费", () => {
-        const text = assistantProposalText({ proposalId: "p2", kind: "video", nodeIds: ["a"], model: "image", modelKey: "ch::image" }, ["报价"], false);
+        const text = assistantProposalText({ proposalId: "p2", kind: "video", nodeIds: ["a"], model: "image", modelKey: "ch::image" }, false);
         expect(text).not.toContain("确认后开始");
         expect(text).not.toContain("计费");
         expect(text).not.toContain("报价");
     });
 
-    test("旧真人模型提议显示统一名称与当前渠道报价", () => {
-        const text = assistantProposalText({ proposalId: "portrait", kind: "video", nodeIds: ["a"], model: "seedance-2.0-portrait", modelKey: "byok::seedance-2.0-portrait" }, ["720p：无视频输入 ¥69，含视频输入 ¥42 / 百万视频 Token"]);
+    test("旧真人模型提议不会显示历史人民币报价", () => {
+        const text = assistantProposalText({ proposalId: "portrait", kind: "video", nodeIds: ["a"], model: "seedance-2.0-portrait", modelKey: "byok::seedance-2.0-portrait", estimate: { amount: 69, basis: "", text: "预计 ¥69" } });
         expect(text).toContain("Seedance 2.0");
-        expect(text).not.toContain("Seedance 2.0-真人");
-        expect(text).toContain("¥69");
-        expect(text).toContain("¥42");
+        expect(text).toContain("积分暂不可用");
+        expect(text).not.toContain("¥69");
         expect(text).not.toContain("byok::");
     });
 });

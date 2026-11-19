@@ -5,6 +5,7 @@ import { App } from "antd";
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
 import { extractNodeFromCanvasFolder, FOLDER_COLLAPSED_HEIGHT, FOLDER_COLLAPSED_WIDTH, FRAME_COLLAPSED_HEIGHT, FRAME_COLLAPSED_WIDTH, getFrameChildIds, isCanvasFolderNode, isFrameNode, unpackCanvasFolder } from "@/lib/canvas/canvas-frame";
 import { buildCanvasMediaDownloadFileName } from "@/lib/canvas/canvas-media-download";
+import { canSaveCanvasNodeAsset } from "@/lib/canvas/canvas-node-asset";
 import { ownedResourceIdFromMediaRef } from "@/services/api/resources";
 import { downloadOwnedOrBrowserMedia, reportOwnedMediaSave } from "@/services/desktop-media-save";
 import { writeCanvasNodePrompt } from "@/lib/canvas/canvas-node-prompt";
@@ -287,8 +288,7 @@ export function useCanvasNodeEditor({
     }, [canvasTitle, message]);
 
     const saveNodeAsset = useCallback(async (node: CanvasNodeData) => {
-        if (node.type !== CanvasNodeType.Text && node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Video && node.type !== CanvasNodeType.Audio) return message.error("当前节点类型不能保存为素材");
-        if (!node.metadata?.content?.trim()) return message.error("当前节点没有可保存的内容");
+        if (!canSaveCanvasNodeAsset(node)) return message.error("当前节点没有可保存的素材内容");
         const { guard, result } = await persistOwnedEditorNode(node);
         if (!guard.alive()) return;
         if (result.applied) {
@@ -298,6 +298,33 @@ export function useCanvasNodeEditor({
         }
         if (result.error === undefined) return;
         message.error(result.error instanceof Error ? result.error.message : "素材保存失败");
+    }, [message, persistOwnedEditorNode]);
+
+    const saveSelectedAssets = useCallback(async (selected: CanvasNodeData[]) => {
+        const candidates = selected.filter(canSaveCanvasNodeAsset);
+        if (!candidates.length) {
+            message.warning("所选节点中没有可保存的素材");
+            return;
+        }
+        let saved = 0;
+        let localOnly = 0;
+        let failed = 0;
+        for (const node of candidates) {
+            const { guard, result } = await persistOwnedEditorNode(node);
+            if (!guard.alive()) return;
+            if (result.applied) {
+                if (result.confirmed) saved += 1;
+                else localOnly += 1;
+            } else if (result.error !== undefined) failed += 1;
+        }
+        const parts = [
+            saved ? `已保存 ${saved} 个素材` : "",
+            localOnly ? `${localOnly} 个文件仅保存在本机` : "",
+            failed ? `${failed} 个保存失败` : "",
+            selected.length > candidates.length ? `${selected.length - candidates.length} 个节点没有可保存的素材` : "",
+        ].filter(Boolean);
+        if (failed || localOnly || selected.length > candidates.length) message.warning(parts.join("；"));
+        else message.success(parts.join("；"));
     }, [message, persistOwnedEditorNode]);
 
     const handleFontSizeChange = useCallback((nodeId: string, fontSize: number) => {
@@ -320,6 +347,7 @@ export function useCanvasNodeEditor({
         openingBatchIds,
         removeNodeFromFolder,
         saveNodeAsset,
+        saveSelectedAssets,
         setBatchPrimary,
         toggleBatchExpanded,
         toggleFrameCollapsed,

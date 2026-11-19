@@ -8,6 +8,8 @@ import {
 } from "@/services/api/workspace-assets";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
+import { getTeamCanvasSession, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
+import { teamAssets } from "@/services/api/team-member";
 import {
     hydrateAssetStoreDrafts,
     readAssetStoreDrafts,
@@ -69,7 +71,7 @@ export type WorkspaceAssetLibraryPage = {
 };
 
 export function usesWorkspaceAssetLibraryApi() {
-    return !usesBrowserLocalResourceStore();
+    return !getTeamCanvasSession() && !usesBrowserLocalResourceStore();
 }
 
 export function resetWorkspaceAssetReadStateForTests() {
@@ -82,6 +84,13 @@ export function isUnsavedWorkspaceAsset(asset: Asset) {
 
 export async function loadWorkspaceAssetLibraryPage(options: WorkspaceAssetLibraryPageOptions): Promise<WorkspaceAssetLibraryPage> {
     throwIfAborted(options.signal);
+    const team = getTeamCanvasSession();
+    if (team) {
+        const documents = await teamAssets(team.auth.session, options.signal);
+        requireCurrentTeamCanvasSession(team);
+        projectCommittedAssets(parseWorkspaceAssetPayloads(documents));
+        return loadBrowserLocalAssetPage(options);
+    }
     if (!usesWorkspaceAssetLibraryApi()) return loadBrowserLocalAssetPage(options);
 
     await hydrateAssetStoreDrafts();
@@ -122,6 +131,12 @@ export class WorkspaceAssetUnavailableError extends Error {
 export async function loadWorkspaceAssetsForUse(ids: Iterable<string>) {
     const unique = [...new Set([...ids].map((id) => id.trim()).filter(Boolean))];
     if (!unique.length) return;
+    const team = getTeamCanvasSession();
+    if (team) {
+        const documents = await teamAssets(team.auth.session);
+        requireCurrentTeamCanvasSession(team);
+        projectCommittedAssets(parseWorkspaceAssetPayloads(documents));
+    }
     if (!usesWorkspaceAssetLibraryApi()) {
         const available = new Set(useAssetStore.getState().assets.map((asset) => asset.id));
         const missing = unique.filter((id) => !available.has(id));

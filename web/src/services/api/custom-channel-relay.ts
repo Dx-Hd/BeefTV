@@ -1,4 +1,4 @@
-import { apiBaseURL } from "@/services/api/request";
+import { apiBaseURL, personalAccountHeadersFor } from "@/services/api/request";
 import { isSystemProxyBaseUrl, MANAGED_BEEFTV_CREDENTIAL_REF, type AiConfig, type ChannelHeader } from "@/stores/use-config-store";
 
 type RelayConfig = Pick<AiConfig, "baseUrl" | "apiKey" | "apiFormat"> & { headers?: ChannelHeader[]; credentialRef?: string };
@@ -40,9 +40,10 @@ export function channelRequest(config: RelayConfig, upstreamUrl: string, headers
     normalizedHeaders.set("X-Canvas-Upstream-Format", config.apiFormat === "gemini" ? "gemini" : config.apiFormat === "claude" ? "claude" : "openai");
     normalizedHeaders.set("X-Canvas-Upstream-Base-URL", normalizedBaseUrl);
     if (config.headers?.length) normalizedHeaders.set("X-Canvas-Upstream-Headers", encodeChannelHeaders(config.headers));
+    const relayUrl = `${apiBaseURL.replace(/\/+$/u, "")}/ai/custom`;
     return {
-        url: `${apiBaseURL.replace(/\/+$/u, "")}/ai/custom`,
-        headers: Object.fromEntries(normalizedHeaders.entries()),
+        url: relayUrl,
+        headers: { ...Object.fromEntries(normalizedHeaders.entries()), ...personalAccountHeadersFor(relayUrl) },
         credentials: "include",
     };
 }

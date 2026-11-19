@@ -31,6 +31,13 @@ func (s repoStore) TaskForUser(userID, id string) (*model.Task, error) {
 	return s.repo.TaskForUser(userID, id)
 }
 
+func (s repoStore) ResetRecoveryBackoffForRoute(userID, taskID string, routeRun int) error {
+	if err := s.require(); err != nil {
+		return err
+	}
+	return s.repo.ResetTaskRecoveryBackoffForRoute(userID, taskID, routeRun)
+}
+
 func (s repoStore) TaskByClientOperation(userID, key string) (*model.Task, error) {
 	if err := s.require(); err != nil {
 		return nil, err
@@ -52,18 +59,11 @@ func (s repoStore) CreateWithLimit(task *model.Task, limit int) error {
 	return s.repo.CreateTaskWithActiveLimit(task, limit)
 }
 
-func (s repoStore) Retry(userID string, prepared *model.Task, limit int) (*model.Task, error) {
+func (s repoStore) RetryWithGuard(userID string, prepared *model.Task, limit int, expectedInputJSON *string, guard repository.TaskAdmissionGuard) (*model.Task, error) {
 	if err := s.require(); err != nil {
 		return nil, err
 	}
-	return s.repo.RetryTask(userID, prepared, limit)
-}
-
-func (s repoStore) RetryWithExpectedInput(userID string, prepared *model.Task, limit int, expectedInputJSON string) (*model.Task, error) {
-	if err := s.require(); err != nil {
-		return nil, err
-	}
-	return s.repo.RetryTaskWithExpectedInput(userID, prepared, limit, expectedInputJSON)
+	return s.repo.RetryTaskGuarded(userID, prepared, limit, expectedInputJSON, guard)
 }
 
 func (s repoStore) CancelIfStatus(userID, id string, expected model.TaskStatus, now time.Time) (bool, error) {

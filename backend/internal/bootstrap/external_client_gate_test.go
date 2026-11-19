@@ -374,7 +374,7 @@ func TestAgentClientSetupShapes(t *testing.T) {
 			if !filepath.IsAbs(entry.Command) || filepath.Base(filepath.Dir(entry.Command)) != "cli" {
 				t.Fatalf("unsafe CLI command: %q", entry.Command)
 			}
-			if entry.Env["BEEFTV_DATA_DIR"] != harness.dataDir {
+			if entry.Env["BEEFTV_DATA_DIR"] != filepath.Clean(harness.dataDir) {
 				t.Fatalf("wrong workspace directory: %q", entry.Env["BEEFTV_DATA_DIR"])
 			}
 		}

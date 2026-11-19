@@ -93,7 +93,7 @@ func newTestDomain(t *testing.T) (*Service, *repository.Repository, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	if err := db.AutoMigrate(&model.Resource{}, &model.UserDailyUploadUsage{}, &model.UserUploadReservation{}); err != nil {
+	if err := db.AutoMigrate(&model.Resource{}, &model.UserDailyUploadUsage{}, &model.UserUploadReservation{}, &model.TeamCanvasImport{}); err != nil {
 		t.Fatal(err)
 	}
 	repo := repository.New(db)

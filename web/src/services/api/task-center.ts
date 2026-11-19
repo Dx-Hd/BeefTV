@@ -1,10 +1,16 @@
 import { generationErrorMessage } from "@/lib/generation-error";
+import { normalizeTaskOutcome } from "@/lib/task-outcome";
 import { GENERATION_RESULT_FETCH_STAGE } from "@/lib/generation-delivery-progress";
-import { ApiError, http, apiBaseURL, type BackendEnvelope, type HttpRequestConfig } from "@/services/api/request";
+import { ApiError, http, apiBaseURL, personalAccountHeadersFor, type BackendEnvelope, type HttpRequestConfig } from "@/services/api/request";
 import { consumeTaskTextStream, createTaskTextStreamParser, type TaskTextStreamEvent } from "@/services/api/task-text-stream";
 import { getDiagnosticTraceId, recordDiagnosticEvent } from "@/services/diagnostics/client-diagnostics";
 import { publishGenerationDeliveryProgress } from "@/stores/use-generation-delivery-progress";
 import { beginTaskReferenceObservation, publishTaskReferenceProgress } from "@/services/task-reference-progress";
+import { cancelTeamGeneration, isTeamOriginalMediaRecovery, recoverTeamDelivery, recoverTeamOriginalMedia, teamGenerationStatusByTask, type TeamGenerationStatus } from "@/services/api/team-member";
+import { cancelTeamUpscale, recoverTeamUpscale, teamUpscaleStatus } from "@/services/api/team-upscale";
+import { getTeamCanvasSession, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
+import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { CanvasNodeType } from "@/types/canvas";
 
 export type { BackendEnvelope } from "@/services/api/request";
 
@@ -59,6 +65,7 @@ export type GenerationTask = {
     previewKind?: "image" | "video";
     previewPosterUrl?: string;
     inputJson?: string;
+    retryInputHash?: string;
     resultJson?: string;
     resultState?: GenerationTaskResultState;
     outputs?: GenerationTaskOutput[];
@@ -66,6 +73,7 @@ export type GenerationTask = {
     delivery?: { outputs: GenerationTaskDeliveryProgress[] };
     referenceProgress?: { label: string; phase: "preparing" | "transferring" | "processing"; loadedBytes: number; totalBytes: number; bytesPerSecond: number; startedAt: number; updatedAt: number };
     textDraft?: string;
+    teamChargeStatus?: "reserved" | "settled" | "refunded";
     error?: string;
     attempts: number;
     startedAt?: string;
@@ -135,6 +143,7 @@ export type CreateTaskInput = {
     input?: Record<string, unknown>;
 };
 export function createGenerationTask(input: CreateTaskInput, config?: HttpRequestConfig) {
+    if (getTeamCanvasSession()) return Promise.reject(new Error("团队生成必须经过积分报价确认"));
     return http.post<GenerationTask>("/tasks", input, config).then((task) => {
         recordDiagnosticEvent({ level: "info", category: "task", code: "task_created", message: "任务已创建", taskId: task.id, projectId: task.projectId, canvasId: task.projectId, nodeId: task.clientContext?.nodeId, clientOperationId: task.clientOperationId, traceId: task.traceId || getDiagnosticTraceId(task.id) });
         notifyCanvasTaskCreated(task);
@@ -151,6 +160,7 @@ export type GenerationTaskPageRequest = {
 
 /** A missing receipt never authorizes another paid generation. */
 export async function findGenerationTaskByOperation(operationId: string, projectId: string, signal?: AbortSignal): Promise<GenerationTask | undefined> {
+    if (getTeamCanvasSession()) throw new Error("团队未决操作必须使用原提交记录核对");
     if (typeof operationId !== "string" || !operationId.trim()) throw new Error("缺少提交标识，无法查询原任务");
     try {
         return await http.get<GenerationTask>(`/tasks/by-operation/${encodeURIComponent(operationId)}`, { params: { projectId }, signal });
@@ -177,6 +187,22 @@ const defaultGenerationTaskListDependencies: GenerationTaskListDependencies = {
 };
 
 export async function listGenerationTasks(limit = 30, options?: { projectId?: string; activeOnly?: boolean }, dependencies: GenerationTaskListDependencies = defaultGenerationTaskListDependencies, signal?: AbortSignal) {
+    const team = getTeamCanvasSession();
+    if (team) {
+        if (options?.projectId && options.projectId !== team.canvasId) throw new Error("任务不属于当前团队画布");
+        const project = useCanvasStore.getState().openProject(team.canvasId);
+        if (!project) throw new Error("团队画布尚未加载");
+        const ids = [...new Set(project.nodes.map((node) => node.metadata?.taskId).filter((id): id is string => typeof id === "string" && id.length > 0))];
+        const tasks = await Promise.all(ids.map(async (id) => {
+            try { return await queryTeamTask(team, id, signal); }
+            catch (error) {
+                if (!signal?.aborted && project.nodes.some((node) => node.type === CanvasNodeType.Text && node.metadata?.taskId === id)) return undefined;
+                throw error;
+            }
+        }));
+        requireCurrentTeamCanvasSession(team);
+        return tasks.filter((task): task is GenerationTask => Boolean(task)).filter((task) => !options?.activeOnly || task.status === "queued" || task.status === "running" || task.outcome?.phase === "fetching" || task.outcome?.phase === "retrievable").slice(0, Math.max(1, Math.min(10000, limit)));
+    }
     const observationRequest = beginTaskReferenceObservation();
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const boundedLimit = Number.isFinite(limit) ? Math.max(1, Math.min(10_000, Math.trunc(limit))) : 30;
@@ -224,7 +250,69 @@ async function collectGenerationTaskPages<T>(readPage: (request: GenerationTaskP
     return items.slice(0, limit);
 }
 
+export function projectTeamGenerationStatus(session: TeamCanvasSession, id: string, result: TeamGenerationStatus): GenerationTask {
+    if (!result?.charge || result.charge.canvasId !== session.canvasId || result.charge.taskId !== id || !result.charge.nodeId) throw new Error("团队任务不属于当前画布");
+    const status: TaskStatus = ["queued", "running", "succeeded", "failed", "cancelled"].includes(result.taskStatus) ? result.taskStatus as TaskStatus : "running";
+    return {
+        id, projectId: session.canvasId, type: "canvas_team_media", status, progress: result.progress,
+        outcome: result.outcome || { phase: "retrievable", regenerate: "blocked", reason: "team_status_unknown" },
+        error: result.error, prompt: "", attempts: 1, createdAt: "1970-01-01T00:00:00.000Z", updatedAt: "1970-01-01T00:00:00.000Z",
+        clientContext: { nodeId: result.charge.nodeId },
+    };
+}
+
+function teamTaskNode(session: TeamCanvasSession, id: string) {
+    requireCurrentTeamCanvasSession(session);
+    const nodes = useCanvasStore.getState().openProject(session.canvasId)?.nodes.filter((node) => node.metadata?.taskId === id) || [];
+    if (!nodes.length || (nodes.some((node) => node.type === CanvasNodeType.Text) && (nodes.length !== 1 || nodes[0].type !== CanvasNodeType.Text))) throw new Error("团队任务尚未明确绑定当前画布，请先核对");
+    return nodes[0];
+}
+
+function validateTeamUpscaleStatus(session: TeamCanvasSession, id: string, result: TeamGenerationStatus, mutate = false) {
+    requireCurrentTeamCanvasSession(session);
+    const charge = result?.charge;
+    const nodes = useCanvasStore.getState().openProject(session.canvasId)?.nodes.filter((node) => node.metadata?.taskId === id) || [];
+    if (nodes.length !== 1 || (nodes[0].type !== CanvasNodeType.Image && nodes[0].type !== CanvasNodeType.Video) || !charge?.id || charge.kind !== "upscale" || charge.teamId !== session.auth.member.teamId || charge.canvasId !== session.canvasId || charge.nodeId !== nodes[0].id || charge.taskId !== id || !charge.memberId || !["reserved", "settled", "refunded"].includes(charge.status)) throw new Error("团队超分任务回执与画布不一致，请核对原操作");
+    if (mutate && (!session.auth.member.active || session.auth.member.role === "viewer" || (session.auth.member.role !== "admin" && charge.memberId !== session.auth.member.id))) throw new Error("当前成员没有处理此超分任务的权限");
+    return result;
+}
+
+type TeamTextCharge = TeamGenerationStatus["charge"] & { teamId: string; kind: string; modelKey: string };
+
+function validateTeamTextCharge(session: TeamCanvasSession, id: string, charge: TeamTextCharge, mutate = false) {
+    const node = teamTaskNode(session, id);
+    if (node.type !== CanvasNodeType.Text || !charge?.id || charge.teamId !== session.auth.member.teamId || !charge.memberId || charge.canvasId !== session.canvasId || charge.nodeId !== node.id || charge.taskId !== id || charge.kind !== "text" || !["reserved", "settled", "refunded"].includes(charge.status)) throw new Error("团队文本任务回执与画布不一致，请核对原操作");
+    if (mutate && (!session.auth.member.active || session.auth.member.role === "viewer" || (session.auth.member.role !== "admin" && charge.memberId !== session.auth.member.id))) throw new Error("当前成员没有处理此文本任务的权限");
+    return node;
+}
+
+function projectTeamTextStatus(session: TeamCanvasSession, id: string, result: TeamGenerationStatus): GenerationTask {
+    const charge = result?.charge as TeamTextCharge;
+    const node = validateTeamTextCharge(session, id, charge);
+    const status: TaskStatus = ["queued", "running", "succeeded", "failed", "cancelled"].includes(result.taskStatus) ? result.taskStatus as TaskStatus : "running";
+    let outcome = normalizeTaskOutcome(result.outcome) || { phase: "retrievable" as const, regenerate: "blocked" as const, reason: "team_status_unknown" };
+    const resultTaskId = (node.metadata as (typeof node.metadata & { teamTextResultTaskId?: string }))?.teamTextResultTaskId;
+    if ((outcome.phase === "ready" && (status !== "succeeded" || charge.status !== "settled" || !node.metadata?.content || resultTaskId !== id)) || (outcome.phase === "failed" && (charge.status === "reserved" || status === "queued" || status === "running"))) outcome = { phase: "retrievable", regenerate: "blocked", reason: "delivery_pending" };
+    return { id, projectId: session.canvasId, type: "canvas_team_text", status, progress: result.progress, outcome, teamChargeStatus: charge.status, error: result.error, prompt: "", attempts: 1, createdAt: "1970-01-01T00:00:00.000Z", updatedAt: "1970-01-01T00:00:00.000Z", clientContext: { nodeId: charge.nodeId } };
+}
+
+async function queryTeamTask(session: TeamCanvasSession, id: string, signal?: AbortSignal, mutate = false) {
+    const node = teamTaskNode(session, id);
+    let result = node.type === CanvasNodeType.Text
+        ? await http.get<TeamGenerationStatus>(`/team/text-generation/task/${encodeURIComponent(id)}`, { headers: { Authorization: `Bearer ${session.auth.session}` }, signal })
+        : await teamGenerationStatusByTask(session.auth.session, id, signal);
+    requireCurrentTeamCanvasSession(session);
+    if (result.charge?.kind === "upscale") {
+        validateTeamUpscaleStatus(session, id, result);
+        result = validateTeamUpscaleStatus(session, id, await teamUpscaleStatus(session.auth.session, id, signal));
+    }
+    if (node.type === CanvasNodeType.Text && mutate) validateTeamTextCharge(session, id, result.charge as TeamTextCharge, true);
+    return node.type === CanvasNodeType.Text ? projectTeamTextStatus(session, id, result) : projectTeamGenerationStatus(session, id, result);
+}
+
 export function queryGenerationTask(id: string, options?: { signal?: AbortSignal }) {
+    const team = getTeamCanvasSession();
+    if (team) return queryTeamTask(team, id, options?.signal);
     const observationRequest = beginTaskReferenceObservation();
     return http.get<GenerationTask>(`/tasks/${encodeURIComponent(id)}`, { signal: options?.signal }).then(task => {
         if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -315,26 +403,95 @@ export function subscribeGenerationTasks(ids: readonly string[], listener: (task
 }
 
 export function appendTaskTextDelta(id: string, content: string) {
+    if (getTeamCanvasSession()) return Promise.reject(new Error("团队文本生成暂不可用"));
     return http.post<TaskTextDelta>(`/tasks/${encodeURIComponent(id)}/text-deltas`, { content });
 }
 
 export function completeTextReplayTask(id: string, text: string) {
+    if (getTeamCanvasSession()) return Promise.reject(new Error("团队文本生成暂不可用"));
     return http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/text-replay-complete`, { text });
 }
 
 export function queryTaskTextReplay(id: string, after = 0) {
+    if (getTeamCanvasSession()) return Promise.reject(new Error("团队文本生成暂不可用"));
     return http.get<TaskTextReplay>(`/tasks/${encodeURIComponent(id)}/text-deltas`, { params: { after } });
 }
 
 export function retryGenerationTask(id: string, options?: { signal?: AbortSignal }) {
+    if (getTeamCanvasSession()) return Promise.reject(new Error("团队任务需重新报价后才能生成"));
     return http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/retry`, undefined, options);
 }
 
-export function recoverTask(id: string, options?: { signal?: AbortSignal }) {
+export async function recoverTask(id: string, options?: { signal?: AbortSignal }) {
+    const team = getTeamCanvasSession();
+    if (team) {
+        const node = teamTaskNode(team, id);
+        if (node.type === CanvasNodeType.Text) {
+            const current = await queryTeamTask(team, id, options?.signal, true);
+            if (current.status === "queued" || current.status === "running") throw new Error("文本任务仍在处理中，请稍后取回原结果");
+            const result = await http.post<{ charge: TeamTextCharge; text: string }>(`/team/text-generation/task/${encodeURIComponent(id)}/recover`, undefined, { headers: { Authorization: `Bearer ${team.auth.session}` }, signal: options?.signal });
+            requireCurrentTeamCanvasSession(team);
+            validateTeamTextCharge(team, id, result?.charge, true);
+            if (result.charge.status !== "settled" || typeof result.text !== "string" || !result.text.trim()) throw new Error("文本结果尚未确认，请继续核对原任务");
+            const recovered = await queryTeamTask(team, id, options?.signal);
+            if (recovered.status !== "succeeded") throw new Error("文本任务状态尚未确认，请继续核对原任务");
+            return { ...recovered, textDraft: result.text, outcome: { phase: "retrievable" as const, regenerate: "blocked" as const, reason: "delivery_pending" } };
+        }
+        const current = await teamGenerationStatusByTask(team.auth.session, id, options?.signal);
+        requireCurrentTeamCanvasSession(team);
+        projectTeamGenerationStatus(team, id, current);
+        if (current.charge.kind === "upscale") {
+            validateTeamUpscaleStatus(team, id, current, true);
+            const result = await recoverTeamUpscale(team.auth.session, id, options?.signal);
+            return projectTeamGenerationStatus(team, id, validateTeamUpscaleStatus(team, id, result, true));
+        }
+        if (isTeamOriginalMediaRecovery(current)) {
+            const charge = current.charge;
+            const type = charge.kind === "video" ? CanvasNodeType.Video : charge.kind === "audio" ? CanvasNodeType.Audio : CanvasNodeType.Image;
+            const requireBinding = () => {
+                const bound = useCanvasStore.getState().openProject(team.canvasId)?.nodes.filter((item) => item.metadata?.taskId === id) || [];
+                if (bound.length !== 1 || bound[0].id !== node.id || bound[0].type !== type) throw new Error("团队媒体任务绑定已变化，请核对原操作");
+            };
+            requireBinding();
+            if (!charge.id || charge.teamId !== team.auth.member.teamId || charge.nodeId !== node.id || !["reserved", "settled"].includes(charge.status) || !team.auth.member.active || team.auth.member.role === "viewer" || (team.auth.member.role !== "admin" && charge.memberId !== team.auth.member.id)) throw new Error("团队媒体任务或权限已变化，请核对原操作");
+            const result = await recoverTeamOriginalMedia(team.auth.session, id, options?.signal);
+            requireCurrentTeamCanvasSession(team);
+            requireBinding();
+            if (result.charge?.id !== charge.id || result.charge.teamId !== charge.teamId || result.charge.nodeId !== charge.nodeId || result.charge.memberId !== charge.memberId || result.charge.kind !== charge.kind) throw new Error("团队媒体回执已变化，请核对原操作");
+            return projectTeamGenerationStatus(team, id, result);
+        }
+        if (current.taskStatus !== "succeeded" || !current.outcome || !(["ready", "fetching"].includes(current.outcome.phase) || (current.outcome.phase === "retrievable" && current.outcome.reason === "delivery_pending"))) throw new Error("原任务暂不能取回，请继续核对状态");
+        const result = await recoverTeamDelivery(team.auth.session, id);
+        requireCurrentTeamCanvasSession(team);
+        return projectTeamGenerationStatus(team, id, result);
+    }
     return http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/recover`, undefined, options);
 }
 
 export function cancelGenerationTask(id: string) {
+    const team = getTeamCanvasSession();
+    if (team) return (async () => {
+        const node = teamTaskNode(team, id);
+        if (node.type === CanvasNodeType.Text) {
+            await queryTeamTask(team, id, undefined, true);
+            requireCurrentTeamCanvasSession(team);
+            const result = await http.post<TeamGenerationStatus>(`/team/text-generation/task/${encodeURIComponent(id)}/cancel`, undefined, { headers: { Authorization: `Bearer ${team.auth.session}` } });
+            requireCurrentTeamCanvasSession(team);
+            validateTeamTextCharge(team, id, result?.charge as TeamTextCharge, true);
+            return projectTeamTextStatus(team, id, result);
+        }
+        const current = await teamGenerationStatusByTask(team.auth.session, id);
+        requireCurrentTeamCanvasSession(team);
+        projectTeamGenerationStatus(team, id, current);
+        if (current.charge.kind === "upscale") {
+            validateTeamUpscaleStatus(team, id, current, true);
+            const result = await cancelTeamUpscale(team.auth.session, id);
+            return projectTeamGenerationStatus(team, id, validateTeamUpscaleStatus(team, id, result, true));
+        }
+        const result = await cancelTeamGeneration(team.auth.session, id);
+        requireCurrentTeamCanvasSession(team);
+        return projectTeamGenerationStatus(team, id, result);
+    })();
     return http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/cancel`).then((task) => {
         window.dispatchEvent(new CustomEvent("canvas:task-cancelled", { detail: { task } }));
         return task;
@@ -342,14 +499,18 @@ export function cancelGenerationTask(id: string) {
 }
 
 export function refreshGenerationTaskStatus(id: string, options?: { signal?: AbortSignal }) {
+    const team = getTeamCanvasSession();
+    if (team) return queryTeamTask(team, id, options?.signal);
     return http.get<GenerationTask>(`/tasks/${encodeURIComponent(id)}`, { signal: options?.signal });
 }
 
 export function deleteGenerationTask(id: string) {
+    if (getTeamCanvasSession()) return Promise.reject(new Error("团队任务暂不支持删除"));
     return http.delete<void>(`/tasks/${encodeURIComponent(id)}`);
 }
 
 export async function listTaskLogs(id: string, options?: { signal?: AbortSignal }) {
+    if (getTeamCanvasSession()) return [];
     const raw = await http.get<Array<{ summary?: unknown; level?: unknown; message?: unknown; payload?: unknown; createdAt?: unknown }>>(`/tasks/${encodeURIComponent(id)}/logs`, { signal: options?.signal });
     return raw.map((log, index) => projectBackendSafeTaskLog(id, log, index));
 }
@@ -408,6 +569,7 @@ export function shouldUseTaskTextEvents(options?: Pick<WaitForGenerationTaskOpti
 }
 
 export async function waitForGenerationTask(id: string, options?: WaitForGenerationTaskOptions) {
+    if (getTeamCanvasSession() && shouldUseTaskTextEvents(options)) throw new Error("团队文本生成暂不可用");
     if (shouldUseTaskTextEvents(options)) return waitForGenerationTaskTextEvents(id, options || {});
     const startedAt = Date.now();
     const intervalMs = options?.intervalMs || 2000;
@@ -498,8 +660,9 @@ async function waitForGenerationTaskTextEvents(id: string, options: WaitForGener
             const base = String(apiBaseURL).replace(/\/+$/, "");
             const cursor = lastEventId > 0 ? `?after=${encodeURIComponent(String(lastEventId))}` : "";
             const path = `/tasks/${encodeURIComponent(id)}/text-events`;
-            const response = await fetch(`${base}${path}${cursor}`, {
-                headers: { Accept: "text/event-stream" },
+            const url = `${base}${path}${cursor}`;
+            const response = await fetch(url, {
+                headers: { Accept: "text/event-stream", ...personalAccountHeadersFor(url) },
                 credentials: "include",
                 signal: options.signal,
             });

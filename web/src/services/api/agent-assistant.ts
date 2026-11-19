@@ -1,7 +1,8 @@
 // 内置创作助手：浏览器只与同源 Go 代理通信，宿主/owner/模型凭据都不进入页面。
 // 三个端点的真实路径都在 /api/assistant/* 下；写错路径会让面板永远拿不到回复。
 import type { CostEstimate, CostSummary } from "./cost-estimate";
-import { ApiError, apiBaseURL, http } from "./request";
+import { ApiError, apiBaseURL, http, personalAccountHeadersFor } from "./request";
+import { activateTeamAssistantSession, beginTeamAssistantTurn, cancelTeamAssistant, createTeamAssistantSession, deleteTeamAssistantSession, streamTeamAssistant, teamAssistantHistory, teamAssistantSession, teamAssistantSessions, teamAssistantStatus, type TeamAssistantQuote } from "./team-assistant";
 
 /** 后端给出的不可用原因（穷举，见契约 A1）；未知值一律走兜底文案。 */
 export type AssistantUnavailableReason =
@@ -192,6 +193,7 @@ export async function confirmAssistantScriptProposal(
     proposalId: string,
     alwaysAllowSession = false,
 ) {
+    if (teamAssistantSession(canvasId)) throw new Error("团队助手暂不支持运行技能脚本。");
     const sessionConfig = await uiSessionConfig();
     return http.post<{
         proposal: AssistantScriptProposal;
@@ -206,16 +208,19 @@ export async function confirmAssistantScriptProposal(
 }
 
 export async function confirmAssistantProduction(canvasId: string, turnId: string, proposal: AssistantGenerationProposal, continuePlan = false) {
+    if (teamAssistantSession(canvasId)) throw new Error("团队助手暂不支持直接提交生成。");
     return http.post<{ taskIds: string[]; continuationId: string; orderId?: string; order?: GenerationOrder }>(`/assistant/turns/${encodeURIComponent(turnId)}/proposals/${encodeURIComponent(proposal.proposalId)}/production`, {
         canvasId, kind: proposal.kind, nodeIds: proposal.nodeIds, targets: proposal.production?.targets, continuePlan,
     }, await uiSessionConfig());
 }
 
 export async function listGenerationOrders(canvasId: string) {
+    if (teamAssistantSession(canvasId)) throw new Error("团队助手暂不支持生成单。");
     return http.get<{ orders: GenerationOrder[] }>(`/assistant/generation-orders?canvasId=${encodeURIComponent(canvasId)}`, await uiSessionConfig());
 }
 
 export async function approveGenerationOrder(proposalId: string) {
+    if (teamAssistantSession()) throw new Error("团队助手暂不支持生成单。");
     return http.post<{ taskIds: string[]; continuationId?: string; order?: GenerationOrder }>(`/assistant/generation-orders/${encodeURIComponent(proposalId)}/approve`, {}, await uiSessionConfig());
 }
 
@@ -258,6 +263,7 @@ export type AgentTurnEnd = {
 };
 
 export type AssistantTurn = {
+    teamModelCalls?: { callId: string; modelKey: string; points: number; state: "ready" | "sending" | "unknown"; chargeStatus: "reserved" }[];
     proposalsInvalidated?: boolean;
     turnId: string;
     continuationId?: string;
@@ -308,7 +314,7 @@ export type AssistantHistory = {
         /** 正在进行的回合此刻的进度（例如模型重试），只用于展示，结束后不再返回。 */
         lifecycle?: AgentLifecycleEvent | null; plan?: AssistantPlan | null; streamed?: string;
         /** 正在进行回合的思考片段，与流式推送的 reasoning_snapshot 同形。 */
-        reasoning?: AssistantReasoningSegment[] } | null;
+        reasoning?: AssistantReasoningSegment[]; teamModelQuote?: TeamAssistantQuote | null } | null;
 };
 
 // UI 会话凭据只保存在内存里：刷新页面即重新签发，不写入 localStorage。
@@ -367,6 +373,8 @@ export function agentAssistantFailureText(reason: string | undefined, fallback =
 }
 
 export async function getAgentHostStatus(): Promise<AgentHostStatus> {
+    const team = teamAssistantSession();
+    if (team) return teamAssistantStatus(team);
     const data = await http.get<AgentHostStatus>("/assistant/status");
     return data;
 }
@@ -379,21 +387,28 @@ async function uiSessionConfig() {
 
 /** 重新拉起助手运行环境。失败必须抛出，界面才不会把「没启动」显示成「已就绪」。 */
 export async function restartAgentHost(): Promise<void> {
+    if (teamAssistantSession()) throw new Error("团队助手暂时不可用，请稍后重试。");
     await http.post<{ restarted: boolean }>("/assistant/host/restart", {}, await uiSessionConfig());
 }
 
 /** 读取失败必须与空历史区分，由界面保留原内容并提供重新读取。 */
 export async function listAssistantSessions(canvasId: string): Promise<AssistantSessionList> {
+    const team = teamAssistantSession(canvasId);
+    if (team) return teamAssistantSessions(team);
     return http.get<AssistantSessionList>(`/assistant/sessions?canvasId=${encodeURIComponent(canvasId)}`, await uiSessionConfig());
 }
 
 export async function createAssistantSession(canvasId: string): Promise<string | null> {
+    const team = teamAssistantSession(canvasId);
+    if (team) return createTeamAssistantSession(team);
     const data = await http.post<{ sessionId: string }>("/assistant/sessions", { canvasId }, await uiSessionConfig());
     if (!data?.sessionId) throw new Error("没能新建对话，请重试");
     return data.sessionId;
 }
 
 export async function activateAssistantSession(canvasId: string, sessionId: string): Promise<string | null> {
+    const team = teamAssistantSession(canvasId);
+    if (team) return activateTeamAssistantSession(team, sessionId);
     const data = await http.post<{ sessionId: string }>("/assistant/sessions/activate", { canvasId, sessionId }, await uiSessionConfig());
     if (!data?.sessionId) throw new Error("没能切换对话，请重试");
     return data.sessionId;
@@ -403,6 +418,8 @@ export async function deleteAssistantSession(canvasIdOrSessionId: string, maybeS
     const hasCanvas = typeof maybeSessionId === "string";
     const canvasId = hasCanvas ? canvasIdOrSessionId : "";
     const sessionId = hasCanvas ? maybeSessionId : canvasIdOrSessionId;
+    const team = teamAssistantSession(canvasId || undefined);
+    if (team) return deleteTeamAssistantSession(team, sessionId);
     const query = canvasId ? `?canvasId=${encodeURIComponent(canvasId)}` : "";
     return http.delete<{ deleted: boolean; sessionId: string; currentSessionId: string | null }>(
         `/assistant/sessions/${encodeURIComponent(sessionId)}${query}`,
@@ -411,6 +428,12 @@ export async function deleteAssistantSession(canvasIdOrSessionId: string, maybeS
 }
 
 export async function getAssistantHistory(canvasId: string, sessionId?: string): Promise<AssistantHistory> {
+    const team = teamAssistantSession(canvasId);
+    if (team) {
+        const history = await teamAssistantHistory(team, sessionId);
+        if (!history || !Array.isArray(history.turns)) throw new Error("没能读取对话，请重试");
+        return history;
+    }
     const query = new URLSearchParams({ canvasId });
     if (sessionId) query.set("sessionId", sessionId);
     const data = await http.get<AssistantHistory>(`/assistant/history?${query.toString()}`, await uiSessionConfig());
@@ -431,6 +454,7 @@ export type AssistantUndoResult = { ok: true; revision: number } | { ok: false; 
  * 409 的三种原因必须区分，否则用户看不出「能不能再试」。
  */
 export async function undoAssistantTurn(turnId: string, canvasId: string): Promise<AssistantUndoResult> {
+    if (teamAssistantSession(canvasId)) return { ok: false, failure: "unknown" };
     try {
         const data = await http.post<{ revision: number }>(`/assistant/turns/${encodeURIComponent(turnId)}/undo`, { canvasId }, await uiSessionConfig());
         return { ok: true, revision: data?.revision ?? 0 };
@@ -448,6 +472,7 @@ export const ASSISTANT_PROPOSAL_INVALIDATED_TEXT = "已失效，请让助手重�
  * 返回 null 表示可以继续；否则返回给用户看的一句话，不会提交任何生成。
  */
 export async function confirmAssistantProposalRunnable(turnId: string, proposalId: string, canvasId: string): Promise<string | null> {
+    if (teamAssistantSession(canvasId)) return "团队助手暂不支持直接提交生成。";
     try {
         await http.post<{ runnable: boolean }>(`/assistant/turns/${encodeURIComponent(turnId)}/proposals/${encodeURIComponent(proposalId)}/run`, { canvasId }, await uiSessionConfig());
         return null;
@@ -475,6 +500,7 @@ export function assistantUndoFailure(error: unknown): AssistantUndoFailure {
 }
 
 export async function ensureAgentUiSession(): Promise<string> {
+    if (teamAssistantSession()) throw new Error("团队助手不能使用个人会话。");
     if (uiSession && Date.now() + 30_000 < uiSession.expiresAt) return uiSession.token;
     if (uiSessionPending) return uiSessionPending.promise;
     const generation = ++uiSessionGeneration;
@@ -536,6 +562,8 @@ export type StreamHandlers = {
     onPlan?: (plan: AssistantPlan | null) => void;
     onTurnEnd?: (end: AgentTurnEnd) => void;
     onLifecycle?: (event: AgentLifecycleEvent) => void;
+    onTeamModelQuote?: (quote: TeamAssistantQuote | null) => void;
+    onTeamTurn?: (turnId: string) => void;
 };
 
 /**
@@ -589,6 +617,7 @@ export type AgentChatRequest = {
     requestId?: string;
     attachments?: AssistantAttachment[];
     skills?: AssistantSkillSelection[];
+    modelKey?: string;
 };
 
 /** 已收到回合终态的业务失败，不等同于断流后的「执行结果未知」。 */
@@ -623,25 +652,44 @@ export async function streamAgentChat(
     request: AgentChatRequest = {},
 ): Promise<void> {
     const { signal, selectedNodeIds = [], references = [], sessionId, requestId, attachments = [], skills = [] } = request;
-    let token: string;
-    try {
-        token = await ensureAgentUiSession();
-    } catch (error) {
-        throw new AgentChatNotAdmittedError(error instanceof Error ? error.message : "消息未发送，请重试");
+    const team = teamAssistantSession(canvasId);
+    let token = "";
+    let response: Response;
+    if (team) {
+        if (team.auth.member.role === "viewer" || !sessionId || !requestId || !request.modelKey || skills.length) {
+            throw new AgentChatNotAdmittedError("当前团队对话不能执行此请求。");
+        }
+        let turnId: string;
+        try {
+            turnId = await beginTeamAssistantTurn(team, request.permissionMode === "read-only" ? "read" : "edit", signal);
+        } catch (error) {
+            throw new AgentChatNotAdmittedError(error instanceof Error ? error.message : "消息未发送，请重试");
+        }
+        handlers.onTeamTurn?.(turnId);
+        signal?.throwIfAborted();
+        response = await streamTeamAssistant(team, { canvasId, message, selectedNodeIds, sessionId, requestId, turnId,
+            attachments: attachments.map(attachmentRequestValue), references,
+            modelKey: request.modelKey, permissionMode: request.permissionMode === "read-only" ? "read-only" : "canvas" }, signal);
+    } else {
+        try {
+            token = await ensureAgentUiSession();
+        } catch (error) {
+            throw new AgentChatNotAdmittedError(error instanceof Error ? error.message : "消息未发送，请重试");
+        }
+        signal?.throwIfAborted();
+        const body: Record<string, unknown> = { canvasId, message, selectedNodeIds, permissionMode: assistantPermissionMode(request.permissionMode) };
+        if (references.length) body.references = references;
+        if (sessionId) body.sessionId = sessionId;
+        if (requestId) body.requestId = requestId;
+        if (attachments.length) body.attachments = attachments.map(attachmentRequestValue);
+        if (skills.length) body.skills = skills.map(({ skillId, versionId, contentHash }) => ({ skillId, versionId, contentHash }));
+        response = await fetch(`${apiBaseURL}/assistant/chat`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Beeftv-Ui-Session": token, ...personalAccountHeadersFor(`${apiBaseURL}/assistant/chat`) },
+            body: JSON.stringify(body),
+            signal,
+        });
     }
-    signal?.throwIfAborted();
-    const body: Record<string, unknown> = { canvasId, message, selectedNodeIds, permissionMode: assistantPermissionMode(request.permissionMode) };
-    if (references.length) body.references = references;
-    if (sessionId) body.sessionId = sessionId;
-    if (requestId) body.requestId = requestId;
-    if (attachments.length) body.attachments = attachments.map(attachmentRequestValue);
-    if (skills.length) body.skills = skills.map(({ skillId, versionId, contentHash }) => ({ skillId, versionId, contentHash }));
-    const response = await fetch(`${apiBaseURL}/assistant/chat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Beeftv-Ui-Session": token },
-        body: JSON.stringify(body),
-        signal,
-    });
     if (!response.ok || !response.body) {
         const text = await response.text().catch(() => "");
         let reason = `http_${response.status}`;
@@ -717,6 +765,19 @@ async function readAgentTurnStream(
             handlers.onLifecycle?.(payload as unknown as AgentLifecycleEvent);
             return;
         }
+        if (payload.type === "team_model_quote") {
+            const quote = payload.quote as TeamAssistantQuote | null;
+            if (quote === null) { handlers.onTeamModelQuote?.(null); return; }
+            if (!quote || typeof quote.turnId !== "string" || typeof quote.sessionId !== "string" || typeof quote.callId !== "string" || typeof quote.modelKey !== "string" ||
+                !Number.isSafeInteger(quote.points) || quote.points < 0 || !Number.isSafeInteger(quote.canvasRevision) || quote.canvasRevision < 1 ||
+                !Number.isSafeInteger(quote.maxOutputTokens) || quote.maxOutputTokens < 1 ||
+                !Number.isSafeInteger(quote.configRevision) || quote.configRevision < 0 || !Number.isSafeInteger(quote.rateRevision) || quote.rateRevision < 0) {
+                malformedLine = "team_model_quote";
+                return;
+            }
+            handlers.onTeamModelQuote?.(quote);
+            return;
+        }
         if (payload.type === "agent_end") {
             return;
         }
@@ -766,10 +827,12 @@ export type AgentCancelState = "stopped" | "finished" | "pending";
  * 让界面显示与真实运行状态不一致。
  */
 export async function cancelAgentChat(canvasId: string, target?: { sessionId: string; requestId: string }): Promise<AgentCancelState | undefined> {
+    const team = teamAssistantSession(canvasId);
+    if (team) return (await cancelTeamAssistant(team, target)).state;
     const token = await ensureAgentUiSession();
     const response = await fetch(`${apiBaseURL}/assistant/cancel`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Beeftv-Ui-Session": token },
+        headers: { "Content-Type": "application/json", "X-Beeftv-Ui-Session": token, ...personalAccountHeadersFor(`${apiBaseURL}/assistant/cancel`) },
         body: JSON.stringify(target ? { canvasId, sessionId: target.sessionId, requestId: target.requestId } : { canvasId }),
     });
     const text = await response.text().catch(() => "");
@@ -786,10 +849,11 @@ export async function cancelAgentChat(canvasId: string, target?: { sessionId: st
 
 /** 补充已有回合，新增素材仍由后端校验授权，不创建新生成请求。 */
 export async function steerAgentChat(canvasId: string, sessionId: string, message: string, input: Pick<AgentChatRequest, "attachments" | "references" | "skills"> = {}): Promise<void> {
+    if (teamAssistantSession(canvasId)) throw new Error("团队助手处理中暂不支持补充消息。");
     const token = await ensureAgentUiSession();
     const response = await fetch(`${apiBaseURL}/assistant/steer`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Beeftv-Ui-Session": token },
+        headers: { "Content-Type": "application/json", "X-Beeftv-Ui-Session": token, ...personalAccountHeadersFor(`${apiBaseURL}/assistant/steer`) },
         body: JSON.stringify({ canvasId, sessionId, message, ...(input.references?.length ? { references: input.references } : {}), ...(input.attachments?.length ? { attachments: input.attachments.map(attachmentRequestValue) } : {}), ...(input.skills?.length ? { skills: input.skills.map(({ skillId, versionId, contentHash }) => ({ skillId, versionId, contentHash })) } : {}) }),
     });
     let payload: { code?: number; reason?: string; data?: { accepted?: boolean } } | null = null;

@@ -664,6 +664,53 @@ describe("bindBackendCanvasGenerationResult", () => {
         expect(useCanvasStore.getState().projects[0]?.nodes).toHaveLength(0);
     });
 
+    test("cleared media replay adopts the cleared server node without restoring history", async () => {
+        const stale = canvasNode("node-1", "清掉媒体", { taskId: "task-1", status: "success", content: "/api/resources/res-old/file", storageKey: "resource:res-old", assetId: "generation_old" });
+        const live = canvasProject("canvas-1", [stale], 6);
+        const cleared = canvasNode("node-1", "清掉媒体", { taskId: "task-1", status: "success" });
+        const server = canvasProject("canvas-1", [cleared], 7);
+        useCanvasStore.setState({ projects: [live] });
+        const nodesRef = { current: [stale] };
+
+        await bindBackendCanvasGenerationResult({
+            canvasId: "canvas-1",
+            nodeId: "node-1",
+            task: succeededTask(),
+            isCurrent: () => true,
+            nodesRef,
+            setNodes: (value) => {
+                nodesRef.current = typeof value === "function" ? value(nodesRef.current) : value;
+            },
+            runtime: {
+                hydrateOutputs: async () => undefined,
+                persistDocument: async () => undefined,
+                bindOutput: async (input) => ({
+                    op: "canvas.task.bind",
+                    opId: input.operationId,
+                    replayed: true,
+                    revision: 7,
+                    result: bindReceipt(server, "node-1", {
+                        bindingStatus: "cleared",
+                        historical: { taskId: "task-1", content: "/api/resources/res-old/file", storageKey: "resource:res-old", assetId: "generation_old" },
+                        content: undefined,
+                        storageKey: undefined,
+                        assetId: undefined,
+                    }),
+                }),
+                adoptConfirmedProjection: async (project) => {
+                    useCanvasStore.setState({ projects: [project] });
+                    return project;
+                },
+            },
+        });
+
+        expect(nodesRef.current[0]?.metadata?.taskId).toBe("task-1");
+        expect(nodesRef.current[0]?.metadata?.content).toBeUndefined();
+        expect(nodesRef.current[0]?.metadata?.storageKey).toBeUndefined();
+        expect(useCanvasStore.getState().projects[0]?.nodes[0]?.metadata?.content).toBeUndefined();
+        expect(useCanvasStore.getState().projects[0]?.revision).toBe(7);
+    });
+
     test("missing receipt canvas throws instead of confirming a local snapshot revision", async () => {
         const bound = canvasNode("node-1", "手工标题", { taskId: "task-1", status: "loading" });
         useCanvasStore.setState({ projects: [canvasProject("canvas-1", [bound], 3)] });

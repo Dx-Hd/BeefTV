@@ -85,15 +85,23 @@ export default defineConfig({
         // The in-app plugin guide renders the docs site page, the single source.
         fs: { allow: [searchForWorkspaceRoot(webDir), resolve(webDir, "../docs/content/docs/plugins"), resolve(webDir, "../plugin-packages")] },
         proxy: {
+            // 后端操作层与账号接口都校验 Origin 与 Host 完全一致（含端口）；
+            // 保留浏览器原始 Host，避免 changeOrigin 改写成后端端口后把同源 UI 误判为跨域。
             "/api/ops": {
                 target: apiProxyTarget,
-                changeOrigin: true,
+                changeOrigin: false,
                 xfwd: true,
                 ...(Object.keys(opsProxyHeaders).length > 0 ? { headers: opsProxyHeaders } : {}),
             },
+            "/api/team": {
+                target: apiProxyTarget,
+                changeOrigin: false,
+                xfwd: true,
+                ...(Object.keys(apiProxyHeaders).length > 0 ? { headers: apiProxyHeaders } : {}),
+            },
             "/api": {
                 target: apiProxyTarget,
-                changeOrigin: true,
+                changeOrigin: false,
                 xfwd: true,
                 ...(Object.keys(apiProxyHeaders).length > 0 ? { headers: apiProxyHeaders } : {}),
             },
@@ -110,6 +118,7 @@ export default defineConfig({
         // and a direct refresh of the asset library can return 404.
         assetsDir: "static",
         rolldownOptions: {
+            input: { app: resolve(webDir, "index.html"), team: resolve(webDir, "team.html") },
             output: {
                 strictExecutionOrder: true,
                 codeSplitting: {

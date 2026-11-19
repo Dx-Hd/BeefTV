@@ -19,7 +19,7 @@ const (
 )
 
 const (
-	DefaultBrandName = "BeefTV"
+	DefaultBrandName = "DXTV"
 	DefaultBrandSlug = "beeftv"
 	DefaultSkinID    = "classic"
 	DefaultLogoURL   = "/logo.svg"

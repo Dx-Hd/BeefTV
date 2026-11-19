@@ -8,6 +8,14 @@ export const receipt = {
     failLocal: () => {}, failRemote: () => {},
 };
 
+export function collectCanvasTimelineRenderSources(project: TimelineProject) {
+    return project.clips.filter((clip) => clip.directMedia).map((clip, index) => ({ nodeId: clip.nodeId, fileName: `input-${index}.mp4`, durationMs: clip.durationMs, storageKey: clip.directMedia?.storageKey, url: clip.directMedia?.url || clip.directMedia?.dataUrl || clip.directMedia?.content }));
+}
+export function teamTimelinePreviewSources<T, U>(clips: T, nodes: U) { return { clips, nodes }; }
+export function captureTimelineExportSession() { return undefined; }
+export function requireTimelineExportSession(_session: undefined, signal?: AbortSignal) { signal?.throwIfAborted(); }
+export async function saveTimelineExportBlob() { receipt.downloads++; return "saved" as const; }
+
 export function exportTimelineToMp4(_project: TimelineProject, sources: TimelineRenderSource[], options: { signal?: AbortSignal }) {
     receipt.local.push(sources);
     return new Promise<Blob>((_resolve, reject) => {

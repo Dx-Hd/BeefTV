@@ -6,7 +6,7 @@ import { bindingForConnectedNode, storyboardComposerContent, storyboardRowRefere
 import type { CanvasImageAngleParams } from "@/components/canvas/canvas-node-angle-dialog";
 import type { NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
 import { isFrameNode } from "@/lib/canvas/canvas-frame";
-import { nodeSizeFromRatio } from "@/lib/canvas/canvas-node-size";
+import { nodeSizeFromRatio, resizeEmptyVideoNode } from "@/lib/canvas/canvas-node-size";
 import { canvasNodeResourceId } from "@/lib/canvas/canvas-resource-id";
 import { canvasNodeMentionToken, canvasResourceMentionToken, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
@@ -24,7 +24,7 @@ export function createCanvasNode(type: CanvasNodeTypeId, position: Position, met
     const id = `${type}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const now = new Date().toISOString();
 
-    return normalizeCanvasMediaNodeSemantics({
+    const node = normalizeCanvasMediaNodeSemantics({
         id,
         type,
         title: spec.title,
@@ -40,6 +40,7 @@ export function createCanvasNode(type: CanvasNodeTypeId, position: Position, met
             ? { ...spec.metadata, ...metadata, storyboard: metadata?.storyboard || { rows: [1, 2, 3].map((shotNumber) => createStoryboardRow(shotNumber)), visibleColumns: ["shotNumber", "durationSeconds", "videoMotionPrompt", "dialogue", "assets"], referenceNodeIds: [] } }
             : { ...spec.metadata, ...metadata, ...(type === CanvasNodeType.Drawing ? { drawingId: metadata?.drawingId || `${id}-document` } : {}) },
     });
+    return resizeEmptyVideoNode(node, node.metadata?.size);
 }
 
 export function createStoryboardRow(shotNumber: number, patch: Partial<StoryboardRow> = {}): StoryboardRow {
@@ -189,10 +190,11 @@ const NODE_MODEL_GENERATION_PARAMS: ReadonlyArray<keyof CanvasNodeMetadata> = [
 export function applyNodeConfigPatch(node: CanvasNodeData, patch: Partial<CanvasNodeMetadata>) {
     const safePatch = patch || {};
     const nextPatch = resetGenerationParamsOnModelSwitch(node, safePatch);
-    const next = { ...node, metadata: { ...node.metadata, ...nextPatch } };
-    const spec = node.type === CanvasNodeType.Video ? NODE_DEFAULT_SIZE[CanvasNodeType.Video] : NODE_DEFAULT_SIZE[CanvasNodeType.Image];
-    const size = typeof safePatch.size === "string" && !node.metadata?.content ? nodeSizeFromRatio(safePatch.size, spec.width, spec.height) : null;
-    return size && (node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video) ? { ...next, ...size, position: { x: node.position.x + node.width / 2 - size.width / 2, y: node.position.y + node.height / 2 - size.height / 2 } } : next;
+    const resized = node.type === CanvasNodeType.Video && typeof safePatch.size === "string" ? resizeEmptyVideoNode(node, safePatch.size) : node;
+    const next = { ...resized, metadata: { ...node.metadata, ...nextPatch } };
+    const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
+    const size = node.type === CanvasNodeType.Image && typeof safePatch.size === "string" && !node.metadata?.content ? nodeSizeFromRatio(safePatch.size, spec.width, spec.height) : null;
+    return size ? { ...next, ...size, position: { x: node.position.x + node.width / 2 - size.width / 2, y: node.position.y + node.height / 2 - size.height / 2 } } : next;
 }
 
 // 切换模型（不同模型标识）时，节点级生成参数必须随旧模型一起失效，回落全局配置；
@@ -490,9 +492,20 @@ export function removeCanvasNodes(nodes: CanvasNodeData[], requestedIds: Set<str
         }
         expanded = previousSize !== removedIds.size + ownedIds.size;
     }
+    const nodesById = new Map(nodes.map((node) => [node.id, node]));
     const remainingNodes = nodes.filter((node) => !removedIds.has(node.id));
     const nextNodes = remainingNodes.map((node) => {
-        const detached = node.parentId && removedIds.has(node.parentId) ? { ...node, parentId: undefined } : node;
+        let detached = node;
+        if (node.parentId && removedIds.has(node.parentId)) {
+            let parentId: string | undefined = node.parentId;
+            const seen = new Set([node.id]);
+            while (parentId && removedIds.has(parentId) && !seen.has(parentId)) {
+                seen.add(parentId);
+                parentId = nodesById.get(parentId)?.parentId;
+            }
+            if (parentId && seen.has(parentId)) parentId = undefined;
+            detached = { ...node, parentId };
+        }
         const storyboard = detached.metadata?.storyboard;
         const cleaned = storyboard
             ? {

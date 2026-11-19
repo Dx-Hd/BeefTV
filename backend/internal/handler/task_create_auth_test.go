@@ -19,6 +19,7 @@ import (
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/repository"
 	localtask "infinite-canvas/backend/internal/task"
+	"infinite-canvas/backend/internal/taskruntime"
 )
 
 func TestRegisteredClientCannotCreatePaidTasksWithDesktopHeaders(t *testing.T) {
@@ -28,6 +29,7 @@ func TestRegisteredClientCannotCreatePaidTasksWithDesktopHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeHandlerTestDB(t, db)
 	if err = database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +154,7 @@ func TestHostedTaskCreateStillAllowsWorkspaceOwnerWithoutDesktopTrust(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeHandlerTestDB(t, db)
 	if err = database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}
@@ -181,6 +184,7 @@ func TestRegisteredClientCannotRetryPaidTasksWithDesktopHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeHandlerTestDB(t, db)
 	if err = database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}
@@ -259,6 +263,7 @@ func TestHostedTaskRetryStillAllowsWorkspaceOwnerWithoutDesktopTrust(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeHandlerTestDB(t, db)
 	if err = database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +293,7 @@ func seedRetryableFailedTask(t *testing.T, db *gorm.DB, userID, id string) {
 	t.Helper()
 	task := model.Task{
 		ID: id, UserID: userID, Type: "canvas_text",
-		Status: model.TaskStatusFailed, Stage: "任务失败", Error: "请求过于频繁",
+		Status: model.TaskStatusFailed, Stage: taskruntime.StageRequestNotSent, Error: "请求过于频繁",
 		Prompt:    "手工写一段分镜",
 		InputJSON: `{"mode":"text","prompt":"手工写一段分镜","config":{"channelId":"channel","model":"text-test"}}`,
 	}

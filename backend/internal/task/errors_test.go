@@ -115,6 +115,10 @@ func (s retryErrorStore) Retry(string, *model.Task, int) (*model.Task, error) {
 	return nil, s.err
 }
 
+func (s retryErrorStore) RetryWithGuard(string, *model.Task, int, *string, repository.TaskAdmissionGuard) (*model.Task, error) {
+	return nil, s.err
+}
+
 func TestMapTaskScopeErrorIgnoresOtherErrors(t *testing.T) {
 	if mapped := mapTaskScopeError(repository.ErrActiveTaskLimit); mapped != nil {
 		t.Fatalf("limit mapped = %v", mapped)

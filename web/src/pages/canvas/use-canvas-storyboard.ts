@@ -31,6 +31,12 @@ import { createGenerationTask, waitForGenerationTask } from "@/services/api/task
 import { skillRuntime } from "@/services/skill-runtime";
 import { submitStoryboardTask } from "@/services/storyboard-submission";
 import { getActiveUserScope } from "@/lib/user-scope";
+import { getTeamCanvasSession, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
+import { confirmCanvasGeneration, showTeamGenerationFeedback } from "./canvas-generation-preflight";
+import { teamBatchGenerationConfirmation } from "./team-canvas-generation-confirmation";
+import { teamVideoFrameSummary } from "./team-canvas-video-frames";
+import { useTeamStoryboardGeneration } from "./use-team-storyboard-generation";
+import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { modelDisplayName, resolveModelRequestConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { workspaceCapabilities } from "@/services/workspace-mode";
 import type { CanvasPageUiStoreHook } from "@/stores/canvas/use-canvas-page-ui-store";
@@ -45,6 +51,9 @@ import {
 type UseCanvasStoryboardOptions = {
     pageUi: CanvasPageUiStoreHook;
     projectId: string;
+    projectLoaded: boolean;
+    readLiveCanvasContent(): Pick<CanvasProject, "nodes" | "connections" | "chatSessions" | "activeChatId">;
+    saveCanvasProject(): Promise<boolean>;
     addedSkills: Skill[];
     nodesRef: { current: CanvasNodeData[] };
     connectionsRef: { current: CanvasConnection[] };
@@ -63,6 +72,9 @@ const NODE_STATUS_ERROR = "error" as const;
 export function useCanvasStoryboard({
     pageUi,
     projectId,
+    projectLoaded,
+    readLiveCanvasContent,
+    saveCanvasProject,
     addedSkills,
     nodesRef,
     connectionsRef,
@@ -78,16 +90,24 @@ export function useCanvasStoryboard({
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const storyboardRequests = useRef(new Set<string>());
     const storyboardLifetime = useRef(new AbortController());
+    const { generate: generateTeamScriptRows, restore: restoreTeamStoryboard } = useTeamStoryboardGeneration({ projectId, addedSkills, readLiveCanvasContent, saveCanvasProject, setNodes });
     useEffect(() => {
         const controller = new AbortController();
         storyboardLifetime.current = controller;
         return () => controller.abort();
     }, [projectId]);
+    useEffect(() => {
+        const team = getTeamCanvasSession();
+        if (!projectLoaded || !team || team.canvasId !== projectId || !team.auth.member.active || team.auth.member.role === "viewer") return;
+        const controller = new AbortController();
+        void restoreTeamStoryboard(controller.signal);
+        return () => controller.abort();
+    }, [projectId, projectLoaded, restoreTeamStoryboard]);
 
     const confirmGenerationSubmission = useCallback(async (count: number, model: string, taskLabel: string, costTargets: CostEstimateTarget[] = []) => {
         if (!count) return false;
         const cost = costTargets.length
-            ? await estimateGenerationCost(costTargets, storyboardLifetime.current.signal).then((estimate) => estimate.summary.text, () => "预计费用：暂时算不出，按所选渠道实际计费")
+            ? await estimateGenerationCost(costTargets, storyboardLifetime.current.signal).then((estimate) => estimate.summary.text, () => "预计积分：暂时无法计算")
             : "";
         return new Promise<boolean>((resolve) => {
             modal.confirm({
@@ -101,6 +121,28 @@ export function useCanvasStoryboard({
             });
         });
     }, [effectiveConfig, localMode, modal]);
+
+    const generateTeamStoryboardBatch = useCallback(async (mode: "image" | "video", prepareTargets: () => string[]) => {
+        const team = getTeamCanvasSession();
+        const signal = storyboardLifetime.current.signal;
+        try {
+            if (!team || team.canvasId !== projectId) throw new Error("当前团队画布已切换，请重新打开");
+            const { executeTeamStoryboardBatch } = await import("./team-canvas-generation-executor");
+            const result = await executeTeamStoryboardBatch({
+                session: team, mode, config: effectiveConfig, nodesRef, connectionsRef, setNodes, setConnections, prepareTargets, signal,
+                confirm: (quote) => confirmCanvasGeneration((callbacks) => modal.confirm({
+                    title: "确认团队分镜批量生成",
+                    content: teamBatchGenerationConfirmation(quote),
+                    okText: "确认生成", cancelText: "取消", centered: true, ...callbacks,
+                }), signal),
+            });
+            requireCurrentTeamCanvasSession(team);
+            if (result.recovered) modal.info({ title: "已核对原生成操作", content: "已恢复上次团队生成，请查看画布任务状态；本次没有重新生成。", okText: "知道了", centered: true });
+            else if (result.submitted) modal.info({ title: "分镜批量任务已提交", content: "请在画布中查看生成状态。", okText: "知道了", centered: true });
+        } catch (error) {
+            if (!signal.aborted) showTeamGenerationFeedback(modal, team, error, "团队分镜批量生成未完成", "团队分镜生成提示");
+        }
+    }, [connectionsRef, effectiveConfig, message, modal, nodesRef, projectId, setConnections, setNodes]);
 
     const updateScriptRows = useCallback((nodeId: string, updater: (rows: StoryboardRow[]) => StoryboardRow[]) => {
         setNodes((current) => {
@@ -139,6 +181,7 @@ export function useCanvasStoryboard({
     }, [nodesRef, replaceScriptRows]);
 
     const generateScriptRows = useCallback(async (nodeId: string, prompt: string, callerSignal?: AbortSignal) => {
+        if (getTeamCanvasSession()) return generateTeamScriptRows(nodeId, prompt, callerSignal);
         const scriptNode = nodesRef.current.find((node) => node.id === nodeId && node.type === CanvasNodeType.Script);
         if (!scriptNode || !prompt.trim()) return;
         if (storyboardRequests.current.has(nodeId) || scriptNode.metadata?.status === NODE_STATUS_LOADING) { message.warning("当前分镜正在处理，请等待原任务完成"); return false; }
@@ -268,7 +311,7 @@ export function useCanvasStoryboard({
             storyboardRequests.current.delete(nodeId);
             finishGenerationRequest(nodeId, requestController);
         }
-    }, [addedSkills, confirmGenerationSubmission, connectionsRef, effectiveConfig, finishGenerationRequest, isAiConfigReady, localMode, message, modal, nodesRef, projectId, replaceScriptRows, setNodes, startGenerationRequest]);
+    }, [addedSkills, confirmGenerationSubmission, connectionsRef, effectiveConfig, finishGenerationRequest, generateTeamScriptRows, isAiConfigReady, localMode, message, modal, nodesRef, projectId, replaceScriptRows, setNodes, startGenerationRequest]);
 
     const ensureScriptImageNodes = useCallback((nodeId: string, rowIds: string[]) => {
         const scriptNode = nodesRef.current.find((node) => node.id === nodeId && node.type === CanvasNodeType.Script);
@@ -338,7 +381,8 @@ export function useCanvasStoryboard({
         if (missing.length) return message.warning(`有 ${missing.length} 个镜头缺少画面描述或图片提示词`);
         const imageModel = buildGenerationConfig(effectiveConfig, undefined, "image").model;
         if (!isAiConfigReady(effectiveConfig, imageModel)) {
-            navigateToSettings({ continueCreation: true });
+            if (getTeamCanvasSession()) message.warning("当前没有可用的团队图片模型");
+            else navigateToSettings({ continueCreation: true });
             return;
         }
         const activeNodeIds = activeGenerationBatchNodeIds(scriptNode, "storyboard_image");
@@ -347,10 +391,20 @@ export function useCanvasStoryboard({
             return !imageNode?.metadata?.content && (!imageNode || !activeNodeIds.has(imageNode.id));
         });
         if (!targetRows.length) return message.info("所选分镜图已生成或正在生成");
+        if (getTeamCanvasSession()) {
+            if (targetRows.length > 24) return message.warning("团队分镜批量一次最多生成 24 个镜头");
+            await generateTeamStoryboardBatch("image", () => {
+                assertTeamStoryboardTargetsReady(nodeId, targetRows, "image", nodesRef.current);
+                const prepared = ensureScriptImageNodes(nodeId, targetRows.map((row) => row.id));
+                if (prepared.length !== targetRows.length) throw new Error("分镜内容已变化，请重新选择镜头");
+                return prepared.map((target) => target.node.id);
+            });
+            return;
+        }
         if (!await confirmGenerationSubmission(targetRows.length, imageModel, "图片生成", storyboardCostTargets(effectiveConfig, "image", scriptNode, targetRows, nodesRef.current, connectionsRef.current))) return;
         const targets = ensureScriptImageNodes(nodeId, targetRows.map((row) => row.id));
         if (enqueueGenerationBatch(nodeId, "storyboard_image", targets.map((target) => ({ rowId: target.row.id, nodeId: target.node.id })))) message.success("分镜图已加入生成队列");
-    }, [connectionsRef, effectiveConfig, enqueueGenerationBatch, ensureScriptImageNodes, confirmGenerationSubmission, isAiConfigReady, message, nodesRef]);
+    }, [connectionsRef, effectiveConfig, enqueueGenerationBatch, ensureScriptImageNodes, confirmGenerationSubmission, generateTeamStoryboardBatch, isAiConfigReady, message, nodesRef]);
 
     const createScriptVideoNodes = useCallback((nodeId: string, silent = false, rowIds?: string[]) => {
         const scriptNode = nodesRef.current.find((node) => node.id === nodeId && node.type === CanvasNodeType.Script);
@@ -407,7 +461,8 @@ export function useCanvasStoryboard({
     const createAndGenerateScriptVideos = useCallback(async (nodeId: string, rowIds?: string[]) => {
         const videoModel = buildGenerationConfig(effectiveConfig, undefined, "video").model;
         if (!isAiConfigReady(effectiveConfig, videoModel)) {
-            navigateToSettings({ continueCreation: true });
+            if (getTeamCanvasSession()) message.warning("当前没有可用的团队视频模型");
+            else navigateToSettings({ continueCreation: true });
             return;
         }
         let scriptNode = nodesRef.current.find((node) => node.id === nodeId && node.type === CanvasNodeType.Script);
@@ -422,6 +477,18 @@ export function useCanvasStoryboard({
         if (!targetRows.length) {
             if (describedRows.some((row) => row.videoNodeId && nodesRef.current.some((node) => node.id === row.videoNodeId && Boolean(node.metadata?.content)))) message.info("镜头视频已存在");
             else message.warning("请先补充镜头画面描述");
+            return;
+        }
+        if (getTeamCanvasSession()) {
+            if (targetRows.length > 24) return message.warning("团队分镜批量一次最多生成 24 个镜头");
+            await generateTeamStoryboardBatch("video", () => {
+                assertTeamStoryboardTargetsReady(nodeId, targetRows, "video", nodesRef.current);
+                createScriptVideoNodes(nodeId, true, targetRows.map((row) => row.id));
+                const current = nodesRef.current.find((node) => node.id === nodeId)?.metadata?.storyboard?.rows || [];
+                const ids = targetRows.map((row) => current.find((item) => item.id === row.id)?.videoNodeId || "");
+                if (ids.some((id) => !id)) throw new Error("分镜内容已变化，请重新选择镜头");
+                return ids;
+            });
             return;
         }
         const costTargets = scriptNode ? storyboardCostTargets(effectiveConfig, "text_to_video", scriptNode, targetRows, nodesRef.current, connectionsRef.current, videoModel) : [];
@@ -450,9 +517,31 @@ export function useCanvasStoryboard({
         setConnections(nextConnections);
         pageUi.getState().setSelectedNodeIds(new Set(targets.map((target) => target.videoNode.id)));
         if (enqueueGenerationBatch(nodeId, "storyboard_video", targets.map((target) => ({ rowId: target.row.id, nodeId: target.videoNode.id })))) message.success("镜头视频已加入生成队列");
-    }, [pageUi, projectId, connectionsRef, confirmGenerationSubmission, createScriptVideoNodes, effectiveConfig, enqueueGenerationBatch, isAiConfigReady, message, nodesRef, setConnections, setNodes]);
+    }, [pageUi, projectId, connectionsRef, confirmGenerationSubmission, createScriptVideoNodes, effectiveConfig, enqueueGenerationBatch, generateTeamStoryboardBatch, isAiConfigReady, message, nodesRef, setConnections, setNodes]);
 
     const createScriptActionBoards = useCallback(async (nodeId: string) => {
+        const team = getTeamCanvasSession();
+        if (team) {
+            const signal = storyboardLifetime.current.signal;
+            try {
+                if (team.canvasId !== projectId) throw new Error("当前团队画布已切换，请重新打开");
+                const { executeTeamActionBoards } = await import("./team-canvas-action-boards");
+                const result = await executeTeamActionBoards({
+                    session: team, scriptNodeId: nodeId, config: effectiveConfig, nodesRef, connectionsRef, setNodes, setConnections, signal,
+                    confirm: (quote) => confirmCanvasGeneration((callbacks) => modal.confirm({
+                        title: "确认团队动作拆分生成",
+                        content: teamBatchGenerationConfirmation(quote),
+                        okText: "确认生成", cancelText: "取消", centered: true, ...callbacks,
+                    }), signal),
+                });
+                requireCurrentTeamCanvasSession(team);
+                if (result.recovered) modal.info({ title: "已核对原生成操作", content: "已恢复上次团队生成，请查看画布任务状态；本次没有重新生成。", okText: "知道了", centered: true });
+                else if (result.submitted) modal.info({ title: "动作拆分任务已提交", content: "请在画布中查看生成状态。", okText: "知道了", centered: true });
+            } catch (error) {
+                if (!signal.aborted && getTeamCanvasSession() === team) showTeamGenerationFeedback(modal, team, error, "团队动作拆分未完成", "团队动作拆分提示");
+            }
+            return;
+        }
         const scriptNode = nodesRef.current.find((node) => node.id === nodeId && node.type === CanvasNodeType.Script);
         const rows = scriptNode?.metadata?.storyboard?.rows || [];
         if (!scriptNode || !rows.length) return;
@@ -497,9 +586,41 @@ export function useCanvasStoryboard({
         setNodes(nextNodes);
         setConnections(nextConnections);
         if (enqueueGenerationBatch(nodeId, "action_board", targets.map((target) => ({ rowId: target.row.id, nodeId: target.node.id })))) message.success("动作拆分板已加入生成队列");
-    }, [connectionsRef, confirmGenerationSubmission, effectiveConfig, enqueueGenerationBatch, isAiConfigReady, message, nodesRef, setConnections, setNodes]);
+    }, [connectionsRef, confirmGenerationSubmission, effectiveConfig, enqueueGenerationBatch, isAiConfigReady, message, modal, nodesRef, projectId, setConnections, setNodes]);
 
     const generateScriptVideos = useCallback(async (nodeId: string, rowIds: string[]) => {
+        const team = getTeamCanvasSession();
+        if (team) {
+            const signal = storyboardLifetime.current.signal;
+            try {
+                if (team.canvasId !== projectId) throw new Error("当前团队画布已切换，请重新打开");
+                const { executeTeamStoryboardFirstFrameVideos } = await import("./team-canvas-first-frame-video");
+                const result = await executeTeamStoryboardFirstFrameVideos({
+                    session: team, scriptNodeId: nodeId, rowIds, config: effectiveConfig, nodesRef, connectionsRef, setNodes, setConnections, readLiveCanvasContent, signal,
+                    confirm: (quote) => {
+                        const withAudio = quote.items.reduce((total, item) => total + (item.quote.pricing.generateAudio ? item.count : 0), 0);
+                        const frames = quote.items.flatMap((item, index) => {
+                            const detail = teamVideoFrameSummary(item.quote, nodesRef.current);
+                            return detail ? [`第 ${index + 1} 项：${detail}。`] : [];
+                        }).join("");
+                        return confirmCanvasGeneration((callbacks) => modal.confirm({
+                            title: "确认团队首帧视频生成",
+                            content: `本次使用指定首帧生成 ${quote.totalTasks} 个视频，预计使用 ${quote.totalPoints} 积分。有声 ${withAudio} 个，无声 ${quote.totalTasks - withAudio} 个。${frames}`,
+                            okText: "确认生成", cancelText: "取消", centered: true, ...callbacks,
+                        }), signal);
+                    },
+                });
+                requireCurrentTeamCanvasSession(team);
+                if (result.recovered) modal.info({ title: "已核对原生成操作", content: "已恢复上次团队生成，请查看画布任务状态；本次没有重新生成。", okText: "知道了", centered: true });
+                else if (result.submitted) modal.info({ title: "首帧视频任务已提交", content: "请在画布中查看生成状态。", okText: "知道了", centered: true });
+            } catch (error) {
+                if (!signal.aborted && getTeamCanvasSession() === team) showTeamGenerationFeedback(modal, team, error, "团队首帧视频生成未完成", "团队首帧视频提示", async (session, charges, check) => {
+                    const { syncTeamStoryboardFirstFrameRecovery } = await import("./team-canvas-first-frame-video");
+                    await syncTeamStoryboardFirstFrameRecovery(session, charges, readLiveCanvasContent, check);
+                });
+            }
+            return;
+        }
         let scriptNode = nodesRef.current.find((node) => node.id === nodeId && node.type === CanvasNodeType.Script);
         const rows = (scriptNode?.metadata?.storyboard?.rows || []).filter((row) => rowIds.includes(row.id));
         if (!scriptNode || !rows.length) return;
@@ -552,7 +673,7 @@ export function useCanvasStoryboard({
         setNodes(nextNodes);
         setConnections(nextConnections);
         if (enqueueGenerationBatch(nodeId, "storyboard_video", targets.map((target) => ({ rowId: target.row.id, nodeId: target.node.id })))) message.success("镜头视频已加入生成队列");
-    }, [connectionsRef, confirmGenerationSubmission, createScriptVideoNodes, effectiveConfig, enqueueGenerationBatch, isAiConfigReady, message, nodesRef, setConnections, setNodes]);
+    }, [connectionsRef, confirmGenerationSubmission, createScriptVideoNodes, effectiveConfig, enqueueGenerationBatch, isAiConfigReady, message, modal, nodesRef, projectId, readLiveCanvasContent, setConnections, setNodes]);
 
     return {
         addScriptRow,
@@ -568,6 +689,21 @@ export function useCanvasStoryboard({
         updateScriptRow,
         updateScriptRows,
     };
+}
+
+export function assertTeamStoryboardTargetsReady(sourceNodeId: string, expectedRows: StoryboardRow[], kind: "image" | "video", nodes: CanvasNodeData[]) {
+    const source = nodes.find((node) => node.id === sourceNodeId && node.type === CanvasNodeType.Script);
+    const rows = source?.metadata?.storyboard?.rows || [];
+    const current = expectedRows.map((row) => rows.find((item) => item.id === row.id));
+    if (!source || current.some((row) => !row) || JSON.stringify(current) !== JSON.stringify(expectedRows)) throw new Error("分镜内容已变化，请重新选择镜头");
+    for (const row of expectedRows) {
+        const id = kind === "image" ? row.imageNodeId : row.videoNodeId;
+        const node = id ? nodes.find((item) => item.id === id) : undefined;
+        if (!node) continue;
+        const meta = node.metadata;
+        if (node.type !== kind || meta?.taskId || meta?.taskClientOperationId || meta?.storageKey || meta?.content || meta?.status === "loading" || meta?.generationSubmissionState || meta?.taskStatus === "queued" || meta?.taskStatus === "running") throw new Error("分镜节点已有结果或未决任务，请先核对");
+        if (kind === "video" && (meta?.videoStartFrameNodeId || meta?.videoEndFrameNodeId || meta?.videoMiddleFrameNodeId || (meta?.videoEditOperation && meta.videoEditOperation !== "text_to_video"))) throw new Error("指定首帧及视频高级模式暂不支持团队分镜批量生成");
+    }
 }
 
 function invalidateEditedPromptVariables(previous: StoryboardRow | undefined, next: StoryboardRow) {

@@ -1,4 +1,6 @@
 import { useMemo } from "react";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
+import { teamFixedVideoAudio, useTeamCanvasCatalog, type TeamCanvasCatalog } from "@/services/team-canvas-models";
 import type { MediaCapabilities } from "@/lib/media-capabilities";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
@@ -346,6 +348,7 @@ export function channelHasGenerationCredential(channel: Pick<ModelChannel, "id" 
 }
 
 function isAiConfigReady(config: AiConfig, model: string) {
+    if (getTeamCanvasSession()) return selectableModelsByCapability(config).includes(model);
     const channel = resolveModelChannel(config, model);
     return Boolean(model.trim() && channel.baseUrl.trim() && channelHasGenerationCredential(channel, model));
 }
@@ -621,10 +624,44 @@ function normalizeSelectedModel(value: string, channels: ModelChannel[], options
     return options.find((option) => !seedancePortraitModel(option)) || "";
 }
 
+export function teamCanvasModelConfig(catalog: TeamCanvasCatalog): AiConfig {
+    const channels = new Map<string, ModelChannel>();
+    for (const item of catalog.models) {
+        const decoded = decodeChannelModel(item.modelKey);
+        if (!decoded?.channelId || !decoded.model) continue;
+        let channel = channels.get(decoded.channelId);
+        if (!channel) {
+            channel = { id: decoded.channelId, name: "团队模型", baseUrl: "", apiKey: "", apiFormat: "openai", models: [], modelProfiles: [], scope: "system", enabled: true };
+            channels.set(decoded.channelId, channel);
+        }
+        if (channel.models.includes(decoded.model)) continue;
+        channel.models.push(decoded.model);
+        channel.modelProfiles!.push({ model: decoded.model, displayName: item.displayName, capability: item.capability, protocol: normalizeModelProtocol(item.protocol), capabilityConfig: item.capabilityConfig, videoCapabilitiesVersion: item.videoCapabilitiesVersion, authType: "none" });
+    }
+    const models = catalog.models.map((item) => item.modelKey);
+    const first = (kind: TeamCanvasCatalog["models"][number]["capability"]) => catalog.models.find((item) => item.capability === kind)?.modelKey || "";
+    const imageModel = first("image"), videoModel = first("video"), audioModel = first("audio"), textModel = first("text");
+    const imageRate = catalog.imageRates.find((item) => item.modelKey === imageModel);
+    const videoRate = catalog.videoRates.find((item) => item.modelKey === videoModel);
+    const audioRate = catalog.audioRates.find((item) => item.modelKey === audioModel);
+    return {
+        ...defaultConfig, baseUrl: "", apiKey: "", channels: [...channels.values()], models,
+        imageModel, videoModel, audioModel, textModel, model: imageModel || videoModel || audioModel || textModel,
+        imageModels: catalog.models.filter((item) => item.capability === "image").map((item) => item.modelKey),
+        videoModels: catalog.models.filter((item) => item.capability === "video").map((item) => item.modelKey),
+        audioModels: catalog.models.filter((item) => item.capability === "audio").map((item) => item.modelKey),
+        textModels: catalog.models.filter((item) => item.capability === "text").map((item) => item.modelKey), size: imageRate?.size || "1:1", quality: imageRate?.quality || "auto",
+        vquality: videoRate?.resolution || "720p", videoGenerateAudio: String(teamFixedVideoAudio(catalog.models.find((item) => item.modelKey === videoModel)) ?? false), videoWatermark: "false",
+        audioVoice: audioRate?.voice || "", audioFormat: audioRate?.format || "mp3",
+    };
+}
+
 export function useEffectiveConfig() {
     const config = useConfigStore((state) => state.config);
     const customChannelsEnabled = useUserStore((state) => state.features.customChannelsEnabled);
-    return useMemo(() => effectiveConfigForCustomChannels(config, customChannelsEnabled), [config, customChannelsEnabled]);
+    const team = getTeamCanvasSession();
+    const catalog = useTeamCanvasCatalog(team);
+    return useMemo(() => team ? teamCanvasModelConfig(catalog) : effectiveConfigForCustomChannels(config, customChannelsEnabled), [team, catalog, config, customChannelsEnabled]);
 }
 
 export function effectiveConfigForCustomChannels(config: AiConfig, customChannelsEnabled: boolean): AiConfig {

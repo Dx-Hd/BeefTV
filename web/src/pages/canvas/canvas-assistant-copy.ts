@@ -133,6 +133,10 @@ export type AssistantProductionProposalParts = {
     footer: string;
 };
 
+function pointEstimateText(text?: string): string {
+    return text && text.includes("积分") && !/[¥￥$]|CNY|RMB|USD|元|美元/i.test(text) ? text : "";
+}
+
 const PROPOSAL_PARAMETER_LABELS: Record<string, string> = {
     size: "画幅",
     quality: "质量",
@@ -165,10 +169,10 @@ export function assistantOrderTargetLines(proposal: AssistantGenerationProposal,
         const refs = (t.referenceNodeIds || []).map((id) => targets.find((item) => item.nodeId === id)?.title || "已有参考素材");
         const modelLabel = t.model || t.modelKey?.split("::").pop() || proposal.model;
         return [
-            `${t.title || t.nodeId} · ${modelLabel} · ${t.parameters?.count || "1"} 个`,
+            `${t.title || t.nodeId} · ${modelLabel} · ${t.kind === "video" ? "1" : t.parameters?.count || "1"} 个`,
             ...(params ? [params] : []),
             ...(refs.length ? [`参考：${refs.join("、")}`] : []),
-            ...(awaitingConfirmation && t.estimate?.text ? [`费用：${t.estimate.text}`] : []),
+            ...(awaitingConfirmation && pointEstimateText(t.estimate?.text) ? [pointEstimateText(t.estimate?.text)] : []),
             `${t.kind === "audio" ? "台词" : "提示词"}：${t.prompt}`,
         ].join("\n");
     });
@@ -185,7 +189,7 @@ export function assistantProductionProposalParts(
     const videos = targets.filter(t => t.kind === "video");
     const audio = targets.filter(t => t.kind === "audio");
     const labels = PROPOSAL_PARAMETER_LABELS;
-    const priceSummary = awaitingConfirmation ? proposal.production.estimate?.text : "";
+    const priceSummary = awaitingConfirmation ? pointEstimateText(proposal.production.estimate?.text) : "";
     const header = `整片制作方案：${images} 张图片、${videos.length} 段视频、${audio.length} 段配音${priceSummary ? `\n${priceSummary}` : ""}`;
     const targetLines = targets.map((t) => {
         const params = Object.entries(t.parameters).filter(([key]) => labels[key]).map(([key,value]) => {
@@ -195,17 +199,15 @@ export function assistantProductionProposalParts(
             return `${labels[key]}：${display}`;
         }).join(" · ");
         const refs = t.referenceNodeIds.map(id => targets.find(item => item.nodeId === id)?.title || "已有参考素材");
-        const estimate = awaitingConfirmation ? t.estimate?.text : "";
-        return `${t.title} · ${t.modelKey.split("::").pop()} · ${t.parameters.count || "1"} 个\n${params}${refs.length ? `\n参考：${refs.join("、")}` : ""}${estimate ? `\n费用：${estimate}` : ""}\n${t.kind === "audio" ? "台词" : "提示词"}：${t.prompt}`;
+        const estimate = awaitingConfirmation ? pointEstimateText(t.estimate?.text) : "";
+        return `${t.title} · ${t.modelKey.split("::").pop()} · ${t.kind === "video" ? "1" : t.parameters.count || "1"} 个\n${params}${refs.length ? `\n参考：${refs.join("、")}` : ""}${estimate ? `\n${estimate}` : ""}\n${t.kind === "audio" ? "台词" : "提示词"}：${t.prompt}`;
     });
     const footer = awaitingConfirmation ? "确认后按此方案生成素材，并自动完成声音、字幕和剪辑（可点击下方按钮或直接发送「确认」开始）。素材按所选渠道计费；失败后确认新方案重新生成也会重新计费，新增或修改生成内容时会重新确认。" : "";
     return { header, targetLines, footer };
 }
 
-/** 提议可能来自自建渠道，不能把所有费用都归到 BeefTV 官方算力。没有后端估算的旧提议仍显示渠道单价。 */
 export function assistantProposalText(
     proposal: AssistantGenerationProposal,
-    priceLines: string[] = [],
     awaitingConfirmation = true,
 ): string {
     const count = proposal.nodeIds?.length ?? 0;
@@ -215,8 +217,9 @@ export function assistantProposalText(
     }
     const target = proposal.kind === "video" ? "视频" : proposal.kind === "audio" ? "音频" : "图片";
     const title = `为 ${count} 个节点生成${target} · ${seedancePortraitLabel(proposal.model) || proposal.model}`;
-    const prices = proposal.estimate?.text ? [proposal.estimate.text] : priceLines;
-    return awaitingConfirmation ? `${title}\n${prices.length ? prices.join("\n") + "\n" : ""}确认后开始，按所选渠道计费。` : title;
+    const estimate = pointEstimateText(proposal.estimate?.text);
+    const videoScope = proposal.kind === "video" ? "每个节点生成 1 份视频；画布中的视频份数设置不适用于此提案。\n" : "";
+    return awaitingConfirmation ? `${title}\n${videoScope}${estimate ? estimate + "\n" : "积分暂不可用\n"}确认后开始，按所选渠道计费。` : title;
 }
 
 /** Match the submitted proposal, including fan-out images; old results on the source node are not receipts. */

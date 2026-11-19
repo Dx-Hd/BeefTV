@@ -1,3 +1,5 @@
+import { App } from "antd";
+import { canonicalize } from "json-canonicalize";
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 
 import type { CanvasAppearance } from "@/lib/canvas/canvas-appearance";
@@ -74,6 +76,7 @@ export function useCanvasHistory({
     setBackgroundMode,
     setShowImageInfo,
 }: UseCanvasHistoryOptions) {
+    const { message } = App.useApp();
     const historyRef = useRef<{ past: CanvasHistoryPatch[]; future: CanvasHistoryPatch[] }>({ past: [], future: [] });
     const lastHistoryRef = useRef<CanvasHistorySnapshot | null>(null);
     const historyCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -134,11 +137,9 @@ export function useCanvasHistory({
      * 三件事必须一起做，否则用户按 Ctrl+Z 会倒退外部刚写入的内容：
      * 1. 仍在防抖窗口内的本地编辑先按原样落成历史（只用合并前的编辑器状态，
      *    绝不把外部内容算成用户这次编辑）；
-     * 2. 基线推进到合并后的快照；
-     * 3. 用既有的 applyingHistoryRef 机制跳过这次由外部内容引起的状态变化，
-     *    否则防抖提交会把「外部变化」再记成一条可撤销的用户编辑。
+     * 2. 基线推进到合并后的快照，让后续渲染只记录真正的新编辑。
      */
-    const adoptExternalSnapshot = useCallback((overrides: Pick<CanvasHistorySnapshot, "nodes" | "connections">) => {
+    const adoptExternalSnapshot = useCallback((overrides: Pick<CanvasHistorySnapshot, "nodes" | "connections"> & Partial<Pick<CanvasHistorySnapshot, "chatSessions" | "activeChatId">>) => {
         if (historyCommitTimerRef.current) {
             clearTimeout(historyCommitTimerRef.current);
             historyCommitTimerRef.current = null;
@@ -148,32 +149,46 @@ export function useCanvasHistory({
                 if (pendingPatch) historyRef.current.past = [...historyRef.current.past.slice(-49), pendingPatch];
             }
         }
-        applyingHistoryRef.current = true;
-        if (applyTimerRef.current) clearTimeout(applyTimerRef.current);
-        applyTimerRef.current = setTimeout(() => {
-            applyingHistoryRef.current = false;
-            applyTimerRef.current = null;
-        }, 300);
-        lastHistoryRef.current = { ...createHistorySnapshot(), nodes: overrides.nodes, connections: overrides.connections };
+        lastHistoryRef.current = { ...createHistorySnapshot(), ...overrides };
         historyRef.current.future = [];
         setHistoryState({ canUndo: historyRef.current.past.length > 0, canRedo: false });
     }, [createHistorySnapshot]);
 
+    const flushPendingHistory = useCallback(() => {
+        if (!historyCommitTimerRef.current || !lastHistoryRef.current) return;
+        clearCommitTimer();
+        const current = createHistorySnapshot();
+        const patch = createCanvasHistoryPatch(lastHistoryRef.current, current);
+        lastHistoryRef.current = current;
+        if (patch) {
+            historyRef.current.past = [...historyRef.current.past.slice(-49), patch];
+            historyRef.current.future = [];
+        }
+    }, [clearCommitTimer, createHistorySnapshot]);
+
     const undoCanvas = useCallback(() => {
-        const patch = historyRef.current.past.pop();
+        flushPendingHistory();
+        const patch = historyRef.current.past.at(-1);
         const current = lastHistoryRef.current;
         if (!patch || !current) return;
+        const next = applyCanvasHistoryPatch(current, patch, "before");
+        if (!next) { void message.warning("画布已被其他操作修改，无法安全撤销这一步"); return; }
+        historyRef.current.past.pop();
         historyRef.current.future.push(patch);
-        applyHistorySnapshot(applyCanvasHistoryPatch(current, patch, "before"));
-    }, [applyHistorySnapshot]);
+        applyHistorySnapshot(next);
+    }, [applyHistorySnapshot, flushPendingHistory, message]);
 
     const redoCanvas = useCallback(() => {
-        const patch = historyRef.current.future.pop();
+        flushPendingHistory();
+        const patch = historyRef.current.future.at(-1);
         const current = lastHistoryRef.current;
         if (!patch || !current) return;
+        const next = applyCanvasHistoryPatch(current, patch, "after");
+        if (!next) { void message.warning("画布已被其他操作修改，无法安全重做这一步"); return; }
+        historyRef.current.future.pop();
         historyRef.current.past.push(patch);
-        applyHistorySnapshot(applyCanvasHistoryPatch(current, patch, "after"));
-    }, [applyHistorySnapshot]);
+        applyHistorySnapshot(next);
+    }, [applyHistorySnapshot, flushPendingHistory, message]);
 
     const getHistoryCleanupContext = useCallback(() => ({ history: historyRef.current, lastHistory: lastHistoryRef.current }), []);
 
@@ -218,7 +233,7 @@ function snapshotsShareReferences(before: CanvasHistorySnapshot, after: CanvasHi
         && before.showImageInfo === after.showImageInfo;
 }
 
-function createCanvasHistoryPatch(before: CanvasHistorySnapshot, after: CanvasHistorySnapshot): CanvasHistoryPatch | null {
+export function createCanvasHistoryPatch(before: CanvasHistorySnapshot, after: CanvasHistorySnapshot): CanvasHistoryPatch | null {
     const patch: CanvasHistoryPatch = {};
     patch.nodes = createEntityPatch(before.nodes, after.nodes);
     patch.connections = createEntityPatch(before.connections, after.connections);
@@ -252,8 +267,14 @@ function createEntityPatch<T extends { id: string }>(before: T[], after: T[]): E
     };
 }
 
-function applyCanvasHistoryPatch(snapshot: CanvasHistorySnapshot, patch: CanvasHistoryPatch, side: "before" | "after"): CanvasHistorySnapshot {
-    return {
+export function applyCanvasHistoryPatch(snapshot: CanvasHistorySnapshot, patch: CanvasHistoryPatch, side: "before" | "after"): CanvasHistorySnapshot | null {
+    const expected = side === "before" ? "after" : "before";
+    if (!entityPatchMatches(snapshot.nodes, patch.nodes, expected) || !entityPatchMatches(snapshot.connections, patch.connections, expected) || !entityPatchMatches(snapshot.chatSessions, patch.chatSessions, expected)
+        || (patch.activeChatId && !historyValuesEqual(snapshot.activeChatId, patch.activeChatId[expected]))
+        || (patch.canvasAppearance && !historyValuesEqual(snapshot.canvasAppearance, patch.canvasAppearance[expected]))
+        || (patch.backgroundMode && snapshot.backgroundMode !== patch.backgroundMode[expected])
+        || (patch.showImageInfo && snapshot.showImageInfo !== patch.showImageInfo[expected])) return null;
+    const next = {
         nodes: patch.nodes ? applyEntityPatch(snapshot.nodes, patch.nodes, side) : snapshot.nodes,
         connections: patch.connections ? applyEntityPatch(snapshot.connections, patch.connections, side) : snapshot.connections,
         chatSessions: patch.chatSessions ? applyEntityPatch(snapshot.chatSessions, patch.chatSessions, side) : snapshot.chatSessions,
@@ -262,6 +283,39 @@ function applyCanvasHistoryPatch(snapshot: CanvasHistorySnapshot, patch: CanvasH
         backgroundMode: patch.backgroundMode ? patch.backgroundMode[side] : snapshot.backgroundMode,
         showImageInfo: patch.showImageInfo ? patch.showImageInfo[side] : snapshot.showImageInfo,
     };
+    return historyGraphIsValid(next.nodes, next.connections) ? next : null;
+}
+
+function historyValuesEqual(a: unknown, b: unknown) {
+    if (a === b) return true;
+    if (a == null || b == null) return false;
+    return canonicalize(a) === canonicalize(b);
+}
+
+function entityPatchMatches<T extends { id: string }>(current: T[], patch: EntityPatch<T> | undefined, expected: "before" | "after") {
+    if (!patch) return true;
+    const byId = new Map(current.map((item) => [item.id, item]));
+    if (!patch.changes.every((change) => historyValuesEqual(byId.get(change.id), change[expected]))) return false;
+    const order = expected === "before" ? patch.beforeOrder : patch.afterOrder;
+    if (!order) return true;
+    const tracked = new Set(order);
+    return historyValuesEqual(current.filter((item) => tracked.has(item.id)).map((item) => item.id), order.filter((id) => byId.has(id)));
+}
+
+function historyGraphIsValid(nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    if (byId.size !== nodes.length || connections.some((edge) => !byId.has(edge.fromNodeId) || !byId.has(edge.toNodeId))) return false;
+    for (const node of nodes) {
+        const visited = new Set([node.id]);
+        let parentId = node.parentId;
+        while (parentId) {
+            const parent = byId.get(parentId);
+            if (!parent || parent.type !== "frame" || visited.has(parentId)) return false;
+            visited.add(parentId);
+            parentId = parent.parentId;
+        }
+    }
+    return true;
 }
 
 function applyEntityPatch<T extends { id: string }>(current: T[], patch: EntityPatch<T>, side: "before" | "after") {
@@ -272,8 +326,19 @@ function applyEntityPatch<T extends { id: string }>(current: T[], patch: EntityP
         else byId.delete(change.id);
     });
 
-    // 成员增删时按补丁记录恢复精确顺序；仅内容变化时保留当前顺序，避免无意义数组抖动。
     const order = side === "before" ? patch.beforeOrder : patch.afterOrder;
     if (!order) return current.map((item) => byId.get(item.id)).filter((item): item is T => Boolean(item));
-    return order.map((id) => byId.get(id)).filter((item): item is T => Boolean(item));
+    const ordered = order.map((id) => byId.get(id)).filter((item): item is T => Boolean(item));
+    const tracked = new Set(order);
+    let next = 0;
+    const result: T[] = [];
+    // 外部加入的实体不在旧顺序中，保留它们当前的相对位置。
+    for (const item of current) {
+        if (!byId.has(item.id)) continue;
+        if (tracked.has(item.id)) {
+            if (next < ordered.length) result.push(ordered[next++]);
+        } else result.push(byId.get(item.id)!);
+    }
+    result.push(...ordered.slice(next));
+    return result;
 }

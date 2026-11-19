@@ -5,6 +5,7 @@ import { FullScreenLoader } from "@/components/ui/aceternity/full-screen-loader"
 import { WorkspaceErrorState } from "@/components/layout/workspace-state";
 import { appPathname } from "@/lib/app-routing";
 import { isEmbeddedRuntime } from "@/lib/embedded-runtime";
+import { isPersonalAccountWorkspace } from "@/lib/runtime-mode";
 import { preloadWorkspaceRoute } from "@/lib/workspace-route-modules";
 import { applyUserSession, localWorkspaceConfig } from "@/lib/user-session";
 import { getWorkspaceBootstrap, type WorkspaceBootstrapPayload } from "@/services/api/workspace";
@@ -28,7 +29,7 @@ export function WorkspaceBootstrapHydrator({ children }: { children: ReactNode }
         void initializeWorkspaceState({
             loadWorkspace,
             createLocalWorkspace: () => {
-                if (isEmbeddedRuntime()) throw new Error("无法读取当前嵌入工作区");
+                if (isEmbeddedRuntime() || isPersonalAccountWorkspace()) throw new Error("无法读取当前工作区");
                 return createLocalWorkspacePayload();
             },
             applySession: async (payload) => {

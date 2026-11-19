@@ -45,7 +45,7 @@ describe("LibTV canvas navigation dock", () => {
 
     test("renders the LibTV move/grab menu with active state and shortcuts", () => {
         const html = renderToStaticMarkup(
-            <CanvasModeMenu canvasTool="move" x={120} onSelect={() => {}} />,
+            <CanvasModeMenu canvasTool="move" y={120} onSelect={() => {}} />,
         );
 
         expect(html).toContain('role="menu"');

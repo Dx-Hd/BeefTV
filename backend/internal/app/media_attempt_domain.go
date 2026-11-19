@@ -61,6 +61,9 @@ func (p attemptRuntime) Receipts(ctx context.Context) context.Context {
 	return bindRequestReceipts(ctx)
 }
 func (p attemptRuntime) HasAccounting() bool { return p.s.coordinator != nil }
+func (p attemptRuntime) TeamMediaSkillSendPort() generation.TeamMediaSkillSendPort {
+	return p.s.TeamMediaSkillSendPort()
+}
 
 type attemptCompletion struct{ s *Service }
 

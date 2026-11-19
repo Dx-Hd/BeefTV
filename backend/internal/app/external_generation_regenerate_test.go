@@ -8,12 +8,31 @@ import (
 	"infinite-canvas/backend/internal/assistantturns"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/operations"
+	localtask "infinite-canvas/backend/internal/task"
 )
 
 func regenerateExternalNode(t *testing.T, svc *Service, r *operations.Registry, canvasID, nodeID, operationID string, caller operations.Caller) (operations.Result, error) {
 	t.Helper()
 	params, _ := json.Marshal(map[string]any{"canvasId": canvasID, "nodeIds": []string{nodeID}, "expectedRevision": canvasRevisionOf(t, svc, canvasID), "expectedModelConfigRevision": 1})
 	return r.Execute(operations.Request{Op: "canvas.generation.regenerate", OpID: operationID, UserID: "local", Caller: caller, Params: params})
+}
+
+// markRegenerationImageReady models a succeeded task whose output has actually
+// been saved; a succeeded status alone may still be waiting for delivery.
+func markRegenerationImageReady(t *testing.T, svc *Service, taskID string) {
+	t.Helper()
+	updateTask(t, svc, taskID, map[string]any{"status": model.TaskStatusSucceeded})
+	resourceID := "saved-" + taskID
+	if err := svc.Database().Create(&model.Resource{ID: resourceID, UserID: "local", Kind: "image", MimeType: "image/png", Status: model.ResourceStatusReady}).Error; err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(localtask.CanonicalOutput{OutputIndex: 0, MediaType: "image", ResourceID: resourceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Database().Create(&model.Result{ID: "saved-result-" + taskID, UserID: "local", TaskID: taskID, Kind: localtask.ResultKindGenerationOutput, Payload: string(payload)}).Error; err != nil {
+		t.Fatal(err)
+	}
 }
 
 // 已成功的节点由 regenerate 原地重做：旧任务保留，节点交给新任务。
@@ -23,7 +42,7 @@ func TestRegenerateReplacesSucceededNodeInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldTaskID, _ := readProgressNodeMeta(t, svc, canvasID, "image")["taskId"].(string)
-	updateTask(t, svc, oldTaskID, map[string]any{"status": model.TaskStatusSucceeded})
+	markRegenerationImageReady(t, svc, oldTaskID)
 	mutateProgressNode(t, svc, canvasID, "image", func(meta map[string]any) {
 		meta["status"], meta["content"] = "success", "https://example.invalid/old.png"
 	})
@@ -59,7 +78,7 @@ func TestRegenerateFailureAfterSucceededNodeIsWrittenBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldTaskID, _ := readProgressNodeMeta(t, svc, canvasID, "image")["taskId"].(string)
-	updateTask(t, svc, oldTaskID, map[string]any{"status": model.TaskStatusSucceeded})
+	markRegenerationImageReady(t, svc, oldTaskID)
 	mutateProgressNode(t, svc, canvasID, "image", func(meta map[string]any) {
 		meta["status"], meta["content"] = "success", "https://example.invalid/old.png"
 	})
@@ -117,6 +136,7 @@ func TestRegenerateKeepsUnfinishedNode(t *testing.T) {
 		{name: "running", task: map[string]any{"status": model.TaskStatusRunning}},
 		{name: "provider may still return the result", task: map[string]any{"status": model.TaskStatusFailed, "provider_request_id": "upstream-job-1"}},
 		{name: "charge still being settled", task: map[string]any{"status": model.TaskStatusFailed, "beef_billing_state": "reserved"}},
+		{name: "succeeded without saved output", task: map[string]any{"status": model.TaskStatusSucceeded}},
 		{name: "downloading", task: map[string]any{"status": model.TaskStatusSucceeded, "result_json": `{"images":["https://example.invalid/pending.png"]}`}},
 		{name: "saving", task: map[string]any{"status": model.TaskStatusSucceeded, "result_json": `{"images":["https://example.invalid/pending.png"]}`, "stage": "正在取回结果"}},
 		{name: "submitting retry", task: upstreamRejection, mutate: func(meta map[string]any) {
@@ -156,7 +176,7 @@ func TestRegenerateReplayDoesNotBuyTwice(t *testing.T) {
 		t.Fatal(err)
 	}
 	taskID, _ := readProgressNodeMeta(t, svc, canvasID, "image")["taskId"].(string)
-	updateTask(t, svc, taskID, map[string]any{"status": model.TaskStatusSucceeded})
+	markRegenerationImageReady(t, svc, taskID)
 
 	params, _ := json.Marshal(map[string]any{"canvasId": canvasID, "nodeIds": []string{"image"}, "expectedRevision": canvasRevisionOf(t, svc, canvasID), "expectedModelConfigRevision": 1})
 	req := operations.Request{Op: "canvas.generation.regenerate", OpID: "regenerate-1", UserID: "local", Caller: operations.ExternalCaller(false), Params: params}
@@ -180,7 +200,7 @@ func TestRegenerateAskModeRequiresOwnerApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	taskID, _ := readProgressNodeMeta(t, svc, canvasID, "image")["taskId"].(string)
-	updateTask(t, svc, taskID, map[string]any{"status": model.TaskStatusSucceeded})
+	markRegenerationImageReady(t, svc, taskID)
 	mutateProgressNode(t, svc, canvasID, "image", func(meta map[string]any) {
 		meta["status"], meta["content"] = "success", "https://example.invalid/old.png"
 	})
@@ -377,7 +397,7 @@ func TestRegenerateRollsBackReleaseWhenAdmissionFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldTaskID, _ := readProgressNodeMeta(t, svc, canvasID, "image")["taskId"].(string)
-	updateTask(t, svc, oldTaskID, map[string]any{"status": model.TaskStatusSucceeded})
+	markRegenerationImageReady(t, svc, oldTaskID)
 	mutateProgressNode(t, svc, canvasID, "image", func(meta map[string]any) {
 		meta["status"], meta["content"] = "success", "https://example.invalid/old.png"
 	})

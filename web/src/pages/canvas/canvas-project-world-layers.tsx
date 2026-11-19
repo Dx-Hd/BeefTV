@@ -1,9 +1,11 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
+import { Modal } from "antd";
 import { Link2 } from "lucide-react";
 
 import { ConnectionPath, canvasConnectionPath } from "@/components/canvas/canvas-connections";
 import { canvasNodeDragGeometry, subscribeCanvasNodeDragPreview, type CanvasNodeDragPreview } from "@/lib/canvas/canvas-live-viewport";
 import { CanvasFrameNode } from "@/components/canvas/canvas-frame-node";
+import { CanvasFolderBrowserModal, CanvasFolderNodePreview } from "@/components/canvas/canvas-folder-browser-modal";
 import { CanvasNode } from "@/components/canvas/canvas-node";
 import type { CanvasVideoCropRect } from "@/components/canvas/canvas-video-crop-dialog";
 import type { CanvasImageCropRect } from "@/components/canvas/canvas-node-crop-dialog";
@@ -13,8 +15,8 @@ import type { CanvasConnectionApproach } from "@/lib/canvas/canvas-connection-ti
 import type { CanvasBatchConnectionPreview } from "@/lib/canvas/canvas-batch-connection";
 import { sortCanvasNodesByStackOrder, type CanvasNodeStackOrder } from "@/lib/canvas/canvas-node-stack-order";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
-import { isFrameNode } from "@/lib/canvas/canvas-frame";
-import type { CanvasDisplayConnection, CanvasFolderStyle, CanvasFolderTheme, CanvasNodeData, ConnectionHandle, Position, SelectionBox } from "@/types/canvas";
+import { isFrameNode, orderCanvasFrameNodes } from "@/lib/canvas/canvas-frame";
+import type { CanvasConnection, CanvasDisplayConnection, CanvasFolderStyle, CanvasFolderTheme, CanvasNodeData, ConnectionHandle, Position, SelectionBox } from "@/types/canvas";
 
 type DragPreview = { x: number; y: number; nodeIds: Set<string> } | null;
 type NodeBounds = { left: number; top: number; width: number; height: number; count: number } | null;
@@ -25,6 +27,8 @@ type CanvasProjectWorldLayersProps = {
     readOnly?: boolean;
     viewportScale: number;
     displayConnections: CanvasDisplayConnection[];
+    readOnlyConnections?: CanvasConnection[];
+    readOnlyViewport?: { x: number; y: number; k: number; width: number; height: number };
     spotlightConnections?: boolean;
     selectedConnectionId: string | null;
     relatedConnectionIds: Set<string>;
@@ -65,6 +69,7 @@ type CanvasProjectWorldLayersProps = {
     onConnectionSelect: (connectionId: string) => void;
     onConnectionContextMenu: (event: ReactMouseEvent<SVGPathElement>, connectionId: string) => void;
     onNodeMouseDown: (event: ReactMouseEvent, nodeId: string) => void;
+    onReadOnlyNodeSelect?: (nodeId: string) => void;
     onNodeHoverStart: (nodeId: string) => void;
     onNodeHoverEnd: (nodeId: string) => void;
     onConnectStart: (event: ReactPointerEvent, nodeId: string, handleType: "source" | "target", handleId?: string, anchorRatio?: number) => void;
@@ -105,6 +110,27 @@ type CanvasProjectWorldLayersProps = {
 
 const EMPTY_RESOURCE_REFERENCES: CanvasResourceReference[] = [];
 const EMPTY_CANVAS_NODES: CanvasNodeData[] = [];
+const EMPTY_FRAME_IDS: ReadonlySet<string> = new Set();
+
+function readOnlyFrameView(node: CanvasNodeData, expandedIds: ReadonlySet<string>) {
+    if (!expandedIds.has(node.id) || !node.metadata?.frame?.collapsed) return node;
+    return { ...node, width: node.metadata.frame.expandedWidth || node.width, height: node.metadata.frame.expandedHeight || node.height,
+        metadata: { ...node.metadata, frame: { ...node.metadata.frame, collapsed: false } } };
+}
+
+function collapsedReadOnlyAncestor(node: CanvasNodeData, nodeById: Map<string, CanvasNodeData>, expandedIds: ReadonlySet<string>) {
+    const seen = new Set([node.id]);
+    let parentId = node.parentId;
+    let collapsed: CanvasNodeData | undefined;
+    while (parentId && !seen.has(parentId)) {
+        seen.add(parentId);
+        const parent = nodeById.get(parentId);
+        if (!parent) break;
+        if (isFrameNode(parent) && parent.metadata?.frame?.collapsed && !expandedIds.has(parent.id)) collapsed = parent;
+        parentId = parent.parentId;
+    }
+    return collapsed;
+}
 
 export const CanvasProjectWorldLayers = memo(function CanvasProjectWorldLayers(props: CanvasProjectWorldLayersProps) {
     const { viewportScale } = props;
@@ -113,6 +139,75 @@ export const CanvasProjectWorldLayers = memo(function CanvasProjectWorldLayers(p
     // Retry is an event, not node display state. Keep its identity stable while
     // always invoking the handler from the latest committed project render.
     const retryNode = useCallback((node: CanvasNodeData) => retryRef.current(node), []);
+    const selectReadOnlyNode = useCallback((event: ReactMouseEvent, nodeId: string) => {
+        event.stopPropagation();
+        if (event.button === 0) props.onReadOnlyNodeSelect?.(nodeId);
+    }, [props.onReadOnlyNodeSelect]);
+    const readOnlyContextMenu = useCallback((event: ReactMouseEvent) => event.preventDefault(), []);
+    const [temporaryFrames, setTemporaryFrames] = useState<Set<string>>(() => new Set());
+    const [linkedFolderId, setLinkedFolderId] = useState<string | null>(null);
+    const [linkedFolderNode, setLinkedFolderNode] = useState<CanvasNodeData | null>(null);
+    useLayoutEffect(() => { setTemporaryFrames(new Set()); setLinkedFolderId(null); setLinkedFolderNode(null); }, [props.projectId, props.readOnly]);
+    const expandedFrames: ReadonlySet<string> = props.readOnly ? temporaryFrames : EMPTY_FRAME_IDS;
+    const toggleReadOnlyFrame = useCallback((nodeId: string) => {
+        const node = props.nodeById.get(nodeId);
+        if (!node?.metadata?.frame?.collapsed) return;
+        if (node.metadata.folder?.assetFolderId) { setLinkedFolderId(nodeId); return; }
+        setTemporaryFrames((current) => {
+            const next = new Set(current);
+            if (next.has(nodeId)) next.delete(nodeId);
+            else next.add(nodeId);
+            return next;
+        });
+    }, [props.nodeById]);
+    const readOnlyView = useMemo(() => {
+        if (!props.readOnly || expandedFrames.size === 0) return { nodes: props.visibleNodes, connections: props.displayConnections, addedIds: EMPTY_FRAME_IDS };
+        const viewport = props.readOnlyViewport;
+        const padding = viewport ? 500 / viewport.k : 0;
+        const bounds = viewport ? { left: -viewport.x / viewport.k - padding, top: -viewport.y / viewport.k - padding,
+            right: (viewport.width - viewport.x) / viewport.k + padding, bottom: (viewport.height - viewport.y) / viewport.k + padding } : null;
+        const intersects = (node: CanvasNodeData) => !bounds || (node.position.x + node.width > bounds.left && node.position.x < bounds.right && node.position.y + node.height > bounds.top && node.position.y < bounds.bottom);
+        const candidates = new Map(props.visibleNodes.filter((node) => !collapsedReadOnlyAncestor(node, props.nodeById, expandedFrames)).map((node) => [node.id, readOnlyFrameView(node, expandedFrames)]));
+        const addedIds = new Set<string>();
+        const queue = [...expandedFrames];
+        const visited = new Set<string>();
+        for (let index = 0; index < queue.length; index++) {
+            const frameId = queue[index];
+            if (visited.has(frameId)) continue;
+            visited.add(frameId);
+            const frame = props.nodeById.get(frameId);
+            if (!frame || collapsedReadOnlyAncestor(frame, props.nodeById, expandedFrames)) continue;
+            const projectedFrame = readOnlyFrameView(frame, expandedFrames);
+            if (intersects(projectedFrame) || props.selectedNodeIds.has(frame.id)) candidates.set(frame.id, projectedFrame);
+            for (const child of props.frameChildrenById.get(frameId) || EMPTY_CANVAS_NODES) {
+                if (collapsedReadOnlyAncestor(child, props.nodeById, expandedFrames)) continue;
+                const batchRoot = child.metadata?.batchRootId ? props.nodeById.get(child.metadata.batchRootId) : undefined;
+                if (batchRoot && !batchRoot.metadata?.imageBatchExpanded) continue;
+                const projected = readOnlyFrameView(child, expandedFrames);
+                if (intersects(projected) || props.selectedNodeIds.has(child.id)) {
+                    addedIds.add(child.id);
+                    candidates.set(child.id, projected);
+                }
+                if (isFrameNode(child) && (!child.metadata?.frame?.collapsed || expandedFrames.has(child.id))) queue.push(child.id);
+            }
+        }
+        const sourceConnections = props.readOnlyConnections || props.displayConnections.map(({ connection }) => connection);
+        const connections = sourceConnections.flatMap((connection) => {
+            const source = props.nodeById.get(connection.fromNodeId);
+            const target = props.nodeById.get(connection.toNodeId);
+            if (!source || !target) return [];
+            const sourceBatch = source.metadata?.batchRootId ? props.nodeById.get(source.metadata.batchRootId) : undefined;
+            const targetBatch = target.metadata?.batchRootId ? props.nodeById.get(target.metadata.batchRootId) : undefined;
+            if ((sourceBatch && !sourceBatch.metadata?.imageBatchExpanded) || (targetBatch && !targetBatch.metadata?.imageBatchExpanded)) return [];
+            const from = readOnlyFrameView(collapsedReadOnlyAncestor(source, props.nodeById, expandedFrames) || source, expandedFrames);
+            const to = readOnlyFrameView(collapsedReadOnlyAncestor(target, props.nodeById, expandedFrames) || target, expandedFrames);
+            if (from.id === to.id) return [];
+            if (props.spotlightConnections && connection.id !== props.selectedConnectionId && ![source.id, target.id, from.id, to.id].some((id) => props.selectedNodeIds.has(id))) return [];
+            if (bounds && (Math.max(from.position.x + from.width, to.position.x + to.width) <= bounds.left || Math.min(from.position.x, to.position.x) >= bounds.right || Math.max(from.position.y + from.height, to.position.y + to.height) <= bounds.top || Math.min(from.position.y, to.position.y) >= bounds.bottom)) return [];
+            return [{ connection, from, to }];
+        });
+        return { nodes: [...candidates.values()], connections, addedIds };
+    }, [expandedFrames, props.displayConnections, props.frameChildrenById, props.nodeById, props.readOnly, props.readOnlyConnections, props.readOnlyViewport, props.selectedConnectionId, props.selectedNodeIds, props.spotlightConnections, props.visibleNodes]);
     const connectionLayerRef = useRef<SVGSVGElement>(null);
     const connectionDragPreviewRef = useRef<{ container: HTMLDivElement; projectId: string; preview: CanvasNodeDragPreview } | null>(null);
     useLayoutEffect(() => {
@@ -125,7 +220,7 @@ export const CanvasProjectWorldLayers = memo(function CanvasProjectWorldLayers(p
             if (id) groups.set(id, group);
         });
         const connectionsByNodeId = new Map<string, Set<CanvasDisplayConnection>>();
-        for (const display of props.displayConnections) {
+        for (const display of readOnlyView.connections) {
             for (const nodeId of [display.from.id, display.to.id]) {
                 let adjacent = connectionsByNodeId.get(nodeId);
                 if (!adjacent) connectionsByNodeId.set(nodeId, adjacent = new Set());
@@ -183,22 +278,22 @@ export const CanvasProjectWorldLayers = memo(function CanvasProjectWorldLayers(p
             unsubscribe();
             observer.disconnect();
         };
-    }, [props.containerRef, props.displayConnections, props.projectId, props.scriptScrollTopById]);
+    }, [props.containerRef, props.projectId, props.scriptScrollTopById, readOnlyView.connections]);
     const { activeMediaNodeId, onActiveMediaNodeChange: setActiveMediaNodeId } = props;
     useEffect(() => {
         if (activeMediaNodeId && !props.nodeById.has(activeMediaNodeId)) setActiveMediaNodeId(null);
     }, [activeMediaNodeId, props.nodeById, setActiveMediaNodeId]);
     const orderedVisibleNodes = useMemo(() => [
-        ...props.visibleNodes.filter(isFrameNode),
-        ...sortCanvasNodesByStackOrder(props.visibleNodes.filter((node) => !isFrameNode(node)), props.nodeStackOrder),
-    ], [props.nodeStackOrder, props.visibleNodes]);
-    const batchPreviews = useMemo(() => new Map(props.visibleNodes.filter((node) => node.metadata?.isBatchRoot).map((node) => [
+        ...orderCanvasFrameNodes(readOnlyView.nodes),
+        ...sortCanvasNodesByStackOrder(readOnlyView.nodes.filter((node) => !isFrameNode(node)), props.nodeStackOrder),
+    ], [props.nodeStackOrder, readOnlyView.nodes]);
+    const batchPreviews = useMemo(() => new Map(readOnlyView.nodes.filter((node) => node.metadata?.isBatchRoot).map((node) => [
         node.id,
         (node.metadata?.batchChildIds || []).filter((id) => id !== node.metadata?.primaryImageId)
             .map((id) => props.nodeById.get(id))
             .filter((child): child is CanvasNodeData => Boolean(child && child.metadata?.batchRootId === node.id))
             .slice(0, 5),
-    ])), [props.visibleNodes, props.nodeById]);
+    ])), [readOnlyView.nodes, props.nodeById]);
     const framePreviewNodes = (node: CanvasNodeData) => {
         const assetFolderId = node.metadata?.folder?.assetFolderId;
         if (assetFolderId) return props.linkedFolderPreviewNodesById.get(assetFolderId) || EMPTY_CANVAS_NODES;
@@ -210,14 +305,14 @@ export const CanvasProjectWorldLayers = memo(function CanvasProjectWorldLayers(p
         <>
             {/* Paths already use world coordinates. A viewport-sized SVG grows
                 as 1 / zoom and makes WebKit allocate a huge empty surface. */}
-            {props.displayConnections.length > 0 ? <svg
+            {readOnlyView.connections.length > 0 ? <svg
                 ref={connectionLayerRef}
                 className="absolute overflow-visible"
                 width={1}
                 height={1}
                 style={{ left: 0, top: 0, pointerEvents: "none", zIndex: 0 }}
             >
-                {props.displayConnections.map(({ connection, from, to }) => (
+                {readOnlyView.connections.map(({ connection, from, to }) => (
                     <ConnectionPath
                         key={connection.id}
                         connection={connection}
@@ -229,7 +324,7 @@ export const CanvasProjectWorldLayers = memo(function CanvasProjectWorldLayers(p
                         spotlight={Boolean(props.spotlightConnections && props.selectedConnectionId !== connection.id)}
                         visualMode="full"
                         onSelect={props.onConnectionSelect}
-                        onContextMenu={props.onConnectionContextMenu}
+                        onContextMenu={props.readOnly ? readOnlyContextMenu : props.onConnectionContextMenu}
                     />
                 ))}
             </svg> : null}
@@ -240,27 +335,29 @@ export const CanvasProjectWorldLayers = memo(function CanvasProjectWorldLayers(p
                         key={node.id}
                         data={node}
                         readOnly={props.readOnly}
+                        canToggleReadOnly={Boolean(props.nodeById.get(node.id)?.metadata?.frame?.collapsed)}
                         dragOffset={props.dragPreview?.nodeIds.has(node.id) ? props.dragPreview : undefined}
                         childNodes={framePreviewNodes(node)}
                         scale={viewportScale}
                         isSelected={props.selectedNodeIds.has(node.id)}
                         isDropTarget={props.frameDropTargetId === node.id}
-                        onMouseDown={props.onNodeMouseDown}
+                        onMouseDown={props.readOnly ? selectReadOnlyNode : props.onNodeMouseDown}
                         onResize={props.onNodeResize}
-                        onToggleCollapsed={props.onToggleFrame}
+                        onToggleCollapsed={props.readOnly ? toggleReadOnlyFrame : props.onToggleFrame}
                         onUnpackFolder={props.onUnpackFolder}
                         onFolderStyleChange={props.onFolderStyleChange}
                         onFolderThemeChange={props.onFolderThemeChange}
                         onTitleChange={props.onNodeTitleChange}
-                        onContextMenu={props.onNodeContextMenu}
+                        onContextMenu={props.readOnly ? readOnlyContextMenu : props.onNodeContextMenu}
                     />
                 ) : (
                     <CanvasNode
                         key={node.id}
                         data={node}
+                        readOnly={props.readOnly}
                         dragOffset={props.dragPreview?.nodeIds.has(node.id) ? props.dragPreview : undefined}
                         scale={viewportScale}
-                        lodPinned={props.lodPinnedNodeIds?.has(node.id)}
+                        lodPinned={props.lodPinnedNodeIds?.has(node.id) || readOnlyView.addedIds.has(node.id)}
                         isSelected={props.selectedNodeIds.has(node.id)}
                         mediaActive={activeMediaNodeId === node.id}
                         onMediaPlayRequest={setActiveMediaNodeId}
@@ -296,7 +393,7 @@ export const CanvasProjectWorldLayers = memo(function CanvasProjectWorldLayers(p
                         mentionReferences={props.mentionReferencesByNodeId.get(node.id) || EMPTY_RESOURCE_REFERENCES}
                         renderNodeContent={props.renderCanvasNodeContent}
                         drawingProjectId={props.projectId}
-                        onMouseDown={props.onNodeMouseDown}
+                        onMouseDown={props.readOnly ? selectReadOnlyNode : props.onNodeMouseDown}
                         onHoverStart={props.onNodeHoverStart}
                         onHoverEnd={props.onNodeHoverEnd}
                         onConnectStart={props.onConnectStart}
@@ -314,10 +411,20 @@ export const CanvasProjectWorldLayers = memo(function CanvasProjectWorldLayers(p
                         onReplaceMedia={props.onReplaceMedia}
                         onOpenTextEditor={props.onOpenTextEditor}
                         onOpenDrawing={props.onOpenDrawing}
-                        onContextMenu={props.onNodeContextMenu}
+                        onContextMenu={props.readOnly ? readOnlyContextMenu : props.onNodeContextMenu}
                     />
                 ),
             )}
+
+            {props.readOnly && linkedFolderId ? <CanvasFolderBrowserModal
+                folder={props.nodeById.get(linkedFolderId) || null}
+                childNodes={props.linkedFolderPreviewNodesById.get(props.nodeById.get(linkedFolderId)?.metadata?.folder?.assetFolderId || "") || EMPTY_CANVAS_NODES}
+                readOnly onClose={() => { setLinkedFolderId(null); setLinkedFolderNode(null); }} onOpenNode={setLinkedFolderNode}
+                onRenameNode={() => {}} onExtractNode={() => {}} onUnpackFolder={() => {}} onDeleteNode={() => {}}
+            /> : null}
+            {props.readOnly && linkedFolderNode ? <Modal title={linkedFolderNode.title} open footer={null} onCancel={() => setLinkedFolderNode(null)}>
+                <CanvasFolderNodePreview node={linkedFolderNode} />
+            </Modal> : null}
 
             {props.selectedNodeBounds && !props.selectionBox ? (
                 <div
@@ -331,7 +438,7 @@ export const CanvasProjectWorldLayers = memo(function CanvasProjectWorldLayers(p
                         height: props.selectedNodeBounds.height + 24 / viewportScale,
                     }}
                 >
-                    {props.batchSourceNodeIds.length > 0 ? (
+                    {!props.readOnly && props.batchSourceNodeIds.length > 0 ? (
                         <BatchConnectionHandle
                             scale={viewportScale}
                             count={props.batchSourceNodeIds.length}

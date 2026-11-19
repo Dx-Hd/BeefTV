@@ -51,12 +51,12 @@ export function useCanvasNodeMediaShareActions({
                     } catch (imageErr) {
                         const fallbackUrl = new URL(copySource, window.location.href).toString();
                         if (navigator.clipboard?.writeText) {
-                            await navigator.clipboard.writeText(fallbackUrl).catch(() => undefined);
-                            message.info("由于浏览器未获得焦点，已为您复制图片地址");
+                            await navigator.clipboard.writeText(fallbackUrl);
+                            message.info("图片复制失败，已复制图片地址");
                             return;
                         }
                         if (await copyToClipboard(fallbackUrl)) {
-                            message.info("由于浏览器未获得焦点，已为您复制图片地址");
+                            message.info("图片复制失败，已复制图片地址");
                             return;
                         }
                         throw imageErr;

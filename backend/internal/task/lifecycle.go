@@ -11,6 +11,7 @@ import (
 	"infinite-canvas/backend/internal/generation"
 	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/outbound"
 	"infinite-canvas/backend/internal/repository"
 )
 
@@ -39,6 +40,7 @@ func (s *Service) retry(userID, id string, refresh *retryCredentialRefresh) (*mo
 	if err != nil {
 		return nil, err
 	}
+	original := *task
 	if task.CreationSubmissionID != nil {
 		return nil, kernel.NewAppError(kernel.CodeConflict, CreationRetryConflictMessage)
 	}
@@ -97,8 +99,27 @@ func (s *Service) retry(userID, id string, refresh *retryCredentialRefresh) (*mo
 	if err := json.Unmarshal([]byte(decryptedInput), &taskInput); err != nil {
 		return nil, err
 	}
+	inputSnapshot, err := json.Marshal(taskInput)
+	if err != nil {
+		return nil, err
+	}
 	if err := s.deps.Catalog.PrepareRetry(task, taskInput); err != nil {
 		return nil, err
+	}
+	preparedInput, err := s.deps.Secrets.DecryptInputJSON(task.InputJSON)
+	if err != nil {
+		return nil, err
+	}
+	var preparedSnapshot any
+	if err := json.Unmarshal([]byte(preparedInput), &preparedSnapshot); err != nil {
+		return nil, err
+	}
+	preparedJSON, err := json.Marshal(preparedSnapshot)
+	if err != nil {
+		return nil, err
+	}
+	if string(inputSnapshot) != string(preparedJSON) || !sameTaskRetryRoute(original, *task) {
+		return nil, kernel.NewAppError(kernel.CodeConflict, "原任务的模型线路或输入已变化，请重新核对后生成")
 	}
 	if err := s.deps.Catalog.RequireCustomChannels(taskInput); err != nil {
 		return nil, err
@@ -126,16 +147,20 @@ func (s *Service) retry(userID, id string, refresh *retryCredentialRefresh) (*mo
 			return nil, err
 		}
 		task.InputJSON = string(encoded)
-	}
-	if refresh != nil {
-		store, ok := s.store.(credentialRetryStore)
-		if !ok {
-			return nil, unavailable()
-		}
-		task, err = store.RetryWithExpectedInput(userID, task, limit, refresh.expectedInputJSON)
 	} else {
-		task, err = s.store.Retry(userID, task, limit)
+		// Catalog preparation may re-encode unchanged data; preserve the exact
+		// persisted request rather than silently rewriting its credentials.
+		task.InputJSON = original.InputJSON
 	}
+	store, ok := s.store.(RetryGuardStore)
+	if !ok {
+		return nil, unavailable()
+	}
+	var expectedInput *string
+	if refresh != nil {
+		expectedInput = &refresh.expectedInputJSON
+	}
+	task, err = store.RetryWithGuard(userID, task, limit, expectedInput, s.sameTaskRetryGuard(original))
 	if errors.Is(err, repository.ErrActiveTaskLimit) {
 		return nil, activeLimitError(limit)
 	}
@@ -207,7 +232,7 @@ func (s *Service) Cancel(ctx context.Context, userID, id string) (*model.Task, e
 	if task.ProviderRequestID != "" && s.deps.Provider != nil {
 		cancelTask := *task
 		run := func() {
-			requestCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			requestCtx, cancel := context.WithTimeout(outbound.WithWorkspaceEgress(context.Background(), cancelTask.UserID), 30*time.Second)
 			defer cancel()
 			if err := s.deps.Provider.RequestCancel(requestCtx, &cancelTask); err != nil {
 				s.log(cancelTask.UserID, cancelTask.ID, "error", "发送上游取消请求失败", err.Error())

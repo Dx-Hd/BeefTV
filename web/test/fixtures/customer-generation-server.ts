@@ -14,7 +14,7 @@ function audioWav() {
 }
 
 export async function startCustomerScenarioServer(options: { port?: number } = {}) {
-    const build = await Bun.build({ entrypoints: [import.meta.dir + "/customer-generation-harness.tsx"], target: "browser", define: { "process.env.NODE_ENV": '"production"', "import.meta.env.DEV": "false", "import.meta.env.PROD": "true", "import.meta.env.MODE": '"production"', "import.meta.env.VITE_CANVAS_LOCAL_MODE": '"true"', "import.meta.env.VITE_CANVAS_BACKEND_URL": '"/api"' }, plugins: [{ name: "source", setup(builder) {
+    const build = await Bun.build({ entrypoints: [import.meta.dir + "/customer-generation-harness.tsx"], target: "browser", external: ["@ffmpeg/core?url", "@ffmpeg/core/wasm?url"], define: { __BEEFTV_HEAVY_MEDIA_ENABLED__: "false", "process.env.NODE_ENV": '"production"', "import.meta.env.DEV": "false", "import.meta.env.PROD": "true", "import.meta.env.MODE": '"production"', "import.meta.env.VITE_CANVAS_LOCAL_MODE": '"true"', "import.meta.env.VITE_CANVAS_BACKEND_URL": '"/api"' }, plugins: [{ name: "source", setup(builder) {
         builder.onResolve({ filter: /^@\// }, args => ({ path: Bun.resolveSync("../../src/" + args.path.slice(2), import.meta.dir) }));
         builder.onLoad({ filter: /\.(css|svg|png|jpe?g|gif|webp|woff2?)$/ }, () => ({ contents: "export default ''", loader: "js" }));
     } }] });
@@ -88,7 +88,7 @@ export async function startCustomerScenarioServer(options: { port?: number } = {
         // Tailwind is not compiled here; retain real portal geometry above AntD modal masks.
         return new Response('<meta charset="utf-8"><style>.canvas-resource-mention-menu{position:fixed;z-index:var(--z-dialog-popover,1100)!important;overflow:auto;background:white}.canvas-resource-mention-menu img,.canvas-resource-mention-menu video{width:32px;height:32px;object-fit:cover}</style><div id="root"></div><script>globalThis.Bun={};window.__customerProject=' + JSON.stringify(state.project).replaceAll("<", "\\u003c") + '</script><script type="module" src="/harness.js"></script>', { headers: { "Content-Type": "text/html; charset=utf-8", "Set-Cookie": `scenario=${id}; Path=/; SameSite=Lax` } });
     } });
-    return { server, contexts, stop() { for (const state of contexts.values()) state.release(); server.stop(true); mediaServer.stop(true); }, create(scenario: CustomerGenerationScenario) {
+    return { server, mediaOrigin: mediaServer.url.origin, contexts, stop() { for (const state of contexts.values()) state.release(); server.stop(true); mediaServer.stop(true); }, create(scenario: CustomerGenerationScenario) {
         const id = crypto.randomUUID();
         let release!: () => void;
         const state = { project: customerGenerationProject(scenario), posts: [] as any[], downloads: [] as string[], lookups: [] as string[], gate: new Promise<void>(resolve => { release = resolve; }), release: () => release() };
@@ -101,6 +101,6 @@ if (import.meta.main) {
     const runtime = await startCustomerScenarioServer({ port: Number(process.env.BEEFTV_SCENARIO_PORT || "4089") });
     for (const scenario of ["five-images", "video-image", "missing-audio-duration", "character"] as const) {
         const entry = runtime.create(scenario);
-        console.log(JSON.stringify({ scenario, url: entry.url }));
+        console.log(JSON.stringify({ scenario, url: entry.url, mediaOrigin: runtime.mediaOrigin }));
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type SyntheticEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type SyntheticEvent } from "react";
 import { Button, Input, Select } from "antd";
 import { Check, ImagePlus, LoaderCircle, Play, Plus, RefreshCw, Square, Upload, X } from "lucide-react";
 import { CachedResourceImage } from "@/components/cached-resource-image";
@@ -11,6 +11,8 @@ import { uploadMediaFile } from "@/services/file-storage";
 import { cacheResourceObjectUrl } from "@/services/resource-blob-cache";
 import type { WorkflowValue } from "@/services/api/canvas-workflows";
 import type { CanvasNodeData } from "@/types/canvas";
+import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
+import { useTeamWorkflowState } from "@/services/team-canvas-workflow-state";
 import { WorkflowSlotHeader, WorkflowSlotSurface } from "./workflow-slot-surface";
 
 const labels: Record<string, string> = { pending: "等待上游", queued: "已排队", running: "进行中", waiting_selection: "请选择一张图片继续", succeeded: "已完成", failed: "失败", cancelled: "已停止" };
@@ -42,14 +44,20 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
     const state = node.metadata?.reusableWorkflow;
     const slot = node.metadata?.workflowSlot;
     const control = state ? node : nodes.find(item => item.id === slot?.instanceId);
+    const team = getTeamCanvasSession();
+    const teamMode = isTeamCanvasContext();
+    const teamState = useTeamWorkflowState(state ? node.id : slot?.instanceId);
     const locked = workflowInstanceLocked(control) || readOnly;
     const [busy, setBusy] = useState(false);
     const [dragOver, setDragOver] = useState(false);
     const [pickerOpen, setPickerOpen] = useState(false);
     const inputRef = useRef<HTMLInputElement>(null);
     const active = useRef(true);
+    const readOnlyRef = useRef(readOnly);
     useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+    useLayoutEffect(() => { readOnlyRef.current = readOnly; }, [readOnly]);
     const setValue = async (value: WorkflowValue) => {
+        if (readOnlyRef.current) return;
         setBusy(true);
         try { await onValue(node.id, value); setPickerOpen(false); }
         catch (cause) { if (active.current) onError(cause instanceof Error ? cause.message : "替换失败"); }
@@ -62,7 +70,7 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
         onUploadBusy(node.id, true);
         try {
             const result = await uploadMediaFile(file, slot.mediaType);
-            if (!active.current) return;
+            if (!active.current || readOnlyRef.current) return;
             const resourceId = resourceIdFromStorageKey(result.storageKey);
             if (!resourceId || result.pendingRemoteUpload) throw new Error("素材尚未保存完成，请稍后重试");
             await onValue(node.id, { resourceId });
@@ -71,23 +79,45 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
     };
     const stop = (event: SyntheticEvent) => event.stopPropagation();
     if (state) {
-        const run = state.run;
-        const running = run?.status === "queued" || run?.status === "running";
-        const waitingSelection = run?.status === "running" && run.steps.some(step => step.status === "waiting_selection");
-        const recoverOriginal = run?.status === "failed" && !state.inputsChanged && run.steps.some(step => step.status === "failed" && state.definition.nodes.find(item => item.id === step.nodeId)?.operationId?.endsWith(".ai-upscale"));
+        const personalRun = state.run;
+        const teamRun = teamMode ? teamState.run : undefined;
+        const run = teamMode ? teamRun : personalRun;
+        const running = teamMode ? teamRun?.status === "running" : personalRun?.status === "queued" || personalRun?.status === "running";
+        const waitingSelection = !teamMode && personalRun?.status === "running" && personalRun.steps.some(step => step.status === "waiting_selection");
+        const recoverOriginal = !teamMode && personalRun?.status === "failed" && !state.inputsChanged && personalRun.steps.some(step => step.status === "failed" && state.definition.nodes.find(item => item.id === step.nodeId)?.operationId?.endsWith(".ai-upscale"));
+        const pending = teamMode && (teamState.phase === "loading" || teamState.phase === "working");
+        const activeTeamRun = Boolean(teamRun && ["waiting_confirmation", "waiting_next", "checking", "running"].includes(teamRun.status));
+        const canManage = Boolean(team && !readOnly && (team.auth.member.role === "admin" || !teamRun || teamRun.memberId === team.auth.member.id));
+        const canConfirm = Boolean(team && !readOnly && teamRun?.memberId === team.auth.member.id && ["waiting_confirmation", "waiting_next"].includes(teamRun.status) && !teamState.review);
+        const checkTeamRun = teamMode && (teamState.phase === "error" || teamState.review || teamRun?.status === "checking");
         const ready = state.definition.nodes.filter(item => item.role === "input").filter(item => nodes.some(candidate => candidate.metadata?.workflowSlot?.instanceId === node.id && candidate.metadata.workflowSlot.nodeId === item.id && (item.mediaType === "text" || canvasNodeResourceId(candidate)))).length;
         const total = state.definition.nodes.filter(item => item.role === "input").length;
         const operations = state.definition.nodes.filter(isWorkflowOperation);
         const completed = operations.filter(item => run?.steps.some(step => step.nodeId === item.id && step.status === "succeeded")).length;
+        const status = teamMode
+            ? pending ? "正在核对工作流" : teamState.review || teamRun?.status === "checking" ? "核对原操作" : teamRun?.status === "waiting_next" ? "等待确认下一步积分" : teamRun?.status === "waiting_confirmation" ? "等待确认积分" : teamRun ? labels[teamRun.status] || teamRun.status : ready === total ? "素材已就绪" : "准备素材"
+            : state.inputsChanged && run ? "输入已更新" : waitingSelection ? "等待选择图片" : run ? labels[run.status] : ready === total ? "素材已就绪" : "准备素材";
+        const error = teamMode ? teamState.error || teamRun?.error : state.error || personalRun?.error;
+        const primaryLabel = teamMode
+            ? canConfirm ? "确认积分" : activeTeamRun ? running ? "运行中" : "等待确认" : teamRun ? "重新运行" : "运行工作流"
+            : state.intent ? "确认上次提交" : running ? "运行中" : recoverOriginal ? "继续原任务" : run ? "重新运行" : "运行工作流";
+        const primaryDisabled = teamMode
+            ? !team || readOnly || busy || pending || Boolean(checkTeamRun) || (activeTeamRun && !canConfirm) || Boolean(!activeTeamRun && teamRun?.taskId)
+            : readOnly || busy || running || ready < total && !state.intent;
+        const invoke = (kind: WorkflowInstanceAction) => { setBusy(true); void onAction(node.id, kind).finally(() => { if (active.current) setBusy(false); }); };
         return <div className="flex h-full w-full flex-col justify-between gap-3 rounded-[inherit] bg-[var(--surface-card)] p-5 text-foreground" data-canvas-no-drag data-canvas-no-zoom onMouseDown={stop} onPointerDown={stop} onDoubleClick={stop}>
-            <div className="flex flex-wrap items-center gap-3 text-2xl"><span className="font-medium">{state.inputsChanged && run ? "输入已更新" : waitingSelection ? "等待选择图片" : run ? labels[run.status] : ready === total ? "素材已就绪" : "准备素材"}</span><span className="text-xl tabular-nums text-muted-foreground">{ready}/{total}</span></div>
+            <div className="flex flex-wrap items-center gap-3 text-2xl"><span className="font-medium">{status}</span><span className="text-xl tabular-nums text-muted-foreground">{ready}/{total}</span></div>
             {waitingSelection ? <p className="text-sm text-muted-foreground">在“选择图片结果”节点中选择一张，随后继续处理。</p> : null}
-            {state.error || run?.error ? <p role="alert" className="max-h-14 overflow-auto text-lg text-destructive" data-canvas-wheel-scroll>{state.error || run?.error}</p> : null}
+            {error ? <p role="alert" className="max-h-14 shrink-0 overflow-auto text-lg text-destructive" data-canvas-wheel-scroll>{error}</p> : null}
             <div className="flex items-center gap-3"><div role="progressbar" aria-label="工作流执行进度" aria-valuemin={0} aria-valuemax={operations.length} aria-valuenow={completed} className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-active)]"><div className="h-full rounded-full bg-[var(--workspace-accent)]" style={{ width: `${operations.length ? completed / operations.length * 100 : 0}%` }} /></div><span className="shrink-0 text-lg tabular-nums text-muted-foreground">步骤 {completed}/{operations.length}</span></div>
             <div className="flex flex-wrap items-center justify-end gap-2" data-workflow-actions>
-                {onUpdate ? <Button type="text" className="mr-auto" disabled={readOnly || busy || running || Boolean(state.intent)} onClick={() => void onUpdate(node.id)}>版本 {state.templateRevision || 1} · 更新实例</Button> : null}
-                <Button size="large" style={{ fontSize: 20 }} type="primary" icon={running ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />} disabled={readOnly || busy || running || ready < total && !state.intent} loading={busy} onClick={() => { setBusy(true); void onAction(node.id, recoverOriginal ? "retry" : "start").finally(() => { if (active.current) setBusy(false); }); }}>{state.intent ? "确认上次提交" : running ? "运行中" : recoverOriginal ? "继续原任务" : run ? "重新运行" : "运行工作流"}</Button>
-                {running ? <Button icon={<Square className="size-3" />} disabled={readOnly || busy} onClick={() => void onAction(node.id, "cancel")}>停止</Button> : run?.status === "failed" && !state.inputsChanged && !recoverOriginal ? <Button icon={<RefreshCw className="size-4" />} disabled={readOnly || busy || Boolean(state.intent)} onClick={() => void onAction(node.id, "retry")}>重试失败步骤</Button> : null}
+                {onUpdate ? <Button type="text" className="mr-auto" disabled={readOnly || busy || (teamMode ? locked : running || Boolean(state.intent))} onClick={() => void onUpdate(node.id)}>版本 {state.templateRevision || 1} · 更新实例</Button> : null}
+                {checkTeamRun ? <Button disabled={busy || pending} onClick={() => invoke("check")}>核对原操作</Button> : null}
+                <Button size="large" style={{ fontSize: 20 }} type="primary" icon={running ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />} disabled={primaryDisabled} loading={busy} onClick={() => invoke(teamMode && canConfirm ? "confirm" : recoverOriginal ? "retry" : "start")}>{primaryLabel}</Button>
+                {teamMode ? <>
+                    {teamRun?.status === "running" && teamRun.error && canManage ? <Button disabled={busy || pending} onClick={() => invoke("recover")}>取回原结果</Button> : null}
+                    {(activeTeamRun || teamState.review) && canManage ? <Button icon={<Square className="size-3" />} disabled={busy || pending} onClick={() => invoke("cancel")}>停止</Button> : null}
+                </> : running ? <Button icon={<Square className="size-3" />} disabled={readOnly || busy} onClick={() => void onAction(node.id, "cancel")}>停止</Button> : personalRun?.status === "failed" && !state.inputsChanged && !recoverOriginal ? <Button icon={<RefreshCw className="size-4" />} disabled={readOnly || busy || Boolean(state.intent)} onClick={() => void onAction(node.id, "retry")}>重试失败步骤</Button> : null}
             </div>
         </div>;
     }
@@ -102,11 +132,13 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
         onResultDrag(event, node.id);
     };
     const resourceId = canvasNodeResourceId(node);
-    const step = control?.metadata?.reusableWorkflow?.run?.steps.find(item => item.nodeId === slot.nodeId);
-    const choices = step?.candidates?.filter(item => item.resourceId) || [];
-    const selecting = step?.status === "waiting_selection" && control?.metadata?.reusableWorkflow?.run?.status === "running";
+    const personalStep = control?.metadata?.reusableWorkflow?.run?.steps.find(item => item.nodeId === slot.nodeId);
+    const step = teamMode ? teamState.run?.steps.find(item => item.nodeId === slot.nodeId) : personalStep;
+    const choices = personalStep?.candidates?.filter(item => item.resourceId) || [];
+    const selecting = !teamMode && personalStep?.status === "waiting_selection" && control?.metadata?.reusableWorkflow?.run?.status === "running";
     const hasValue = slot.mediaType === "text" ? Boolean(node.metadata?.content) : Boolean(resourceId);
-    const status = slot.role === "constant" ? "固定素材" : isInput ? hasValue ? "已添加" : "待添加" : labels[slot.status || "pending"] || "待运行";
+    const stepStatus = step?.status || slot.status || "pending";
+    const status = slot.role === "constant" ? "固定素材" : isInput ? hasValue ? "已添加" : "待添加" : labels[stepStatus] || "待运行";
     const candidates = nodes.filter(item => item.id !== node.id && item.type === slot.mediaType && item.metadata?.workflowSlot?.instanceId !== slot.instanceId && canvasNodeResourceId(item));
     const recipeNode = control?.metadata?.reusableWorkflow?.definition.nodes.find(item => item.id === slot.nodeId);
     const modelSummary = recipeNode?.config?.modelOption ? [String(recipeNode.config.modelOption).split("::").at(-1), recipeNode.config.vquality, recipeNode.config.size].filter(Boolean).join(" · ") : "";
@@ -116,16 +148,16 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
         onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragOver(false); }}
         onDrop={event => { if (!isInput || locked) return; event.preventDefault(); event.stopPropagation(); setDragOver(false); void upload(event.dataTransfer.files[0]); }}>
         {modelSummary ? <div className="shrink-0 break-words text-sm text-muted-foreground" title={modelSummary}>{modelSummary}</div> : null}
-        <WorkflowSlotHeader status={<span className={slot.status === "failed" ? "text-destructive" : undefined}>{status}</span>} />
+        <WorkflowSlotHeader status={<span className={stepStatus === "failed" ? "text-destructive" : undefined}>{status}</span>} />
         <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-md bg-[var(--bg-secondary)]" data-canvas-no-drag onMouseDown={stop} onPointerDown={exportable && slot.mediaType === "image" ? startResultDrag : stop} onDoubleClick={stop}>
             {slot.mediaType === "image" && choices.length > 1 && (selecting || !resourceId) ? <div className="grid h-full w-full grid-cols-2 gap-2 overflow-auto p-2" data-canvas-wheel-scroll>{choices.map((value, index) => <button key={value.resourceId} type="button" aria-label={`选择图片 ${index + 1}`} disabled={readOnly || busy || !selecting} className="relative min-h-20 overflow-hidden rounded bg-[var(--surface-card)] hover:outline hover:outline-2 hover:outline-[var(--primary)]" onPointerDown={stop} onClick={() => void setValue(value)}><CachedResourceImage storageKey={`resource:${value.resourceId}`} alt={`候选图片 ${index + 1}`} className="h-full w-full object-contain" draggable={false} /><span className="absolute bottom-1 right-1 rounded bg-black/70 px-1 text-xs text-white">{index + 1}</span></button>)}</div> : slot.mediaType === "text" ? isInput ? <Input.TextArea aria-label={node.title} value={node.metadata?.content || ""} disabled={locked} className="h-full! resize-none!" placeholder={`填写${node.title}`} onChange={event => { void onValue(node.id, { text: event.target.value }).catch(cause => onError(cause instanceof Error ? cause.message : "保存文本失败")); }} /> : <p className="h-full w-full overflow-auto whitespace-pre-wrap break-words p-2 text-sm" data-canvas-wheel-scroll>{node.metadata?.content || "等待生成文本"}</p>
                 : resourceId ? slot.mediaType === "image" ? <CachedResourceImage storageKey={`resource:${resourceId}`} alt={node.title} className="h-full w-full object-contain" draggable={false} fallback={<span className="p-3 text-sm">预览加载失败，请重新选择素材</span>} loadingFallback={<LoaderCircle className="size-5 animate-spin" />} />
                     : slot.mediaType === "video" ? <WorkflowVideo storageKey={`resource:${resourceId}`} /> : <WorkflowAudio storageKey={`resource:${resourceId}`} />
                     : isInput ? <button type="button" aria-label={`上传${node.title}`} disabled={locked || busy} className="flex h-full w-full flex-col items-center justify-center gap-2 border border-dashed border-border p-3 hover:bg-[var(--surface-hover)] disabled:opacity-50" onClick={() => inputRef.current?.click()}>{busy ? <LoaderCircle className="size-7 animate-spin" /> : <Plus className="size-8" />}<span className="text-xs text-muted-foreground">上传{mediaLabels[slot.mediaType]}或拖入画布素材</span></button>
-                        : <div className="flex flex-col items-center gap-2 p-3 text-center text-muted-foreground">{slot.status === "running" ? <LoaderCircle className="size-7 animate-spin" /> : slot.status === "succeeded" ? <Check className="size-7" /> : <ImagePlus className="size-7" />}<span className="text-sm">{slot.status === "failed" ? "处理失败" : `${node.title}将在这里显示`}</span></div>}
+                        : <div className="flex flex-col items-center gap-2 p-3 text-center text-muted-foreground">{stepStatus === "running" ? <LoaderCircle className="size-7 animate-spin" /> : stepStatus === "succeeded" ? <Check className="size-7" /> : <ImagePlus className="size-7" />}<span className="text-sm">{stepStatus === "failed" ? "处理失败" : `${node.title}将在这里显示`}</span></div>}
         </div>
         {exportable && onResultDrag ? <button type="button" className="shrink-0 cursor-grab px-1 py-1 text-left text-sm text-muted-foreground active:cursor-grabbing" aria-label={`拖出${node.title}到画布`} onMouseDown={stop} onPointerDown={startResultDrag}>拖出到画布</button> : null}
-        {slot.error ? <p role="alert" className="line-clamp-2 break-words text-xs text-destructive" title={slot.error}>{slot.error}</p> : null}
+        {step?.error || slot.error ? <p role="alert" className="line-clamp-2 break-words text-xs text-destructive" title={step?.error || slot.error}>{step?.error || slot.error}</p> : null}
         {isInput && slot.mediaType !== "text" ? <div className="flex items-center gap-1" data-canvas-no-drag onMouseDown={stop} onPointerDown={stop}>
             <Button type="text" size="small" icon={<Upload className="size-3.5" />} disabled={locked || busy} loading={busy} onClick={() => inputRef.current?.click()}>{hasValue ? "替换" : "上传"}</Button>
             <Button type="text" size="small" disabled={locked || busy} onClick={() => setPickerOpen(value => !value)}>画布素材</Button>

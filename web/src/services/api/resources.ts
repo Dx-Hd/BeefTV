@@ -1,8 +1,10 @@
 import { waitForRetryDelay } from "@/lib/retry-delay";
 import { isLocalRuntimeMode } from "@/lib/runtime-mode";
 import { createClientId } from "@/lib/client-id";
-import { http, apiBaseURL, ApiError, type HttpRequestConfig } from "@/services/api/request";
+import { isResourceUrlForBase, ownedResourceIdFromMediaRefForBase, resourceIdFromStorageKey, teamResourceFileUrl } from "@/lib/resource-reference";
+import { http, apiBaseURL, ApiError, personalResourceUrl, type HttpRequestConfig } from "@/services/api/request";
 import { startOperation } from "@/stores/use-operation-progress";
+import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
 
 export type RemoteResource = {
     id: string;
@@ -151,48 +153,14 @@ export async function syncResourceToArkPrivateAsset(id: string) {
     return data.sync;
 }
 
-export function resourceIdFromStorageKey(storageKey?: string) {
-    return storageKey?.startsWith("resource:") ? storageKey.slice("resource:".length) : "";
-}
+export { resourceIdFromStorageKey };
 
 export function isResourceUrl(url?: string) {
-    const base = String(apiBaseURL).replace(/\/+$/, "");
-    const path = url?.split(/[?#]/, 1)[0] || "";
-    return path.startsWith(`${base}/resources/`) && path.endsWith("/file");
+    return isResourceUrlForBase(url, apiBaseURL);
 }
-
-const RESOURCE_FILE_PATH = /\/(?:api\/)?resources\/([^/]+)\/file$/;
 
 export function ownedResourceIdFromMediaRef(storageKey?: string, url?: string) {
-    const fromKey = resourceIdFromStorageKey(storageKey);
-    if (fromKey) return fromKey;
-    if (!url?.trim()) return "";
-    if (isResourceUrl(url)) return resourceIdFromResourceFilePath(url.split(/[?#]/, 1)[0] || "");
-    return resourceIdFromTrustedLocalFileUrl(url);
-}
-
-function resourceIdFromResourceFilePath(path: string) {
-    const match = path.match(RESOURCE_FILE_PATH);
-    if (!match) return "";
-    try {
-        return decodeURIComponent(match[1]);
-    } catch {
-        return "";
-    }
-}
-
-function resourceIdFromTrustedLocalFileUrl(url: string) {
-    try {
-        const parsed = new URL(url, "http://127.0.0.1");
-        if (parsed.protocol === "wails:") return resourceIdFromResourceFilePath(parsed.pathname);
-        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")) {
-            return resourceIdFromResourceFilePath(parsed.pathname);
-        }
-        if (url.startsWith("/")) return resourceIdFromResourceFilePath(parsed.pathname);
-        return "";
-    } catch {
-        return "";
-    }
+    return ownedResourceIdFromMediaRefForBase(storageKey, url, apiBaseURL);
 }
 
 // 超过该阈值（与后端单请求 multipart 上限 50MB 一致）的本地媒体走分片上传，避免大视频导入失败。
@@ -206,11 +174,17 @@ export async function uploadResourceFile(
     onProgress?: (uploadedBytes: number, totalBytes: number) => void,
 ): Promise<RemoteResource> {
     const name = meta?.fileName || (file instanceof File ? file.name : `${kind}.${extensionFromMime(file.type, kind)}`);
-    const progress = startOperation(name, { totalBytes: file.size, detail: isLocalRuntimeMode() ? "正在保存到本地资源目录" : "正在准备上传" });
+    const team = getTeamCanvasSession();
+    const progress = startOperation(name, { totalBytes: file.size, detail: team ? "正在上传团队素材" : isLocalRuntimeMode() ? "正在保存到本地资源目录" : "正在准备上传" });
     const report = (loaded: number, total: number) => { progress.progress(loaded, total); onProgress?.(loaded, total); };
     // 分片与 multipart 两条路径的失败都要归一成 ResourceUploadError，
     // 否则调用方只能靠文案猜测该重试还是该报错。
     try {
+        if (team) {
+            const resource = await (await import("@/services/team-resource")).uploadTeamResource(team, file, kind, name, meta, report);
+            progress.done("文件已确认并保存");
+            return resource;
+        }
         if (file.size > CHUNK_UPLOAD_THRESHOLD) {
             const resource = await uploadFileInChunks(file, name, kind, meta, report);
             rememberResource(resource);
@@ -234,9 +208,14 @@ export async function uploadResourceFile(
         progress.done("文件已确认并保存");
         return data.resource;
     } catch (error) {
-        
         progress.fail("文件保存未完成，请查看上传提示后重试");
-        throw normalizeUploadError(error);
+        const failure = normalizeUploadError(error);
+        if (team) {
+            const sizeFailure = failure.status === 413 || (error instanceof Error && /body too large|MaxBytes/i.test(error.message));
+            const message = sizeFailure ? "文件超过团队当前上传上限，请联系管理员" : failure.status === 400 && failure.message === "团队信息无效" ? "团队素材上传失败，请检查文件大小及格式" : failure.message;
+            throw new ResourceUploadError(message, { status: failure.status, permanent: sizeFailure || failure.permanent, cause: error });
+        }
+        throw failure;
     }
 }
 
@@ -338,6 +317,8 @@ function rememberLookupResult(cacheKey: string, resource: RemoteResource, signal
 export function getResource(id: string, config?: HttpRequestConfig): Promise<RemoteResource> {
     const blocked = lookupAbortError(config?.signal);
     if (blocked) return Promise.reject(blocked);
+    const team = getTeamCanvasSession();
+    if (team) return import("@/services/team-resource").then(({ lookupTeamResource }) => lookupTeamResource(team, id, config));
     const cacheKey = id;
     const cached = resourceCache.get(cacheKey);
     const ensureMetadata = config?.params?.metadata === "ensure";
@@ -371,6 +352,8 @@ export function getResource(id: string, config?: HttpRequestConfig): Promise<Rem
 export function refreshResource(id: string, config?: HttpRequestConfig): Promise<RemoteResource> {
     const blocked = lookupAbortError(config?.signal);
     if (blocked) return Promise.reject(blocked);
+    const team = getTeamCanvasSession();
+    if (team) return import("@/services/team-resource").then(({ lookupTeamResource }) => lookupTeamResource(team, id, config));
     const cacheKey = id;
     return http.get<{ resource: RemoteResource }>(`/resources/${encodeURIComponent(id)}`, {
         ...config,
@@ -396,12 +379,24 @@ export async function getResourceOSSUrl(storageKey?: string) {
 
 export function resourceFileUrl(id: string) {
     const base = String(apiBaseURL).replace(/\/+$/, "");
-    return `${base}/resources/${encodeURIComponent(id)}/file`;
+    if (isTeamCanvasContext()) return teamResourceFileUrl(id, apiBaseURL);
+    return personalResourceUrl(`${base}/resources/${encodeURIComponent(id)}/file`);
 }
 
 function resourceProxyFileUrl(id: string) {
     const base = String(apiBaseURL).replace(/\/+$/, "");
-    return `${base}/resources/${encodeURIComponent(id)}/file?proxy=1`;
+    return personalResourceUrl(`${base}/resources/${encodeURIComponent(id)}/file?proxy=1`);
+}
+
+export function safeResourcePreviewFallback(url = "") {
+    if (!url || !isTeamCanvasContext()) return url;
+    try {
+        const pathname = decodeURIComponent(new URL(url, window.location.href).pathname);
+        if (/\/(?:api\/)?(?:team\/)?resources\/.+\/file$/u.test(pathname)) return "";
+    } catch {
+        return "";
+    }
+    return url;
 }
 
 export function resolveResourceUrl(storageKey?: string, fallback = "") {
@@ -410,14 +405,16 @@ export function resolveResourceUrl(storageKey?: string, fallback = "") {
     // 需要 publicUrl、mime 或尺寸时必须显式调用 getResource，避免隐式 N+1。
     if (id) return resourceFileUrl(id);
     const legacyId = ownedResourceIdFromMediaRef(undefined, fallback);
-    return legacyId ? `${resourceFileUrl(legacyId)}${fallback.match(/[?#].*$/u)?.[0] || ""}` : fallback;
+    if (legacyId && isTeamCanvasContext()) return resourceFileUrl(legacyId);
+    return legacyId ? personalResourceUrl(`${String(apiBaseURL).replace(/\/+$/, "")}/resources/${encodeURIComponent(legacyId)}/file${fallback.match(/[?#].*$/u)?.[0] || ""}`) : fallback;
 }
 
 // playbackVariantUrl 返回浏览器兼容播放副本 URL（H.265→H.264 转码结果）。
 // 副本就绪前由后端回退原件，调用方再按需降级。
 export function playbackVariantUrl(id: string) {
+    if (isTeamCanvasContext()) return teamResourceFileUrl(id, apiBaseURL);
     const base = String(apiBaseURL).replace(/\/+$/, "");
-    return `${base}/resources/${encodeURIComponent(id)}/file?variant=playback`;
+    return personalResourceUrl(`${base}/resources/${encodeURIComponent(id)}/file?variant=playback`);
 }
 
 /**
@@ -430,6 +427,8 @@ export type ResourcePlayback = { blob: Blob; compatible: boolean };
 export async function getResourcePlayback(storageKey: string, config?: HttpRequestConfig): Promise<ResourcePlayback | null> {
     const id = resourceIdFromStorageKey(storageKey);
     if (!id) return null;
+    const team = getTeamCanvasSession();
+    if (team) return { blob: await (await import("@/services/team-resource")).readTeamResource(team, id, config), compatible: false };
     const response = await http.raw<Blob>({
         ...config,
         method: "get",
@@ -453,6 +452,8 @@ export async function getResourcePlaybackBlob(storageKey: string, config?: HttpR
 export async function getResourceBlob(storageKey: string, config?: HttpRequestConfig) {
     const id = resourceIdFromStorageKey(storageKey);
     if (!id) return null;
+    const team = getTeamCanvasSession();
+    if (team) return (await import("@/services/team-resource")).readTeamResource(team, id, config);
     // Do not use a bare fetch here. Desktop mode protects resource routes with
     // X-Desktop-Token, which is attached by the shared axios client. A native
     // <video> element cannot add that header itself, so materialized media must

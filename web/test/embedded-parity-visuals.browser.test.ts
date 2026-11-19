@@ -61,12 +61,21 @@ async function capture(name: string) {
     await page.screenshot({ path: `${directory}/${name}.png`, fullPage: true });
 }
 
-test("嵌入模式下多选工具栏出现「问助手」", async () => {
+test("嵌入模式下多选工具栏只提供指定操作", async () => {
     await page.goto(`http://localhost:${server.port}/`);
-    const ask = page.getByRole("button", { name: "问助手" });
-    await ask.waitFor({ state: "visible" });
-    expect(await ask.isVisible()).toBe(true);
-    await capture("selection-toolbar-ask-assistant");
+    const toolbar = page.getByRole("toolbar", { name: "已选 2 个节点的操作" });
+    await toolbar.waitFor({ state: "visible" });
+    expect(await toolbar.getByRole("button").count()).toBe(5);
+    for (const [name, expected] of [["保存到我的素材", "save"], ["创建副本", "duplicate"], ["打组", "group"], ["下载", "download"]]) {
+        await toolbar.getByRole("button", { name, exact: true }).click();
+        expect(await page.locator("#selection-action").textContent()).toBe(expected);
+    }
+    for (const [name, expected] of [["宫格排列", "grid"], ["水平排列", "row"], ["垂直排列", "column"]]) {
+        await toolbar.getByRole("button", { name: "排列", exact: true }).click();
+        await page.getByRole("menuitem", { name }).click();
+        expect(await page.locator("#selection-action").textContent()).toBe(expected);
+    }
+    await capture("selection-toolbar-actions");
 }, 30_000);
 
 test("画布提示使用现有提示样式并带「打开」", async () => {

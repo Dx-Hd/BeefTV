@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { App, Button, Spin } from "antd";
 import { FileAudio, FileVideo, Image as ImageIcon } from "lucide-react";
 
-import { CachedResourceImage } from "@/components/cached-resource-image";
+import { CachedResourceImage, CanvasResourceImage } from "@/components/cached-resource-image";
 import { useResourceVideoPlayback } from "@/hooks/use-resource-video-playback";
 import { AppModal } from "@/components/ui/product/app-modal/app-modal";
 import {
@@ -130,7 +130,7 @@ export function HistoryTaskCard({ task, active, selecting, onSelect }: { task: G
                 {mode === "video" && active && (hovered || focused) ? <HistoryMediaPreview key={task.id} task={task} /> : storageKey ? (
                     <CachedResourceImage storageKey={storageKey} alt="生成结果预览" loading="lazy" className="size-full object-cover" fallback={iconFallback} loadingFallback={iconFallback} />
                 ) : preview ? (
-                    <img src={preview} alt="生成结果预览" loading="lazy" className="size-full object-cover" />
+                    <CanvasResourceImage src={preview} alt="生成结果预览" loading="lazy" className="size-full object-cover" fallback={iconFallback} />
                 ) : iconFallback}
                 <span className="generation-history-badge" style={{ position: "absolute", top: 6, left: 6, padding: "1px 5px", border: "1px solid rgba(255,255,255,.32)", borderRadius: 4, background: "rgba(30,30,30,.55)", color: "rgba(255,255,255,.78)", fontSize: 10, lineHeight: "16px" }}>AI生成</span>
                 {selecting ? <div className="absolute inset-0 grid place-items-center bg-black/30"><Spin size="small" /></div> : null}

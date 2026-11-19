@@ -68,7 +68,13 @@ func TestFinalizeKeepsSnapshotWhenReceiptQueryFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	reopenedConn, err := reopenedDB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopenedConn.Close() })
 	reopened := NewLocal(repository.New(reopenedDB), dir)
+	t.Cleanup(func() { _ = reopened.Close() })
 	record, readErr := reopened.loadAssistantTurn(turnID)
 	if readErr != nil {
 		t.Fatalf("轮记录必须保留: %v", readErr)

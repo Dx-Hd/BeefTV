@@ -1,15 +1,11 @@
 import "./canvas-media-editors.css";
-import { App, Button, Dropdown, Input, InputNumber, Progress } from "antd";
+import { Alert, App, Button, Dropdown, Input, InputNumber, Progress } from "antd";
 import { AppModal } from "@/components/ui/product/app-modal";
 import { Tooltip } from "@/components/ui/base/tooltip";
-// 二期：多轨时间线编辑弹窗。
-// 数据源是项目级 TimelineProject：视频/音频节点自动入轨，字幕条目转字幕片段。
-// 交互：拖拽移动片段（吸附播放头/片段边缘）、左右边缘裁剪、删除、播放头跳转。
-
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject } from "react";
 
 import { Captions, Clapperboard, FolderOpen, Library, Lock, LockOpen, Maximize2, MoreHorizontal, Music2, Plus, Scissors, Trash2, Upload, Video, Wand2, ZoomIn, ZoomOut } from "lucide-react";
-import { saveOwnedOrBrowserVideoBlob } from "@/services/desktop-media-save";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 
 import { CanvasTimelineRuler } from "./canvas-timeline-ruler";
 import { CanvasTimelinePreview } from "./canvas-timeline-preview";
@@ -20,8 +16,7 @@ import { canPlaceAt, clampClipDurationByNeighbors, findNearestAvailablePlacement
 import { computeSnap } from "@/lib/timeline/timeline-snap";
 import { DEFAULT_AUDIO_TRACK_ID, DEFAULT_VIDEO_TRACK_ID, normalizeTimelineProject } from "@/lib/timeline/timeline-tracks";
 import { formatTimelineTime, getTimelineTrackWidth, getFitTimelineZoom, zoomIn, zoomOut } from "@/lib/timeline/timeline-view";
-import { exportTimelineToMp4 } from "@/lib/timeline/timeline-export";
-import { getVisibleMediaClips, type TimelineRenderSource } from "@/lib/timeline/timeline-to-ffmpeg";
+import { captureTimelineExportSession, collectCanvasTimelineRenderSources, exportTimelineToMp4, requireTimelineExportSession, saveTimelineExportBlob, teamTimelinePreviewSources } from "@/lib/timeline/timeline-export";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { SrtEntry, TimelineClip, TimelineDirectMedia, TimelineProject } from "@/types/timeline";
 
@@ -100,6 +95,7 @@ export function CanvasTimelineDialog({
     const [finalizingExport, setFinalizingExport] = useState(false);
     const finalizingExportRef = useRef(false);
     const exportControllerRef = useRef<AbortController | null>(null);
+    const exportSignal = () => exportControllerRef.current?.signal;
     useEffect(() => {
         if (!open) exportControllerRef.current?.abort();
         return () => exportControllerRef.current?.abort();
@@ -107,6 +103,7 @@ export function CanvasTimelineDialog({
     const [saving, setSaving] = useState(false);
     const [exportPercent, setExportPercent] = useState(0);
     const [exportDetail, setExportDetail] = useState("");
+    const [exportError, setExportError] = useState("");
     const dragRef = useRef<DragState>(null);
     const scrollRef = useRef<HTMLDivElement>(null);
     const trackAreaRef = useRef<HTMLDivElement>(null);
@@ -153,9 +150,7 @@ export function CanvasTimelineDialog({
         return () => observer.disconnect();
     }, [open]);
 
-    // 工具栏自适应：按钮总数过多或容器变窄时，把「添加素材/上传本地/素材库/项目资产」收进「更多」菜单，
-    // 工具栏保持单行不换行；容器变宽后自动恢复内联展示。
-    // 素材组用隐藏探针测量自然宽度，展开/收起两种形态下算出的核心区宽度一致，判定不随当前状态震荡。
+    // 隐藏探针保持展开和收起时的测量宽度一致，避免工具栏状态震荡。
     const [addGroupCollapsed, setAddGroupCollapsed] = useState(false);
     const toolbarObserverRef = useRef<ResizeObserver | null>(null);
     const measureToolbar = useCallback(() => {
@@ -495,11 +490,9 @@ export function CanvasTimelineDialog({
     };
 
     const handleSave = async () => {
-        if (saving) return;
-        if (exportControllerRef.current) return;
-        // 互通修复：时间线草稿只在打开时初始化，期间节点字幕可能在字幕弹窗中被清空（或节点数据被外部更新）。
-        // 保存前以节点当前字幕为准做定向校准：节点字幕已为空时，剔除草稿残留的旧字幕片段并回写空数组，
-        // 避免「清空后重开视频节点旧字幕复活」；节点仍有字幕时保留草稿内用户的时间线编辑（拖动/删减/文本）。
+        if (saving || exportControllerRef.current) return;
+        if (getTeamCanvasSession()?.auth.member.role === "viewer") { setExportError("查看成员不能修改团队画布"); return; }
+        // 节点字幕已清空时，剔除打开弹窗后可能过期的草稿字幕。
         const clearedSubtitleNodeIds = new Set(nodes.filter((item) => (item.metadata?.subtitleEntries?.length ?? 0) === 0).map((item) => item.id));
         const base = normalizeTimelineProject({ ...draft, updatedAt: new Date().toISOString() });
         const reconciledClips = clearedSubtitleNodeIds.size ? base.clips.filter((clip) => !(clip.kind === "subtitle" && clearedSubtitleNodeIds.has(clip.nodeId))) : base.clips;
@@ -507,10 +500,7 @@ export function CanvasTimelineDialog({
         setSaving(true);
         const error = await runTimelineDialogSaveAttempt(async () => {
             await onSave(normalized);
-            // 整合方向：时间线字幕片段与节点字幕互通。保存时按视频节点回写 subtitleEntries（含空数组）。
-            // 回写集合 = 项目时间线原有字幕节点 ∪ 校准后仍有字幕片段的节点 ∪ 节点当前仍有字幕数据的节点：
-            // 覆盖“首次打开时间线（项目尚无 timeline）时删除字幕片段”这类 timeline 为空导致的漏回写，
-            // 保证删除全部字幕片段后节点字幕被同步清空，重开视频节点不再显示旧字幕。
+            // 合并原有与当前字幕节点，确保删除全部字幕时也能回写空数组。
             const previousSubtitleNodeIds = new Set((timeline?.clips || []).filter((clip) => clip.kind === "subtitle").map((clip) => clip.nodeId));
             const nextSubtitleNodeIds = new Set(normalized.clips.filter((clip) => clip.kind === "subtitle").map((clip) => clip.nodeId));
             const nodeSubtitleNodeIds = new Set(nodes.filter((item) => (item.metadata?.subtitleEntries?.length ?? 0) > 0).map((item) => item.id));
@@ -527,23 +517,7 @@ export function CanvasTimelineDialog({
     // 组装导出：把当前草稿按片段顺序合成一个 MP4 Blob（导出下载与生成新片段共用）。
     const runExport = async (): Promise<Blob> => {
         if (exportControllerRef.current) throw new Error("正在导出，请等待当前操作完成");
-        const mediaClips = getVisibleMediaClips(draft);
-        if (!mediaClips.length) throw new Error("时间线没有可渲染的媒体片段");
-        const sources: TimelineRenderSource[] = [];
-        for (const clip of mediaClips) {
-            const sourceNode = nodes.find((item) => item.id === clip.nodeId);
-            const media = clip.directMedia;
-            if (sources.some((source) => source.nodeId === clip.nodeId)) continue;
-            if (!sourceNode && !media) throw new Error("找不到素材：" + (clip.title || clip.nodeId));
-            sources.push({
-                nodeId: clip.nodeId,
-                fileName: "input-" + sources.length + ".mp4",
-                durationMs: clip.sourceDurationMs || clip.durationMs,
-                storageKey: media ? media.storageKey : sourceNode?.metadata?.storageKey,
-                url: media ? media.url || media.dataUrl || media.content : sourceNode?.metadata?.content || undefined,
-            });
-        }
-        if (!sources.length) throw new Error("找不到素材");
+        const sources = collectCanvasTimelineRenderSources(draft, nodes);
         setExporting(true);
         const controller = new AbortController();
         exportControllerRef.current = controller;
@@ -574,14 +548,17 @@ export function CanvasTimelineDialog({
     const handleExport = async () => {
         if (exportControllerRef.current) return;
         try {
+            setExportError("");
+            const session = captureTimelineExportSession();
             const blob = await runExport();
+            requireTimelineExportSession(session, exportSignal());
             finalizingExportRef.current = true;
             setFinalizingExport(true);
             setExportDetail("正在保存成片");
-            const saved = await saveOwnedOrBrowserVideoBlob((node.title || "成片") + ".mp4", blob);
+            const saved = await saveTimelineExportBlob((node.title || "成片") + ".mp4", blob, session, exportSignal());
             if (saved === "saved") message.success("成片导出完成");
         } catch (error) {
-            if (!(error instanceof DOMException && error.name === "AbortError")) message.error(error instanceof Error ? error.message : "导出失败");
+            if (!(error instanceof DOMException && error.name === "AbortError")) setExportError(error instanceof Error ? error.message : "导出失败");
         } finally {
             finishExport();
         }
@@ -591,14 +568,20 @@ export function CanvasTimelineDialog({
     const handleCreateAssembledNode = async () => {
         if (exportControllerRef.current) return;
         try {
+            setExportError("");
+            const session = captureTimelineExportSession();
+            if (session?.auth.member.role === "viewer") throw new Error("查看成员不能生成画布片段");
             const blob = await runExport();
+            requireTimelineExportSession(session, exportSignal());
+            if (getTeamCanvasSession()?.auth.member.role === "viewer") throw new Error("查看成员不能生成画布片段");
             finalizingExportRef.current = true;
             setFinalizingExport(true);
             setExportDetail("正在保存新片段");
             const created = await onCreateAssembledNode(blob, (node.title || "成片") + "-新片段");
+            requireTimelineExportSession(session, exportSignal());
             if (created) message.success("已生成新视频片段并放到画布，可继续编辑字幕与样式");
         } catch (error) {
-            if (!(error instanceof DOMException && error.name === "AbortError")) message.error(error instanceof Error ? error.message : "生成新片段失败");
+            if (!(error instanceof DOMException && error.name === "AbortError")) setExportError(error instanceof Error ? error.message : "生成新片段失败");
         } finally {
             finishExport();
         }
@@ -615,6 +598,7 @@ export function CanvasTimelineDialog({
     const selectedMediaMaxDurationMs = selectedMediaSourceDurationMs !== undefined ? Math.max(MIN_CLIP_DURATION_MS, selectedMediaSourceDurationMs) : 3_600_000;
     const selectedMediaMaxSourceStartMs = selectedMediaSourceDurationMs !== undefined ? Math.max(0, selectedMediaSourceDurationMs - (selectedMediaClip?.durationMs || 0)) : 3_600_000;
     const hasVideoClips = draft.clips.some((clip) => clip.kind === "video");
+    const previewMedia = useMemo(() => teamTimelinePreviewSources(draft.clips, nodes), [draft.clips, nodes, getTeamCanvasSession()]);
 
     // 时间线全局时间 → 视频节点本地时间：以该节点视频片段起点为 0 基准重建 SrtEntry。
     // source 传保存时校准后的时间线（normalized）：节点字幕已清空时直接回写空数组，
@@ -715,9 +699,7 @@ export function CanvasTimelineDialog({
             open={open}
             centered
             footer={null}
-            // Keep the desktop LibTV proportions while allowing the editor to
-            // remain usable on narrow screens instead of rendering a clipped
-            // fixed-width modal.
+            // Keep desktop proportions without clipping narrow screens.
             width="min(1360px, calc(100vw - 32px))"
             destroyOnHidden
             onCancel={handleClose}
@@ -847,7 +829,7 @@ export function CanvasTimelineDialog({
                     </Button>
                 </div>
 
-                <CanvasTimelinePreview clips={draft.clips} tracks={draft.tracks} output={draft.output} nodes={nodes} playheadMs={playheadMs} playing={previewPlaying} theme={theme} onTogglePlay={() => setPreviewPlaying((value) => !value)} onRequestPause={() => setPreviewPlaying(false)} onPlayheadChange={setPlayheadMs} />
+                <CanvasTimelinePreview clips={previewMedia.clips} tracks={draft.tracks} output={draft.output} nodes={previewMedia.nodes} playheadMs={playheadMs} playing={previewPlaying} theme={theme} onTogglePlay={() => setPreviewPlaying((value) => !value)} onRequestPause={() => setPreviewPlaying(false)} onPlayheadChange={setPlayheadMs} />
 
                 <div className="timeline-editor-tracks flex min-h-0 flex-1">
                     <div className="flex w-44 shrink-0 flex-col border-r" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
@@ -985,6 +967,7 @@ export function CanvasTimelineDialog({
                     </div>
                 ) : null}
 
+                {exportError ? <Alert type="error" showIcon title={exportError} closable onClose={() => setExportError("")} /> : null}
                 <div className="media-editor-footer flex flex-wrap items-center gap-3" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
                     <span className="text-xs opacity-60">
                         总时长 {formatTimelineTime(durationMs)} · {draft.clips.length} 个片段 · {draft.tracks.length} 条轨道
@@ -993,13 +976,13 @@ export function CanvasTimelineDialog({
                         <Button size="small" type="primary" icon={<Clapperboard className="size-3.5" />} loading={exporting} disabled={!hasVideoClips} onClick={() => void handleExport()}>
                             导出成片
                         </Button>
-                        <Button size="small" icon={<Wand2 className="size-3.5" />} loading={exporting} disabled={!hasVideoClips} onClick={() => void handleCreateAssembledNode()}>
+                        <Button size="small" icon={<Wand2 className="size-3.5" />} loading={exporting} disabled={!hasVideoClips || getTeamCanvasSession()?.auth.member.role === "viewer"} onClick={() => void handleCreateAssembledNode()}>
                             生成新片段
                         </Button>
                         <Button size="small" disabled={saving || finalizingExport} onClick={handleClose}>
                             取消
                         </Button>
-                        <Button size="small" type="primary" loading={saving} disabled={saving || exporting || !draft.clips.length} onClick={() => void handleSave()}>
+                        <Button size="small" type="primary" loading={saving} disabled={saving || exporting || !draft.clips.length || getTeamCanvasSession()?.auth.member.role === "viewer"} onClick={() => void handleSave()}>
                             保存
                         </Button>
                     </div>

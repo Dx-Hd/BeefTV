@@ -27,10 +27,16 @@ func conversationRouter(t *testing.T) (*gin.Engine, *app.Service) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
 	if err := database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}
 	svc := app.New(repository.New(db), t.TempDir())
+	t.Cleanup(func() { _ = svc.Close() })
 	owner, err := svc.LocalWorkspaceOwner()
 	if err != nil {
 		t.Fatal(err)

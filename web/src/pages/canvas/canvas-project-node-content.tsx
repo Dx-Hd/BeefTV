@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { App } from "antd";
 import { CanvasConfigNodePanel } from "@/components/canvas/canvas-config-node-panel";
 import { CanvasCharacterReferenceNodeContent } from "@/components/canvas/canvas-character-reference-node";
@@ -86,6 +86,8 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
     const workspaceMode = "professional";
     const canvasIdRef = useRef(projectId);
     canvasIdRef.current = projectId;
+    const readOnlyRef = useRef(readOnly);
+    useLayoutEffect(() => { readOnlyRef.current = readOnly; }, [readOnly]);
     const { lifetime, mountedRef } = useCanvasOwnerLifetime(projectId);
     if (contentNode.metadata?.reusableWorkflow || contentNode.metadata?.workflowSlot) {
         return <ReusableWorkflowNode node={contentNode} nodes={nodesRef.current} readOnly={readOnly} onResultDrag={handleNodeMouseDown} onUpdate={workflowInstances.update} dropTarget={nodeDropTargetId === contentNode.id} onAction={workflowInstances.action} onValue={workflowInstances.setValue} onUploadBusy={workflowInstances.uploadBusy} onError={error => { void message.error(error); }} />;
@@ -94,10 +96,10 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
         return <CanvasCharacterReferenceNodeContent node={contentNode} />;
     }
     if (contentNode.metadata?.workflowKind === "styleboard" && !contentNode.metadata.content) {
-        return <CanvasStylePlaceholderNodeContent onChoose={() => setStylePickerOpen(true)} />;
+        return <CanvasStylePlaceholderNodeContent readOnly={readOnly} onChoose={() => setStylePickerOpen(true)} />;
     }
     if (contentNode.metadata?.workflowKind === "story_input") {
-        return <CanvasStoryInputNodeContent node={contentNode} onEdit={() => openStoryInput(contentNode.id)} />;
+        return <CanvasStoryInputNodeContent node={contentNode} readOnly={readOnly} onEdit={() => openStoryInput(contentNode.id)} />;
     }
     if (contentNode.type === CanvasNodeType.BatchTable) {
         return (
@@ -107,6 +109,7 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
                 connections={connections}
                 batch={visibleGenerationBatch(contentNode)}
                 theme={theme}
+                readOnly={readOnly}
                 onPatchTable={(patch) => patchBatchTable(contentNode.id, patch)}
                 onAddRow={() => addBatchRow(contentNode.id)}
                 onRemoveRow={(rowId) => removeBatchRow(contentNode.id, rowId)}
@@ -120,6 +123,7 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
                 onReorderReferenceColumns={(fromColumnId, toColumnId) => reorderBatchReferenceColumns(contentNode.id, fromColumnId, toColumnId)}
                 onMoveReferenceCell={(sourceRowId, sourceColumnIndex, targetRowId, targetColumnIndex) => moveBatchReferenceCell(contentNode.id, sourceRowId, sourceColumnIndex, targetRowId, targetColumnIndex)}
                 onUploadReference={(rowId, columnIndex, file) => {
+                    if (readOnlyRef.current) return;
                     const row = contentNode.metadata?.batchTable?.rows.find((item) => item.id === rowId);
                     const existingId = row?.inputNodeIds[columnIndex];
                     if (existingId) {
@@ -128,7 +132,7 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
                     }
                     const operation = createCanvasMediaOperation(lifetime, projectId, () => canvasIdRef.current, () => mountedRef.current);
                     void createFileNode(file, { x: contentNode.position.x - 180, y: contentNode.position.y + columnIndex * 90 }).then((insertedId) => {
-                        if (!operation.isCurrent() || !insertedId) return;
+                        if (!operation.isCurrent() || readOnlyRef.current || !insertedId) return;
                         const currentRow = nodesRef.current.find((item) => item.id === contentNode.id)?.metadata?.batchTable?.rows.find((item) => item.id === rowId);
                         const ids = [...(currentRow?.inputNodeIds || [])];
                         while (ids.length <= columnIndex) ids.push("");
@@ -150,6 +154,7 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
                 batch={visibleGenerationBatch(contentNode)}
                 pipeline={pipeline}
                 scale={viewportScale}
+                readOnly={readOnly}
                 mentionReferences={mentionReferencesByNodeId.get(contentNode.id) || EMPTY_RESOURCE_REFERENCES}
                 onOpen={() => setScriptEditorNodeId(contentNode.id)}
                 onCreateImageNodes={() => createScriptImageNodes(contentNode.id)}
@@ -190,6 +195,7 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
                 readNodeContent={(nodeId) => (nodeId ? nodesRef.current.find((item) => item.id === nodeId)?.metadata?.content : undefined)}
                 readNodeStorageKey={(nodeId) => (nodeId ? nodesRef.current.find((item) => item.id === nodeId)?.metadata?.storageKey : undefined)}
                 professional={workspaceMode === "professional"}
+                readOnly={readOnly}
                 onOpen={() => openDirectorWorkbench(contentNode.id)}
             />
         );
@@ -197,11 +203,13 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
     return (
         <CanvasConfigNodePanel
             node={contentNode}
+            readOnly={readOnly}
             isRunning={isCanvasNodeGenerating(contentNode, runningNodeId)}
             inputSummary={getInputSummary(configInputsById.get(contentNode.id) || [])}
-            onConfigChange={handleConfigNodeChange}
-            onComposerToggle={() => setDialogNodeId((current) => (current === contentNode.id ? null : contentNode.id))}
+            onConfigChange={(nodeId, patch) => { if (!readOnly) handleConfigNodeChange(nodeId, patch); }}
+            onComposerToggle={() => { if (!readOnly) setDialogNodeId((current) => (current === contentNode.id ? null : contentNode.id)); }}
             onGenerate={(nodeId) => {
+                if (readOnly) return;
                 const target = nodesRef.current.find((item) => item.id === nodeId);
                 void handleGenerateNode(nodeId, target?.metadata?.generationMode || "image", target?.metadata?.composerContent ?? target?.metadata?.prompt ?? "");
             }}

@@ -14,9 +14,15 @@ function collectTestFiles(directory) {
     });
 }
 
+function testCommand(files) {
+    return files.length === 1 && files[0].endsWith(".browser.test.mjs")
+        ? ["node", "--test", files[0]]
+        : [process.execPath, "test", ...files];
+}
+
 function run(files) {
     if (files.length === 0) return;
-    const result = Bun.spawnSync([process.execPath, "test", ...files], {
+    const result = Bun.spawnSync(testCommand(files), {
         cwd: root,
         stdin: "inherit",
         stdout: "inherit",
@@ -26,7 +32,7 @@ function run(files) {
 }
 
 async function defaultSpawnFile(file) {
-    const proc = Bun.spawn([process.execPath, "test", file], {
+    const proc = Bun.spawn(testCommand([file]), {
         cwd: root,
         stdin: "ignore",
         stdout: "pipe",
@@ -65,7 +71,7 @@ if (import.meta.main) {
     const isolated = files.filter((file) => {
         // Browser suites own subprocesses and should not share a Bun worker with
         // shell-script tests or modules that replace browser globals.
-        if (/\.browser\.test\.[jt]sx?$/.test(file)) return true;
+        if (/\.browser\.test\.(?:mjs|[jt]sx?)$/.test(file)) return true;
         const source = readFileSync(join(root, file), "utf8");
         // Bun module replacements persist beyond mock.restore(); isolate their import graphs.
         if (source.includes("mock.module(")) return true;

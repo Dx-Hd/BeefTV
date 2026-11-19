@@ -1,6 +1,29 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Alert, App, Button, Input, Switch } from "antd";
 import { getDesktopAppBinding, type ReferenceStorageConfig } from "@/services/desktop-runtime";
+import { getReferenceStorageSettings, saveReferenceStorageSettings, testReferenceStorageSettings, type ReferenceStorageInput } from "@/services/api/reference-storage";
+import { isLocalRuntimeMode } from "@/lib/runtime-mode";
+
+type ReferenceStorageTransport = {
+    load: () => Promise<ReferenceStorageConfig>;
+    save: (config: ReferenceStorageInput) => Promise<ReferenceStorageConfig>;
+    test?: () => Promise<unknown>;
+};
+
+// Wails owns the settings in the packaged desktop app; the browser build talks
+// to the same local Go workspace over HTTP. Hosted workspaces have neither.
+function referenceStorageTransport(): ReferenceStorageTransport | null {
+    const binding = getDesktopAppBinding();
+    if (binding?.SaveReferenceStorage) {
+        return {
+            load: () => binding.ReferenceStorageSettings!(),
+            save: (config) => binding.SaveReferenceStorage!(config),
+            test: binding.TestReferenceStorage ? () => binding.TestReferenceStorage!() : undefined,
+        };
+    }
+    if (!isLocalRuntimeMode()) return null;
+    return { load: getReferenceStorageSettings, save: saveReferenceStorageSettings, test: testReferenceStorageSettings };
+}
 
 const fields = [
     ["endpoint", "S3 端点", "例如 https://cos.ap-guangzhou.myqcloud.com 或 R2 S3 地址"],
@@ -11,7 +34,7 @@ const fields = [
 ] as const;
 
 export function ReferenceStoragePane() {
-    const binding = getDesktopAppBinding();
+    const transport = useMemo(referenceStorageTransport, []);
     const { message } = App.useApp();
     const [config, setConfig] = useState<ReferenceStorageConfig>({ enabled: false, endpoint: "", bucket: "", region: "auto", accessKeyId: "", publicBaseURL: "", hasSecret: false });
     const [secret, setSecret] = useState("");
@@ -20,9 +43,10 @@ export function ReferenceStoragePane() {
     const [loadError, setLoadError] = useState(false);
     const [testResult, setTestResult] = useState<{ success: boolean; detail: string } | null>(null);
     useEffect(() => {
+        if (!transport) return;
         let active = true;
-        void binding
-            ?.ReferenceStorageSettings?.()
+        void transport
+            .load()
             .then((value) => {
                 if (active) setConfig(value);
             })
@@ -35,18 +59,18 @@ export function ReferenceStoragePane() {
         return () => {
             active = false;
         };
-    }, [binding]);
-    if (!binding?.SaveReferenceStorage) return null;
+    }, [transport]);
+    if (!transport) return null;
     const save = async (test = false) => {
         setBusy(true);
         setTestResult(null);
         try {
-            const value = await binding.SaveReferenceStorage!({ ...config, secretAccessKey: secret });
+            const value = await transport.save({ ...config, secretAccessKey: secret });
             setConfig(value);
             setLoadError(false);
             setSecret("");
             if (test) {
-                await binding.TestReferenceStorage!();
+                await transport.test!();
                 setTestResult({ success: true, detail: "上传、公开读取和测试文件清理均已通过" });
             } else message.success("对象存储配置已保存");
         } catch (error) {
@@ -96,7 +120,7 @@ export function ReferenceStoragePane() {
             {testResult && <Alert showIcon type={testResult.success ? "success" : "error"} title={testResult.success ? "存储测试通过" : "存储测试未通过"} description={testResult.detail} />}
             <div className="flex flex-wrap gap-3">
                 <Button onClick={() => void save()} loading={busy} disabled={loading}>保存对象存储配置</Button>
-                {binding.TestReferenceStorage && <Button onClick={() => void save(true)} loading={busy} disabled={loading || !config.enabled}>保存并测试上传</Button>}
+                {transport.test && <Button onClick={() => void save(true)} loading={busy} disabled={loading || !config.enabled}>保存并测试上传</Button>}
             </div>
             <p className="text-sm leading-6 text-foreground/60">支持 S3 兼容存储。测试会上传一张小图片，检查公开读取后删除；存储服务可能收取少量请求费用。</p>
         </section>

@@ -39,6 +39,11 @@ func newRetiredAgentHarness(t *testing.T) retiredAgentHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
 	if err := database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}
@@ -48,6 +53,7 @@ func newRetiredAgentHarness(t *testing.T) retiredAgentHarness {
 	}
 	dir := t.TempDir()
 	svc := app.NewLocal(repository.New(db), dir)
+	t.Cleanup(func() { _ = svc.Close() })
 	router := gin.New()
 	router.Use(WorkspaceMiddleware(workspace.Context{ID: "local", DataDir: dir}))
 	RegisterDesktopCanvasAPIWithDependencies(router.Group("/api"), svc, defaultRuntimeDependencies(svc))

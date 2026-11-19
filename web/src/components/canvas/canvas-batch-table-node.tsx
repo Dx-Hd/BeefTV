@@ -16,6 +16,7 @@ import {
 } from "@/lib/canvas/canvas-batch-table";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import type { CanvasTheme } from "@/lib/canvas-theme";
+import { readNodeTaskOutcome } from "@/lib/task-outcome";
 import type { CanvasBatchOperation, CanvasBatchRow, CanvasBatchTableData, CanvasConnection, CanvasGenerationBatch, CanvasGenerationBatchItem, CanvasNodeData } from "@/types/canvas";
 
 type ReferenceCell = { rowId: string; columnIndex: number };
@@ -60,7 +61,11 @@ export function CanvasBatchTableNodeContent({ node, nodes, connections, batch, t
     const batchItemByRowId = useMemo(() => new Map((batch?.items || []).map((item) => [item.rowId, item])), [batch?.items]);
     const connectedImageCount = useMemo(() => new Set(connections.filter((connection) => connection.toNodeId === node.id && connection.relation !== "batch-output").map((connection) => connection.fromNodeId)).size, [connections, node.id]);
     const completed = table.rows.filter((row) => hasNodeMedia(row.outputNodeId ? nodeById.get(row.outputNodeId) : undefined)).length;
-    const unfinishedReadyCount = table.rows.filter((row) => rowReady(row, table, nodeById) && !hasNodeMedia(row.outputNodeId ? nodeById.get(row.outputNodeId) : undefined)).length;
+    const unfinishedReadyCount = table.rows.filter((row) => {
+        const output = row.outputNodeId ? nodeById.get(row.outputNodeId) : undefined;
+        const status = rowStatus(batchItemByRowId.get(row.id), output);
+        return rowReady(row, table, nodeById) && !hasNodeMedia(output) && !status.loading && !status.blocked;
+    }).length;
     const gridTemplateColumns = `64px repeat(${referenceColumns.length}, 88px) minmax(280px, 1fr) 88px 80px`;
     const subtleSurface = `color-mix(in srgb, ${theme.node.text} 4%, transparent)`;
     const inputSurface = theme.node.panel;
@@ -214,7 +219,7 @@ export function CanvasBatchTableNodeContent({ node, nodes, connections, batch, t
                             onDragStart={() => setDraggingColumnId(column.id)}
                             onDragEnd={() => setDraggingColumnId(null)}
                             onDragOver={(event) => { event.preventDefault(); }}
-                            onDrop={() => { if (draggingColumnId) onReorderReferenceColumns?.(draggingColumnId, column.id); setDraggingColumnId(null); }}
+                            onDrop={() => { if (!readOnly && draggingColumnId) onReorderReferenceColumns?.(draggingColumnId, column.id); setDraggingColumnId(null); }}
                         >
                             {column.label}
                         </span>
@@ -228,12 +233,12 @@ export function CanvasBatchTableNodeContent({ node, nodes, connections, batch, t
                     table.rows.map((row, index) => {
                         const output = row.outputNodeId ? nodeById.get(row.outputNodeId) : undefined;
                         const item = batchItemByRowId.get(row.id);
-                        const status = row.enabled ? rowStatus(item, output) : { label: "已停用", tone: "idle" as const, loading: false, retryable: false };
+                        const status: RowStatus = row.enabled ? rowStatus(item, output) : { label: "已停用", tone: "idle", loading: false, retryable: false };
                         const ready = rowReady(row, table, nodeById);
                         const completedRow = hasNodeMedia(output);
                         const references = batchRowMentionReferences(row, referenceColumns, nodeById);
                         const effectivePrompt = batchPromptForRow(table, row);
-                        const disabledReason = status.loading ? "当前任务正在生成" : !row.enabled ? "请先启用这一行" : !effectivePrompt.trim() ? "请填写任务提示词" : table.operation === "try_on" && row.inputNodeIds.filter(Boolean).length < 2 ? "批量换装至少需要两张参考图" : !ready ? "请补齐有效参考图" : "";
+                        const disabledReason = status.loading ? "当前任务正在生成" : status.blocked ? "请先核对任务结果" : !row.enabled ? "请先启用这一行" : !effectivePrompt.trim() ? "请填写任务提示词" : table.operation === "try_on" && row.inputNodeIds.filter(Boolean).length < 2 ? "批量换装至少需要两张参考图" : !ready ? "请补齐有效参考图" : "";
                         return (
                             <div key={row.id} className="group grid items-center border-b px-3 py-3 transition-colors hover:bg-black/[.025] dark:hover:bg-white/[.025]" style={{ borderColor: theme.node.stroke, gridTemplateColumns, opacity: row.enabled ? 1 : 0.58 }}>
                                 <div className="flex items-center justify-center gap-1.5">
@@ -269,7 +274,7 @@ export function CanvasBatchTableNodeContent({ node, nodes, connections, batch, t
                                         className="thin-scrollbar h-full w-full overflow-y-auto rounded-lg border px-3 py-2 text-xs leading-5 outline-none transition-shadow focus-visible:ring-2"
                                         style={{ background: inputSurface, borderColor: theme.node.stroke, color: theme.node.text }}
                                         onChange={(prompt) => onUpdateRow(row.id, { prompt })}
-                                        onSubmit={!readOnly && ready && !status.loading ? () => onGenerate([row.id]) : undefined}
+                                        onSubmit={!readOnly && ready && !status.loading && !status.blocked ? () => onGenerate([row.id]) : undefined}
                                         onPointerDown={(event) => event.stopPropagation()}
                                         onWheel={(event) => event.stopPropagation()}
                                     />
@@ -451,9 +456,18 @@ function hasNodeMedia(node?: CanvasNodeData) {
 }
 
 type RowStatusTone = "success" | "error" | "loading" | "idle";
-type RowStatus = { label: string; tone: RowStatusTone; loading: boolean; retryable: boolean };
+type RowStatus = { label: string; tone: RowStatusTone; loading: boolean; retryable: boolean; blocked?: boolean };
 
 function rowStatus(item: CanvasGenerationBatchItem | undefined, output: CanvasNodeData | undefined): RowStatus {
+    if (!item && output?.metadata) {
+        const outcome = readNodeTaskOutcome(output.metadata);
+        if (outcome?.phase === "retrievable" || (outcome?.phase === "failed" && outcome.regenerate === "blocked")) return { label: "结果待核对", tone: "error", loading: false, retryable: false, blocked: true };
+        if (outcome?.phase === "running" || outcome?.phase === "fetching" || (outcome?.phase === "ready" && !hasNodeMedia(output))) {
+            const label = outcome.phase === "fetching" || outcome.phase === "ready" ? "正在取回结果" : output.metadata.taskStatus === "queued" ? "已排队" : "生成中";
+            return { label, tone: "loading", loading: true, retryable: false };
+        }
+        if (output.metadata.generationSubmissionState === "submitting") return { label: "正在提交", tone: "loading", loading: true, retryable: false };
+    }
     if (hasNodeMedia(output)) return { label: "生成完成", tone: "success", loading: false, retryable: false };
     if (item?.status === "failed") return { label: item.errorDetails || "生成失败", tone: "error", loading: false, retryable: true };
     if (item?.status === "cancelled") return { label: "已停止", tone: "error", loading: false, retryable: false };

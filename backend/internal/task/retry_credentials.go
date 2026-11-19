@@ -10,9 +10,6 @@ type retryCredentialRefresh struct {
 	expectedInputJSON string
 	inputJSON         string
 }
-type credentialRetryStore interface {
-	RetryWithExpectedInput(userID string, prepared *model.Task, limit int, expectedInputJSON string) (*model.Task, error)
-}
 
 func (s *Service) validateRetryCredentialRefresh(task *model.Task, refresh retryCredentialRefresh) error {
 	if task.InputJSON != refresh.expectedInputJSON || task.ProviderRequestID != "" || task.PollStage != "" || task.NextPollAt != nil || task.Stage == "submission_unknown" {

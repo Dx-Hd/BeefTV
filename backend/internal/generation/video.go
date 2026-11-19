@@ -32,6 +32,14 @@ func RunVideoTask(ctx context.Context, input Input) (map[string]interface{}, err
 }
 
 func RunVideoTaskWithPolicy(ctx context.Context, input Input, pollPolicy VideoPollPolicy) (map[string]interface{}, error) {
+	if strings.TrimSpace(input.Mode) == "" {
+		input.Mode = "video"
+	}
+	if runtime, ok := RuntimeFromContext(ctx); ok && runtime.TeamPricing != nil {
+		if err := runtime.TeamPricing.CheckMode(ctx, input); err != nil {
+			return nil, RequestPreparationError{Cause: err}
+		}
+	}
 	pollPolicy = videoPollPolicyForConfig(ctx, input.Config, pollPolicy)
 	// BeefTV exposes its flat /v1/videos contract. Route it before
 	// protocol adapters so stale persisted channel metadata cannot select an
@@ -44,13 +52,17 @@ func RunVideoTaskWithPolicy(ctx context.Context, input Input, pollPolicy VideoPo
 		if unified {
 			return runManagedVideoTask(ctx, client, input)
 		}
+		if managedConnection(input.Config) {
+			if runtime, ok := RuntimeFromContext(ctx); ok && runtime.TeamPricing != nil {
+				if err := runtime.TeamPricing.rejectManagedFallback(ctx); err != nil {
+					return nil, RequestPreparationError{Cause: err}
+				}
+			}
+		}
 		return runManagedLegacyVideo(ctx, input, pollPolicy)
 	}
 	// 路由顺序是协议边界，不是“哪个请求先试”：官方声明式接口必须由已注册适配器执行，
 	// 缺少适配器时直接失败，不能偷偷退回遗留手写协议；只有未声明为官方插件的旧渠道才继续走兼容分支。
-	if strings.TrimSpace(input.Mode) == "" {
-		input.Mode = "video"
-	}
 	// 已有官方声明式插件的 InterfaceType 只走适配器。未注入 registry 时补官方包，
 	// 显式空 registry 则报“插件未安装”，不再回退到手写协议。
 	ctx = EnsureOfficialProtocolAdapter(ctx, input.Config.InterfaceType)

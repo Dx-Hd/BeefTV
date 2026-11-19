@@ -2,6 +2,7 @@ import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useRef,
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Image as ImageIcon } from "lucide-react";
 
+import { CanvasResourceImage } from "@/components/cached-resource-image";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import type { CanvasNodeMetadata } from "@/types/canvas";
@@ -20,6 +21,8 @@ type CompactMenuItem = {
 };
 
 type CanvasVideoPromptToolsProps = {
+    firstFrameSupported?: boolean;
+    middleFrameHint?: string;
     middleFrameSupported?: boolean;
     endFrameSupported?: boolean;
     referenceLabel?: string;
@@ -36,7 +39,7 @@ const MENU_MARGIN = 8;
 const MENU_ITEM_HEIGHT = 28;
 const CONTROL_TEXT_STYLE: CSSProperties = { fontFamily: "inherit", fontSize: 11, fontWeight: 400, letterSpacing: 0, lineHeight: 1 };
 
-export function CanvasVideoPromptTools({ metadata, frameOptions, onMetadataChange, referenceMode = "frames", referenceSummary, middleFrameSupported = false, endFrameSupported = true, referenceLabel = "工作流参考" }: CanvasVideoPromptToolsProps) {
+export function CanvasVideoPromptTools({ metadata, frameOptions, onMetadataChange, referenceMode = "frames", referenceSummary, firstFrameSupported = true, middleFrameSupported = false, endFrameSupported = true, middleFrameHint = "中间帧须同时选择首尾帧，仅支持 480P 和 768P。", referenceLabel = "工作流参考" }: CanvasVideoPromptToolsProps) {
     const theme = canvasThemes[useActiveTheme()];
     const startFrame = metadata?.videoStartFrameNodeId || EMPTY_FRAME_VALUE;
     const endFrame = metadata?.videoEndFrameNodeId || EMPTY_FRAME_VALUE;
@@ -72,7 +75,7 @@ export function CanvasVideoPromptTools({ metadata, frameOptions, onMetadataChang
 
     return (
         <div className="grid min-w-0 grid-cols-2 items-center gap-1" data-canvas-no-zoom onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
-            <FrameMenu label="首帧" value={startFrame} options={frameOptions} theme={theme} onChange={(value) => setFrame("videoStartFrameNodeId", value)} />
+            {firstFrameSupported ? <FrameMenu label="首帧" value={startFrame} options={frameOptions} theme={theme} onChange={(value) => setFrame("videoStartFrameNodeId", value)} /> : null}
             {endFrameSupported ? <FrameMenu label="尾帧" value={endFrame} options={frameOptions} theme={theme} onChange={(value) => setFrame("videoEndFrameNodeId", value)} /> : null}
             {middleFrameSupported ? (
                 <>
@@ -90,7 +93,7 @@ export function CanvasVideoPromptTools({ metadata, frameOptions, onMetadataChang
                             onChange={(e) => onMetadataChange({ videoMiddleFrameTime: e.target.value === "" ? undefined : Number(e.target.value) })}
                         />
                     </label>
-                    <span className="col-span-2 text-[var(--fs-micro)] opacity-65">中间帧须同时选择首尾帧，仅支持 480P 和 768P。</span>
+                    <span className="col-span-2 text-[var(--fs-micro)] opacity-65">{middleFrameHint}</span>
                 </>
             ) : null}
         </div>
@@ -216,7 +219,7 @@ function CompactMenuButton({
                                           setOpen(false);
                                       }}
                                   >
-                                      {item.previewUrl ? <img src={item.previewUrl} alt="" className="size-4 shrink-0 rounded object-cover" /> : null}
+                                      {item.previewUrl ? <CanvasResourceImage src={item.previewUrl} alt="" className="size-4 shrink-0 rounded object-cover" /> : null}
                                       <span className="min-w-0 flex-1 truncate">{item.label}</span>
                                       {selected ? <Check className="size-3.5 shrink-0" /> : null}
                                   </button>

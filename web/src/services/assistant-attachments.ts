@@ -2,12 +2,14 @@ import { nanoid } from "nanoid";
 import localforage from "localforage";
 import { parseAssetRecord } from "@/lib/asset-record";
 import { getActiveUserScope } from "@/lib/user-scope";
+import { isEmbeddedRuntime } from "@/lib/embedded-runtime";
 import { readUploadImageSize } from "@/lib/canvas/canvas-file-upload";
 import { probeMediaMetadata, type MediaMetadata } from "@/lib/media-metadata";
 import { ownedResourceIdFromMediaRef, resourceFileUrl, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
 import { putWorkspaceAsset } from "@/services/api/workspace-data";
 import { runAssetStoreProjection, useAssetStore } from "@/stores/use-asset-store";
 import { mergeWorkspaceAssetReceipt } from "@/services/workspace-asset-repository";
+import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import type { AssistantAttachment, AssistantAttachmentPurpose, AssistantSkillSelection } from "@/services/api/agent-assistant";
 
@@ -34,11 +36,26 @@ export function attachmentRangeError(attachment: AssistantAttachment): string | 
     if (attachment.durationMs && end * 1000 > attachment.durationMs + 50) return "结束时间超过素材时长";
     return null;
 }
-export async function uploadAssistantAttachment(file: File, identity = nanoid()): Promise<AssistantAttachment> {
+export async function uploadAssistantAttachment(file: File, identity = nanoid(), guard?: () => void): Promise<AssistantAttachment> {
+    const team = getTeamCanvasSession(), scope = getActiveUserScope();
+    const assertCurrent = () => {
+        guard?.();
+        if (getTeamCanvasSession() !== team || getActiveUserScope() !== scope || (!team && isTeamCanvasContext())) throw new Error("工作区已切换，请重新选择素材");
+        if (team) {
+            requireCurrentTeamCanvasSession(team);
+            if (scope !== (isEmbeddedRuntime() ? `embedded-workspace-v1:${team.scope}` : team.scope)) throw new Error("团队素材作用域已切换，请重新打开画布");
+            if (team.auth.member.role === "viewer") throw new Error("查看成员不能上传素材");
+        }
+    };
+    assertCurrent();
     const kind = attachmentKind(file.type);
     if (!kind) throw new Error("请选择图片、视频或音频文件");
+    if (team && !["image/png", "image/jpeg", "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"].includes(file.type)) throw new Error("团队助手目前支持 PNG、JPEG 和 PCM WAV");
+    if (team && file.size > 3 * 1024 * 1024) throw new Error("团队助手每次素材总大小不能超过 3 MB");
     const metadata: MediaMetadata | undefined = kind === "image" ? await readUploadImageSize(file) : await probeMediaMetadata(file);
+    assertCurrent();
     const resource = await uploadResourceFile(file, kind, { ...metadata, fileName: file.name, idempotencyKey: `assistant:${identity}` });
+    assertCurrent();
     if (!resource.id || resource.status !== "ready") throw new Error("素材文件尚未保存成功，请重试上传");
     const url = resourceFileUrl(resource.id), now = new Date().toISOString();
     const positive = (value?: number) => value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
@@ -49,15 +66,23 @@ export async function uploadAssistantAttachment(file: File, identity = nanoid())
             width: metadata?.width ?? positive(resource.width) ?? 0, height: metadata?.height ?? positive(resource.height) ?? 0,
             durationMs, bytes: resource.size || file.size, mimeType: resource.mimeType || file.type },
     });
-    const receipt = await putWorkspaceAsset(identity, asset);
-    if (receipt.asset?.id !== identity) throw new Error("素材登记没有完成，请重新读取素材库后再试");
-    // This is an accepted canonical write, not a second asset or a new local draft.
-    runAssetStoreProjection(() => useAssetStore.setState(state => {
-        const live = state.assets.find(item => item.id === identity);
-        const saved = live || parseAssetRecord({ ...asset, ...mergeWorkspaceAssetReceipt(asset, asset, receipt.asset),
-            createdAt: receipt.asset.createdAt || asset.createdAt, updatedAt: receipt.asset.updatedAt || asset.updatedAt });
-        return { assets: live ? state.assets : [...state.assets, saved] };
-    }));
+    if (team) {
+        const { persistTeamCanvasAsset } = await import("@/services/team-canvas-asset");
+        assertCurrent();
+        await persistTeamCanvasAsset(team, asset);
+        assertCurrent();
+        runAssetStoreProjection(() => useAssetStore.setState(state => ({ assets: state.assets.some(item => item.id === identity) ? state.assets : [...state.assets, asset] })));
+    } else {
+        const receipt = await putWorkspaceAsset(identity, asset);
+        assertCurrent();
+        if (receipt.asset?.id !== identity) throw new Error("素材登记没有完成，请重新读取素材库后再试");
+        runAssetStoreProjection(() => useAssetStore.setState(state => {
+            const live = state.assets.find(item => item.id === identity);
+            const saved = live || parseAssetRecord({ ...asset, ...mergeWorkspaceAssetReceipt(asset, asset, receipt.asset),
+                createdAt: receipt.asset.createdAt || asset.createdAt, updatedAt: receipt.asset.updatedAt || asset.updatedAt });
+            return { assets: live ? state.assets : [...state.assets, saved] };
+        }));
+    }
     return { resourceId: resource.id, assetId: identity, kind, name: file.name, mimeType: resource.mimeType || file.type, bytes: resource.size || file.size, durationMs, purpose: "analysis" };
 }
 export function attachmentFromCanvasReference(reference: CanvasResourceReference): AssistantAttachment {

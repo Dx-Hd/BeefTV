@@ -93,6 +93,7 @@ const (
 type VideoCapabilityConfig struct {
 	References          VideoReferenceConfig                `json:"references"`
 	OperationReferences map[string]VideoOperationReferences `json:"operationReferences,omitempty"`
+	OperationFrameRoles map[string][]string                 `json:"operationFrameRoles,omitempty"`
 	Duration            VideoDurationConfig                 `json:"duration"`
 	DurationSupported   *bool                               `json:"durationSupported,omitempty"`
 	Ratios              []string                            `json:"ratios"`
@@ -157,6 +158,7 @@ type VideoReferenceConfig struct {
 	MinVideoPixels        int64   `json:"minVideoPixels,omitempty"`
 	MaxVideoPixels        int64   `json:"maxVideoPixels,omitempty"`
 	MaxAudios             int     `json:"maxAudios"`
+	TotalReferences       int     `json:"totalReferences,omitempty"`
 	MaxAudioBytes         int64   `json:"maxAudioBytes"`
 	MaxAudioDuration      int     `json:"maxAudioDurationSeconds"`
 	MinAudioDuration      float64 `json:"minAudioDurationSeconds,omitempty"`
@@ -239,15 +241,16 @@ type PublicChannelCatalog struct {
 }
 
 type PublicChannelModel struct {
-	ID               string                     `json:"id"`
-	ModelKey         string                     `json:"modelKey"`
-	DisplayName      string                     `json:"displayName"`
-	SortOrder        int                        `json:"sortOrder"`
-	Icon             string                     `json:"icon"`
-	Capability       string                     `json:"capability"`
-	Protocol         model.ChannelInterfaceType `json:"protocol"`
-	CapabilityConfig map[string]any             `json:"capabilityConfig,omitempty"`
-	VideoPricing     map[string]any             `json:"videoPricing,omitempty"`
+	ID                       string                     `json:"id"`
+	ModelKey                 string                     `json:"modelKey"`
+	DisplayName              string                     `json:"displayName"`
+	SortOrder                int                        `json:"sortOrder"`
+	Icon                     string                     `json:"icon"`
+	Capability               string                     `json:"capability"`
+	Protocol                 model.ChannelInterfaceType `json:"protocol"`
+	CapabilityConfig         map[string]any             `json:"capabilityConfig,omitempty"`
+	VideoCapabilitiesVersion *string                    `json:"videoCapabilitiesVersion,omitempty"`
+	VideoPricing             map[string]any             `json:"videoPricing,omitempty"`
 	// Pricing is the managed channel's published price row; other channels have none.
 	Pricing      *pricing.Table          `json:"pricing,omitempty"`
 	AudioOptions *AudioGenerationOptions `json:"audioOptions,omitempty"`

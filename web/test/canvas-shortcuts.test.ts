@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { CANVAS_SHORTCUTS } from "../src/lib/canvas/canvas-shortcuts";
 
-test("canvas shortcuts keeps the twelve approved actions in display order", () => {
+test("canvas shortcuts lists selection and editing actions before viewport controls", () => {
     expect(CANVAS_SHORTCUTS.map((item) => item.id)).toEqual([
         "search", "assistant", "focus", "move-tool", "hand-tool", "select-all",
+        "duplicate", "reference-group", "auto-layout", "batch-connect",
         "zoom-in", "zoom-out", "actual-size", "fit-canvas", "fit-selection", "escape",
     ]);
 });

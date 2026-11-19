@@ -27,6 +27,11 @@ func TestExternalAgentTokenCannotApproveCreationWithArbitraryOwner(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
 	if err = database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}
@@ -34,6 +39,7 @@ func TestExternalAgentTokenCannotApproveCreationWithArbitraryOwner(t *testing.T)
 		t.Fatal(err)
 	}
 	service := app.NewLocal(repository.New(db), t.TempDir())
+	t.Cleanup(func() { _ = service.Close() })
 	trust := func(r *http.Request) bool {
 		return r.Header.Get("X-Desktop-Token") == "launch" && r.Header.Get("X-Beeftv-UI-Bootstrap") == "ui"
 	}

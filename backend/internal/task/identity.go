@@ -146,33 +146,35 @@ func compactPersistedValue(value interface{}) interface{} {
 }
 
 func (s *Service) validateRetryType(userID, taskType string, input map[string]any) error {
-	metadata, _ := input["metadata"].(map[string]any)
-	raw, ok := metadata["retryOf"]
-	if !ok || raw == nil {
-		return nil
+	_, err := s.retryParent(userID, taskType, input)
+	return err
+}
+
+func (s *Service) retryParent(userID, taskType string, input map[string]any) (*model.Task, error) {
+	retry, err := parseRetryAdmission(input)
+	if err != nil {
+		return nil, err
 	}
-	value, ok := raw.(string)
-	if !ok {
-		return kernel.BadAuthRequest("retryOf 必须是字符串")
-	}
-	retryOf := strings.TrimSpace(value)
-	if retryOf == "" {
-		return nil
+	if retry.ID == "" {
+		return nil, nil
 	}
 	if s.store == nil {
-		return kernel.BadAuthRequest("找不到原始重试任务")
+		return nil, kernel.BadAuthRequest("找不到原始重试任务")
 	}
-	parent, err := s.store.TaskForUser(userID, retryOf)
+	parent, err := s.store.TaskForUser(userID, retry.ID)
 	if err != nil {
-		return kernel.BadAuthRequest("找不到原始重试任务")
+		return nil, kernel.BadAuthRequest("找不到原始重试任务")
 	}
 	if parent.Type != taskType {
-		return kernel.BadAuthRequest(fmt.Sprintf("重试任务类型不一致：原任务为 %s，新任务为 %s", parent.Type, taskType))
+		return nil, kernel.BadAuthRequest(fmt.Sprintf("重试任务类型不一致：原任务为 %s，新任务为 %s", parent.Type, taskType))
 	}
 	if s.deps.Images == nil {
-		return unavailable()
+		return nil, unavailable()
 	}
-	return s.deps.Images.ValidateRetry(parent)
+	if err := s.deps.Images.ValidateRetry(parent); err != nil {
+		return nil, err
+	}
+	return parent, nil
 }
 
 func admitExisting(existing model.Task, req CreateRequest, present Presenter) (*model.Task, error) {

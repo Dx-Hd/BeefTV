@@ -35,6 +35,7 @@ type Props = {
     permissionMode?: AssistantPermissionMode;
     permissionLocked?: boolean;
     onPermissionChange?: (mode: AssistantPermissionMode) => void;
+    team?: boolean;
 };
 
 export function CanvasAssistantComposer({
@@ -61,6 +62,7 @@ export function CanvasAssistantComposer({
     permissionMode = "canvas",
     permissionLocked,
     onPermissionChange,
+    team = false,
 }: Props) {
     const [contentHeight, setContentHeight] = useState(LINE_HEIGHT);
     const fileInput = useRef<HTMLInputElement>(null);
@@ -71,7 +73,7 @@ export function CanvasAssistantComposer({
         <footer className="canvas-assistant-composer" onDragOver={event => { if (onFiles && !disabled && event.dataTransfer.types.includes("Files")) { event.preventDefault(); event.stopPropagation(); } }}
             onDrop={event => { if (onFiles && !disabled && event.dataTransfer.files.length) { event.preventDefault(); event.stopPropagation(); onFiles([...event.dataTransfer.files]); } }}
             onPasteCapture={event => { const files = [...event.clipboardData.files]; if (onFiles && !disabled && files.length) { event.preventDefault(); event.stopPropagation(); onFiles(files); const text = event.clipboardData.getData("text/plain"); if (text) onChange(value + text); } }}>
-            <input ref={fileInput} type="file" accept="image/*,video/*,audio/*" multiple hidden aria-label="添加参考素材文件" onChange={event => { onFiles?.([...event.target.files || []]); event.target.value = ""; }} />
+            <input ref={fileInput} type="file" accept={team ? "image/png,image/jpeg,audio/wav,audio/x-wav,audio/wave,audio/vnd.wave,.wav" : "image/*,video/*,audio/*"} multiple hidden aria-label="添加参考素材文件" onChange={event => { onFiles?.([...event.target.files || []]); event.target.value = ""; }} />
             {!streaming && selectionAttached && selectedCount > 0 ? <div className="canvas-assistant-chips">
                     <span className="canvas-assistant-chip">
                         已选 {selectedCount} 个节点
@@ -89,7 +91,7 @@ export function CanvasAssistantComposer({
                     references={references}
                     onChange={onChange}
                     onSubmit={() => { if (canSend) onSend(); }}
-                    includeAssetLibrary
+                    includeAssetLibrary={!team}
                     containerClassName="h-full min-h-0"
                     className="thin-scrollbar h-full w-full resize-none overflow-y-auto border-none bg-transparent px-3 py-1.5 text-[var(--fs-caption)] leading-[21px] !shadow-none !outline-none !ring-0 focus:!shadow-none focus:!outline-none focus:!ring-0 placeholder:text-[var(--muted-foreground)]"
                     onContentSizeChange={setContentHeight}
@@ -114,7 +116,7 @@ export function CanvasAssistantComposer({
                         placement="topRight" popupMatchSelectWidth={false} onChange={onPermissionChange} options={[
                             { value: "read-only", label: "只读", title: "查看和分析，不修改内容" },
                             { value: "canvas", label: "当前画布", title: "查看素材并修改当前画布" },
-                            { value: "full-access", label: "完全访问", title: "查看素材，可修改所有画布" },
+                            ...(!team ? [{ value: "full-access", label: "完全访问", title: "查看素材，可修改所有画布" }] : []),
                         ]} />
                 </Tooltip> : null}
                 </div>

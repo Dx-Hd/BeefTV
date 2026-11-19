@@ -38,94 +38,29 @@ const fixtureConfig: AiConfig = {
 };
 
 describe("formatInlineCostEstimate", () => {
-    test("官方算力已知价格与预扣价格直接使用服务端结构化标签并保留完整依据", () => {
-        expect(
-            formatInlineCostEstimate({
-                amount: 0.4,
-                label: "预计 ¥0.4",
-                basis: "1K 中质量 ¥0.4/张 × 1 张",
-                text: "预计 ¥0.4（1K 中质量 ¥0.4/张 × 1 张）",
-            }),
-        ).toEqual({
-            label: "预计 ¥0.4",
-            tooltip: "预计 ¥0.4（1K 中质量 ¥0.4/张 × 1 张）",
+    test("展示服务端积分预估和未配置提示", () => {
+        expect(formatInlineCostEstimate({
+            amount: 405,
+            label: "预计 405 积分",
+            basis: "720p，15 秒 × 27 积分/秒",
+            text: "预计 405 积分（720p，15 秒 × 27 积分/秒）；积分扣减尚未启用",
+        })).toEqual({
+            label: "预计 405 积分",
+            tooltip: "预计 405 积分（720p，15 秒 × 27 积分/秒）；积分扣减尚未启用",
         });
-
-        expect(
-            formatInlineCostEstimate({
-                amount: 3.9744,
-                approx: true,
-                label: "约 ¥3.97",
-                basis: "720p ¥0.9936/秒 × 4 秒，按 Token 折算",
-                text: "约 ¥3.97（720p ¥0.9936/秒 × 4 秒，按 Token 折算）",
-            }),
-        ).toEqual({
-            label: "约 ¥3.97",
-            tooltip: "约 ¥3.97（720p ¥0.9936/秒 × 4 秒，按 Token 折算）",
-        });
-
-        expect(
-            formatInlineCostEstimate({
-                amount: null,
-                reserve: 15.98,
-                label: "先扣 ¥15.98",
-                basis: "出账后按实际账单结算",
-                text: "预冻结额度，出账后按实际账单结算",
-            }),
-        ).toEqual({
-            label: "先扣 ¥15.98",
-            tooltip: "预冻结额度，出账后按实际账单结算",
-        });
-    });
-
-    test("按量结算保留服务端标签，自带 Key 与暂无价格保持静默", () => {
-        expect(
-            formatInlineCostEstimate({
-                amount: null,
-                label: "按量结算",
-                variable: true,
-                basis: "含参考视频，按实际视频 Token 结算（720p ¥28/百万 Token）",
-                text: "含参考视频，按实际视频 Token 结算（720p ¥28/百万 Token）",
-            }),
-        ).toEqual({
-            label: "按量结算",
-            tooltip: "含参考视频，按实际视频 Token 结算（720p ¥28/百万 Token）",
-        });
-
-        expect(
-            formatInlineCostEstimate(
-                {
-                    amount: null,
-                    label: "每层 ¥0.0366",
-                    variable: true,
-                    basis: "图层拆分按实际拆出的图层数计费，每层 ¥0.0366",
-                    text: "图层拆分按实际拆出的图层数计费，每层 ¥0.0366",
-                },
-                { hideVariableRate: true },
-            ),
-        ).toBeNull();
-
-        expect(
-            formatInlineCostEstimate({
-                amount: null,
-                basis: "自带 Key 的渠道暂无价格，按该渠道实际计费",
-                text: "自带 Key 的渠道暂无价格，按该渠道实际计费",
-            }),
-        ).toBeNull();
-
-        expect(
-            formatInlineCostEstimate({
-                amount: null,
-                basis: "台词为空，暂无价格",
-                text: "台词为空，暂无价格",
-            }),
-        ).toBeNull();
+        expect(formatInlineCostEstimate({
+            amount: null,
+            label: "积分未配置",
+            basis: "当前模型或参数尚未设置积分",
+            text: "当前模型或参数尚未设置积分；积分扣减尚未启用",
+        })?.label).toBe("积分未配置");
+        expect(formatInlineCostEstimate(null)).toBeNull();
     });
 });
 
 describe("generation cost targets", () => {
     test("画布视频与图片节点在未输入提示词前就能按当前秒数与参数构造估算请求", () => {
-        const videoNode = createCanvasNode(CanvasNodeType.Video, { x: 0, y: 0 }, { seconds: "4", vquality: "720p" });
+        const videoNode = createCanvasNode(CanvasNodeType.Video, { x: 0, y: 0 }, { size: "9:16", seconds: "4", vquality: "720p" });
         const videoConfig = buildGenerationConfig(fixtureConfig, videoNode, "video");
         expect(
             canvasNodeCostTarget({
@@ -133,23 +68,28 @@ describe("generation cost targets", () => {
                 config: videoConfig,
                 referenceImages: 1,
                 referenceVideos: 0,
+                referenceAudios: 2,
                 prompt: "",
             }),
         ).toEqual({
             modelKey: "beeftv::fixture-video",
             kind: "video",
-            parameters: { vquality: "720", seconds: "4", count: "1" },
+            parameters: { size: "9:16", vquality: "720", seconds: "4", generateAudio: "false", count: "1" },
             referenceImages: 1,
             referenceVideos: 0,
+            referenceAudios: 2,
         });
 
-        const audioConfig = buildGenerationConfig(fixtureConfig, createCanvasNode(CanvasNodeType.Audio, { x: 0, y: 0 }), "audio");
+        const audioConfig = buildGenerationConfig(fixtureConfig, createCanvasNode(CanvasNodeType.Audio, { x: 0, y: 0 }, { audioVoice: "alloy", audioFormat: "wav", audioSpeed: "1" }), "audio");
         expect(canvasNodeCostTarget({ mode: "audio", config: audioConfig, referenceImages: 0, referenceVideos: 0, prompt: "   " })).toBeNull();
         expect(canvasNodeCostTarget({ mode: "audio", config: audioConfig, referenceImages: 0, referenceVideos: 0, prompt: " 欢迎收看牛肉粉 " })).toEqual({
             modelKey: "beeftv::fixture-audio",
             kind: "audio",
-            parameters: { count: "1" },
-            text: "欢迎收看牛肉粉",
+            parameters: { count: "1", audioVoice: "alloy", audioFormat: "wav", audioSpeed: "1", audioPitch: "0", audioVolume: "1" },
+            text: " 欢迎收看牛肉粉 ",
+            referenceImages: 0,
+            referenceVideos: 0,
+            referenceAudios: 0,
         });
     });
 
@@ -169,13 +109,15 @@ describe("generation cost targets", () => {
                 videoQuality: "720p",
                 referenceImages: 2,
                 referenceVideos: 0,
+                referenceAudios: 1,
             }),
         ).toEqual({
             modelKey: "beeftv::fixture-video",
             kind: "video",
-            parameters: { vquality: "720", seconds: "10", count: "1" },
+            parameters: { size: "16:9", vquality: "720", seconds: "10", count: "1" },
             referenceImages: 2,
             referenceVideos: 0,
+            referenceAudios: 1,
         });
         expect(
             creationComposerCostTarget({
@@ -202,31 +144,31 @@ describe("generation cost targets", () => {
             {
                 modelKey: "beeftv::fixture-image",
                 kind: "image",
-                parameters: { size: "1536x1024", quality: "high", count: "2" },
+                parameters: { size: "1536x1024", quality: "high", count: "2", transparentBackground: "false" },
                 referenceImages: 2,
             },
             {
                 modelKey: "beeftv::fixture-image",
                 kind: "image",
-                parameters: { size: "1:1", quality: "auto", count: "1" },
+                parameters: { size: "1:1", quality: "auto", count: "1", transparentBackground: "false" },
                 referenceImages: 1,
             },
         ]);
     });
 
-    test("价格标签输出等宽数字、原生按钮触发语义与无障碍完整计价说明", () => {
+    test("积分标签输出等宽数字、原生按钮触发语义与无障碍完整说明", () => {
         const html = renderToStaticMarkup(
             <GenerationCostLabel
                 display={{
-                    label: "约 ¥3.97",
-                    tooltip: "约 ¥3.97（720p ¥0.9936/秒 × 4 秒，按 Token 折算）",
+                    label: "预计 405 积分",
+                    tooltip: "预计 405 积分（720p，15 秒 × 27 积分/秒）；积分扣减尚未启用",
                 }}
             />,
         );
-        expect(html).toContain("约 ¥3.97");
+        expect(html).toContain("预计 405 积分");
         expect(html).toContain("<button");
         expect(html).toContain("tabular-nums");
-        expect(html).toContain("价格预估：约 ¥3.97（720p ¥0.9936/秒 × 4 秒，按 Token 折算）");
+        expect(html).toContain("积分预估：预计 405 积分（720p，15 秒 × 27 积分/秒）；积分扣减尚未启用");
     });
 
     test("超过 200 行的批量估算直接透传服务端单次汇总，失败时回退安全说明", async () => {
@@ -249,6 +191,6 @@ describe("generation cost targets", () => {
         const fallback = await estimateBatchCostSummaryText(targets.slice(0, 2), undefined, async () => {
             throw new Error("boom");
         });
-        expect(fallback).toBe("预计费用：暂时算不出，按所选渠道实际计费");
+        expect(fallback).toBe("预计积分：暂时无法计算");
     });
 });

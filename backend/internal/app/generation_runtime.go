@@ -170,6 +170,12 @@ func (p appImagePort) Intercept(req *http.Request) (bool, []byte, string, error)
 	})
 }
 
+type appDirectMediaPort struct{ service *Service }
+
+func (p appDirectMediaPort) InterceptDirect(req *http.Request) (bool, []byte, string, error) {
+	return p.service.mediaAttempts().SendTeamDirectMedia(req)
+}
+
 type appPromptPort struct{ service *Service }
 
 func (p appPromptPort) Compile(userID, operation string, values map[string]string) (string, error) {
@@ -225,6 +231,8 @@ func (appMediaProbe) ProbeSeedance2Video(config generation.Config, index int, me
 	return applySeedance2VideoProbe(config, index, media, data)
 }
 
+type storyboardSkillFence = generation.StoryboardSkillFence
+
 func (s *Service) bindGenerationRuntime(ctx context.Context, meta generation.CallMeta) context.Context {
 	return s.applyGenerationRuntime(ctx, meta, true)
 }
@@ -243,11 +251,14 @@ func (s *Service) applyGenerationRuntime(ctx context.Context, meta generation.Ca
 		return bindRequestReceipts(ctx)
 	}
 	runtime := generation.Runtime{
+		TeamPricing:      generation.NewTeamPricingGuard(s.repo),
+		StoryboardSkills: s.StoryboardSkillSendPort(),
 		ReferenceStorage: s.newReferenceStoragePort(),
 		Resources:        appResourcePort{service: s},
 		Limits:           appLimitsPort{service: s},
 		Receipts:         appReceiptPort{service: s},
 		Images:           appImagePort{service: s},
+		DirectMedia:      appDirectMediaPort{service: s},
 		ManagedMedia:     s.mediaAttempts().ManagedPort(),
 		Prompt:           appPromptPort{service: s},
 		Config:           appConfigPort{service: s},

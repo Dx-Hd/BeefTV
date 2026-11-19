@@ -93,7 +93,7 @@ const BUILTIN_NODE_TRAITS = {
     [CanvasNodeType.Audio]: {
         label: "音频",
         icon: <Music2 />,
-        minSize: DEFAULT_MIN_SIZE,
+        minSize: { width: 220, height: 128 },
         showInCreateMenu: true,
         resourceKind: (node: CanvasNodeData) => (node.metadata?.content ? "audio" : null),
         generationMode: (node: CanvasNodeData) => canOpenCanvasNodePromptPanel(node) ? "audio" : null,

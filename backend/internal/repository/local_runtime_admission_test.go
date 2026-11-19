@@ -50,6 +50,7 @@ func newAdmissionRepo(t *testing.T) (*Repository, *gorm.DB) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeRepositoryTestDB(t, db)
 	if err := db.AutoMigrate(
 		&model.Task{}, &model.TaskLog{}, &model.Result{}, &model.TaskTextDelta{},
 		&model.Resource{}, &model.UserDailyUploadUsage{}, &model.UserUploadReservation{},
@@ -157,7 +158,7 @@ func TestRetryTaskRejectsInvalidJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed.InputJSON = `{not-json`
-	if _, err := repo.RetryTask("user-1", failed, 8); !errors.Is(err, ErrTaskInputInvalid) {
+	if _, err := retryTaskForRepositoryTest(repo, "user-1", failed, 8); !errors.Is(err, ErrTaskInputInvalid) {
 		t.Fatalf("retry invalid json error = %v", err)
 	}
 	var still model.Task
@@ -234,7 +235,7 @@ func TestRetryTaskRequiresReadyOwnedResources(t *testing.T) {
 	if err := db.Create(failed).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.RetryTask("user-1", failed, 8); !errors.Is(err, ErrResourceNotReadyForAdmission) {
+	if _, err := retryTaskForRepositoryTest(repo, "user-1", failed, 8); !errors.Is(err, ErrResourceNotReadyForAdmission) {
 		t.Fatalf("pending retry error = %v", err)
 	}
 	var still model.Task
@@ -242,7 +243,7 @@ func TestRetryTaskRequiresReadyOwnedResources(t *testing.T) {
 		t.Fatalf("retry mutated failed task: %#v err=%v", still, err)
 	}
 	failed.InputJSON = `{"resourceId":"` + ready.ID + `"}`
-	retried, err := repo.RetryTask("user-1", failed, 8)
+	retried, err := retryTaskForRepositoryTest(repo, "user-1", failed, 8)
 	if err != nil || retried.Status != model.TaskStatusQueued {
 		t.Fatalf("ready retry = %#v err=%v", retried, err)
 	}
@@ -306,7 +307,7 @@ func TestRetryTaskAndDeleteDetachedDoNotDropMaterial(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, retryErr = repo.RetryTask("user-1", failed, 8)
+		_, retryErr = retryTaskForRepositoryTest(repo, "user-1", failed, 8)
 	}()
 	go func() {
 		defer wg.Done()

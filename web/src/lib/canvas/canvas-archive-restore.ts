@@ -1,5 +1,6 @@
 import { createClientId } from "@/lib/client-id";
 import { getActiveUserScope } from "@/lib/user-scope";
+import { localForageStorageForScope } from "@/lib/localforage-storage";
 import { confinedArchivePath } from "@/lib/zip";
 import { canonicalize } from "json-canonicalize";
 import { startOperation } from "@/stores/use-operation-progress";
@@ -12,8 +13,9 @@ import {
     type OpenCanvasArchive,
 } from "@/lib/canvas/canvas-export";
 import { createCanvasLibraryFolder, deleteCanvasLibraryFolder, persistCanvasFolderCover } from "@/lib/canvas/canvas-folder-storage";
-import { loadCanvasDrawing, saveCanvasDrawing, type CanvasDrawingRenderDraft } from "@/lib/canvas/canvas-drawing-storage";
+import { loadCanvasDrawing, saveCanvasDrawing, type CanvasDrawingRenderDraft, type CanvasDrawingSnapshot } from "@/lib/canvas/canvas-drawing-storage";
 import { canvasWorkspaceProjectId } from "@/lib/canvas/canvas-workspace-project";
+import { parseCanvasStorageDocument } from "@/lib/canvas/canvas-storage-revision";
 import { normalizeLocalCanvasProject } from "@/lib/local-workspace-migration";
 import { http } from "@/services/api/request";
 import { resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
@@ -24,7 +26,7 @@ import { readLocalCanvasProjectFromBackend, syncLocalCanvasProjectToBackend } fr
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import { deleteWorkspaceAsset } from "@/services/workspace-asset-repository";
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
-import { flushCanvasStorePersistence, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { CANVAS_STORE_KEY, flushCanvasStorePersistence, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 import type { CanvasDrawingExport, CanvasExportAsset } from "@/types/canvas-export";
 import type { TimelineProject } from "@/types/timeline";
@@ -144,8 +146,10 @@ export function createCanvasArchiveRestoreHost(overrides: Partial<CanvasArchiveR
             const live = store().openProject(id);
             if (!live) throw new Error("画布未保存到工作区");
             if (!usesCanonicalBackend) {
+                const scope = getActiveUserScope();
                 await flushCanvasStorePersistence();
-                const cached = store().openProject(id);
+                const value = await localForageStorageForScope(scope).getItem(CANVAS_STORE_KEY);
+                const cached = parseCanvasStorageDocument(value).state.projects.find((project) => project.id === id);
                 if (!cached) throw new Error("画布未保存到工作区");
                 assertRestoredCanvasMatches(live, cached);
                 return;
@@ -168,6 +172,7 @@ export function createCanvasArchiveRestoreHost(overrides: Partial<CanvasArchiveR
                 }));
             }
             store().deleteProjects(unique);
+            if (!usesCanonicalBackend) await flushCanvasStorePersistence();
             for (const assetId of createdAssets) {
                 await deleteWorkspaceAsset(assetId);
                 createdAssets.delete(assetId);
@@ -298,8 +303,17 @@ async function restoreCanvasArchiveContents(input: Blob | OpenCanvasArchive, hos
             restoreHost.updateProject(importedProjectId, bound.timeline ? { nodes: bound.nodes, timeline: bound.timeline } : { nodes: bound.nodes });
             try {
                 await restoreHost.persistProject(importedProjectId);
-                await restoreArchiveDrawings(importedProjectId, item.drawingDocuments || [], archive.files, restoreHost);
-                await verifyRestoredDrawings(importedProjectId, item.drawingDocuments || [], restoreHost);
+                const drawingReceipts = await restoreArchiveDrawings(importedProjectId, item.drawingDocuments || [], archive.files, restoreHost);
+                await verifyRestoredDrawings(importedProjectId, item.drawingDocuments || [], drawingReceipts, restoreHost);
+                if (drawingReceipts.size) {
+                    const nodes = bound.nodes.map((node) => {
+                        const saved = node.type === CanvasNodeType.Drawing && node.metadata?.drawingId ? drawingReceipts.get(node.metadata.drawingId) : undefined;
+                        if (!saved) return node;
+                        return { ...node, metadata: { ...node.metadata, drawingEngine: saved.engine, drawingRevision: saved.revision, drawingUpdatedAt: saved.updatedAt, drawingShapeCount: saved.shapeCount, drawingPageCount: saved.pageCount } };
+                    });
+                    restoreHost.updateProject(importedProjectId, { nodes });
+                    await restoreHost.persistProject(importedProjectId);
+                }
             } catch (error) {
                 reportProgress(importedProjectId, {
                     projectId: importedProjectId,
@@ -334,11 +348,12 @@ async function restoreCanvasArchiveContents(input: Blob | OpenCanvasArchive, hos
     }
 }
 
-async function verifyRestoredDrawings(projectId: string, documents: CanvasDrawingExport[], host: CanvasArchiveRestoreHost) {
+async function verifyRestoredDrawings(projectId: string, documents: CanvasDrawingExport[], receipts: Map<string, CanvasDrawingSnapshot>, host: CanvasArchiveRestoreHost) {
     if (!host.loadDrawing) return;
     for (const document of documents.filter((item) => !item.engine || item.engine === "excalidraw")) {
+        const receipt = receipts.get(document.drawingId);
         const saved = await host.loadDrawing(projectId, document.drawingId);
-        if (!saved || saved.drawingId !== document.drawingId || (saved.revision || 0) < 1) throw new Error("画板未保存到工作区");
+        if (!receipt || !saved || saved.drawingId !== document.drawingId || saved.revision !== receipt.revision) throw new Error("画板未保存到工作区");
         if (canonicalize(saved.snapshot) !== canonicalize(document.snapshot)) throw new Error("画板未保存到工作区");
         if (host.usesCanonicalBackend && document.previewPath && !saved.previewResourceId) throw new Error("画板预览未保存到工作区");
         if (host.usesCanonicalBackend && document.generationRender && !saved.renderResourceId) throw new Error("画板生成图未保存到工作区");
@@ -554,8 +569,9 @@ async function restoreArchiveDrawings(
     zip: Map<string, Blob>,
     host: CanvasArchiveRestoreHost,
 ) {
+    const supported = documents.filter((document) => !document.engine || document.engine === "excalidraw");
     const results = await Promise.allSettled(
-        documents.filter((document) => !document.engine || document.engine === "excalidraw").map(async (document) => {
+        supported.map(async (document) => {
             const previewFile = document.previewPath ? zip.get(document.previewPath) || zip.get(confinedArchivePath(document.previewPath)) : undefined;
             const preview = previewFile && !previewFile.type ? previewFile.slice(0, previewFile.size, "image/png") : previewFile;
             const renderFile = document.generationRender?.path ? zip.get(document.generationRender.path) || zip.get(confinedArchivePath(document.generationRender.path)) : undefined;
@@ -586,6 +602,15 @@ async function restoreArchiveDrawings(
     // Cleanup must not race a sibling drawing that is still being persisted.
     const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
     if (failure) throw failure.reason;
+    const receipts = new Map<string, CanvasDrawingSnapshot>();
+    results.forEach((result, index) => {
+        if (result.status !== "fulfilled") return;
+        const saved = result.value;
+        const document = supported[index];
+        if (!saved || saved.version !== 2 || saved.engine !== "excalidraw" || !Number.isSafeInteger(saved.revision) || saved.revision < 1 || !Number.isSafeInteger(saved.shapeCount) || saved.shapeCount < 0 || !Number.isSafeInteger(saved.pageCount) || saved.pageCount < 1 || typeof saved.updatedAt !== "string" || !saved.updatedAt || saved.origin === "draft" || saved.canonicalMissing || canonicalize(saved.snapshot) !== canonicalize(document.snapshot)) throw new Error("画板未保存到工作区");
+        receipts.set(document.drawingId, saved);
+    });
+    return receipts;
 }
 
 async function cleanupCanvasArchiveAttempt(

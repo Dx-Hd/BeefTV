@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { applyFrameDrop, buildCanvasFrameDropIndex, canFolderContain, canLinkedFolderArchive, extractNodeFromCanvasFolder, findFrameDropTarget, findFrameDropTargetFromIndex, isCanvasFolderNode, packNodesIntoCollapsedFolder, unpackCanvasFolder } from "@/lib/canvas/canvas-frame";
+import { applyFrameDrop, buildCanvasFrameDropIndex, canFolderContain, canLinkedFolderArchive, extractNodeFromCanvasFolder, findFrameDropTarget, findFrameDropTargetFromIndex, groupCanvasNodes, isCanvasFolderNode, packNodesIntoCollapsedFolder, unpackCanvasFolder } from "@/lib/canvas/canvas-frame";
 import { resolveCanvasFolderTheme, resolveCanvasFolderThemeCover } from "@/lib/canvas/canvas-folder-theme";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
@@ -107,6 +107,29 @@ describe("canvas folders", () => {
 
         expect(findFrameDropTarget(nodes, draggedIds)).toBe(target.id);
         expect(findFrameDropTargetFromIndex(index, [hitNode, farNode], draggedIds, { x: 0, y: 0 })).toBe(target.id);
+    });
+
+    test("打组保留节点位置与媒体内容，并拒绝改动锁定或已有父级的节点", () => {
+        const first = { ...image("first"), position: { x: 200, y: 180 } };
+        const second = { ...image("second"), type: CanvasNodeType.Audio, position: { x: 640, y: 420 } };
+        const outside = image("outside");
+        const createFrame = (position: { x: number; y: number }, width: number, height: number): CanvasNodeData => ({
+            id: "group", type: CanvasNodeType.Frame, title: "分组", position, width, height,
+            metadata: { frame: { collapsed: false, expandedWidth: width, expandedHeight: height } },
+        });
+        const grouped = groupCanvasNodes([first, second, outside], new Set([first.id, second.id]), createFrame);
+        expect(grouped?.count).toBe(2);
+        expect(grouped?.nodes.find((node) => node.id === "first")).toEqual({ ...first, parentId: "group" });
+        expect(grouped?.nodes.find((node) => node.id === "second")).toEqual({ ...second, parentId: "group" });
+        expect(grouped?.nodes.find((node) => node.id === "outside")).toBe(outside);
+        const frame = grouped!.nodes.find((node) => node.id === "group")!;
+        expect(frame.position.x).toBeLessThan(first.position.x);
+        expect(frame.position.y).toBeLessThan(first.position.y);
+        expect(frame.position.x + frame.width).toBeGreaterThan(second.position.x + second.width);
+        expect(frame.position.y + frame.height).toBeGreaterThan(second.position.y + second.height);
+        for (const protectedNode of [{ ...second, parentId: "existing" }, { ...second, metadata: { ...second.metadata, locked: true } }]) {
+            expect(groupCanvasNodes([first, protectedNode], new Set([first.id, protectedNode.id]), createFrame)).toBeNull();
+        }
     });
 
     test("一键将选中节点收纳进新建折叠文件夹", () => {

@@ -28,13 +28,14 @@ type Props = {
     pageUi: CanvasPageUiStoreHook;
     referenceActions: ReturnType<typeof useCanvasNodeReferences>;
     onFocusNode: (id: string) => void;
+    onUploadVideoReference: (id: string) => void;
     onCreateReplacement: ReturnType<typeof useCanvasNodeOperations>["createGenerationReplacement"];
     onNodeMouseDown: ReturnType<typeof useCanvasSelectionController>["handleNodeMouseDown"];
 };
 
 export function CanvasProjectNodePrompt({ node: panelNode, projectId, videoModel, document, dialogs,
     renderModel, generation, nodeEditor, pageUi, referenceActions, onFocusNode: focusCanvasNode,
-    onCreateReplacement: createGenerationReplacement, onNodeMouseDown: handleNodeMouseDown,
+    onCreateReplacement: createGenerationReplacement, onUploadVideoReference, onNodeMouseDown: handleNodeMouseDown,
 }: Props) {
     const { connections, nodesRef, connectionsRef } = document;
     const { configInputsById, mentionReferencesByNodeId, semanticNodes, skillMentionReferences } = renderModel;
@@ -91,6 +92,7 @@ export function CanvasProjectNodePrompt({ node: panelNode, projectId, videoModel
             referenceNodes={nodesRef.current}
             referenceConnections={connectionsRef.current}
             onLocateReferenceNode={focusCanvasNode}
+            onUploadVideoReference={onUploadVideoReference}
             isRunning={isCanvasNodeGenerating(panelNode, runningNodeId)}
             mentionReferences={mentionReferences}
             onAddReference={referenceActions.addTextReference}

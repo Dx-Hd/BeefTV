@@ -33,7 +33,11 @@ import { DIRECTOR_DEFAULT_ACTOR_URL, directorPoseBoneDeltas, directorTransformPa
 import { directorCameraAidDistance, directorCameraAidVisibility, directorCameraFrameSegments, directorCameraGuideSegments, shouldClearDirectorViewportSelection } from "@/lib/canvas/director/director-camera-aid";
 import { DIRECTOR_DEFAULT_VIEW_MODE, directorViewFramingKey, resolveDirectorActiveCamera, resolveDirectorCameraLocalFraming, resolveDirectorCameraTransform, resolveDirectorEffectiveViewport, resolveDirectorOrthographicFraming, resolveDirectorOrthographicFrustum, resolveDirectorViewFraming, resolveDirectorViewUp, type DirectorOrthographicFraming, type DirectorViewFraming, type DirectorViewMode } from "@/lib/canvas/director/director-view-modes";
 import { DirectorViewToolbar } from "@/components/canvas/director/director-view-toolbar";
+import { useTeamCanvasMediaUrl } from "@/components/cached-resource-image";
+import { DirectorBillboard } from "@/components/canvas/director/director-billboard";
 import { resolveMediaUrl } from "@/services/file-storage";
+import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
+import { loadTeamDirectorModel } from "@/services/team-director-model";
 import { resolveImageUrl } from "@/services/image-storage";
 import type { DirectorHumanoidBone, DirectorKeyframe, DirectorLight, DirectorObject, DirectorQuat, DirectorRenderMode, DirectorRig, DirectorScene, DirectorTransform, DirectorVec3 } from "@/types/director";
 
@@ -314,7 +318,7 @@ export const DirectorViewport = forwardRef<DirectorViewportHandle, DirectorViewp
                 <DirectorViewportNotice
                     variant="corner"
                     title={`${failedIds.length} 个 3D 模型加载失败`}
-                    description="已用占位人偶继续显示场景。可能是网络或模型地址不可用，重试将重新加载。"
+                    description={isTeamCanvasContext() ? "已用占位人偶继续显示场景，请确认模型和外部素材已保存到团队空间。" : "已用占位人偶继续显示场景。可能是网络或模型地址不可用，重试将重新加载。"}
                     actionLabel="重试加载"
                     onAction={() => {
                         // 重试触发新的 load generation，旧的晚到回调会被忽略并释放资源。
@@ -659,15 +663,18 @@ function DirectorSceneContent({ scene, selectedObjectId, selectedObjectIds = [],
         return () => onOrbitControls(null);
     }, [onOrbitControls]);
 
+    const teamContext = isTeamCanvasContext();
+    const teamPanoramaUrl = useTeamCanvasMediaUrl(scene.panorama?.storageKey, scene.panorama?.url || "");
     useEffect(() => {
         let cancelled = false;
         let texture: Texture | null = null;
         let sphere: Mesh | null = null;
         threeScene.background = new Color(scene.background);
         invalidate();
-        if (scene.panorama?.url) {
-            void resolveImageUrl(scene.panorama.storageKey, scene.panorama.url, { cacheMiss: true }).then((url) => {
-                if (cancelled) return;
+        if (scene.panorama?.url || scene.panorama?.storageKey) {
+            const source = teamContext ? Promise.resolve(teamPanoramaUrl) : resolveImageUrl(scene.panorama.storageKey, scene.panorama.url, { cacheMiss: true });
+            void source.then((url) => {
+                if (cancelled || !url) return;
                 new TextureLoader().load(url, (loaded) => {
                     if (cancelled) { loaded.dispose(); return; }
                     loaded.mapping = EquirectangularReflectionMapping;
@@ -701,7 +708,7 @@ function DirectorSceneContent({ scene, selectedObjectId, selectedObjectIds = [],
                 texture.dispose();
             }
         };
-    }, [invalidate, scene.background, scene.panorama?.storageKey, scene.panorama?.url, threeScene]);
+    }, [invalidate, scene.background, scene.panorama?.storageKey, scene.panorama?.url, teamContext, teamPanoramaUrl, threeScene]);
 
     useEffect(() => {
         threeScene.backgroundRotation.y = panoramaSettings.rotation * Math.PI / 180;
@@ -1264,9 +1271,11 @@ function DirectorModel({ object, selected, selectedBone, showBoneControls, playh
     loadRef.current = load;
     const loadGeneration = load.generation;
     const modelUrl = object.url || DIRECTOR_DEFAULT_ACTOR_URL;
+    const teamContext = isTeamCanvasContext();
+    const teamModelUrl = useTeamCanvasMediaUrl(object.storageKey, modelUrl);
     // 展示身份 = generation + 解析输入。render 阶段用它屏蔽旧资源，
     // 因此 prop/retry 变化的第一次 render 就已卸下上一代 model，随后 cleanup 才 dispose。
-    const identity = directorLoadIdentity({ generation: loadGeneration, url: modelUrl, storageKey: object.storageKey, kind: object.kind });
+    const identity = directorLoadIdentity({ generation: loadGeneration, url: teamContext ? teamModelUrl : modelUrl, storageKey: object.storageKey, kind: object.kind });
     type LoadedModel = { model: Object3D; rig: DirectorRig; animations: AnimationClip[]; restRotations: Partial<Record<DirectorHumanoidBone, DirectorQuat>>; restPositions: Partial<Record<DirectorHumanoidBone, DirectorVec3>> };
     const [loaded, setLoaded] = useState<{ identity: string; value: LoadedModel } | null>(null);
     const display = resolveDirectorDisplay(loaded, identity);
@@ -1343,14 +1352,16 @@ function DirectorModel({ object, selected, selectedBone, showBoneControls, playh
             recordDirectorDiagnostic("DIRECTOR_MODEL_LOAD_FAILED", { objectId: object.id, objectKind: directorDiagnosticObjectKind(object), attempt: generation });
             setLoadPhase("error");
         };
-        const loader = new GLTFLoader();
-        void resolveMediaUrl(object.storageKey, modelUrl)
+        const teamSession = getTeamCanvasSession();
+        const source = teamContext ? Promise.resolve(teamModelUrl) : resolveMediaUrl(object.storageKey, modelUrl);
+        void source
             .then((url) => {
                 // 解析完成时已失效：不再发起无意义的网络加载。
-                if (!active || generation !== loadRef.current.generation) return;
-                loader.load(
-                    url,
-                    (gltf) => {
+                if (!active || generation !== loadRef.current.generation || !url) return;
+                const request = teamContext
+                    ? teamSession ? loadTeamDirectorModel(url, teamSession) : Promise.reject(new Error("团队画布会话不可用"))
+                    : new GLTFLoader().loadAsync(url);
+                return request.then((gltf) => {
                         const ownership = resolveDirectorLoadOwnership({ active, generation, currentGeneration: loadRef.current.generation });
                         if (!ownership.adopt) {
                             // 未被采纳的晚到 source 必须释放，否则孤儿泄漏。
@@ -1398,12 +1409,8 @@ function DirectorModel({ object, selected, selectedBone, showBoneControls, playh
                             // 回到既有 error/retry/占位人偶路径。
                             failLoad();
                         }
-                    },
-                    undefined,
-                    failLoad,
-                );
+                    });
             })
-            // 地址解析失败与 GLTFLoader onError 走同一条 error/retry 通道。
             .catch(failLoad);
         return () => {
             active = false;
@@ -1413,7 +1420,7 @@ function DirectorModel({ object, selected, selectedBone, showBoneControls, playh
             mixerRef.current = null;
             disposeDirectorModelResources({ model: owned.model, mixer: owned.mixer });
         };
-    }, [identity, modelUrl, object.storageKey]);
+    }, [identity, modelUrl, object.storageKey, teamContext, teamModelUrl]);
 
     useEffect(() => {
         if (!model) return;
@@ -1868,39 +1875,6 @@ export function applyDirectorBoneTracks(model: Object3D, object: DirectorObject,
         if (rotation) target.quaternion.fromArray(rotation);
     }
     model.updateWorldMatrix(true, true);
-}
-
-function DirectorBillboard({ object, selected }: { object: DirectorObject; selected: boolean }) {
-    // 展示状态带 url 身份：只有与当前 object.url 匹配才交给 material，
-    // 这样换 URL 的第一次 render 就卸下旧纹理，随后 cleanup 才 dispose。
-    const [loaded, setLoaded] = useState<{ identity: string; value: Texture } | null>(null);
-    const identity = object.url || "";
-    const texture = resolveDirectorDisplay(loaded, identity);
-    useEffect(() => {
-        let active = true;
-        let owned: Texture | null = null;
-        setLoaded(null);
-        new TextureLoader().load(object.url!, (next) => {
-            // 晚到的回调：本组件已换 URL 或卸载，直接释放这张纹理。
-            if (!active) {
-                next.dispose();
-                return;
-            }
-            owned = next;
-            setLoaded({ identity, value: next });
-        }, undefined, () => active && setLoaded(null));
-        return () => {
-            active = false;
-            owned?.dispose();
-            owned = null;
-        };
-    }, [identity, object.url]);
-    return (
-        <mesh castShadow={object.castShadow}>
-            <planeGeometry args={[1.6, 1]} />
-            <meshBasicMaterial map={texture || undefined} color={texture ? "#ffffff" : selected ? "#2f8cff" : object.color} toneMapped={false} />
-        </mesh>
-    );
 }
 
 function DirectorLightView({ light }: { light: DirectorLight }) {

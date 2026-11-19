@@ -25,7 +25,7 @@ const config: AiConfig = {
 describe("storyboardCostTargets", () => {
     const script = createCanvasNode(CanvasNodeType.Script, { x: 0, y: 0 });
     const frame = createCanvasNode(CanvasNodeType.Image, { x: 0, y: 0 }, { content: "data:image/png;base64,AA==", size: "1536x1024", quality: "medium", count: "2" });
-    const clip = createCanvasNode(CanvasNodeType.Video, { x: 0, y: 0 }, { vquality: "1080p" });
+    const clip = createCanvasNode(CanvasNodeType.Video, { x: 0, y: 0 }, { size: "9:16", vquality: "1080p" });
     const nodes = [script, frame, clip];
     const rows = [createStoryboardRow(1, { durationSeconds: 7, imageNodeId: frame.id, videoNodeId: clip.id }), createStoryboardRow(2, { durationSeconds: 6 })];
 
@@ -44,6 +44,7 @@ describe("storyboardCostTargets", () => {
             ["ch::shot-video", "video", "6", "1"],
         ]);
         expect(targets[0].parameters?.vquality).not.toBe(targets[1].parameters?.vquality);
+        expect(targets[0].parameters?.size).toBe("9:16");
     });
 
     test("首帧只在首帧生视频时算作参考图", () => {

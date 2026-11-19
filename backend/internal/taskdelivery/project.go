@@ -1,6 +1,8 @@
 package taskdelivery
 
 import (
+	"strings"
+
 	"infinite-canvas/backend/internal/model"
 	localtask "infinite-canvas/backend/internal/task"
 )
@@ -22,9 +24,13 @@ func ProjectWithFacts(task model.Task, stored []localtask.CanonicalOutput, loadE
 		if loadErr != nil {
 			facts.Unreadable = true
 		}
+		facts.HasOutput = facts.HasOutput || len(projection.Outputs) > 0
 		projection.Outcome = localtask.ComputeOutcome(task, projection.ResultState, facts)
 	}()
 	parsed, unusable := localtask.InspectResultJSON(task.ResultJSON, task.Type)
+	if unusable == "invalid_result_json" && task.Status != model.TaskStatusSucceeded {
+		facts.Unreadable = true
+	}
 	if loadErr != nil {
 		outputs := parsed
 		if len(outputs) == 0 {
@@ -59,6 +65,8 @@ func ProjectWithFacts(task model.Task, stored []localtask.CanonicalOutput, loadE
 	// 即使交付行还没写进来，结论也已确定，和 task.wait 用同一处判定。
 	if unusable != "" && len(merged) == 0 && task.Status == model.TaskStatusSucceeded {
 		state = localtask.ResultStateFailedPermanent
+	} else if task.Status == model.TaskStatusSucceeded && localtask.ExpectsMediaOutput(task.Type) && len(merged) == 0 && strings.TrimSpace(task.ResultJSON) == "" {
+		state = localtask.ResultStateFailedRetryable
 	}
 	stage := task.Stage
 	// Ready outputs are authoritative even when an older delivery left a stale stage.

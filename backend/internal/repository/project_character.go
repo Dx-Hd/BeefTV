@@ -29,6 +29,14 @@ func (r *Repository) AssetVersion(id string) (*model.AssetVersion, error) {
 	return &version, nil
 }
 
+func (r *Repository) AssetVersionForAsset(assetID, versionID string) (*model.AssetVersion, error) {
+	var version model.AssetVersion
+	if err := r.db.First(&version, "id = ? AND asset_id = ?", versionID, assetID).Error; err != nil {
+		return nil, err
+	}
+	return &version, nil
+}
+
 func (r *Repository) AssetRepresentations(assetVersionID string) ([]model.AssetRepresentation, error) {
 	var representations []model.AssetRepresentation
 	err := r.db.Where("asset_version_id = ?", assetVersionID).Order("role asc, created_at asc").Find(&representations).Error

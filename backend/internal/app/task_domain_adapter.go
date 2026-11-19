@@ -5,8 +5,10 @@ import (
 	"errors"
 
 	"infinite-canvas/backend/internal/generation"
+	"infinite-canvas/backend/internal/mediaattempt"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/modelcatalog"
+	"infinite-canvas/backend/internal/resource"
 	localtask "infinite-canvas/backend/internal/task"
 )
 
@@ -32,9 +34,9 @@ func (s *Service) taskDependencies() localtask.Dependencies {
 		Media:                  taskMediaAdapter{s},
 		Projects:               taskProjectsAdapter{s},
 		Policy:                 taskPolicyAdapter{s},
-		Persist:                taskPersistAdapter{s},
+		Persist:                resource.TaskAdmission{Repo: s.repo, Lock: &s.storageMu, LoadPolicy: s.RuntimePolicy},
 		Runtime:                taskRuntimeAdapter{s},
-		Images:                 taskImagesAdapter{s},
+		Images:                 mediaattempt.RetryValidator{Service: s.mediaAttempts()},
 		Failures:               taskFailuresAdapter{},
 		TextReplay:             s.TextReplay(),
 		Provider:               taskProviderAdapter{s},
@@ -128,28 +130,11 @@ func (a taskPolicyAdapter) ActiveTaskLimit() (int, error) {
 	return policy.Task.ActiveTaskLimit, nil
 }
 
-type taskPersistAdapter struct{ s *Service }
-
-func (a taskPersistAdapter) CreateAdmitted(task *model.Task, limit int) error {
-	policy, err := a.s.RuntimePolicy()
-	if err != nil {
-		return err
-	}
-	policy.Task.ActiveTaskLimit = limit
-	return a.s.createTaskWithinStorageQuota(task, policy)
-}
-
 type taskRuntimeAdapter struct{ s *Service }
 
 func (a taskRuntimeAdapter) IsDraining() bool        { return a.s.IsDraining() }
 func (a taskRuntimeAdapter) StopLocalWait(id string) { a.s.cancelActiveTask(id) }
 func (a taskRuntimeAdapter) Dispatch(fn func()) bool { return a.s.runWorkerTask(fn) }
-
-type taskImagesAdapter struct{ s *Service }
-
-func (a taskImagesAdapter) ValidateRetry(task *model.Task) error {
-	return a.s.validateImageTaskRetry(task)
-}
 
 type taskFailuresAdapter struct{}
 

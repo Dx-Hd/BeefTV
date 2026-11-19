@@ -1,6 +1,8 @@
 import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
+import { mediaResultMetadata } from "@/lib/canvas/canvas-node-semantics";
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
 import { CanvasNodeType, type CanvasNodeData, type Position } from "@/types/canvas";
+import type { TimelineDirectMedia } from "@/types/timeline";
 
 export const CANVAS_UPLOAD_ACCEPT = "image/*,video/*,.mp4,.mov,.m4v,.mkv,.webm,.avi,audio/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,text/plain,text/markdown,.txt,.md,.markdown,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 export function isTextUploadFile(file: Pick<File, "name" | "type">) {
@@ -55,6 +57,56 @@ export function createImageUploadPlaceholder(id: string, file: Pick<File, "name"
         position: { x: position.x - size.width / 2, y: position.y - size.height / 2 },
         ...size,
         metadata: { fileUpload: "uploading", naturalWidth: naturalSize.width, naturalHeight: naturalSize.height, bytes: file.size, mimeType: file.type },
+    };
+}
+
+export function createUploadedFileNode(currentNode: CanvasNodeData, placeholder: CanvasNodeData, metadata: NonNullable<CanvasNodeData["metadata"]>, replacing: boolean): CanvasNodeData {
+    const videoSize = placeholder.type === CanvasNodeType.Video && metadata.naturalWidth && metadata.naturalHeight
+        ? fitNodeSize(metadata.naturalWidth, metadata.naturalHeight)
+        : null;
+    return {
+        ...currentNode, type: placeholder.type, title: placeholder.type === CanvasNodeType.Text && placeholder.title ? placeholder.title : currentNode.title,
+        ...(videoSize ? { ...videoSize, position: {
+            x: currentNode.position.x + (currentNode.width - videoSize.width) / 2,
+            y: currentNode.position.y + (currentNode.height - videoSize.height) / 2,
+        } } : {}),
+        metadata: mediaResultMetadata("upload", {
+            ...currentNode.metadata, ...metadata,
+            fileUpload: undefined, fileUploadProgress: undefined, errorDetails: undefined,
+            ...(replacing ? {
+                assetId: undefined, taskId: undefined, freeResize: false,
+                isBatchRoot: undefined, batchRootId: undefined, batchChildIds: undefined,
+                batchFailedCount: undefined, batchUsesReferenceImages: undefined,
+                generationType: undefined, generationResultPlacement: undefined,
+                copiedFromNodeId: undefined, versionOfNodeId: undefined,
+                model: undefined, size: undefined, quality: undefined,
+                transparentBackground: undefined, count: undefined, references: undefined,
+                primaryImageId: undefined, imageBatchExpanded: undefined,
+                richText: undefined, composerContent: undefined,
+            } : {}),
+        }),
+    };
+}
+
+export function createTimelineMediaAssetNode(media: TimelineDirectMedia): CanvasNodeData {
+    const type = media.kind === "audio" ? CanvasNodeType.Audio : media.kind === "video" ? CanvasNodeType.Video : CanvasNodeType.Image;
+    const defaults = NODE_DEFAULT_SIZE[type];
+    return {
+        id: media.id,
+        type,
+        title: media.title,
+        position: { x: 0, y: 0 },
+        width: media.width || defaults.width,
+        height: media.height || defaults.height,
+        metadata: {
+            content: media.url || media.dataUrl || media.content || "",
+            storageKey: media.storageKey,
+            naturalWidth: media.width,
+            naturalHeight: media.height,
+            durationMs: media.durationMs,
+            bytes: media.bytes,
+            mimeType: media.mimeType,
+        },
     };
 }
 

@@ -2,7 +2,7 @@ import { nanoid } from "nanoid";
 
 import { getActiveUserScope } from "@/lib/user-scope";
 import { captureVideoPoster, detectVideoAudioTrackFromBlob } from "@/lib/video-poster";
-import { resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, resolveResourceUrl, ResourceUploadError, uploadResourceFile } from "@/services/api/resources";
+import { ownedResourceIdFromMediaRef, resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, resolveResourceUrl, ResourceUploadError, safeResourcePreviewFallback, uploadResourceFile } from "@/services/api/resources";
 import { resolveEmbeddedAssetUrl } from "@/lib/embedded-runtime";
 import { uploadImage, type UploadedImage } from "@/services/image-storage";
 import { createChannelTransport } from "@/services/api/channel-transport";
@@ -11,6 +11,7 @@ import { cacheResourceObjectUrl, getCachedResourceBlob, getCachedResourceObjectU
 import { cleanupLocalMedia, deleteLocalMedia, getLocalMediaBlob, resolveLocalMediaUrl, saveLocalMedia, setLocalMediaBlob } from "@/services/local-media-repository";
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 import { startOperation } from "@/stores/use-operation-progress";
+import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
 
 export type UploadedFile = {
     url: string;
@@ -32,6 +33,7 @@ export type UploadedFile = {
 };
 
 export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?: (uploadedBytes: number, totalBytes: number) => void): Promise<UploadedFile> {
+    const team = getTeamCanvasSession();
     // 直传和失败后的本地同步必须复用同一上传身份，避免响应丢失后创建第二个对象。
     const storageKey = `${prefix}:${getActiveUserScope()}:${nanoid()}`;
     const blob = input;
@@ -86,6 +88,7 @@ export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?:
             }
         }
 
+        if (team) requireCurrentTeamCanvasSession(team);
         if (usesBrowserLocalResourceStore()) {
             const progress = startOperation(input instanceof File ? input.name : "保存媒体文件", { totalBytes: blob.size, detail: "正在保存媒体文件到本机" });
             try { await saveLocalMedia(storageKey, blob, previewUrl); progress.done("媒体文件已保存到本机"); }
@@ -100,12 +103,14 @@ export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?:
         try {
             const kind = isVideo ? "video" : prefix === "audio" || blob.type.startsWith("audio/") ? "audio" : "file";
             const resource = await uploadResourceFile(blob, kind, { ...meta, fileName: input instanceof File ? input.name : undefined, idempotencyKey: storageKey }, onProgress);
+            if (team) requireCurrentTeamCanvasSession(team);
             try {
                 await primeResourceBlobCache(resourceStorageKey(resource.id), blob);
             } catch (error) {
                 // 缓存只影响后续读取性能，服务端资源已经成功落盘，不得把缓存失败误报为上传失败。
                 console.warn("预热媒体缓存失败，服务端资源已保存", { resourceId: resource.id, error });
             }
+            if (team) requireCurrentTeamCanvasSession(team);
             return {
                 url: resource.publicUrl || resourceFileUrl(resource.id),
                 storageKey: resourceStorageKey(resource.id),
@@ -119,7 +124,7 @@ export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?:
             };
         } catch (error) {
             // 与图片上传同一套判定：永久性失败必须当场暴露，不能混进“稍后自动同步”。
-            if (error instanceof ResourceUploadError && error.permanent) throw error;
+            if (team || (error instanceof ResourceUploadError && error.permanent)) throw error;
             remoteUploadError = error instanceof Error ? error.message : "媒体直传失败";
         }
 
@@ -143,21 +148,24 @@ export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?:
 }
 
 export async function resolveMediaUrl(storageKey?: string, fallback = "") {
-    // Historical resource URLs and bundled model paths must follow the current runtime.
-    if (!storageKey) {
-        return await materializeExternalMedia(resolveEmbeddedAssetUrl(resolveResourceUrl(undefined, fallback)));
-    }
-    const resourceId = resourceIdFromStorageKey(storageKey);
+    const team = getTeamCanvasSession();
+    if (!team && isTeamCanvasContext()) return "";
+    const resourceId = resourceIdFromStorageKey(storageKey) || (team && !storageKey ? ownedResourceIdFromMediaRef(undefined, fallback) : "");
     if (resourceId) {
-        const cached = await getCachedResourceObjectUrl(storageKey).catch(() => "");
-        // A native <video> cannot attach the desktop launch token. If the
-        // resource is not already cached, eagerly fetch it through the
-        // authenticated client and hand the player a Blob URL.
+        const resourceKey = resourceStorageKey(resourceId);
+        const cached = await getCachedResourceObjectUrl(resourceKey).catch(() => "");
+        if (team) requireCurrentTeamCanvasSession(team);
         if (cached) return cached;
-        const hydrated = await cacheResourceObjectUrl(storageKey).catch(() => "");
+        const hydrated = await cacheResourceObjectUrl(resourceKey).catch(() => "");
+        if (team) requireCurrentTeamCanvasSession(team);
+        if (team && !hydrated) throw new Error("团队素材读取失败，请重试");
         return hydrated || resourceFileUrl(resourceId);
     }
-    return resolveLocalMediaUrl(storageKey, resolveEmbeddedAssetUrl(resolveResourceUrl(undefined, fallback)));
+    const fallbackUrl = resolveEmbeddedAssetUrl(resolveResourceUrl(undefined, fallback));
+    if (!storageKey) return team ? safeResourcePreviewFallback(fallbackUrl) : await materializeExternalMedia(fallbackUrl);
+    const local = await resolveLocalMediaUrl(storageKey, fallbackUrl);
+    if (team) requireCurrentTeamCanvasSession(team);
+    return team ? safeResourcePreviewFallback(local) : local;
 }
 
 // MCP-created generation nodes may contain a provider URL instead of a local

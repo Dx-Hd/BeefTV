@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 
+	localasset "infinite-canvas/backend/internal/asset"
 	"infinite-canvas/backend/internal/operations"
 )
 
@@ -14,7 +15,8 @@ func (s *operationSession) OpenMediaResource(ctx context.Context, userID, resour
 	if _, err := s.OwnedReadyResource(userID, resourceID); err != nil {
 		return nil, err
 	}
-	_, reader, err := s.service.OpenResource(userID, resourceID)
+	resources := localasset.NewService(localasset.Dependencies{Repository: localasset.NewRepository(s.repo), Blobs: localasset.NewFileStore(s.service.dataDir), LocalStorage: true})
+	_, reader, err := resources.Open(userID, resourceID)
 	if err != nil {
 		return nil, operations.PreconditionFailed("media_read_failed", "素材暂时无法读取", nil)
 	}

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Camera, Globe, Grid3x3, Loader2, Maximize2, RotateCcw, X } from "lucide-react";
 
+import { useTeamCanvasMediaUrl } from "@/components/cached-resource-image";
 import { useCanvasNodeActions } from "@/components/canvas/canvas-node-action-context";
 import { useUpstreamNodes } from "@/components/canvas/canvas-node-graph-context";
 import { getNodeResourceKind } from "@/lib/canvas/node-registry";
@@ -56,7 +57,8 @@ export function PanoramaNodeContent({ node, theme, reduceMediaEffects }: Panoram
     const upstream = useUpstreamNodes(node.id);
     const actions = useCanvasNodeActions();
     const inherited = upstream.find((item) => getNodeResourceKind(item) === "image");
-    const url = node.metadata?.content || inherited?.metadata?.content || node.metadata?.panoramaConfig?.directImageUrl || "";
+    const source = node.metadata?.content ? node : inherited?.metadata?.content ? inherited : undefined;
+    const url = useTeamCanvasMediaUrl(source?.metadata?.storageKey, source?.metadata?.content || node.metadata?.panoramaConfig?.directImageUrl || "");
     const projection = node.metadata?.panoramaConfig?.projection || "spherical";
     const projectionLabel = projection === "spherical" ? "720° 球体" : "360° 环绕";
     const [active, setActive] = useState(false);

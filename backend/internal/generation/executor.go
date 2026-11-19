@@ -44,7 +44,39 @@ func Execute(ctx context.Context, input Input) (map[string]any, error) {
 	} else if strings.TrimSpace(input.Config.ChannelID) != "" {
 		return nil, errors.New("无法解析系统渠道配置")
 	}
+	if (input.Mode == "image" || input.Mode == "video" || input.Mode == "audio") && runtime.TeamPricing != nil {
+		if err := runtime.TeamPricing.CheckMode(ctx, input); err != nil {
+			return nil, RequestPreparationError{Cause: err}
+		}
+		if input.Mode == "image" {
+			edit, err := runtime.TeamPricing.isImageEdit(ctx)
+			if err != nil {
+				return nil, RequestPreparationError{Cause: err}
+			}
+			if edit {
+				ctx = context.WithValue(ctx, teamImageEditKey{}, true)
+			}
+		}
+		if input.Mode == "video" && !managedConnection(input.Config) && ResumedProviderRequestID(ctx) == "" {
+			charge, err := runtime.TeamPricing.TeamTaskCharge(ctx)
+			if err != nil {
+				return nil, RequestPreparationError{Cause: err}
+			}
+			if charge != nil && (charge.MediaCharacterProofHash != "" || input.TeamCharacterContext != nil) {
+				return nil, RequestPreparationError{Cause: errTeamPricingMismatch}
+			}
+		}
+	}
 	applyCanvasTextStreaming(runtime.Call.TaskType, &input)
+	if input.Mode == "text" && runtime.TeamPricing != nil {
+		handled, err := PrepareTeamTextInput(ctx, runtime.TeamPricing.repo, &input)
+		if err != nil {
+			return nil, RequestPreparationError{Cause: err}
+		}
+		if handled {
+			ctx = context.WithValue(ctx, teamTextDispatchContext{}, true)
+		}
+	}
 	if input.Upscale != nil {
 		if err := requireTaskRuntime(ctx); err != nil {
 			return nil, err
@@ -88,12 +120,24 @@ func Execute(ctx context.Context, input Input) (map[string]any, error) {
 		if unified {
 			return runManagedVideoTask(ctx, client, input)
 		}
+		if managedConnection(input.Config) && runtime.TeamPricing != nil {
+			if err := runtime.TeamPricing.rejectManagedFallback(ctx); err != nil {
+				return nil, RequestPreparationError{Cause: err}
+			}
+		}
 		if client != nil {
 			ctx = context.WithValue(ctx, managedClientContextKey{}, client)
 		}
 	}
 
 	resumed := ResumedProviderRequestID(ctx) != ""
+	if !resumed && input.Mode == "audio" && managedConnection(input.Config) && runtime.ManagedMedia != nil {
+		var err error
+		resumed, err = runtime.ManagedMedia.Sent(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	preparing := !resumed && hasReferenceMedia(input)
 	if !resumed {
 		if err := ValidateMediaTransport(ctx, input); err != nil {
@@ -135,8 +179,10 @@ func Execute(ctx context.Context, input Input) (map[string]any, error) {
 				return nil, err
 			}
 		}
-		if err := prepareProtocolMediaUploads(ctx, userID, &input); err != nil {
-			return nil, err
+		if !teamImageEdit(ctx) {
+			if err := prepareProtocolMediaUploads(ctx, userID, &input); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if input.Mode == "video" && strings.TrimSpace(input.Config.ChannelID) != "" && input.VideoCapability != nil && !resumed {

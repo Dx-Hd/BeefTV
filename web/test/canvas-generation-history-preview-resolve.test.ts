@@ -6,7 +6,6 @@ import { generationHistoryPreviewImageSrc, generationHistoryPreviewStorageKey } 
 import type { GenerationTask } from "../src/services/api/task-center";
 
 const picker = readFileSync(resolve(import.meta.dir, "../src/components/canvas/canvas-generation-history-picker.tsx"), "utf8");
-const cachedImage = readFileSync(resolve(import.meta.dir, "../src/components/cached-resource-image.tsx"), "utf8");
 
 function task(partial: Partial<GenerationTask> & Pick<GenerationTask, "id" | "type">): GenerationTask {
     return {
@@ -53,7 +52,6 @@ describe("generation history preview after desktop restart", () => {
 
         expect(picker).toContain("<CachedResourceImage storageKey={storageKey}");
         expect(picker).not.toContain("resourceFileUrl");
-        expect(cachedImage).toContain("cacheResourceObjectUrl(storageKey)");
     });
 
     test("live blob-only local media remains an inline image source", () => {

@@ -591,7 +591,9 @@ func (c *MediaClient) UploadReference(ctx context.Context, ref LocalMediaReferen
 	if strings.HasPrefix(detected, ref.Kind+"/") {
 		mime = detected
 	}
-	mime = normalizeReferenceMime(ref.Kind, mime)
+	mime = NormalizeReferenceMIME(ref.Kind, mime)
+	sourceMIME := mime
+	transcoded := false
 	if ref.Kind == "image" && isTranscodableImageMime(mime) {
 		pngData, transcodeErr := transcodeImageReferenceToPNG(ctx, source, size)
 		if transcodeErr != nil || len(pngData) == 0 {
@@ -609,12 +611,14 @@ func (c *MediaClient) UploadReference(ctx context.Context, ref LocalMediaReferen
 		digest.Reset()
 		_, _ = digest.Write(pngData)
 		mime = "image/png"
+		transcoded = true
 	}
 	if !strings.HasPrefix(mime, ref.Kind+"/") {
 		return "", errors.New("参考素材格式与类型不一致")
 	}
 	if c.InspectReference != nil {
-		if err := c.InspectReference(ctx, ref, source, size, mime); err != nil {
+		inspection := ReferenceInspection{Source: source, Bytes: size, MIME: mime, OriginalMIME: sourceMIME, Transcoded: transcoded}
+		if err := c.InspectReference(ctx, ref, inspection); err != nil {
 			return "", err
 		}
 	}
@@ -700,7 +704,8 @@ func detectMediaContentType(header []byte) string {
 	return strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(header), ";")[0]))
 }
 
-func normalizeReferenceMime(kind, raw string) string {
+// NormalizeReferenceMIME returns the MIME form used for the upload ticket.
+func NormalizeReferenceMIME(kind, raw string) string {
 	mime := strings.ToLower(strings.TrimSpace(raw))
 	if semi := strings.IndexByte(mime, ';'); semi >= 0 {
 		mime = strings.TrimSpace(mime[:semi])
@@ -713,6 +718,16 @@ func normalizeReferenceMime(kind, raw string) string {
 			return "image/png"
 		case "image/x-bmp":
 			return "image/bmp"
+		case "image/vnd.microsoft.icon":
+			return "image/x-icon"
+		}
+	}
+	if kind == "audio" {
+		switch mime {
+		case "audio/mp3":
+			return "audio/mpeg"
+		case "audio/wave", "audio/x-wav":
+			return "audio/wav"
 		}
 	}
 	return mime

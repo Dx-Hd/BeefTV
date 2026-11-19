@@ -13,6 +13,7 @@ import { highlightAssistantNodes } from "./canvas-assistant-highlight";
 import { canvasExternalRevisionVersion, subscribeCanvasExternalRevision, useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { canvasSyncProgressKey, useSyncProgressStore, type SyncProjectProgress } from "@/stores/use-sync-progress-store";
 import { workspaceCapabilities } from "@/services/workspace-mode";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 
 export type CanvasSyncStatusView = {
     label: string;
@@ -61,6 +62,7 @@ export function CanvasSyncStatus({ projectId, onLoadLatest, onOpenVersions }: { 
     const { message } = App.useApp();
     const progress = useSyncProgressStore((state) => state.syncingProjects[canvasSyncProgressKey(projectId)]);
     const localOnly = workspaceCapabilities().local;
+    const teamSession = getTeamCanvasSession();
     const [busy, setBusy] = useState(false);
     const [statusOpen, setStatusOpen] = useState(false);
     // 外部改动被本地编辑挡住时必须在顶栏一直看得见：它以前藏在侧边面板里，
@@ -80,7 +82,7 @@ export function CanvasSyncStatus({ projectId, onLoadLatest, onOpenVersions }: { 
             setExternalWrites([]);
             setExternalWriteOpen(false);
         }
-        if (!localOnly || !projectId) {
+        if (!localOnly || !projectId || teamSession) {
             setExternalWrites([]);
             return;
         }
@@ -108,7 +110,7 @@ export function CanvasSyncStatus({ projectId, onLoadLatest, onOpenVersions }: { 
             cancelled = true;
             unsubscribe();
         };
-    }, [localOnly, projectId, externalRevision]);
+    }, [localOnly, projectId, externalRevision, teamSession]);
 
     const latestExternalWrite = externalWrites.find((item) => !item.undone);
     const handleUndoExternalWrite = async (write: ExternalCanvasWrite) => {
@@ -154,6 +156,12 @@ export function CanvasSyncStatus({ projectId, onLoadLatest, onOpenVersions }: { 
         }
     };
     const view = canvasSyncStatusView(localOnly, progress);
+    if (teamSession && view.tone === "saved") {
+        view.label = progress?.phase === "done" ? "已保存到团队" : "团队画布";
+        view.detail = progress?.phase === "done" ? "画布已保存到团队。" : "正在查看团队画布。";
+    } else if (teamSession && view.tone === "saving") {
+        view.detail = "正在保存到团队。";
+    }
     const label = view.label;
     // 替换前会先把当前内容存成本地草稿；草稿没存成时不替换，并把原因告诉用户。
     const adoptLatest = async () => {
@@ -266,7 +274,7 @@ export function CanvasSyncStatus({ projectId, onLoadLatest, onOpenVersions }: { 
                             {view.action === "use-latest" ? <Button size="small" type="primary" loading={adopting} disabled={busy} onClick={() => void adoptLatest()}>使用最新版本</Button> : null}
                             {view.action === "retry-save" ? <Button size="small" type="primary" loading={busy} onClick={() => void run(() => syncLocalCanvasProjectToBackend(projectId))}>重试保存</Button> : null}
                             {view.action === "load-cloud" ? <Button size="small" loading={busy} onClick={() => void run(onLoadLatest)}>加载云端最新版本</Button> : null}
-                            <Button
+                            {!teamSession ? <><Button
                                 size="small"
                                 disabled={busy}
                                 onClick={() =>
@@ -308,7 +316,7 @@ export function CanvasSyncStatus({ projectId, onLoadLatest, onOpenVersions }: { 
                                 }
                             >
                                 导出整个项目
-                            </Button>
+                            </Button></> : null}
                             {onOpenVersions ? (
                                 <Button
                                     size="small"
@@ -327,6 +335,7 @@ export function CanvasSyncStatus({ projectId, onLoadLatest, onOpenVersions }: { 
                 <Button
                     type="text"
                     size="small"
+                    className="canvas-sync-status-button"
                     danger={view.tone === "failed"}
                     aria-label={`画布保存状态：${label}`}
                     icon={syncStatusIcon(localOnly, view.tone)}

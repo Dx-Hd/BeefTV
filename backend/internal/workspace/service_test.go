@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"infinite-canvas/backend/internal/privatefile"
 )
 
 func TestProviderConfigIsAtomicPrivateAndPreservesRedactedSecrets(t *testing.T) {
@@ -23,8 +25,8 @@ func TestProviderConfigIsAtomicPrivateAndPreservesRedactedSecrets(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("provider config mode = %o, want 600", got)
+	if err := privatefile.Check(filepath.Join(dir, LocalProviderConfigFile), info); err != nil {
+		t.Fatalf("provider config is not private: %v", err)
 	}
 
 	redacted, err := store.ReadRedactedModelConfig()
@@ -42,6 +44,14 @@ func TestProviderConfigIsAtomicPrivateAndPreservesRedactedSecrets(t *testing.T) 
 	updated, _ := json.Marshal(view)
 	if err := store.SaveLocalModelConfig(updated); err != nil {
 		t.Fatal(err)
+	}
+	backup := filepath.Join(dir, LocalProviderConfigFile+".bak")
+	backupInfo, err := os.Stat(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := privatefile.Check(backup, backupInfo); err != nil {
+		t.Fatalf("provider config backup is not private: %v", err)
 	}
 	raw, err := store.ReadLocalModelConfig()
 	if err != nil {

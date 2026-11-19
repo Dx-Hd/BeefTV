@@ -66,7 +66,7 @@ export function GenerationCostLabel({
         <Tooltip title={display.tooltip} delay={150}>
             <RACButton
                 data-testid="generation-cost-badge"
-                aria-label={`价格预估：${display.tooltip}`}
+                aria-label={`积分预估：${display.tooltip}`}
                 className={cn(
                     "inline-flex shrink-0 cursor-default select-none items-center whitespace-nowrap border-0 bg-transparent p-0 tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     className,
@@ -81,21 +81,19 @@ export function GenerationCostLabel({
 
 export function GenerationCostBadge({
     target,
-    hideVariableRate,
     refreshKey,
     fetcher,
     className,
     style,
 }: {
     target: CostEstimateTarget | null;
-    hideVariableRate?: boolean;
     refreshKey?: string | number;
     fetcher?: CostEstimateFetcher;
     className?: string;
     style?: CSSProperties;
 }) {
     const estimate = useGenerationCostEstimate(target, { fetcher, refreshKey });
-    const display = useMemo(() => formatInlineCostEstimate(estimate, { hideVariableRate }), [estimate, hideVariableRate]);
+    const display = useMemo(() => formatInlineCostEstimate(estimate), [estimate]);
     if (!display) return null;
     return <GenerationCostLabel display={display} className={className} style={style} />;
 }

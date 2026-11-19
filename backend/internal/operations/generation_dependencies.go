@@ -61,8 +61,18 @@ type generationDependencyGraph struct {
 	config   map[string]string
 }
 
-var generationDependencyMention = regexp.MustCompile(`@\[(node|asset):([^\]]+)\]|@(图片|视频|音频|文本|角色|绘图)(\d+)`)
+var generationDependencyMention = regexp.MustCompile(`@\[(node|asset):([^\]]+)\]|@(图片|视频|音频|文本|角色|绘图)\s*(\d+)`)
 var generationDependencyNodeMention = regexp.MustCompile(`@\[node:([^\]]+)\]`)
+
+// HasGenerationReferenceMention reports syntax that can bind canvas media or text.
+func HasGenerationReferenceMention(prompt string) bool {
+	for _, match := range generationDependencyMention.FindAllStringSubmatchIndex(prompt, -1) {
+		if match[2] >= 0 || dependencyMentionBoundary(prompt[match[1]:]) {
+			return true
+		}
+	}
+	return false
+}
 
 func (g generationDependencyGraph) references(target, kind string) []string {
 	inputs := g.inputs(target, "")
@@ -111,7 +121,8 @@ func (g generationDependencyGraph) references(target, kind string) []string {
 				selected = append(selected, prompt[match[4]:match[5]])
 			}
 		} else if dependencyMentionBoundary(prompt[match[1]:]) {
-			if id := slots[prompt[match[0]:match[1]]]; id != "" {
+			token := "@" + prompt[match[6]:match[7]] + prompt[match[8]:match[9]]
+			if id := slots[token]; id != "" {
 				selected = append(selected, id)
 				explicit = true
 			}
@@ -145,7 +156,7 @@ func dependencyMentionBoundary(suffix string) bool {
 	}
 	// ECMAScript \s (including FEFF, excluding NEL/0085), followed by the
 	// punctuation accepted by hasMentionBoundary in canvas-node-generation.ts.
-	return strings.ContainsRune(" \t\r\n\v\f\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff,.!?;:，。！？；：、)]}】）", []rune(suffix)[0])
+	return strings.ContainsRune(" \t\r\n\v\f\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff,.!?;:，。！？；：、)]}】）`\"'|", []rune(suffix)[0])
 }
 
 func (g generationDependencyGraph) inputs(target, exclude string) []string {

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { applyNodeConfigPatch } from "../src/lib/canvas/canvas-project-domain";
+import { applyNodeConfigPatch, createCanvasNode } from "../src/lib/canvas/canvas-project-domain";
+import { ensureMediaNodeMinimumSize, resizeEmptyVideoNode } from "../src/lib/canvas/canvas-node-size";
 import { buildGenerationConfig } from "../src/lib/canvas/canvas-generation-config";
+import { resetInterruptedGeneration } from "../src/lib/canvas/canvas-project-generation";
 import { modelCapabilityConfigFor } from "../src/lib/model-capabilities";
 import { createModelChannel, defaultConfig, effectiveConfigForCustomChannels } from "../src/stores/use-config-store";
 import { CanvasNodeType, type CanvasNodeData } from "../src/types/canvas";
@@ -16,6 +18,78 @@ function imageNode(metadata: Record<string, unknown> = {}): CanvasNodeData {
         metadata: metadata as CanvasNodeData["metadata"],
     };
 }
+
+describe("空视频节点比例", () => {
+    const center = { x: 500, y: 400 };
+    const expectCenter = (node: CanvasNodeData) => {
+        expect(node.position.x + node.width / 2).toBeCloseTo(center.x);
+        expect(node.position.y + node.height / 2).toBeCloseTo(center.y);
+    };
+
+    test("创建时使用已选比例，切换比例保持中心点", () => {
+        const node = createCanvasNode(CanvasNodeType.Video, center, { size: "9:16" });
+        expect(node.width / node.height).toBeCloseTo(9 / 16);
+        expect(node.width).toBeGreaterThanOrEqual(420);
+        expectCenter(node);
+        const landscape = applyNodeConfigPatch(node, { size: "16:9" });
+        expect(landscape.width / landscape.height).toBeCloseTo(16 / 9);
+        expectCenter(landscape);
+        expect(ensureMediaNodeMinimumSize(node)).toEqual(node);
+    });
+
+    test("没有节点级比例时使用模型实际配置，后续仍可切换", () => {
+        const node = createCanvasNode(CanvasNodeType.Video, center);
+        const config = buildGenerationConfig({ ...defaultConfig, size: "9:16" }, node, "video");
+        const initialized = resizeEmptyVideoNode(node, config.size);
+        expect(node.width).toBeGreaterThanOrEqual(420);
+        expect(initialized.width / initialized.height).toBeCloseTo(9 / 16);
+        expect(initialized.width).toBeGreaterThanOrEqual(420);
+        expect(initialized.metadata?.size).toBeUndefined();
+        expect(applyNodeConfigPatch(initialized, { size: "1:1" }).width / applyNodeConfigPatch(initialized, { size: "1:1" }).height).toBeCloseTo(1);
+        expectCenter(initialized);
+    });
+
+    test("重新打开画布时保留旧空视频的保存尺寸和位置", () => {
+        const node = createCanvasNode(CanvasNodeType.Video, center);
+        const saved = { ...node, metadata: { ...node.metadata, size: "9:16" } };
+        expect(resetInterruptedGeneration([saved])[0]).toBe(saved);
+    });
+
+    test("保留手动尺寸、无法辨别的旧尺寸及已有素材", () => {
+        const node = createCanvasNode(CanvasNodeType.Video, center);
+        const variants = [
+            { ...node, width: 300, height: 200, metadata: { ...node.metadata, size: "16:9", manualSize: true } },
+            { ...node, width: 350, height: 210, metadata: { ...node.metadata, size: "16:9" } },
+            ...["content", "storageKey", "previewContent", "fileUpload"].map((key) => ({ ...node, metadata: { ...node.metadata, [key]: key === "fileUpload" ? {} : "resource" } })),
+            { ...node, metadata: { ...node.metadata, locked: true } },
+            { ...node, metadata: { ...node.metadata, workflowSlot: true } },
+        ] as CanvasNodeData[];
+        for (const saved of variants) {
+            const changed = applyNodeConfigPatch(saved, { size: "9:16" });
+            expect([changed.width, changed.height, changed.position]).toEqual([saved.width, saved.height, saved.position]);
+            const restored = ensureMediaNodeMinimumSize(changed);
+            expect([restored.width, restored.height, restored.position]).toEqual([saved.width, saved.height, saved.position]);
+        }
+    });
+});
+
+describe("音频节点尺寸", () => {
+    test("打开画布时只调整旧的默认尺寸，保留媒体和手动布局", () => {
+        const source: CanvasNodeData = {
+            id: "audio-1", type: CanvasNodeType.Audio, title: "旁白", position: { x: 12, y: 34 }, width: 320, height: 320,
+            metadata: { content: "/api/resources/audio/file", storageKey: "resource:audio", durationMs: 2904, status: "success" },
+        };
+        const [restored] = resetInterruptedGeneration([source]);
+        expect(restored).toEqual({ ...source, height: 148 });
+        expect(resetInterruptedGeneration([restored])[0]).toBe(restored);
+        for (const metadata of [{ manualSize: true }, { freeResize: true }, { locked: true }, { workflowSlot: true }]) {
+            const protectedNode = { ...source, metadata: { ...source.metadata, ...metadata } } as CanvasNodeData;
+            expect(resetInterruptedGeneration([protectedNode])[0]).toBe(protectedNode);
+        }
+        const customSize = { ...source, width: 400, height: 240 };
+        expect(resetInterruptedGeneration([customSize])[0]).toBe(customSize);
+    });
+});
 
 describe("applyNodeConfigPatch 模型切换清理生成参数", () => {
     test("切换模型标识时清理旧模型的能力档位参数，回落全局配置", () => {

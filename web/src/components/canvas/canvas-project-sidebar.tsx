@@ -1,11 +1,14 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowUpRight, BookOpenText, ChevronLeft, ChevronRight, Crosshair, FolderKanban, GripVertical, Images, LocateFixed, LoaderCircle, Palette, Plus, Search, Settings2, X } from "lucide-react";
+import { ArrowUpRight, BookOpenText, ChevronLeft, ChevronRight, Crosshair, FolderKanban, GripVertical, Images, LocateFixed, LoaderCircle, Palette, Plus, Search, Settings2, UserRound, X } from "lucide-react";
 import { Link } from "react-router";
 
+import { CanvasResourceImage } from "@/components/cached-resource-image";
 import { resolveProjectCanvasStyle } from "@/components/canvas/canvas-style-picker-modal";
-import { getProject, getProjectUnit, type ProjectDetail, type ProjectUnit } from "@/services/api/projects";
+import { canvasProjectQueryKey, getProject, getProjectUnit, getTeamCanvasProject, getTeamCanvasProjectUnit, type ProjectDetail, type ProjectUnit } from "@/services/api/projects";
+import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
+import { TeamProjectCharacters } from "./team-project-characters";
 
 export const CANVAS_PROJECT_CHAPTER_DND_TYPE = "application/x-infinite-canvas-project-chapter";
 export type CanvasProjectChapterPayload = Pick<ProjectUnit, "id" | "title" | "position"> & { projectId: string; sourceText?: string };
@@ -17,19 +20,29 @@ type CanvasProjectSidebarProps = {
     detail?: ProjectDetail;
     onAddChapter: (chapter: CanvasProjectChapterPayload) => void | Promise<void>;
     onLocateStyle: () => void;
+    onEditStyle?: () => void;
     onOpenAssets: () => void;
 };
 
-export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocateStyle, onOpenAssets }: CanvasProjectSidebarProps) {
+export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocateStyle, onEditStyle, onOpenAssets }: CanvasProjectSidebarProps) {
     const [collapsed, setCollapsed] = useState(false);
     const [query, setQuery] = useState("");
     const [selectedId, setSelectedId] = useState("");
+    const [charactersOpen, setCharactersOpen] = useState(false);
     const [addingId, setAddingId] = useState("");
     const [pendingScrollId, setPendingScrollId] = useState("");
     const scrollRef = useRef<HTMLDivElement>(null);
     const deferredQuery = useDeferredValue(query.trim().toLocaleLowerCase("zh-CN"));
-    const projectQuery = useQuery({ queryKey: ["project", projectId], queryFn: () => getProject(projectId), enabled: Boolean(projectId) && !detail });
-    const projectDetail = detail || projectQuery.data;
+    const teamSession = getTeamCanvasSession();
+    const teamContext = isTeamCanvasContext();
+    const teamReady = teamContext ? Boolean(teamSession && getTeamCanvasSession() === teamSession) : !isTeamCanvasContext();
+    const readOnly = teamContext && (!teamSession || teamSession.auth.member.role === "viewer");
+    const projectQuery = useQuery({
+        queryKey: canvasProjectQueryKey(projectId, teamSession),
+        queryFn: ({ signal }) => teamSession ? getTeamCanvasProject(teamSession, projectId, signal) : isTeamCanvasContext() ? Promise.reject(new Error("团队画布会话不可用")) : getProject(projectId, signal),
+        enabled: Boolean(projectId) && !detail && teamReady,
+    });
+    const projectDetail = teamReady && (!detail || detail.project.id === projectId) ? detail || projectQuery.data : undefined;
     const style = resolveProjectCanvasStyle(projectDetail?.project.stylePresetId, projectDetail?.project.styleProfileJson);
     const mediaAssetCount = projectDetail?.assets.filter((asset) => asset.mediaType === "image" || asset.mediaType === "video").length || 0;
     const orderedUnits = useMemo(() => projectDetail?.units.slice().sort((left, right) => left.position - right.position) || [], [projectDetail?.units]);
@@ -46,9 +59,9 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
     }, [deferredQuery, orderedUnits]);
     const selectedUnit = orderedUnits.find((unit) => unit.id === selectedId);
     const selectedUnitQuery = useQuery({
-        queryKey: ["project-unit", projectId, selectedId],
-        queryFn: () => getProjectUnit(projectId, selectedId),
-        enabled: Boolean(projectId && selectedId),
+        queryKey: [...canvasProjectQueryKey(projectId, teamSession), "unit", selectedId],
+        queryFn: ({ signal }) => teamSession ? getTeamCanvasProjectUnit(teamSession, projectId, selectedId, signal) : isTeamCanvasContext() ? Promise.reject(new Error("团队画布会话不可用")) : getProjectUnit(projectId, selectedId, signal),
+        enabled: Boolean(projectId && selectedId) && teamReady,
     });
     const chapterVirtualizer = useVirtualizer({
         count: visibleUnits.length,
@@ -61,6 +74,12 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
         },
         overscan: 12,
     });
+
+    useEffect(() => {
+        setSelectedId("");
+        setQuery("");
+        setCharactersOpen(false);
+    }, [projectId, teamSession]);
 
     useEffect(() => {
         if (!pendingScrollId) return;
@@ -91,7 +110,7 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
         chapterVirtualizer.scrollToIndex(0, { align: "center" });
     };
     const insertChapter = async (unit: ProjectUnit, sourceText?: string) => {
-        if (addingId) return;
+        if (addingId || readOnly || (teamSession ? getTeamCanvasSession() !== teamSession : isTeamCanvasContext())) return;
         setAddingId(unit.id);
         try {
             await onAddChapter({ id: unit.id, projectId, title: unit.title, position: unit.position, sourceText });
@@ -106,9 +125,9 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
                 <button type="button" className="grid size-7 place-items-center rounded-md text-foreground/55 hover:bg-surface-hover" title="展开项目侧栏" aria-label="展开项目侧栏" onClick={() => setCollapsed(false)}>
                     <ChevronRight className="size-4" />
                 </button>
-                <Link to={`/projects/${projectId}/canvases`} className="canvas-project-sidebar-back-link mt-2 grid size-7 place-items-center rounded-md text-foreground/55 hover:bg-surface-hover" title="返回项目画布列表">
+                {!teamContext ? <Link to={`/projects/${projectId}/canvases`} className="canvas-project-sidebar-back-link mt-2 grid size-7 place-items-center rounded-md text-foreground/55 hover:bg-surface-hover" title="返回项目画布列表">
                     <FolderKanban className="size-4" />
-                </Link>
+                </Link> : null}
             </aside>
         );
     }
@@ -116,10 +135,10 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
     return (
         <aside className="canvas-project-sidebar relative z-[var(--z-panel)] hidden w-[var(--canvas-sidebar-width)] shrink-0 flex-col border-r border-border bg-background/94 backdrop-blur-xl lg:flex">
             <header className="canvas-project-sidebar-header flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-2.5">
-                <Link to={`/projects/${projectId}/canvases`} className="flex min-w-0 items-center gap-2 text-xs font-semibold" title="返回项目画布列表">
+                {teamContext ? <div className="flex min-w-0 items-center gap-2 text-xs font-semibold"><FolderKanban className="size-3.5 shrink-0" /><span className="truncate">{projectDetail?.project.name || "项目空间"}</span></div> : <Link to={`/projects/${projectId}/canvases`} className="flex min-w-0 items-center gap-2 text-xs font-semibold" title="返回项目画布列表">
                     <FolderKanban className="size-3.5 shrink-0" />
                     <span className="truncate">{projectDetail?.project.name || "项目空间"}</span>
-                </Link>
+                </Link>}
                 <button type="button" className="grid size-7 shrink-0 place-items-center rounded-md text-foreground/45 hover:bg-surface-hover" title="收起项目侧栏" aria-label="收起项目侧栏" onClick={() => setCollapsed(true)}>
                     <ChevronLeft className="size-4" />
                 </button>
@@ -131,9 +150,9 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
                         <Palette className="size-3.5" />
                         项目画风
                     </span>
-                    <Link to={`/projects/${projectId}/settings`} className="grid size-6 place-items-center rounded text-foreground/35 hover:bg-surface-hover hover:text-foreground" title="编辑项目画风" aria-label="编辑项目画风">
+                    {teamContext ? (!readOnly && onEditStyle ? <button type="button" onClick={onEditStyle} className="grid size-6 place-items-center rounded text-foreground/35 hover:bg-surface-hover hover:text-foreground" title="编辑项目画风" aria-label="编辑项目画风"><Settings2 className="size-3.5" /></button> : null) : <Link to={`/projects/${projectId}/settings`} className="grid size-6 place-items-center rounded text-foreground/35 hover:bg-surface-hover hover:text-foreground" title="编辑项目画风" aria-label="编辑项目画风">
                         <Settings2 className="size-3.5" />
-                    </Link>
+                    </Link>}
                 </div>
                 <button
                     type="button"
@@ -143,7 +162,7 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
                     title={style ? "定位画布中的项目画风节点" : "项目尚未设置画风"}
                 >
                     {style ? (
-                        <img src={style.imageUrl} alt="" width={48} height={32} className="h-8 w-12 shrink-0 rounded object-cover" />
+                        <CanvasResourceImage src={style.imageUrl} alt="" width={48} height={32} className="h-8 w-12 shrink-0 rounded object-cover" />
                     ) : (
                         <span className="grid h-8 w-12 shrink-0 place-items-center rounded border border-dashed border-border text-foreground/30">
                             <Palette className="size-3.5" />
@@ -192,7 +211,7 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
                 </div>
 
                 <div ref={scrollRef} className="canvas-project-sidebar-chapter-scroll thin-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5" aria-label="项目章节列表">
-                    {visibleUnits.length ? (
+                    {teamContext && !teamReady ? <div role="alert" className="px-2 py-4 text-xs text-foreground/65">团队画布会话不可用</div> : projectQuery.isError && !projectDetail ? <div role="alert" className="px-2 py-4 text-xs text-foreground/65">项目读取失败，请稍后重试 <button type="button" onClick={() => void projectQuery.refetch()} className="text-[var(--workspace-accent)]">重试</button></div> : projectQuery.isLoading && !projectDetail ? <div className="px-2 py-4 text-xs text-foreground/65">正在读取项目…</div> : visibleUnits.length ? (
                         <div className="relative w-full" style={{ height: chapterVirtualizer.getTotalSize() }}>
                             {chapterVirtualizer.getVirtualItems().map((virtualItem) => {
                                 const item = visibleUnits[virtualItem.index];
@@ -202,8 +221,9 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
                                 return (
                                     <div key={unit.id} className="absolute left-0 top-0 w-full" style={{ height: virtualItem.size, transform: `translateY(${virtualItem.start}px)` }}>
                                         <div
-                                            draggable
+                                            draggable={!readOnly}
                                             onDragStart={(event) => {
+                                                if (readOnly || (teamSession ? getTeamCanvasSession() !== teamSession : isTeamCanvasContext())) { event.preventDefault(); return; }
                                                 const payload: CanvasProjectChapterPayload = { id: unit.id, projectId, title: unit.title, position: unit.position };
                                                 event.dataTransfer.setData(CANVAS_PROJECT_CHAPTER_DND_TYPE, JSON.stringify(payload));
                                                 event.dataTransfer.effectAllowed = "copy";
@@ -222,7 +242,7 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
                                             </button>
                                             <button
                                                 type="button"
-                                                disabled={Boolean(addingId)}
+                                                disabled={readOnly || Boolean(addingId)}
                                                 className="grid size-6 shrink-0 place-items-center rounded text-foreground/30 opacity-0 hover:bg-[var(--workspace-accent-soft)] hover:text-[var(--workspace-accent)] group-hover:opacity-100 focus-visible:opacity-100 disabled:cursor-wait"
                                                 title="添加到画布中央"
                                                 aria-label={`添加${unit.title}到画布`}
@@ -241,13 +261,15 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
                 </div>
             </section>
 
-            <section className="canvas-project-sidebar-assets shrink-0 border-t border-border/70 p-2">
-                <button type="button" onClick={onOpenAssets} className="canvas-project-sidebar-assets-button flex h-9 w-full items-center gap-2 rounded-md border border-border/45 px-2 text-xs text-foreground/65 hover:border-[var(--workspace-accent)] hover:bg-[var(--workspace-accent-soft)]">
+            <section className="canvas-project-sidebar-assets shrink-0 space-y-1 border-t border-border/70 p-2">
+                <button type="button" onClick={onOpenAssets} disabled={readOnly} className="canvas-project-sidebar-assets-button flex h-9 w-full items-center gap-2 rounded-md border border-border/45 px-2 text-xs text-foreground/65 hover:border-[var(--workspace-accent)] hover:bg-[var(--workspace-accent-soft)]">
                     <Images className="size-3.5 text-foreground/42" />
                     <span className="flex-1 text-left">引用项目资产</span>
                     <span className="rounded bg-foreground/[.06] px-1.5 py-0.5 text-[var(--fs-micro)] tabular-nums text-foreground/45">{mediaAssetCount.toLocaleString("zh-CN")}</span>
                 </button>
+                {teamSession && projectDetail ? <button type="button" onClick={() => setCharactersOpen(true)} className="canvas-project-sidebar-assets-button flex h-9 w-full items-center gap-2 rounded-md border border-border/45 px-2 text-xs text-[var(--user-ink-muted)] hover:bg-[var(--workspace-accent-soft)]"><UserRound className="size-3.5" /><span>角色与声音</span></button> : null}
             </section>
+            {charactersOpen && teamSession && teamReady ? <TeamProjectCharacters key={`${teamSession.canvasId}:${projectId}`} session={teamSession} projectId={projectId} onClose={() => setCharactersOpen(false)} /> : null}
 
             {selectedUnit ? (
                 <ChapterPreview
@@ -257,6 +279,8 @@ export function CanvasProjectSidebar({ projectId, detail, onAddChapter, onLocate
                     loading={selectedUnitQuery.isLoading}
                     loadError={selectedUnitQuery.isError}
                     adding={addingId === selectedUnit.id}
+                    readOnly={readOnly}
+                    teamContext={teamContext}
                     onAdd={() => insertChapter(selectedUnit, selectedUnitQuery.data?.unit.sourceText)}
                     onClose={() => setSelectedId("")}
                 />
@@ -272,6 +296,8 @@ function ChapterPreview({
     loading,
     loadError,
     adding,
+    readOnly,
+    teamContext,
     onAdd,
     onClose,
 }: {
@@ -281,6 +307,8 @@ function ChapterPreview({
     loading: boolean;
     loadError: boolean;
     adding: boolean;
+    readOnly: boolean;
+    teamContext: boolean;
     onAdd: () => void | Promise<void>;
     onClose: () => void;
 }) {
@@ -306,16 +334,16 @@ function ChapterPreview({
             <footer className="flex shrink-0 items-center justify-between border-t border-border/70 px-2 py-2">
                 <button
                     type="button"
-                    disabled={adding}
+                    disabled={adding || readOnly}
                     onClick={() => void onAdd()}
                     className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-[var(--workspace-accent)] hover:bg-[var(--workspace-accent-soft)] disabled:cursor-wait"
                 >
                     {adding ? <LoaderCircle className="size-3.5 animate-spin" /> : <Plus className="size-3.5" />}添加到画布
                 </button>
-                <Link to={`/projects/${projectId}/chapters/${unit.id}`} className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-foreground/62 hover:bg-surface-hover hover:text-foreground">
+                {!teamContext ? <Link to={`/projects/${projectId}/chapters/${unit.id}`} className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-foreground/62 hover:bg-surface-hover hover:text-foreground">
                     打开编辑器
                     <ArrowUpRight className="size-3.5" />
-                </Link>
+                </Link> : null}
             </footer>
         </section>
     );

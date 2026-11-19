@@ -349,10 +349,28 @@ func trustedDesktopUI(c *gin.Context) bool {
 		return false
 	}
 	dependencies, ok := runtimeDependencies(c)
-	if !ok || dependencies.DesktopTrust == nil {
+	if !ok {
 		return false
 	}
-	return dependencies.DesktopTrust(c.Request)
+	if dependencies.DesktopTrust != nil {
+		return dependencies.DesktopTrust(c.Request)
+	}
+	if strings.TrimSpace(os.Getenv("BEEFTV_UI_BOOTSTRAP")) != "1" {
+		return false
+	}
+	if strings.TrimSpace(c.GetHeader("Origin")) != "" {
+		return true
+	}
+	if (c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead) || c.GetHeader("Sec-Fetch-Site") != "same-origin" {
+		return false
+	}
+	referer, err := url.Parse(c.GetHeader("Referer"))
+	if err != nil || referer.Host == "" {
+		return false
+	}
+	request := c.Request.Clone(c.Request.Context())
+	request.Header.Set("Origin", referer.Scheme+"://"+referer.Host)
+	return isLoopbackRequest(request)
 }
 
 // requireTrustedDesktopWritePrincipal is the creation.write principal check.

@@ -1,6 +1,6 @@
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
 import { hasMediaResource } from "@/lib/canvas/canvas-node-semantics";
-import { CanvasNodeType, isBuiltinCanvasNodeType, type CanvasNodeData } from "@/types/canvas";
+import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 export const MEDIA_NODE_MIN_SIZE = { width: 420, height: 236 } as const;
 export const VIDEO_NODE_MAX_SIZE = { width: 720, height: 520 } as const;
@@ -91,6 +91,19 @@ export function nodeSizeFromRatio(size: string, baseWidth: number, baseHeight: n
     return fitNodeSize(candidateSize.width, candidateSize.height, baseWidth, baseHeight);
 }
 
+export function resizeEmptyVideoNode(node: CanvasNodeData, ratio: string | undefined): CanvasNodeData {
+    if (node.type !== CanvasNodeType.Video || hasMediaResource(node) || node.metadata?.manualSize || node.metadata?.freeResize || node.metadata?.locked || node.metadata?.workflowSlot) return node;
+    const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
+    const target = ratio ? nodeSizeFromRatio(ratio, spec.width, spec.height) : null;
+    if (!target) return node;
+    const previous = node.metadata?.size ? nodeSizeFromRatio(node.metadata.size, spec.width, spec.height) : null;
+    const canonical = nodeSizeFromRatio(`${node.width}:${node.height}`, spec.width, spec.height);
+    // Unmarked historical sizes may have been manually adjusted; only replace known automatic sizes.
+    const matches = (size: { width: number; height: number }) => Math.abs(node.width - size.width) < 0.01 && Math.abs(node.height - size.height) < 0.01;
+    if (!matches(spec) && !(previous && matches(previous)) && !(canonical && matches(canonical))) return node;
+    return { ...node, ...target, position: { x: node.position.x + (node.width - target.width) / 2, y: node.position.y + (node.height - target.height) / 2 } };
+}
+
 export function ensureMediaNodeMinimumSize(node: CanvasNodeData) {
     // Workflow cards own their layout, including empty upload and output slots.
     if (node.metadata?.workflowSlot) return node;
@@ -98,11 +111,12 @@ export function ensureMediaNodeMinimumSize(node: CanvasNodeData) {
     const title = node.title === "New Generation" ? "图片" : node.title === "Video" ? "视频" : node.title;
     let width = node.width;
     let height = node.height;
-    const emptyStage = isBuiltinCanvasNodeType(node.type) ? NODE_DEFAULT_SIZE[node.type] : undefined;
+    const emptyStage = node.type === CanvasNodeType.Video ? NODE_DEFAULT_SIZE[CanvasNodeType.Video] : NODE_DEFAULT_SIZE[CanvasNodeType.Image];
 
-    // 还没有成品的节点（生成中/失败/空节点）指定了目标比例（如 3:4, 9:16）时，按目标比例保持占位框尺寸，不能强制变成 16:9 横屏。
     const placeholder = !hasMediaResource(node);
-    const targetSize = node.metadata?.size ? nodeSizeFromRatio(node.metadata.size, emptyStage?.width || 720, emptyStage?.height || 405) : null;
+    const targetSize = node.type === CanvasNodeType.Image && node.metadata?.size
+        ? nodeSizeFromRatio(node.metadata.size, NODE_DEFAULT_SIZE[CanvasNodeType.Image].width, NODE_DEFAULT_SIZE[CanvasNodeType.Image].height)
+        : null;
     if (targetSize && placeholder && !node.metadata?.freeResize && !node.metadata?.locked) {
         width = targetSize.width;
         height = targetSize.height;
@@ -110,7 +124,6 @@ export function ensureMediaNodeMinimumSize(node: CanvasNodeData) {
         const shouldPromoteEmptyStage = placeholder
             && !node.metadata?.freeResize
             && !node.metadata?.locked
-            && emptyStage !== undefined
             && (width <= 0 || height <= 0);
         if (shouldPromoteEmptyStage) {
             width = emptyStage.width;
@@ -136,12 +149,10 @@ export function ensureMediaNodeMinimumSize(node: CanvasNodeData) {
         // 改用原图比例，拿不到原图尺寸就用默认尺寸。
         if (isDamagedMediaSize(width, height)) {
             const repaired = naturalWidth > 0 && naturalHeight > 0 ? fitNodeSize(naturalWidth, naturalHeight) : emptyStage;
-            if (repaired) {
-                width = repaired.width;
-                height = repaired.height;
-            }
+            width = repaired.width;
+            height = repaired.height;
         }
-        if (width < MEDIA_NODE_MIN_SIZE.width || height < MEDIA_NODE_MIN_SIZE.height) {
+        if (node.type === CanvasNodeType.Image && (width < MEDIA_NODE_MIN_SIZE.width || height < MEDIA_NODE_MIN_SIZE.height)) {
             const scale = Math.max(1, MEDIA_NODE_MIN_SIZE.width / Math.max(1, width), MEDIA_NODE_MIN_SIZE.height / Math.max(1, height));
             width *= scale;
             height *= scale;

@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"infinite-canvas/backend/internal/localcrypto"
+	"infinite-canvas/backend/internal/privatefile"
 	"infinite-canvas/backend/internal/providerpreset"
 )
 
@@ -245,7 +246,7 @@ func (s *ProviderConfig) writeDocument(document ProviderStateDocument) error {
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := privatefile.Protect(tmp); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("设置本地配置权限失败: %w", err)
 	}
@@ -605,7 +606,7 @@ func (s *ProviderConfig) rotateBackup() error {
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := privatefile.Protect(tmp); err != nil {
 		_ = tmp.Close()
 		return err
 	}

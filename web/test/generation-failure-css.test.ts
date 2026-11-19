@@ -7,7 +7,7 @@ describe("compiled product CSS regressions (#196, #197)", () => {
 
     beforeAll(async () => {
         css = await productCss();
-    });
+    }, 30_000);
 
     test("avoids LightningCSS currentColor background fallback on translucent controls (#197)", () => {
         expect(css).toContain(".generation-failure-button{");

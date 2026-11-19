@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"infinite-canvas/backend/internal/outbound"
 )
 
 const fixture = `
@@ -57,6 +59,17 @@ func testHost(t *testing.T) (*Host, string) {
 type answer struct {
 	PID    int    `json:"pid"`
 	APIKey string `json:"apiKey"`
+}
+
+func TestPersonalWorkspaceDoesNotStartPluginHost(t *testing.T) {
+	started := false
+	host := &Host{resolve: func() (string, string, error) {
+		started = true
+		return "", "", errors.New("unexpected start")
+	}}
+	if err := host.Do(outbound.WithPersonalEgress(context.Background()), Call{Plugin: "fixture", Method: "submit"}, nil); err == nil || started {
+		t.Fatal("personal workspace started a plugin host")
+	}
 }
 
 func TestNewPluginVersionGetsANewProcess(t *testing.T) {

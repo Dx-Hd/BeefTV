@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -82,6 +83,66 @@ func TestExternalGenerationSubmitsAndReplaysWithoutAssistantTurn(t *testing.T) {
 	if _, err := r.Execute(req); err == nil {
 		t.Fatal("read-only replay accepted")
 	}
+}
+
+func TestExternalGenerationPreservesUnrelatedLargeIntegers(t *testing.T) {
+	svc, registry, canvasID, _ := externalGenerationFixture(t)
+	raw, err := svc.UserCanvasProject("local", canvasID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&document); err != nil {
+		t.Fatal(err)
+	}
+	document["nodes"] = append(document["nodes"].([]any), map[string]any{"id": "unrelated", "type": "text", "metadata": map[string]any{"exact": json.Number("9007199254740993123"), "nested": []any{json.Number("9007199254740993125")}}})
+	raw, err = json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpsertUserCanvasProject("local", raw); err != nil {
+		t.Fatal(err)
+	}
+	assertNumbers := func() {
+		t.Helper()
+		raw, err := svc.UserCanvasProject("local", canvasID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved struct {
+			Nodes []struct {
+				ID       string `json:"id"`
+				Metadata struct {
+					Exact  json.Number   `json:"exact"`
+					Nested []json.Number `json:"nested"`
+				} `json:"metadata"`
+			} `json:"nodes"`
+		}
+		if err := json.Unmarshal(raw, &saved); err != nil {
+			t.Fatal(err)
+		}
+		for _, node := range saved.Nodes {
+			if node.ID == "unrelated" {
+				if node.Metadata.Exact != "9007199254740993123" || len(node.Metadata.Nested) != 1 || node.Metadata.Nested[0] != "9007199254740993125" {
+					t.Fatalf("unrelated values changed: %+v", node.Metadata)
+				}
+				return
+			}
+		}
+		t.Fatal("unrelated node disappeared")
+	}
+	if err := submitExternalNode(t, svc, registry, canvasID, "image", "first-large-integer"); err != nil {
+		t.Fatal(err)
+	}
+	assertNumbers()
+	taskID, _ := readProgressNodeMeta(t, svc, canvasID, "image")["taskId"].(string)
+	updateTask(t, svc, taskID, map[string]any{"status": model.TaskStatusCancelled})
+	if err := submitExternalNode(t, svc, registry, canvasID, "image", "second-large-integer"); err != nil {
+		t.Fatal(err)
+	}
+	assertNumbers()
 }
 
 func TestExternalGenerationValidationAndAtomicAdmission(t *testing.T) {

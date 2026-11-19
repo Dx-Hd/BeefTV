@@ -86,3 +86,16 @@ func (r *Repository) ResetTaskRecoveryBackoff(userID, taskID string) error {
 		Where("id = ? AND user_id = ? AND status = ?", taskID, userID, model.TaskStatusFailed).
 		Updates(map[string]any{"next_poll_at": nil, "updated_at": time.Now()}).Error
 }
+
+func (r *Repository) ResetTaskRecoveryBackoffForRoute(userID, taskID string, routeRun int) error {
+	result := r.db.Model(&model.Task{}).
+		Where("id = ? AND user_id = ? AND status = ? AND route_run = ?", taskID, userID, model.TaskStatusFailed, routeRun).
+		Updates(map[string]any{"next_poll_at": nil, "updated_at": time.Now()})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrTaskStateConflict
+	}
+	return nil
+}

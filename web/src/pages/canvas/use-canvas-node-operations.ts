@@ -4,18 +4,20 @@ import copyToClipboard from "copy-to-clipboard";
 import { nanoid } from "nanoid";
 
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
-import { FOLDER_COLLAPSED_HEIGHT, FOLDER_COLLAPSED_WIDTH, FRAME_HEADER_HEIGHT, getFrameChildIds, getFrameChildren, isFrameNode, packNodesIntoCollapsedFolder } from "@/lib/canvas/canvas-frame";
+import { FOLDER_COLLAPSED_HEIGHT, FOLDER_COLLAPSED_WIDTH, FRAME_HEADER_HEIGHT, getFrameChildIds, getFrameChildren, groupCanvasNodes, isFrameNode, packNodesIntoCollapsedFolder } from "@/lib/canvas/canvas-frame";
 import { alignCanvasNodes, layoutCanvasAuto, layoutCanvasFlow, layoutCanvasNodes, nextCanvasVersionLabel, spreadCanvasNodes, type CanvasAlignmentMode } from "@/lib/canvas/canvas-layout";
 import { applyCanvasConnectionPromptSync } from "@/lib/canvas/canvas-resource-references";
 import { createCanvasNode, isHiddenBatchChild, removeCanvasNodes } from "@/lib/canvas/canvas-project-domain";
 import { CANVAS_NODES_CLIPBOARD_PREFIX, CANVAS_NODES_JSON_CLIPBOARD_PREFIX } from "@/lib/canvas/canvas-clipboard";
 import { isolateCopiedDirectorScenes, isolateCopiedNodeMetadata, nextCopiedNodeTitle } from "@/lib/canvas/canvas-node-copy";
-import { preferredMediaGeneratorMetadata } from "@/lib/canvas/canvas-generation-config";
+import { buildGenerationConfig, preferredMediaGeneratorMetadata } from "@/lib/canvas/canvas-generation-config";
+import { resizeEmptyVideoNode } from "@/lib/canvas/canvas-node-size";
 import { canOpenCanvasNodePromptPanel } from "@/lib/canvas/canvas-node-semantics";
 import { getCanvasNodeCreationDisabledReason } from "@/lib/canvas/canvas-feature-availability";
 import { CanvasNodeType, type CanvasConnection, type CanvasFolderStyle, type CanvasFolderTheme, type CanvasNodeData, type CanvasNodeMetadata, type CanvasNodeTypeId, type Position } from "@/types/canvas";
 import { cloneCanvasDrawing, removeCanvasDrawing } from "@/lib/canvas/canvas-drawing-storage";
 import { isLocalWorkspaceMode } from "@/services/workspace-mode";
+import { scopedStorageKey } from "@/lib/user-scope";
 import { syncLocalCanvasSnapshot } from "@/services/local-workspace-sync";
 import type { CanvasDrawingEngine } from "@/lib/canvas/canvas-drawing-engine";
 import { useEffectiveConfig } from "@/stores/use-config-store";
@@ -23,6 +25,8 @@ import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import type { DirectorScene } from "@/types/director";
 import { hasCancellableCanvasNodeTask } from "@/lib/canvas/canvas-node-task-state";
 import { cancelWorkflowRun } from "@/services/api/canvas-workflows";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
+import { setTeamWorkflowState, teamWorkflowLocked, teamWorkflowState } from "@/services/team-canvas-workflow-state";
 import { cancelGenerationTask } from "@/services/api/task-center";
 import { canvasTaskConfirmation } from "./canvas-task-confirmation";
 import type { CanvasPageUiStoreHook } from "@/stores/canvas/use-canvas-page-ui-store";
@@ -176,7 +180,8 @@ export function useCanvasNodeOperations({
         // Only menu-created nodes use the implicit canvas center; explicit
         // canvas/connection coordinates remain untouched.
         const creationPosition = position || center;
-        const node = createCanvasNode(type, creationPosition, metadata);
+        let node = createCanvasNode(type, creationPosition, metadata);
+        if (type === CanvasNodeType.Video) node = resizeEmptyVideoNode(node, buildGenerationConfig(effectiveConfig, node, "video").size);
         // Keep the processing controls below the card within the initial view.
         if (type === CanvasNodeType.Upscale && !position) node.position.y -= 220 / Math.max(0.5, viewportScale || 1);
         if (type === CanvasNodeType.Text) {
@@ -243,9 +248,28 @@ export function useCanvasNodeOperations({
         message.success(`已将 ${packed.count} 个节点收纳到文件夹`);
     }, [commitNodes, message, nodesRef, selectNodes, selectedNodeIdsRef]);
 
+    const groupSelectedNodes = useCallback(() => {
+        const grouped = groupCanvasNodes(nodesRef.current, selectedNodeIdsRef.current, (position, width, height) => {
+            const frame = createCanvasNode(CanvasNodeType.Frame, { x: position.x + width / 2, y: position.y + height / 2 }, {
+                frame: { collapsed: false, expandedWidth: width, expandedHeight: height },
+            });
+            return { ...frame, title: "分组", position, width, height };
+        });
+        if (!grouped) {
+            message.warning("请选择至少两个未锁定、未分组的普通内容节点");
+            return;
+        }
+        commitNodes(grouped.nodes);
+        selectNodes(new Set([grouped.frameId]));
+        message.success(`已将 ${grouped.count} 个节点打组`);
+    }, [commitNodes, message, nodesRef, selectNodes, selectedNodeIdsRef]);
+
     const arrangeSelectedNodes = useCallback((mode: "row" | "column" | "grid" | "flow") => {
         const selected = nodesRef.current.filter((node) => selectedNodeIdsRef.current.has(node.id) && !node.metadata?.locked && !isFrameNode(node));
-        if (selected.length < 2) return;
+        if (selected.length < 2) {
+            message.warning("请至少选择两个未锁定的普通节点");
+            return;
+        }
         const positions = mode === "flow" ? layoutCanvasFlow(selected, connectionsRef.current) : layoutCanvasNodes(selected, mode);
         commitNodes(nodesRef.current.map((node) => positions.has(node.id) ? { ...node, position: positions.get(node.id)! } : node));
         message.success(mode === "flow" ? "已按连线整理" : "已整理选中节点");
@@ -433,6 +457,14 @@ export function useCanvasNodeOperations({
         const requestedIds = new Set(ids);
         const removedIds = removeCanvasNodes(nodesRef.current, requestedIds).removedIds;
         const removedNodes = nodesRef.current.filter((node) => removedIds.has(node.id));
+        const blockLockedTeamWorkflows = (items: CanvasNodeData[]) => {
+            const ids = new Set(items.map(node => node.metadata?.reusableWorkflow ? node.id : node.metadata?.workflowSlot?.instanceId).filter((id): id is string => Boolean(id) && teamWorkflowLocked(id)));
+            if (!ids.size) return false;
+            const session = getTeamCanvasSession();
+            if (session) for (const id of ids) setTeamWorkflowState(session, id, { ...teamWorkflowState(session, id), error: "请先结束或核对团队工作流，再删除节点" });
+            return true;
+        };
+        if (blockLockedTeamWorkflows(removedNodes)) return;
         const activeBatchItems = removedNodes.flatMap((node) => node.metadata?.generationBatches?.flatMap((batch) =>
             batch.items.filter((item) => ["waiting", "submitting", "queued", "running"].includes(item.status))) || []);
         const hasActiveWorkflow = removedNodes.some(node => ["queued", "running"].includes(node.metadata?.reusableWorkflow?.run?.status || "") || node.metadata?.reusableWorkflow?.intent);
@@ -455,6 +487,7 @@ export function useCanvasNodeOperations({
                 if (deleteConfirmation.current !== pending || !isCurrent()) return;
                 const currentRemovedIds = removeCanvasNodes(nodesRef.current, requestedIds).removedIds;
                 const currentRemovedNodes = nodesRef.current.filter((node) => currentRemovedIds.has(node.id));
+                if (blockLockedTeamWorkflows(currentRemovedNodes)) return;
                 const taskIds = new Set([
                     ...currentRemovedNodes.filter((node) => hasCancellableCanvasNodeTask(node)).map((node) => node.metadata?.taskId),
                     ...currentRemovedNodes.flatMap((node) => node.metadata?.generationBatches?.flatMap((batch) =>
@@ -491,7 +524,8 @@ export function useCanvasNodeOperations({
     const duplicateNode = useCallback((nodeId: string, duplicateMode: "variant" | "copy" = "variant") => {
         const source = nodesRef.current.find((node) => node.id === nodeId);
         if (!source) return;
-        const sources = isFrameNode(source) ? [source, ...getFrameChildren(source.id, nodesRef.current)] : [source];
+        const descendantIds = isFrameNode(source) ? getFrameChildIds(source.id, nodesRef.current) : new Set<string>();
+        const sources = [source, ...nodesRef.current.filter((node) => descendantIds.has(node.id))];
         const idMap = new Map(sources.map((node, index) => [node.id, `${node.type}-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 7)}`]));
         const versionRootId = duplicateMode === "variant" && !isFrameNode(source) ? source.metadata?.versionOfNodeId || source.id : undefined;
         const versionLabel = versionRootId ? nextCanvasVersionLabel(versionRootId, nodesRef.current) : undefined;
@@ -584,7 +618,7 @@ export function useCanvasNodeOperations({
         const directorScenes = structuredClone((useCanvasStore.getState().projects.find((item) => item.id === projectId)?.directorScenes || []).filter((scene) => sceneIds.has(scene.id)));
         clipboardRef.current = { nodes: copiedNodes, connections: copiedConnections, directorScenes };
         try {
-            sessionStorage.setItem(CANVAS_NODES_CLIPBOARD_STORAGE_KEY, JSON.stringify(clipboardRef.current));
+            sessionStorage.setItem(scopedStorageKey(CANVAS_NODES_CLIPBOARD_STORAGE_KEY), JSON.stringify(clipboardRef.current));
         } catch {
             // 大型媒体节点可能超过浏览器存储配额，当前页面内仍可正常粘贴。
         }
@@ -706,7 +740,7 @@ export function useCanvasNodeOperations({
         const isLegacyJSON = value.startsWith(CANVAS_NODES_JSON_CLIPBOARD_PREFIX);
         if (!isMarker && !isLegacyJSON) return false;
         try {
-            const serialized = isLegacyJSON ? value.slice(CANVAS_NODES_JSON_CLIPBOARD_PREFIX.length) : sessionStorage.getItem(CANVAS_NODES_CLIPBOARD_STORAGE_KEY);
+            const serialized = isLegacyJSON ? value.slice(CANVAS_NODES_JSON_CLIPBOARD_PREFIX.length) : sessionStorage.getItem(scopedStorageKey(CANVAS_NODES_CLIPBOARD_STORAGE_KEY));
             if (!serialized) return false;
             const parsed = JSON.parse(serialized) as Partial<CanvasClipboard>;
             if (!parsed.nodes?.length) return false;
@@ -737,6 +771,7 @@ export function useCanvasNodeOperations({
         duplicateNode,
         duplicateNodesByDelta,
         hasCopiedNodes,
+        groupSelectedNodes,
         packSelectedIntoFolder,
         pasteCopiedNodes,
         restoreCopiedNodesFromText,

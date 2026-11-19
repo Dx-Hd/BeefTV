@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { App } from "antd";
 import { ChevronDown, ChevronRight, Download, FolderOpen, Layers3, Video } from "lucide-react";
 
 import { CometCard } from "@/components/ui/aceternity/comet-card";
 import { CanvasFolderPreview } from "@/components/canvas/canvas-folder-preview";
+import { CanvasResourceImage } from "@/components/cached-resource-image";
 import { batchDownloadCanvasMediaNodes, collectDownloadableMediaNodes } from "@/lib/canvas/canvas-batch-download";
 import { FRAME_HEADER_HEIGHT, FRAME_PADDING, isCanvasFolderNode } from "@/lib/canvas/canvas-frame";
 import { canvasNodeVideoPreviewUrl } from "@/lib/canvas/canvas-media-preview";
@@ -30,6 +31,7 @@ export const CanvasFrameNode = React.memo(function CanvasFrameNode({
     onTitleChange,
     onContextMenu,
     readOnly = false,
+    canToggleReadOnly = false,
     onHoverStart,
     onHoverEnd,
 }: {
@@ -48,12 +50,14 @@ export const CanvasFrameNode = React.memo(function CanvasFrameNode({
     onTitleChange: (nodeId: string, title: string) => void;
     onContextMenu: (event: ReactMouseEvent, nodeId: string) => void;
     readOnly?: boolean;
+    canToggleReadOnly?: boolean;
     onHoverStart?: (nodeId: string) => void;
     onHoverEnd?: (nodeId: string) => void;
 }) {
     const { message } = App.useApp();
     const theme = canvasThemes[useActiveTheme()];
     const collapsed = Boolean(data.metadata?.frame?.collapsed);
+    const canToggle = !readOnly || canToggleReadOnly;
     const folder = isCanvasFolderNode(data);
     const [editing, setEditing] = useState(false);
     const [title, setTitle] = useState(data.title);
@@ -75,9 +79,13 @@ export const CanvasFrameNode = React.memo(function CanvasFrameNode({
     useEffect(() => setTitle(data.title), [data.title]);
 
     const commitTitle = () => {
+        setEditing(false);
+        if (readOnly) {
+            setTitle(data.title);
+            return;
+        }
         const next = title.trim() || (folder ? "未命名文件夹" : "未命名背板");
         setTitle(next);
-        setEditing(false);
         onTitleChange(data.id, next);
     };
 
@@ -130,7 +138,17 @@ export const CanvasFrameNode = React.memo(function CanvasFrameNode({
         [handleResizeMove, handleResizeUp],
     );
 
+    useLayoutEffect(() => {
+        if (!readOnly) return;
+        resizeRef.current.active = false;
+        setEditing(false);
+        setTitle(data.title);
+        window.removeEventListener("mousemove", handleResizeMove);
+        window.removeEventListener("mouseup", handleResizeUp);
+    }, [readOnly, data.title, handleResizeMove, handleResizeUp]);
+
     const startResize = (event: ReactMouseEvent, corner: ResizeCorner) => {
+        if (readOnly) return;
         event.preventDefault();
         event.stopPropagation();
         resizeRef.current = {
@@ -181,6 +199,7 @@ export const CanvasFrameNode = React.memo(function CanvasFrameNode({
                         className="grid size-8 shrink-0 place-items-center rounded-md transition-colors hover:bg-black/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 dark:hover:bg-white/10"
                         style={{ outlineColor: theme.frame.activeStroke }}
                         aria-label={collapsed ? "展开背板" : "折叠背板"}
+                        disabled={!canToggle}
                         onMouseDown={(event) => event.stopPropagation()}
                         onClick={(event) => {
                             event.stopPropagation();
@@ -189,7 +208,7 @@ export const CanvasFrameNode = React.memo(function CanvasFrameNode({
                     >
                         {collapsed ? <ChevronRight className="size-4" /> : <ChevronDown className="size-4" />}
                     </button>
-                    {editing ? (
+                    {editing && !readOnly ? (
                         <input
                             autoFocus
                             className="h-7 min-w-0 flex-1 rounded border bg-transparent px-1.5 text-sm font-semibold outline-none"
@@ -250,13 +269,13 @@ export const CanvasFrameNode = React.memo(function CanvasFrameNode({
             style={{ transform: `translate(${data.position.x + (dragOffset?.x || 0)}px, ${data.position.y + (dragOffset?.y || 0)}px)`, width: data.width, height: data.height, contain: "layout style" }}
             onMouseDown={(event) => onMouseDown(event, data.id)}
             onDoubleClick={(event) => {
-                if (readOnly || !collapsed || (event.target instanceof Element && event.target.closest("button,input"))) return;
+                if (!canToggle || !collapsed || (event.target instanceof Element && event.target.closest("button,input"))) return;
                 event.stopPropagation();
                 onToggleCollapsed(data.id);
             }}
             onContextMenu={(event) => onContextMenu(event, data.id)}
             onKeyDown={(event) => {
-                if (readOnly || !folder || !collapsed || (event.target instanceof Element && event.target.closest("button,input"))) return;
+                if (!canToggle || !folder || !collapsed || (event.target instanceof Element && event.target.closest("button,input"))) return;
                 if (event.key !== "Enter" && event.key !== " ") return;
                 event.preventDefault();
                 onToggleCollapsed(data.id);
@@ -356,7 +375,7 @@ export const CanvasFrameNode = React.memo(function CanvasFrameNode({
                         active={active}
                         isDropTarget={isDropTarget}
                         readOnly={readOnly || linkedFolder}
-                        canOpen={!readOnly}
+                        canOpen={canToggle}
                         onToggleCollapsed={onToggleCollapsed}
                         onTitleChange={onTitleChange}
                         onStyleChange={onFolderStyleChange}
@@ -421,8 +440,8 @@ function FramePreview({ nodes, frame, theme }: { nodes: CanvasNodeData[]; frame:
                 layout.map(({ node, ...style }) => {
                     const videoPreview = canvasNodeVideoPreviewUrl(node);
                     return <div key={node.id} className="absolute overflow-hidden rounded-[var(--r-xs)] border" style={{ ...style, background: theme.node.fill, borderColor: theme.node.stroke }}>
-                        {node.type === CanvasNodeType.Image && node.metadata?.content ? <img src={node.metadata.content} alt="" className="h-full w-full object-cover" loading="lazy" decoding="async" draggable={false} /> : null}
-                        {videoPreview ? <img src={videoPreview} alt="" className="h-full w-full object-cover" loading="lazy" decoding="async" draggable={false} /> : null}
+                        {node.type === CanvasNodeType.Image && node.metadata?.content ? <CanvasResourceImage src={node.metadata.content} storageKey={node.metadata.storageKey} alt="" className="h-full w-full object-cover" loading="lazy" decoding="async" draggable={false} /> : null}
+                        {videoPreview ? <CanvasResourceImage src={videoPreview} storageKey={node.metadata?.videoPreview?.storageKey} alt="" className="h-full w-full object-cover" loading="lazy" decoding="async" draggable={false} /> : null}
                         {node.type === CanvasNodeType.Video && !videoPreview ? <Video className="m-auto size-4 h-full opacity-40" /> : null}
                         {node.type === CanvasNodeType.Text ? <div className="line-clamp-3 p-1 text-[var(--fs-nano)] leading-[9px]" style={{ color: theme.node.text }}>{node.metadata?.content || node.title}</div> : null}
                         {node.type === CanvasNodeType.Script ? <div className="p-1 text-[var(--fs-nano)] leading-[9px]" style={{ color: theme.node.text }}>分镜脚本 · {node.metadata?.storyboard?.rows.length || 0} 镜</div> : null}

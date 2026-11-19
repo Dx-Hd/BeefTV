@@ -317,7 +317,7 @@ func (s *Service) ConfirmProjectAssetCandidate(userID string, projectID string, 
 		if assetErr != nil {
 			return AssetSummary{}, assetErr
 		}
-		current, versionErr := s.repo.AssetVersion(asset.PrimaryVersionID)
+		current, versionErr := s.repo.AssetVersionForAsset(asset.ID, asset.PrimaryVersionID)
 		if versionErr != nil {
 			return AssetSummary{}, versionErr
 		}
@@ -462,6 +462,21 @@ func validAssetCategory(category model.AssetCategory) bool {
 }
 
 func (s *Service) assetSummary(userID string, projectID string, asset *model.Asset) (AssetSummary, error) {
+	summary, err := s.assetSummaryFields(projectID, asset)
+	if err != nil {
+		return AssetSummary{}, err
+	}
+	if asset.Category == model.AssetCategoryCharacter && asset.PrimaryVersionID != "" {
+		card, err := s.characterCard(userID, asset)
+		if err != nil {
+			return AssetSummary{}, err
+		}
+		summary.Character = &card
+	}
+	return summary, nil
+}
+
+func (s *Service) assetSummaryFields(projectID string, asset *model.Asset) (AssetSummary, error) {
 	versions, err := s.repo.AssetVersions(asset.ID)
 	if err != nil {
 		return AssetSummary{}, err
@@ -475,15 +490,7 @@ func (s *Service) assetSummary(userID string, projectID string, asset *model.Ass
 		return AssetSummary{}, err
 	}
 	storageKey, previewText, source, durationMs := projectAssetPreview(asset.PayloadJSON)
-	summary := AssetSummary{ID: asset.ID, Title: asset.Title, MediaType: asset.Kind, Category: asset.Category, Status: asset.Status, PrimaryVersionID: asset.PrimaryVersionID, VersionCount: len(versions), Usages: usages, FolderID: link.FolderID, Position: link.Position, StorageKey: storageKey, PreviewText: previewText, DurationMs: durationMs, UpdatedAt: asset.UpdatedAt, Source: source}
-	if asset.Category == model.AssetCategoryCharacter && asset.PrimaryVersionID != "" {
-		card, cardErr := s.characterCard(userID, asset)
-		if cardErr != nil {
-			return AssetSummary{}, cardErr
-		}
-		summary.Character = &card
-	}
-	return summary, nil
+	return AssetSummary{ID: asset.ID, Title: asset.Title, MediaType: asset.Kind, Category: asset.Category, Status: asset.Status, PrimaryVersionID: asset.PrimaryVersionID, VersionCount: len(versions), Usages: usages, FolderID: link.FolderID, Position: link.Position, StorageKey: storageKey, PreviewText: previewText, DurationMs: durationMs, UpdatedAt: asset.UpdatedAt, Source: source}, nil
 }
 
 func projectAssetPreview(payloadJSON string) (string, string, string, int64) {

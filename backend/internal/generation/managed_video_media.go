@@ -65,8 +65,35 @@ func resolveManagedVideoCapability(ctx context.Context, runtime Runtime, input *
 
 func runManagedVideoTask(ctx context.Context, client *beeftv.MediaClient, input Input) (map[string]any, error) {
 	runtime, _ := RuntimeFromContext(ctx)
+	if runtime.ManagedMedia != nil {
+		sent, err := runtime.ManagedMedia.Sent(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if sent {
+			return executeManagedMedia(ctx, client, beeftv.MediaRequest{TaskRef: SubmissionKeyFromContext(ctx), MediaType: "video"}, nil)
+		}
+	}
+	if runtime.TeamPricing != nil {
+		if err := runtime.TeamPricing.protectManagedRequest(ctx, client); err != nil {
+			var unknown SubmissionUnknownError
+			if errors.As(err, &unknown) {
+				return nil, err
+			}
+			return nil, RequestPreparationError{Cause: err}
+		}
+	}
 	if err := resolveManagedVideoCapability(ctx, runtime, &input); err != nil {
 		return nil, err
+	}
+	if input.TeamCharacterContext != nil && (metadataString(input.Metadata, "videoStartFrameNodeId") != "" || metadataString(input.Metadata, "videoEndFrameNodeId") != "" || metadataString(input.Metadata, "videoMiddleFrameNodeId") != "") {
+		discovery, err := client.Discover(ctx)
+		if err != nil {
+			return nil, RequestPreparationError{Cause: err}
+		}
+		if err := ValidateTeamCharacterVideoFrameCapability(input, discovery.Models[input.Config.Model]); err != nil {
+			return nil, RequestPreparationError{Cause: err}
+		}
 	}
 	intent := managedLegacyVideoInput(input)
 	ordered, err := beeftv.VideoIntentReferences(intent)
@@ -160,5 +187,49 @@ func runManagedVideoTask(ctx context.Context, client *beeftv.MediaClient, input 
 	}
 	request := beeftv.MediaRequest{TaskRef: SubmissionKeyFromContext(ctx), MediaType: "video", Model: input.Config.Model, Operation: operation, Options: options}
 	request.Input.Prompt = intent.Prompt
+	if runtime.TeamPricing != nil {
+		witness := &teamManagedVideoWitness{}
+		checkCtx := context.WithValue(ctx, teamManagedVideoWitnessKey{}, witness)
+		if err := runtime.TeamPricing.checkManagedVideo(checkCtx, input.Config, request, refs); err != nil {
+			return nil, RequestPreparationError{Cause: err}
+		}
+		if witness.fingerprint != "" {
+			fingerprint := witness.fingerprint
+			client.State = teamManagedMediaState{state: client.State, chargeFingerprint: fingerprint, validate: func(checkCtx context.Context) error {
+				current := &teamManagedVideoWitness{}
+				checkCtx = context.WithValue(checkCtx, teamManagedVideoWitnessKey{}, current)
+				if err := runtime.TeamPricing.checkManagedVideo(checkCtx, input.Config, request, refs); err != nil {
+					return err
+				}
+				if current.fingerprint != fingerprint {
+					return errTeamPricingMismatch
+				}
+				return nil
+			}}
+		}
+	}
+	if err := protectTeamCharacterUploads(ctx, client, input, refs); err != nil {
+		return nil, RequestPreparationError{Cause: err}
+	}
+	if input.TeamCharacterContext != nil && (input.Metadata["videoStartFrameNodeId"] != nil || input.Metadata["videoEndFrameNodeId"] != nil || input.Metadata["videoMiddleFrameNodeId"] != nil) {
+		// Keep the local, byte-bound references captured by the pricing fence
+		// immutable. Execute iterates a separate slice: after one image upload,
+		// subsequent occurrences reuse that verified URL instead of reopening it.
+		emitted := append([]beeftv.LocalMediaReference(nil), refs...)
+		uploaded := client.ReferenceUploaded
+		client.ReferenceUploaded = func(source beeftv.LocalMediaReference, media beeftv.UploadedMedia) {
+			if uploaded != nil {
+				uploaded(source, media)
+			}
+			if source.Kind == "image" && source.StorageKey != "" {
+				for i := range emitted {
+					if emitted[i].Kind == source.Kind && emitted[i].StorageKey == source.StorageKey && emitted[i].MIME == source.MIME {
+						emitted[i].StorageKey, emitted[i].URL = "", media.URL
+					}
+				}
+			}
+		}
+		return executeManagedMedia(ctx, client, request, emitted)
+	}
 	return executeManagedMedia(ctx, client, request, refs)
 }

@@ -1,6 +1,6 @@
 import { createClientId } from "@/lib/client-id";
 import { isCanvasNodeClipboardMarker, readCanvasClipboard } from "@/lib/canvas/canvas-clipboard";
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type Dispatch, type DragEvent, type SetStateAction } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type Dispatch, type DragEvent, type SetStateAction } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { App } from "antd";
 
@@ -16,7 +16,7 @@ import { connectDirectorReferenceNodes } from "@/lib/canvas/director/director-re
 import { mediaResultMetadata } from "@/lib/canvas/canvas-node-semantics";
 import { isAudioFile } from "@/lib/canvas/canvas-project-generation";
 import { fitNodeSize, VIDEO_NODE_MAX_SIZE } from "@/lib/canvas/canvas-node-size";
-import { CANVAS_UPLOAD_ACCEPT, createFileUploadPlaceholder, uploadNodeType, uploadPercent } from "@/lib/canvas/canvas-file-upload";
+import { CANVAS_UPLOAD_ACCEPT, createFileUploadPlaceholder, createTimelineMediaAssetNode, createUploadedFileNode, uploadNodeType, uploadPercent } from "@/lib/canvas/canvas-file-upload";
 import { createScriptDocumentUploadPlaceholder, extractScriptDocumentText, isScriptDocumentFile, resolveScriptOrUploadNodeType, SCRIPT_DOCUMENT_ACCEPT } from "@/lib/canvas/script-document-import";
 import { canvasNodesMissingResourceAssetBinding } from "@/lib/canvas/canvas-node-asset";
 import { resourceIdFromStorageKey } from "@/services/api/resources";
@@ -26,17 +26,19 @@ import { uploadMediaFile } from "@/services/file-storage";
 import { resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { getProjectUnit } from "@/services/api/projects";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import { useAssetStore, type ImageAsset } from "@/stores/use-asset-store";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type Position } from "@/types/canvas";
 import type { TimelineDirectMedia } from "@/types/timeline";
 import type { CanvasUploadStatus } from "./canvas-project-feedback";
 import { runOwnedCanvasCreatedNodes, useCanvasOwnerLifetime } from "./canvas-owner-epoch";
-import { createOwnedCanvasUploadGuard, persistOwnedCanvasUploadNode, shouldSuppressOwnedCanvasCallback } from "./canvas-upload-ownership";
+import { connectUploadedVideoReferences, persistOwnedCanvasUploadNode, shouldSuppressOwnedCanvasCallback, useCanvasUploadPermission } from "./canvas-upload-ownership";
 import type { CanvasPageUiStoreHook } from "@/stores/canvas/use-canvas-page-ui-store";
 
 type UseCanvasUploadOptions = {
     pageUi: CanvasPageUiStoreHook;
     canvasId: string;
+    readOnly?: boolean;
     domainProjectId?: string;
     nodesRef: { current: CanvasNodeData[] };
     connectionsRef: { current: CanvasConnection[] };
@@ -68,14 +70,15 @@ function isBatchTableDragEvent(event: DragEvent<HTMLElement>) {
 export function useCanvasUpload({
     pageUi,
     canvasId,
+    readOnly = false,
     domainProjectId,
     nodesRef,
     connectionsRef,
     selectedNodeIdsRef,
     getCanvasCenter,
     screenToCanvas,
-    setNodes,
-    setConnections,
+    setNodes: setDocumentNodes,
+    setConnections: setDocumentConnections,
 }: UseCanvasUploadOptions) {
     const { message } = App.useApp();
     const queryClient = useQueryClient();
@@ -83,7 +86,7 @@ export function useCanvasUpload({
     canvasIdRef.current = canvasId;
     const { lifetime, mountedRef } = useCanvasOwnerLifetime(canvasId);
     const imageInputRef = useRef<HTMLInputElement>(null);
-    const uploadTargetRef = useRef<{ nodeId?: string; referenceToNodeId?: string; position?: Position } | null>(null);
+    const uploadTargetRef = useRef<{ nodeId?: string; referenceToNodeId?: string; videoReferenceToNodeId?: string; position?: Position } | null>(null);
     const assetInsertPositionRef = useRef<Position | null>(null);
     const uploadStatusIdRef = useRef(0);
     const statusTimersRef = useRef<Set<number>>(new Set());
@@ -92,19 +95,29 @@ export function useCanvasUpload({
     const [uploadModalOpen,setUploadModalOpen] = useState(false);
     const [uploadStatus, setUploadStatus] = useState<CanvasUploadStatus | null>(null);
     const [fileDropActive, setFileDropActive] = useState(false);
+    const { readOnlyRef, createUploadGuard, setNodes, setConnections } = useCanvasUploadPermission({
+        readOnly, lifetime, canvasId, canvasIdRef, mountedRef, setNodes: setDocumentNodes, setConnections: setDocumentConnections,
+    });
+    useLayoutEffect(() => {
+        if (!readOnly) return;
+        uploadTargetRef.current = null;
+        setUploadModalOpen(false);
+        setAssetPickerOpen(false);
+        setFileDropActive(false);
+    }, [readOnly]);
 
     useEffect(() => () => {
         statusTimersRef.current.forEach((timer) => window.clearTimeout(timer));
     }, []);
 
+    useEffect(() => {
+        uploadTargetRef.current = null;
+        setUploadModalOpen(false);
+    }, [canvasId]);
+
     const startUploadStatus = useCallback<StartCanvasUploadStatus>((title, detail, total = 3) => {
         const id = (uploadStatusIdRef.current += 1);
-        const guard = createOwnedCanvasUploadGuard({
-            lifetime,
-            canvasId,
-            getLiveCanvasId: () => canvasIdRef.current,
-            mounted: () => mountedRef.current,
-        });
+        const guard = createUploadGuard();
         if (guard.alive()) setUploadStatus({ id, title, detail, step: 1, total });
         const dismiss = (delay: number) => {
             const timer = window.setTimeout(() => {
@@ -130,7 +143,7 @@ export function useCanvasUpload({
                 dismiss(1800);
             },
         };
-    }, [canvasId, lifetime, mountedRef]);
+    }, [canvasId, createUploadGuard, lifetime, mountedRef]);
 
     const selectInsertedNode = useCallback((nodeId: string, dialog: "open" | "close" | "preserve") => {
         pageUi.getState().setSelectedNodeIds(new Set([nodeId]));
@@ -139,12 +152,7 @@ export function useCanvasUpload({
     }, [pageUi, canvasId, ]);
 
     const persistMediaNode = useCallback(async (node: CanvasNodeData, signal?: AbortSignal) => {
-        const guard = createOwnedCanvasUploadGuard({
-            lifetime,
-            canvasId,
-            getLiveCanvasId: () => canvasIdRef.current,
-            mounted: () => mountedRef.current,
-        });
+        const guard = createUploadGuard();
         const result = await persistOwnedCanvasUploadNode({
             owner: guard.owner,
             getLiveCanvasId: () => canvasIdRef.current,
@@ -153,7 +161,7 @@ export function useCanvasUpload({
             canvasId,
             domainProjectId,
             node,
-            signal: signal ?? guard.signal,
+            signal: signal ? AbortSignal.any([signal, guard.signal]) : guard.signal,
         }, {
             ensureCanvasNodeAsset,
             nodesRef,
@@ -164,34 +172,11 @@ export function useCanvasUpload({
             warn: (text) => message.warning(text),
         });
         return result.confirmed;
-    }, [canvasId, domainProjectId, lifetime, message, mountedRef, nodesRef, queryClient, setNodes]);
+    }, [canvasId, createUploadGuard, domainProjectId, lifetime, message, mountedRef, nodesRef, queryClient, setNodes]);
 
     const persistTimelineMedia = useCallback(async (media: TimelineDirectMedia, signal?: AbortSignal) => {
-        const type = media.kind === "audio" ? CanvasNodeType.Audio : media.kind === "video" ? CanvasNodeType.Video : CanvasNodeType.Image;
-        const defaults = NODE_DEFAULT_SIZE[type];
-        const node: CanvasNodeData = {
-            id: media.id,
-            type,
-            title: media.title,
-            position: { x: 0, y: 0 },
-            width: media.width || defaults.width,
-            height: media.height || defaults.height,
-            metadata: {
-                content: media.url || media.dataUrl || media.content || "",
-                storageKey: media.storageKey,
-                naturalWidth: media.width,
-                naturalHeight: media.height,
-                durationMs: media.durationMs,
-                bytes: media.bytes,
-                mimeType: media.mimeType,
-            },
-        };
-        const guard = createOwnedCanvasUploadGuard({
-            lifetime,
-            canvasId,
-            getLiveCanvasId: () => canvasIdRef.current,
-            mounted: () => mountedRef.current,
-        });
+        const node = createTimelineMediaAssetNode(media);
+        const guard = createUploadGuard();
         const result = await persistOwnedCanvasUploadNode({
             owner: guard.owner,
             getLiveCanvasId: () => canvasIdRef.current,
@@ -200,7 +185,7 @@ export function useCanvasUpload({
             canvasId,
             domainProjectId,
             node,
-            signal: signal ?? guard.signal,
+            signal: signal ? AbortSignal.any([signal, guard.signal]) : guard.signal,
         }, {
             ensureCanvasNodeAsset,
             setNodes,
@@ -209,19 +194,15 @@ export function useCanvasUpload({
                 : undefined,
         });
         return result.applied ? result.assetId : undefined;
-    }, [canvasId, domainProjectId, lifetime, mountedRef, queryClient, setNodes]);
+    }, [canvasId, createUploadGuard, domainProjectId, lifetime, mountedRef, queryClient, setNodes]);
 
     const activeUploadsRef = useRef(new Set<string>());
-    const createFileNode = useCallback(async (file: File, position: Position, replaceId?: string) => {
+    const createFileNode = useCallback(async (file: File, position: Position, replaceId?: string, preserveSelection = false) => {
         const original = replaceId ? nodesRef.current.find((node) => node.id === replaceId) : undefined;
         if (replaceId && (!original || activeUploadsRef.current.has(replaceId))) return null;
         const id = replaceId || `upload-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const guard = createOwnedCanvasUploadGuard({
-            lifetime,
-            canvasId,
-            getLiveCanvasId: () => canvasIdRef.current,
-            mounted: () => mountedRef.current,
-        });
+        const guard = createUploadGuard();
+        if (!guard.alive()) return null;
         activeUploadsRef.current.add(id);
         const progress = startUploadStatus(replaceId ? "替换文件" : "上传文件", "读取文件信息", domainProjectId ? 4 : 3);
         try {
@@ -236,7 +217,7 @@ export function useCanvasUpload({
             } : item) : [...current, uploadPlaceholder];
             nodesRef.current = applyPlaceholder(nodesRef.current);
             setNodes(applyPlaceholder);
-            selectInsertedNode(id, "close");
+            if (!preserveSelection) selectInsertedNode(id, "close");
             let lastPercent: number | undefined;
             const onProgress = (loaded: number, total: number) => {
                 if (!guard.alive()) return;
@@ -268,31 +249,7 @@ export function useCanvasUpload({
                 progress.done("上传完成，画布占位已移除");
                 return null;
             }
-            const videoSize = placeholder.type === CanvasNodeType.Video && metadata.naturalWidth && metadata.naturalHeight
-                ? fitNodeSize(metadata.naturalWidth, metadata.naturalHeight)
-                : null;
-            const node: CanvasNodeData = {
-                ...currentNode, type: placeholder.type, title: placeholder.type === CanvasNodeType.Text && placeholder.title ? placeholder.title : currentNode.title,
-                ...(videoSize ? { ...videoSize, position: {
-                    x: currentNode.position.x + (currentNode.width - videoSize.width) / 2,
-                    y: currentNode.position.y + (currentNode.height - videoSize.height) / 2,
-                } } : {}),
-                metadata: mediaResultMetadata("upload", {
-                    ...currentNode.metadata, ...metadata,
-                    fileUpload: undefined, fileUploadProgress: undefined, errorDetails: undefined,
-                    ...(replaceId ? {
-                        assetId: undefined, taskId: undefined, freeResize: false,
-                        isBatchRoot: undefined, batchRootId: undefined, batchChildIds: undefined,
-                        batchFailedCount: undefined, batchUsesReferenceImages: undefined,
-                        generationType: undefined, generationResultPlacement: undefined,
-                        copiedFromNodeId: undefined, versionOfNodeId: undefined,
-                        model: undefined, size: undefined, quality: undefined,
-                        transparentBackground: undefined, count: undefined, references: undefined,
-                        primaryImageId: undefined, imageBatchExpanded: undefined,
-                        richText: undefined, composerContent: undefined,
-                    } : {}),
-                }),
-            };
+            const node = createUploadedFileNode(currentNode, placeholder, metadata, Boolean(replaceId));
             const applyUploadedNode = (current: CanvasNodeData[]) => current.map((item) => item.id === id ? { ...item, title: node.title, type: node.type, width: node.width, height: node.height, position: node.position, metadata: node.metadata } : item);
             nodesRef.current = applyUploadedNode(nodesRef.current);
             setNodes(applyUploadedNode);
@@ -327,15 +284,12 @@ export function useCanvasUpload({
         } finally {
             activeUploadsRef.current.delete(id);
         }
-    }, [canvasId, domainProjectId, lifetime, message, mountedRef, nodesRef, persistMediaNode, selectInsertedNode, setNodes, startUploadStatus]);
+    }, [canvasId, createUploadGuard, domainProjectId, lifetime, message, mountedRef, nodesRef, persistMediaNode, selectInsertedNode, setNodes, startUploadStatus]);
 
     const createImageAssetNode = useCallback(async (asset: ImageAsset, position?: Position) => {
-        const guard = createOwnedCanvasUploadGuard({
-            lifetime,
-            canvasId,
-            getLiveCanvasId: () => canvasIdRef.current,
-            mounted: () => mountedRef.current,
-        });
+        const team = getTeamCanvasSession();
+        const guard = createUploadGuard();
+        if (!guard.alive()) return;
         try {
             let storageKey = asset.data.storageKey;
             let content = storageKey ? await resolveImageUrl(storageKey, asset.data.dataUrl || asset.coverUrl) : asset.data.dataUrl || asset.coverUrl;
@@ -357,7 +311,12 @@ export function useCanvasUpload({
             // Canvas persistence intentionally requires an Asset -> Resource
             // pair. Keep that invariant by migrating the legacy library record
             // before the node that references it can be auto-saved.
-            if (resourceIdFromStorageKey(storageKey)) {
+            let nodeAssetId = asset.id;
+            if (team) {
+                const { prepareTeamCanvasImageAsset } = await import("@/services/team-canvas-asset");
+                nodeAssetId = await prepareTeamCanvasImageAsset(team, asset, storageKey || "", guard.signal);
+                if (!guard.alive()) return;
+            } else if (resourceIdFromStorageKey(storageKey)) {
                 await http.put(`/assets/${encodeURIComponent(asset.id)}`, {
                     asset: {
                         ...asset,
@@ -387,7 +346,7 @@ export function useCanvasUpload({
                     bytes: asset.data.bytes || getDataUrlByteSize(content.startsWith("data:") ? content : ""),
                     mimeType: asset.data.mimeType || "image/png",
                     prompt: typeof asset.metadata?.prompt === "string" ? asset.metadata.prompt : asset.title,
-                    assetId: asset.id,
+                    assetId: nodeAssetId,
                     assetTags: asset.tags || [],
                 }),
             };
@@ -397,9 +356,10 @@ export function useCanvasUpload({
             if (guard.suppress(error)) return;
             message.error(error instanceof Error ? error.message : "素材图片读取失败");
         }
-    }, [canvasId, getCanvasCenter, lifetime, message, mountedRef, selectInsertedNode, setNodes]);
+    }, [canvasId, createUploadGuard, getCanvasCenter, lifetime, message, mountedRef, selectInsertedNode, setNodes]);
 
     const createTextNodeFromClipboard = useCallback((text: string, position?: Position) => {
+        if (readOnlyRef.current) return false;
         const trimmed = text.trim();
         if (!trimmed) return false;
         const node = {
@@ -413,12 +373,8 @@ export function useCanvasUpload({
     }, [pageUi, canvasId, getCanvasCenter, selectInsertedNode, setNodes]);
 
     const handleProjectChapterInsert = useCallback(async (chapter: CanvasProjectChapterPayload, position?: Position) => {
-        const guard = createOwnedCanvasUploadGuard({
-            lifetime,
-            canvasId,
-            getLiveCanvasId: () => canvasIdRef.current,
-            mounted: () => mountedRef.current,
-        });
+        const guard = createUploadGuard();
+        if (!guard.alive()) return;
         let sourceText = chapter.sourceText;
         if (sourceText === undefined) {
             try {
@@ -449,7 +405,7 @@ export function useCanvasUpload({
         selectInsertedNode(node.id, "preserve");
         pageUi.getState().setContextMenu(null);
         message.success(`已添加“${chapter.title}”`);
-    }, [pageUi, canvasId, getCanvasCenter, lifetime, message, mountedRef, selectInsertedNode, setNodes]);
+    }, [pageUi, canvasId, createUploadGuard, getCanvasCenter, lifetime, message, mountedRef, selectInsertedNode, setNodes]);
 
     const handleUploadRequest = useCallback((nodeId?: string, position?: Position) => {
         uploadTargetRef.current = { nodeId, position };
@@ -474,20 +430,38 @@ export function useCanvasUpload({
         setUploadModalOpen(true);
     }, []);
 
+    const handleVideoReferenceUploadRequest = useCallback((targetNodeId: string) => {
+        const target = nodesRef.current.find((node) => node.id === targetNodeId && node.type === CanvasNodeType.Video);
+        if (!target) return;
+        uploadTargetRef.current = { videoReferenceToNodeId: targetNodeId, position: { x: target.position.x - 380, y: target.position.y } };
+        setUploadModalOpen(true);
+    }, [nodesRef]);
+
+    const linkVideoReferences = useCallback((targetNodeId: string, sourceIds: string[]) => {
+        const linked = connectUploadedVideoReferences(nodesRef.current, connectionsRef.current, targetNodeId, sourceIds, createClientId);
+        if (linked.nodes !== nodesRef.current) {
+            nodesRef.current = linked.nodes;
+            setNodes(linked.nodes);
+        }
+        if (linked.connections !== connectionsRef.current) {
+            connectionsRef.current = linked.connections;
+            setConnections(linked.connections);
+        }
+        return linked.linkedCount;
+    }, [connectionsRef, nodesRef, setConnections, setNodes]);
+
     const handleUploadFiles = useCallback(async (files: File[]) => {
-        const guard = createOwnedCanvasUploadGuard({
-            lifetime,
-            canvasId,
-            getLiveCanvasId: () => canvasIdRef.current,
-            mounted: () => mountedRef.current,
-        });
+        const guard = createUploadGuard();
         const current = () => guard.alive();
+        if (!current()) return false;
         const uploadTarget = uploadTargetRef.current;
         const supportedFiles = files.filter((file) => uploadTarget?.referenceToNodeId
             ? uploadNodeType(file) === CanvasNodeType.Image
-            : Boolean(resolveScriptOrUploadNodeType(file, uploadNodeType(file))));
+            : uploadTarget?.videoReferenceToNodeId
+                ? [CanvasNodeType.Image, CanvasNodeType.Video, CanvasNodeType.Audio].includes(uploadNodeType(file) as CanvasNodeType)
+                : Boolean(resolveScriptOrUploadNodeType(file, uploadNodeType(file))));
         if (!supportedFiles.length) {
-            message.warning(uploadTarget?.referenceToNodeId ? "请选择图片作为导演台参考素材" : "请选择图片、视频、音频或剧本/文档文件 (.docx/.txt/.md)");
+            message.warning(uploadTarget?.referenceToNodeId ? "请选择图片作为导演台参考素材" : uploadTarget?.videoReferenceToNodeId ? "请选择图片、视频或音频作为视频参考素材" : "请选择图片、视频、音频或剧本/文档文件 (.docx/.txt/.md)");
             return false;
         }
         const center = uploadTarget?.position || getCanvasCenter();
@@ -501,7 +475,7 @@ export function useCanvasUpload({
                 x: originX + (index % columns) * BATCH_UPLOAD_COLUMN_GAP,
                 y: center.y + Math.floor(index / columns) * BATCH_UPLOAD_ROW_GAP,
             };
-            const createdId = await createFileNode(file, position);
+            const createdId = await createFileNode(file, position, undefined, Boolean(uploadTarget?.videoReferenceToNodeId));
             if (!current()) return false;
             if (createdId) createdIds.push(createdId);
         }
@@ -520,18 +494,25 @@ export function useCanvasUpload({
             }
         }
         if (!current()) return false;
-        pageUi.getState().setSelectedNodeIds(new Set(createdIds));
-        pageUi.getState().setSelectedConnectionId(null);
-        pageUi.getState().setDialogNodeId(null);
+        if (!uploadTarget?.videoReferenceToNodeId) {
+            pageUi.getState().setSelectedNodeIds(new Set(createdIds));
+            pageUi.getState().setSelectedConnectionId(null);
+            pageUi.getState().setDialogNodeId(null);
+        }
         const failedCount = supportedFiles.length - createdIds.length;
-        if (uploadTarget?.referenceToNodeId) {
+        if (uploadTarget?.videoReferenceToNodeId) {
+            const linkedCount = linkVideoReferences(uploadTarget.videoReferenceToNodeId, createdIds);
+            const skippedCount = files.length - supportedFiles.length;
+            if (linkedCount === createdIds.length && !failedCount && !skippedCount) message.success(`已添加并连接 ${linkedCount} 个参考素材`);
+            else message.warning(`已添加 ${createdIds.length} 个素材，已连接 ${linkedCount} 个；${createdIds.length - linkedCount} 个未连接，${failedCount} 个上传失败，${skippedCount} 个类型不支持`);
+        } else if (uploadTarget?.referenceToNodeId) {
             if (linkedReferenceCount) message.success(`已添加并连接 ${linkedReferenceCount} 张参考图`);
             else message.warning("参考图已上传到画布，但导演节点已不存在；可手动连接素材节点");
         }
         else if (failedCount) message.warning(`已添加 ${createdIds.length} 个文件，${failedCount} 个上传失败`);
         else message.success(`已添加 ${createdIds.length} 个文件到画布`);
         return true;
-    }, [pageUi, canvasId, lifetime, connectionsRef, createFileNode, getCanvasCenter, message, mountedRef, nodesRef, setConnections, setNodes]);
+    }, [pageUi, canvasId, lifetime, connectionsRef, createFileNode, createUploadGuard, getCanvasCenter, linkVideoReferences, message, mountedRef, nodesRef, setConnections, setNodes]);
 
     const handleImportUrl = useCallback(async (url: string,kind: "image" | "video" | "audio") => {
         if(!isReferenceHTTPSLink(url)) throw new Error("请填写不含账号密码的 HTTPS 素材网址");
@@ -540,7 +521,7 @@ export function useCanvasUpload({
         const type=kind==="image" ? CanvasNodeType.Image : kind==="video" ? CanvasNodeType.Video : CanvasNodeType.Audio;
         const existing=target?.nodeId ? nodesRef.current.find(node=>node.id===target.nodeId) : undefined;
         if(existing && existing.type!==type) throw new Error("素材类型须与当前节点一致");
-        const guard=createOwnedCanvasUploadGuard({lifetime,canvasId,getLiveCanvasId:()=>canvasIdRef.current,mounted:()=>mountedRef.current});
+        const guard = createUploadGuard();
         const node=existing ? {...existing,metadata:{...existing.metadata,content:url,storageKey:undefined,assetId:undefined}} : createCanvasNode(type,target?.position || getCanvasCenter(),{content:url});
         if(!existing) node.title=new URL(url).pathname.split("/").pop() || "在线素材";
         if(!guard.alive()) return false;
@@ -549,6 +530,13 @@ export function useCanvasUpload({
         setNodes(applyImportedNode);
         const persisted = await persistMediaNode(node,guard.signal);
         if(!guard.alive()) return false;
+        if (target?.videoReferenceToNodeId) {
+            const linkedCount = linkVideoReferences(target.videoReferenceToNodeId, [node.id]);
+            if (!linkedCount) message.warning("在线素材已添加到画布，但未能连接视频节点，可手动连接");
+            else if (!persisted) message.warning("在线参考素材已连接，但素材同步未确认");
+            else message.success("已添加并连接在线参考素材");
+            return true;
+        }
         if (!persisted) {
             // Keep the local node visible for recovery, without claiming it was saved.
             selectInsertedNode(node.id,"close");
@@ -564,16 +552,12 @@ export function useCanvasUpload({
         selectInsertedNode(node.id,"close");
         message.success("已添加在线素材");
         return true;
-    },[canvasId,connectionsRef,getCanvasCenter,lifetime,message,mountedRef,nodesRef,persistMediaNode,selectInsertedNode,setConnections,setNodes]);
+    },[canvasId,connectionsRef,createUploadGuard,getCanvasCenter,lifetime,linkVideoReferences,message,mountedRef,nodesRef,persistMediaNode,selectInsertedNode,setConnections,setNodes]);
 
     // 时间线专用：把本地音视频文件上传为直连媒体（仅时间线作用域，不创建画布节点），返回媒体描述数组。
     const uploadTimelineMedia = useCallback(async (files: File[]): Promise<TimelineDirectMedia[]> => {
-        const guard = createOwnedCanvasUploadGuard({
-            lifetime,
-            canvasId,
-            getLiveCanvasId: () => canvasIdRef.current,
-            mounted: () => mountedRef.current,
-        });
+        const guard = createUploadGuard();
+        if (!guard.alive()) return [];
         const supportedFiles = files.filter((file) => file.type.startsWith("video/") || isAudioFile(file));
         if (!supportedFiles.length) {
             message.warning("请选择视频、MP3 或 WAV 文件");
@@ -626,17 +610,13 @@ export function useCanvasUpload({
         if (!guard.alive()) return [];
         if (created.length) message.success(`已上传 ${created.length} 个素材到时间线`);
         return created;
-    }, [canvasId, lifetime, message, mountedRef, persistTimelineMedia]);
+    }, [canvasId, createUploadGuard, lifetime, message, mountedRef, persistTimelineMedia]);
 
     // 组装能力闭环：把时间线合成结果（MP4 Blob）上传并创建为新的视频节点放回画布，
     // 复用上传/持久化/选中逻辑，新节点可继续编辑字幕与样式。
     const createVideoNodeFromBlob = useCallback(async (blob: Blob, title: string): Promise<CanvasNodeData | null> => {
-        const guard = createOwnedCanvasUploadGuard({
-            lifetime,
-            canvasId,
-            getLiveCanvasId: () => canvasIdRef.current,
-            mounted: () => mountedRef.current,
-        });
+        const guard = createUploadGuard();
+        if (!guard.alive()) return null;
         const progress = startUploadStatus("合成视频片段", "上传合成结果", domainProjectId ? 4 : 3);
         try {
             const localRuntime = isLocalRuntimeMode();
@@ -670,32 +650,31 @@ export function useCanvasUpload({
             message.error(details);
             return null;
         }
-    }, [canvasId, domainProjectId, getCanvasCenter, lifetime, message, mountedRef, persistMediaNode, selectInsertedNode, setNodes, startUploadStatus]);
+    }, [canvasId, createUploadGuard, domainProjectId, getCanvasCenter, lifetime, message, mountedRef, persistMediaNode, selectInsertedNode, setNodes, startUploadStatus]);
 
     const replaceNodeMedia = useCallback(async (nodeId: string, file: File) => {
+        const guard = createUploadGuard();
+        if (!guard.alive()) return false;
         const currentNode = nodesRef.current.find((node) => node.id === nodeId);
         const fileNodeType = resolveScriptOrUploadNodeType(file, uploadNodeType(file));
         if (!currentNode || !fileNodeType) return false;
         if (currentNode.type === CanvasNodeType.Script && isScriptDocumentFile(file)) {
             const { title, content } = await extractScriptDocumentText(file);
+            if (!guard.alive()) return false;
             setNodes((current) => current.map((item) => item.id === nodeId ? { ...item, title: title || item.title, metadata: { ...item.metadata, composerContent: content, prompt: content } } : item));
             return true;
         }
         const typedNode = [CanvasNodeType.Image, CanvasNodeType.Video, CanvasNodeType.Audio, CanvasNodeType.Text].includes(currentNode.type as CanvasNodeType);
         if (typedNode && fileNodeType !== currentNode.type) return false;
         return Boolean(await createFileNode(file, currentNode.position, nodeId));
-    }, [createFileNode, nodesRef, setNodes]);
+    }, [createFileNode, createUploadGuard, nodesRef, setNodes]);
 
     const pasteSystemClipboard = useCallback(async (position?: Position, clipboardEvent?: ClipboardEvent | null) => {
         const selected = nodesRef.current.filter((node) => selectedNodeIdsRef.current.has(node.id));
         const replaceId = selected.length === 1 && selected[0].type === CanvasNodeType.Image ? selected[0].id : null;
         const pastePosition = position || getCanvasCenter();
-        const guard = createOwnedCanvasUploadGuard({
-            lifetime,
-            canvasId,
-            getLiveCanvasId: () => canvasIdRef.current,
-            mounted: () => mountedRef.current,
-        });
+        const guard = createUploadGuard();
+        if (!guard.alive()) return false;
         const pasteImageFile = async (file: File) => {
             if (!guard.alive()) return false;
             if (replaceId) {
@@ -723,7 +702,7 @@ export function useCanvasUpload({
             if (guard.alive()) message.warning("粘贴未完成，请重试");
         }
         return false;
-    }, [canvasId, createFileNode, createTextNodeFromClipboard, getCanvasCenter, lifetime, message, mountedRef, nodesRef, replaceNodeMedia, selectedNodeIdsRef]);
+    }, [canvasId, createFileNode, createTextNodeFromClipboard, createUploadGuard, getCanvasCenter, lifetime, message, mountedRef, nodesRef, replaceNodeMedia, selectedNodeIdsRef]);
 
     const handleImageInputChange = useCallback(async (event: ChangeEvent<HTMLInputElement>) => {
         const files = Array.from(event.target.files || []);
@@ -851,6 +830,10 @@ export function useCanvasUpload({
     }, []);
 
     const createAssetPayloadNode = useCallback(async (payload: InsertAssetPayload, center: Position) => {
+        const team = getTeamCanvasSession();
+        const guard = createUploadGuard();
+        const ensureEditable = () => { if (!guard.alive()) throw new DOMException("上传已停止", "AbortError"); };
+        ensureEditable();
         if (payload.kind === "character") {
             const width = 320, height = 260;
             return {
@@ -881,17 +864,23 @@ export function useCanvasUpload({
             return { id, type: CanvasNodeType.Video, title: payload.title, position: { x: center.x - size.width / 2, y: center.y - size.height / 2 }, width: size.width, height: size.height, metadata: mediaResultMetadata("library", { content: payload.url, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: payload.width, naturalHeight: payload.height, durationMs: payload.durationMs, hasAudio: payload.hasAudio, bytes: payload.bytes, mimeType: payload.mimeType || "video/mp4", assetId: payload.assetId }) } satisfies CanvasNodeData;
         }
         const uploadedFreshResource = !payload.url && !payload.storageKey;
-        const storedImage = payload.url
-            ? { url: payload.url, storageKey: undefined, width: payload.width || 1, height: payload.height || 1, bytes: payload.bytes || 0, mimeType: payload.mimeType || "image/png" }
-            : payload.storageKey
-                ? { url: payload.dataUrl, storageKey: payload.storageKey, width: payload.width || 1, height: payload.height || 1, bytes: payload.bytes || 0, mimeType: payload.mimeType || "image/png" }
+        const storedImage = payload.storageKey
+            ? { url: payload.dataUrl || payload.url || "", storageKey: payload.storageKey, width: payload.width || 1, height: payload.height || 1, bytes: payload.bytes || 0, mimeType: payload.mimeType || "image/png" }
+            : payload.url
+                ? { url: payload.url, storageKey: undefined, width: payload.width || 1, height: payload.height || 1, bytes: payload.bytes || 0, mimeType: payload.mimeType || "image/png" }
                 : await uploadImage(payload.dataUrl);
         const meta = !payload.storageKey && (!payload.width || !payload.height) ? await readImageMeta(storedImage.url) : storedImage;
+        ensureEditable();
         let resolvedAssetId = payload.assetId;
-        if (uploadedFreshResource && resourceIdFromStorageKey(storedImage.storageKey)) {
-            const existingAsset = resolvedAssetId
-                ? useAssetStore.getState().assets.find((item): item is ImageAsset => item.kind === "image" && item.id === resolvedAssetId)
-                : undefined;
+        const existingAsset = resolvedAssetId
+            ? useAssetStore.getState().assets.find((item): item is ImageAsset => item.kind === "image" && item.id === resolvedAssetId)
+            : undefined;
+        if (team && resolvedAssetId) {
+            if (!existingAsset) throw new Error("团队图片素材不存在，请重新选择");
+            const { prepareTeamCanvasImageAsset } = await import("@/services/team-canvas-asset");
+            resolvedAssetId = await prepareTeamCanvasImageAsset(team, existingAsset, storedImage.storageKey || "", guard.signal);
+            ensureEditable();
+        } else if (uploadedFreshResource && resourceIdFromStorageKey(storedImage.storageKey)) {
             if (existingAsset && resolvedAssetId) {
                 await http.put(`/assets/${encodeURIComponent(resolvedAssetId)}`, {
                     asset: {
@@ -900,7 +889,8 @@ export function useCanvasUpload({
                         data: { ...existingAsset.data, dataUrl: storedImage.url, storageKey: storedImage.storageKey },
                         updatedAt: new Date().toISOString(),
                     },
-                });
+                }, { signal: guard.signal });
+                ensureEditable();
                 useAssetStore.getState().updateAsset(resolvedAssetId, {
                     coverUrl: storedImage.url,
                     data: { ...existingAsset.data, dataUrl: storedImage.url, storageKey: storedImage.storageKey },
@@ -915,7 +905,7 @@ export function useCanvasUpload({
             ? imageMetadata({ ...storedImage, storageKey: storedImage.storageKey, width: meta.width, height: meta.height })
             : { content: storedImage.url, status: NODE_STATUS_SUCCESS, naturalWidth: meta.width, naturalHeight: meta.height, bytes: storedImage.bytes, mimeType: storedImage.mimeType };
         return { id, type: CanvasNodeType.Image, title: payload.title.slice(0, 32) || "Generated Image", position: { x: center.x - size.width / 2, y: center.y - size.height / 2 }, width: size.width, height: size.height, metadata: mediaResultMetadata("library", { ...metadata, prompt: payload.title, assetId: resolvedAssetId }) } satisfies CanvasNodeData;
-    }, []);
+    }, [createUploadGuard]);
 
     const createAssetPayloadNodes = useCallback(async (payloads: InsertAssetPayload[], origin: Position) => {
         return Promise.all(payloads.map((payload, index) => createAssetPayloadNode(payload, {
@@ -925,6 +915,7 @@ export function useCanvasUpload({
     }, [createAssetPayloadNode]);
 
     const insertAssetPayloads = useCallback(async (payloads: InsertAssetPayload[], origin: Position, successMessage: string, failureMessage: string): Promise<CanvasNodeData[]> => {
+        if (readOnlyRef.current) return [];
         const owner = lifetime.capture(canvasId);
         let created: CanvasNodeData[] = [];
         let applied = false;
@@ -989,7 +980,7 @@ export function useCanvasUpload({
     return {
         assetPickerOpen,
         uploadModalOpen,
-        closeUploadModal:()=>setUploadModalOpen(false),
+        closeUploadModal:()=>{ uploadTargetRef.current = null; setUploadModalOpen(false); },
         handleImportUrl,
         closeAssetPicker,
         createVideoNodeFromBlob,
@@ -1008,6 +999,7 @@ export function useCanvasUpload({
         handleUploadFiles,
         handleUploadRequest,
         handleUploadReferenceRequest,
+        handleVideoReferenceUploadRequest,
         imageInputRef,
         openAssetsAtPosition,
         pasteAssistantImage,

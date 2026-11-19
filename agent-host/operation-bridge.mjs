@@ -65,10 +65,12 @@ export function createOperationBridge({
   turnBudgetContext,
   mediaModel = { api: '', modelId: '' },
   nativePartStore,
+  transport,
 }) {
   const descriptors = new Map();
 
   async function opsRequest(method, apiPath, body, signal, turnId) {
+    if (transport) return transport(method, apiPath, body, signal, turnId);
     const timeoutMs = apiPath === '/ops/skill.script.run' ? SKILL_SCRIPT_REQUEST_TIMEOUT_MS : apiPath.startsWith('/ops/media.') ? 95000 : 30000;
     const response = await fetch(`${opsUrl}${apiPath}`, {
       method,
@@ -101,8 +103,8 @@ export function createOperationBridge({
     return descriptors.size;
   }
 
-  function buildTools(canvasId, log, generation, turn, identityPrefix) {
-    const mode = generation.permissionMode || 'canvas';
+  function buildTools(canvasId, log, generation, turn, identityPrefix, projectionMode = '') {
+    const mode = projectionMode || generation.permissionMode || 'canvas';
     const tools = [...descriptors.entries()].filter(([,d]) =>
       Array.isArray(d.assistantModes) &&
       d.assistantModes.includes(mode)

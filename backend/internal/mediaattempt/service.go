@@ -29,6 +29,7 @@ type Runtime interface {
 	Bind(context.Context, generation.CallMeta) context.Context
 	Receipts(context.Context) context.Context
 	HasAccounting() bool
+	TeamMediaSkillSendPort() generation.TeamMediaSkillSendPort
 }
 type Completion interface {
 	Save(*model.Task, []byte, []byte, bool) error

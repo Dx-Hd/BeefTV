@@ -10,8 +10,9 @@ import { CanvasNodeType } from "@/types/canvas";
 import { mentionMenuPosition, referencePreviewUrl } from "./canvas-mention-editable-dom";
 import { useResolvedCanvasResourceReferences } from "./use-resolved-canvas-resource-references";
 
-export function MentionMenu({ anchor, connectedReferences, assetReferences, filteredReferences, query, cursorOffset, activeReferenceId, preferredWidth, onQueryChange, onClose, onSelect, onNavigate, nodeSectionLabel, replacing }: {
+export function MentionMenu({ anchor, connectedReferences, assetReferences, filteredReferences, query, cursorOffset, activeReferenceId, preferredWidth, onQueryChange, onClose, onSelect, onNavigate, nodeSectionLabel, replacing, showCandidates }: {
     replacing?: boolean;
+    showCandidates?: boolean;
     nodeSectionLabel: string;
     anchor: HTMLElement;
     connectedReferences: CanvasResourceReference[];
@@ -65,7 +66,7 @@ export function MentionMenu({ anchor, connectedReferences, assetReferences, filt
     };
     const connectedNodes = connectedReferences.filter((item) => item.kind !== "skill");
     const skillReferences = connectedReferences.filter((item) => item.kind === "skill");
-    const visibleReferences = query
+    const visibleReferences = query || showCandidates
         ? filteredReferences
         : category
           ? assetReferences
@@ -143,7 +144,7 @@ export function MentionMenu({ anchor, connectedReferences, assetReferences, filt
                 />
             </div>
             <div className="canvas-resource-mention-scroll thin-scrollbar">
-                {query ? (
+                {query || showCandidates ? (
                     <MentionReferenceList references={visibleReferences} activeReferenceId={activeReferenceId} onSelect={selectReference} />
                 ) : category ? (
                     <>

@@ -3,11 +3,13 @@ package transcription
 import (
 	"context"
 	"fmt"
+	"io"
 )
 
 type Executor struct {
-	Media  MediaOpener
-	Client *Client
+	Media        MediaOpener
+	Client       *Client
+	PrepareAudio func(context.Context, io.Reader, string) (string, func(), error)
 }
 
 func reportProgress(progress Progress, stage string, percent int) error {
@@ -32,7 +34,11 @@ func (e *Executor) Run(ctx context.Context, resourceID, language string, progres
 	if err := reportProgress(progress, "等待转写服务", 15); err != nil {
 		return Result{}, err
 	}
-	wavPath, cleanup, err := PrepareWAV(ctx, reader, media.MimeType)
+	prepare := e.PrepareAudio
+	if prepare == nil {
+		prepare = PrepareWAV
+	}
+	wavPath, cleanup, err := prepare(ctx, reader, media.MimeType)
 	if cleanup != nil {
 		defer cleanup()
 	}

@@ -2,6 +2,7 @@ package localcrypto
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 )
 
@@ -66,8 +67,13 @@ func (s TaskCodec) DecryptInputJSON(raw string) (string, error) {
 	if strings.TrimSpace(raw) == "" || !strings.Contains(raw, encryptedSettingPrefix) {
 		return raw, nil
 	}
+	if !json.Valid([]byte(raw)) {
+		return "", errors.New("invalid task input JSON")
+	}
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
 	var input interface{}
-	if err := json.Unmarshal([]byte(raw), &input); err != nil {
+	if err := decoder.Decode(&input); err != nil {
 		return "", err
 	}
 	if err := s.DecryptValue(input); err != nil {

@@ -6,6 +6,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { AppDrawer } from "@/components/ui/product/app-drawer";
 import { assetLibraryQueryKey, assetPickerQueryKey } from "@/components/assets/asset-view-session";
 import { appQueryClient } from "@/lib/query-client";
+import { getActiveUserScope } from "@/lib/user-scope";
 import { referencedAssetIdsInPrompt, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import type { AssistantAttachment, AssistantGenerationProposal, AssistantSkillSelection, AssistantPlan } from "@/services/api/agent-assistant";
 import type { CanvasNodeData } from "@/types/canvas";
@@ -19,7 +20,8 @@ import { ASSISTANT_CONTINUE_PROMPT, ASSISTANT_CHECK_RESULTS_PROMPT, ASSISTANT_ST
 import { CanvasAssistantComposer } from "./canvas-assistant-composer";
 import { CanvasAssistantReply, CanvasAssistantTurnView, CanvasAssistantUserMessage } from "./canvas-assistant-turn";
 import { AssistantReasoning } from "@/components/ai/message-reasoning";
-import { usePluginSlot } from "@/lib/plugins/slot-registry";
+import { usePluginSlot, type SlotContributionEntry } from "@/lib/plugins/slot-registry";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import { ASSISTANT_LIVE_TURN_KEY, ASSISTANT_MAX_WIDTH, ASSISTANT_MIN_WIDTH, type CanvasAssistantController } from "./use-canvas-assistant";
 import "./canvas-assistant-sidebar.css";
 
@@ -54,7 +56,17 @@ export function CanvasAssistantPlan({ plan }: { plan: AssistantPlan | null | und
 }
 
 export function CanvasAssistantSidebar(props: Props) {
-    const { assistant, dockable, readOnly, selectedNodeIds, references, onLocateNodes, onRunProposal, onOpenModelSettings } = props;
+    return getTeamCanvasSession() ? <CanvasAssistantSidebarContent {...props} sidePanelEntries={[]} /> : <PersonalAssistantSidebar {...props} />;
+}
+
+function PersonalAssistantSidebar(props: Props) {
+    const sidePanelEntries = usePluginSlot("canvas.sidePanel");
+    return <CanvasAssistantSidebarContent {...props} sidePanelEntries={sidePanelEntries} />;
+}
+
+function CanvasAssistantSidebarContent(props: Props & { sidePanelEntries: ReadonlyArray<SlotContributionEntry<"canvas.sidePanel">> }) {
+    const { assistant, dockable, readOnly, selectedNodeIds, references, onLocateNodes, onRunProposal, onOpenModelSettings, sidePanelEntries } = props;
+    const team = getTeamCanvasSession();
     const [draft, setDraft] = useState("");
     const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
     const [selectedSkills, setSelectedSkills] = useState<AssistantSkillSelection[]>([]);
@@ -74,7 +86,9 @@ export function CanvasAssistantSidebar(props: Props) {
     const [skillsLoading, setSkillsLoading] = useState(false);
     const [skillsError, setSkillsError] = useState("");
     const inputGeneration = useRef(0);
-    const draftIdentity = assistant.canvasId;
+    const readOnlyRef = useRef(readOnly);
+    readOnlyRef.current = readOnly;
+    const draftIdentity = `${getActiveUserScope()}:${assistant.canvasId}`;
     const [selectionAttached, setSelectionAttached] = useState(true);
     const [resultSelection, setResultSelection] = useState<AssistantInputDraft["resultSelection"]>(null);
     const resultNodeIds = assistant.sessionId && resultSelection?.sessionId === assistant.sessionId ? resultSelection.nodeIds : [];
@@ -85,28 +99,32 @@ export function CanvasAssistantSidebar(props: Props) {
 
     useEffect(() => {
         const generation = ++inputGeneration.current;
+        const current = () => generation === inputGeneration.current && getTeamCanvasSession() === team && draftIdentity === `${getActiveUserScope()}:${assistant.canvasId}`;
         setDraftLoaded(false); setLoadedDraftIdentity(null); setDraft(""); setAttachments([]); setSelectedSkills([]); setResultSelection(null); setUploads([]); setInputError(""); setAvailableSkills([]); setSkillsOpen(false); setSkillInstallOpen(false); setReferencePickerOpen(false);
         void readAssistantInputDraft(assistant.canvasId).then(saved => {
-            if (generation !== inputGeneration.current) return;
-            if (saved) { setDraft(saved.text || ""); setAttachments(saved.attachments || []); setSelectedSkills(saved.skills || []); setResultSelection(saved.resultSelection ?? null); }
+            if (!current()) return;
+            if (saved) { setDraft(saved.text || ""); setAttachments(saved.attachments || []); setSelectedSkills(team ? [] : saved.skills || []); setResultSelection(saved.resultSelection ?? null); }
             setDraftLoaded(true);
             setLoadedDraftIdentity(draftIdentity);
-        }).catch(() => { if (generation === inputGeneration.current) { setInputError("暂时无法读取未发送的素材，请重新添加。"); setDraftLoaded(true); } });
-    }, [assistant.canvasId, draftIdentity, draftReadAttempt]);
+        }).catch(() => { if (current()) { setInputError("暂时无法读取未发送的素材，请重新添加。"); setDraftLoaded(true); } });
+        return () => { if (inputGeneration.current === generation) inputGeneration.current++; };
+    }, [assistant.canvasId, draftIdentity, draftReadAttempt, team]);
 
     useEffect(() => {
-        if (!draftLoaded || loadedDraftIdentity !== draftIdentity) return;
+        if (!draftLoaded || loadedDraftIdentity !== draftIdentity || draftIdentity !== `${getActiveUserScope()}:${assistant.canvasId}` || getTeamCanvasSession() !== team) return;
         const generation = inputGeneration.current;
         const version = ++draftWriteVersion.current;
         void saveAssistantInputDraft(assistant.canvasId, { text: draft, attachments, skills: selectedSkills, resultSelection })
             .catch(() => { if (generation === inputGeneration.current && version === draftWriteVersion.current) setInputError("未发送内容暂时无法保存，请保持窗口打开。"); });
-    }, [assistant.canvasId, attachments, draft, draftIdentity, draftLoaded, loadedDraftIdentity, selectedSkills, resultSelection]);
+    }, [assistant.canvasId, attachments, draft, draftIdentity, draftLoaded, loadedDraftIdentity, selectedSkills, resultSelection, team]);
 
     const upload = useCallback(async (id: string, file: File) => {
         const generation = inputGeneration.current;
         setUploads(items => items.map(item => item.id === id ? { ...item, busy: true, error: undefined } : item));
         try {
-            const attachment = await uploadAssistantAttachment(file, id);
+            const attachment = await uploadAssistantAttachment(file, id, () => {
+                if (generation !== inputGeneration.current || readOnlyRef.current) throw new Error("画布已切换或变为只读，请重新选择素材");
+            });
             if (generation !== inputGeneration.current) return;
             void appQueryClient.invalidateQueries({ queryKey: assetLibraryQueryKey() });
             void appQueryClient.invalidateQueries({ queryKey: assetPickerQueryKey() });
@@ -118,14 +136,16 @@ export function CanvasAssistantSidebar(props: Props) {
     }, []);
 
     const addFiles = useCallback((files: File[]) => {
-        if (readOnly || !draftLoaded || loadedDraftIdentity !== draftIdentity) return;
+        if (readOnly || !draftLoaded || loadedDraftIdentity !== draftIdentity || getTeamCanvasSession() !== team || draftIdentity !== `${getActiveUserScope()}:${assistant.canvasId}`) return;
         if (attachmentCount.current + files.length > 8) { setInputError("一次最多添加 8 份参考素材"); return; }
+        if (team && files.some(file => !["image/png", "image/jpeg", "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"].includes(file.type))) { setInputError("团队助手目前支持 PNG、JPEG 和 PCM WAV"); return; }
+        if (team && attachments.reduce((sum, item) => sum + item.bytes, 0) + uploads.reduce((sum, item) => sum + item.file.size, 0) + files.reduce((sum, file) => sum + file.size, 0) > 3 * 1024 * 1024) { setInputError("团队助手每次素材总大小不能超过 3 MB"); return; }
         setInputError("");
         attachmentCount.current += files.length;
         const entries = files.map(file => ({ id: createClientId(), file, busy: true }));
         setUploads(items => [...items, ...entries]);
         entries.forEach(item => void upload(item.id, item.file));
-    }, [attachments.length, draftIdentity, draftLoaded, loadedDraftIdentity, readOnly, upload, uploads.length]);
+    }, [assistant.canvasId, attachments, draftIdentity, draftLoaded, loadedDraftIdentity, readOnly, team, upload, uploads]);
 
     const loadSkills = useCallback(async () => {
         setSkillsLoading(true); setSkillsError("");
@@ -169,7 +189,7 @@ export function CanvasAssistantSidebar(props: Props) {
 
     const send = useCallback(() => {
         const text = draft;
-        if ((!text.trim() && !attachments.length) || readOnly || !draftLoaded || loadedDraftIdentity !== draftIdentity || uploads.length || attachments.some(item => attachmentRangeError(item)) || assistant.awaitingReceipt || assistant.sessionBusy || assistant.supplementBusy || (assistant.streaming && !assistant.canSupplement)) return;
+        if ((!text.trim() && !attachments.length) || readOnly || !draftLoaded || loadedDraftIdentity !== draftIdentity || getTeamCanvasSession() !== team || draftIdentity !== `${getActiveUserScope()}:${assistant.canvasId}` || uploads.length || attachments.some(item => attachmentRangeError(item)) || assistant.awaitingReceipt || assistant.sessionBusy || assistant.supplementBusy || (assistant.streaming && !assistant.canSupplement)) return;
         followLatestRef.current = true;
         setDraft("");
         setResultSelection(null);
@@ -178,8 +198,9 @@ export function CanvasAssistantSidebar(props: Props) {
         // 模型不能自己声明要读哪些素材。
         const assetReferences = [...new Set([...referencedAssetIdsInPrompt(text), ...attachments.flatMap(item => item.assetId ? [item.assetId] : [])])]
             .map((id) => ({ kind: "asset" as const, id }));
-        void assistant.send(text, assistant.streaming ? [] : attachedIds, assetReferences, { attachments, skills: selectedSkills });
-    }, [assistant, attachedIds, attachments, draft, draftIdentity, draftLoaded, loadedDraftIdentity, readOnly, selectedSkills, uploads.length]);
+        const mentionedNodes = team ? references.filter(item => item.nodeId && text.includes(`@[node:${item.nodeId}]`)).map(item => item.nodeId) : [];
+        void assistant.send(text, assistant.streaming ? [] : [...new Set([...attachedIds, ...mentionedNodes])], assetReferences, { attachments, skills: selectedSkills });
+    }, [assistant, attachedIds, attachments, draft, draftIdentity, draftLoaded, loadedDraftIdentity, readOnly, references, selectedSkills, team, uploads.length]);
 
     const startResize = useCallback((event: React.PointerEvent<HTMLButtonElement>) => {
         event.preventDefault();
@@ -203,7 +224,7 @@ export function CanvasAssistantSidebar(props: Props) {
                   label: (
                       <div className="flex items-center justify-between gap-2">
                           <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
-                          <button
+                          {!team ? <button
                               type="button"
                               className="inline-flex size-6 shrink-0 items-center justify-center rounded text-[var(--muted-foreground)] transition hover:bg-[var(--muted)] hover:text-[var(--foreground)]"
                               aria-label={`删除会话 ${deleteTitle}`}
@@ -215,7 +236,7 @@ export function CanvasAssistantSidebar(props: Props) {
                               }}
                           >
                               <Trash2 className="size-3.5" aria-hidden="true" />
-                          </button>
+                          </button> : null}
                       </div>
                   ),
                   onClick: () => void assistant.activateSession(item.sessionId),
@@ -223,7 +244,6 @@ export function CanvasAssistantSidebar(props: Props) {
           })
         : [{ key: "empty", label: "还没有别的对话", disabled: true }];
 
-    const sidePanelEntries = usePluginSlot("canvas.sidePanel");
     const [activeSidePanelId, setActiveSidePanelId] = useState<string>("assistant");
     const activePluginPanel = sidePanelEntries.find((entry) => entry.payload.id === activeSidePanelId);
     const ActivePluginPanelComp = activePluginPanel?.payload.component;
@@ -232,7 +252,7 @@ export function CanvasAssistantSidebar(props: Props) {
         <div className="canvas-assistant-panel" data-canvas-no-zoom>
             <header className="canvas-assistant-header">
                 <div className="canvas-assistant-heading">
-                    <h2>BeefTV Agent</h2>
+                    <h2>DXTV Agent</h2>
                     {assistant.streaming ? (
                         <span className="canvas-assistant-live-badge" aria-hidden="true">
                             <span className="canvas-assistant-live-dot" />
@@ -240,7 +260,7 @@ export function CanvasAssistantSidebar(props: Props) {
                         </span>
                     ) : null}
                 </div>
-                <Link to="/skills" className="canvas-assistant-meta" aria-label="打开技能市场和我的投稿">技能</Link>
+                {!team ? <Link to="/skills" className="canvas-assistant-meta" aria-label="打开技能市场和我的投稿">技能</Link> : null}
                 <Tooltip title="新对话">
                     <Button type="text" size="small" aria-label="新对话" disabled={assistant.streaming || assistant.sessionBusy} icon={<MessageSquarePlus className="size-4" />} onClick={() => void assistant.startNewSession()} />
                 </Tooltip>
@@ -284,9 +304,9 @@ export function CanvasAssistantSidebar(props: Props) {
             {notice ? (
                 <div className="canvas-assistant-notice" role="status">
                     <span>{notice.text}</span>
-                    {notice.action === "model-settings" ? (
+                    {!team && notice.action === "model-settings" ? (
                         <Button size="small" onClick={onOpenModelSettings}>{notice.actionLabel}</Button>
-                    ) : notice.action === "retry" ? (
+                    ) : !team && notice.action === "retry" ? (
                         <Button size="small" loading={assistant.statusBusy} onClick={() => void assistant.restartHost()}>{notice.actionLabel}</Button>
                     ) : null}
                 </div>
@@ -308,16 +328,17 @@ export function CanvasAssistantSidebar(props: Props) {
                 {assistant.turns.map((turn) => (
                     <CanvasAssistantTurnView
                         key={turn.turnId}
-                        turn={turn}
+                        turn={team ? { ...turn, proposals: [], scriptProposals: [], outputs: [] } : turn}
                         canvasId={assistant.canvasId}
                         sessionId={assistant.sessionId}
+                        team={Boolean(team)}
                         status={assistant.turnStatus[turn.turnId]}
                         handledProposals={assistant.handledProposals}
                         proposalFeedback={props.proposalFeedback}
                         runningProposalIds={props.runningProposalIds}
                         generationDisabled={assistant.streaming || assistant.sessionBusy || assistant.awaitingReceipt || !assistant.historyLoaded || Boolean(assistant.historyError)}
                         onLocate={onLocateNodes}
-                        onUndo={(turnId) => void assistant.undoTurn(turnId)}
+                        onUndo={team ? undefined : (turnId) => void assistant.undoTurn(turnId)}
                         onRunProposal={onRunProposal}
                         onRunScriptProposal={(proposal, turnId, alwaysAllow) => void assistant.runScriptProposal(proposal, turnId, alwaysAllow)}
                         runningScriptProposalIds={assistant.runningScriptProposalIds}
@@ -332,14 +353,14 @@ export function CanvasAssistantSidebar(props: Props) {
                 ))}
 
                 <CanvasAssistantPlan plan={assistant.plan} />
-                <AssistantPublicationEntry canvasId={assistant.canvasId} turnCount={assistant.turns.length} running={assistant.streaming} />
-                {props.continuation?.notice ? <div className="canvas-assistant-card" aria-label="自动继续状态">
+                {!team ? <AssistantPublicationEntry canvasId={assistant.canvasId} turnCount={assistant.turns.length} running={assistant.streaming} /> : null}
+                {!team && props.continuation?.notice ? <div className="canvas-assistant-card" aria-label="自动继续状态">
                     <span role="status">{props.continuation.notice}</span>
                     <div className="canvas-assistant-card-actions">
                         {props.continuation.pending ? <Button size="small" onClick={() => void props.continuation?.stop()}>停止自动继续</Button> : null}
                         <Button size="small" onClick={props.continuation.refresh}>重新读取</Button>
                     </div>
-                </div> : assistant.plan?.items.some(item => item.status !== "done") ? <p className="canvas-assistant-meta">确认过的素材会自动制作并继续原计划；需要新增素材时，会先向你确认。</p> : null}
+                </div> : !team && assistant.plan?.items.some(item => item.status !== "done") ? <p className="canvas-assistant-meta">确认过的素材会自动制作并继续原计划；需要新增素材时，会先向你确认。</p> : null}
 
                 {assistant.pendingUserText || assistant.pendingAttachments.length ? (
                     <div className="canvas-assistant-turn">
@@ -376,6 +397,13 @@ export function CanvasAssistantSidebar(props: Props) {
                     <p className="canvas-assistant-meta" role="status">{item.status === "sending" ? "正在确认补充要求是否收到…" : "未能确认收到补充要求。请查看最新回复后再决定是否发送。"}</p>
                 </div>) : null}
 
+                {team && assistant.teamModelQuote ? <div className="canvas-assistant-card" role="group" aria-label="确认助手模型积分">
+                    <span>本次模型调用需要 {assistant.teamModelQuote.points} 积分，输出上限 {assistant.teamModelQuote.maxOutputTokens} tokens。</span>
+                    <div className="canvas-assistant-card-actions">
+                        <Button size="small" type="primary" loading={assistant.teamQuoteBusy} onClick={() => void assistant.decideQuote(true)}>确认调用</Button>
+                        <Button size="small" disabled={assistant.teamQuoteBusy} onClick={() => void assistant.decideQuote(false)}>拒绝</Button>
+                    </div>
+                </div> : null}
                 {assistant.error ? (
                     <div className="canvas-assistant-card">
                         <span>{assistant.error}</span>
@@ -400,6 +428,7 @@ export function CanvasAssistantSidebar(props: Props) {
                 disabled={composerDisabled}
                 disabledReason={composerReason}
                 references={references}
+                team={Boolean(team)}
                 selectedCount={attachedIds.length}
                 selectionAttached={attachedIds.length > 0}
                 onDetachSelection={() => { setSelectionAttached(false); setResultSelection(null); }}
@@ -410,16 +439,17 @@ export function CanvasAssistantSidebar(props: Props) {
                 inputBusy={!draftLoaded || loadedDraftIdentity !== draftIdentity || assistant.awaitingReceipt || uploads.length > 0 || attachments.some(item => Boolean(attachmentRangeError(item)))}
                 onFiles={addFiles}
                 onOpenReferences={() => { setReferencePickerOpen(value => !value); setSkillsOpen(false); }}
-                onOpenSkills={() => { setSkillsOpen(value => !value); setReferencePickerOpen(false); void loadSkills(); }}
+                onOpenSkills={team ? undefined : () => { setSkillsOpen(value => !value); setReferencePickerOpen(false); void loadSkills(); }}
                 inputContent={<>
                     <CanvasAssistantAttachments attachments={inputReady ? attachments : []} onChange={(index, value) => setAttachments(items => items.map((item, i) => i === index ? value : item))} onRemove={index => setAttachments(items => items.filter((_, i) => i !== index))} />
                     {(inputReady ? uploads : []).map(item => <div key={item.id} className="canvas-assistant-notice" role="status"><span>{item.file.name} · {item.busy ? "正在保存素材…" : item.error}</span>
                         {!item.busy ? <><Button size="small" onClick={() => void upload(item.id, item.file)}>重试上传</Button><Button size="small" onClick={() => setUploads(items => items.filter(value => value.id !== item.id))}>移除</Button></> : null}</div>)}
+                    {team ? <p className="canvas-assistant-meta">团队助手支持 PNG、JPEG 和 PCM WAV；音频需 Gemini 兼容模型且片段不超过 15 秒，每次素材合计不超过 3 MB。暂不读取视频。</p> : null}
                     {inputError ? <p className="canvas-assistant-meta" role="status">{inputError}</p> : null}
                     {draftLoaded && loadedDraftIdentity !== draftIdentity ? <Button size="small" onClick={() => setDraftReadAttempt(value => value + 1)}>重新读取草稿</Button> : null}
                     {(inputReady ? selectedSkills : []).map(skill => <span className="canvas-assistant-chip" key={skill.skillId}>技能：{skill.skillName || skill.skillId} · {skill.version || skill.versionId}<button aria-label={`移除技能 ${skill.skillName || skill.skillId}`} onClick={() => setSelectedSkills(items => items.filter(item => item.skillId !== skill.skillId))}><X size={12} /></button></span>)}
                     {skillsOpen && inputReady ? <div className="canvas-assistant-picker" aria-label="已安装技能">{skillsLoading ? <span>正在读取技能…</span> : skillsError ? <><span role="status">{skillsError}</span><Button size="small" onClick={() => void loadSkills()}>重新读取</Button></> : availableSkills.length ? availableSkills.map(skill => <button key={skill.skillId} type="button" aria-pressed={selectedSkills.some(item => item.skillId === skill.skillId)} onClick={() => setSelectedSkills(items => items.some(item => item.skillId === skill.skillId) ? items.filter(item => item.skillId !== skill.skillId) : [...items, { skillId: skill.skillId, versionId: skill.versionId, contentHash: skill.contentHash, skillName: skill.skillName, version: skill.version }])}>{skill.skillName} · {skill.version}</button>) : <span>还没有已安装的技能。</span>}<Button size="small" disabled={readOnly} onClick={() => { setSkillInstallGeneration(inputGeneration.current); setSkillInstallOpen(true); }}>安装技能</Button></div> : null}
-                    {referencePickerOpen && inputReady ? <div className="canvas-assistant-picker" aria-label="画布参考素材">{mediaReferences.length ? mediaReferences.map(reference => <button type="button" key={reference.id} onClick={() => { try { if (attachmentCount.current >= 8) throw new Error("一次最多添加 8 份参考素材"); const item = attachmentFromCanvasReference(reference); attachmentCount.current++; setAttachments(items => [...items, item]); setReferencePickerOpen(false); } catch (error) { setInputError(error instanceof Error ? error.message : "无法添加素材"); } }}>{reference.title || reference.label}</button>) : <span className="canvas-assistant-meta">当前画布暂无可用素材</span>}</div> : null}
+                    {referencePickerOpen && inputReady ? <div className="canvas-assistant-picker" aria-label="画布参考素材">{mediaReferences.length ? mediaReferences.map(reference => <button type="button" key={reference.id} onClick={() => { try { if (attachmentCount.current >= 8) throw new Error("一次最多添加 8 份参考素材"); const item = attachmentFromCanvasReference(reference); if (team && item.kind === "video") throw new Error("团队助手暂不读取视频"); attachmentCount.current++; setAttachments(items => [...items, item]); setReferencePickerOpen(false); } catch (error) { setInputError(error instanceof Error ? error.message : "无法添加素材"); } }}>{reference.title || reference.label}</button>) : <span className="canvas-assistant-meta">当前画布暂无可用素材</span>}</div> : null}
                 </>}
             />
             <SkillInstallModal open={skillInstallOpen} onClose={() => setSkillInstallOpen(false)} onInstalled={skill => {
@@ -449,7 +479,7 @@ export function CanvasAssistantSidebar(props: Props) {
                 closable={false}
                 onClose={() => assistant.setOpen(false)}
                 size="min(380px, 92vw)"
-                aria-label="BeefTV Agent"
+                aria-label="DXTV Agent"
             >
                 {content}
             </AppDrawer>
@@ -457,7 +487,7 @@ export function CanvasAssistantSidebar(props: Props) {
     }
 
     return (
-        <aside ref={sidebarRef} className="canvas-assistant-sidebar" aria-label="BeefTV Agent" style={{ width: assistant.width, flexBasis: assistant.width }}>
+        <aside ref={sidebarRef} className="canvas-assistant-sidebar" aria-label="DXTV Agent" style={{ width: assistant.width, flexBasis: assistant.width }}>
             <button
                 type="button"
                 className="canvas-assistant-resize"

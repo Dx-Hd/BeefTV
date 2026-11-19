@@ -192,6 +192,33 @@ func TestSeedanceReferenceMinimumsAndRouteIdentification(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	t.Run("total references follow the 12 and 50 caps", func(t *testing.T) {
+		for _, tc := range []struct {
+			model  string
+			images int
+			videos int
+			audios int
+			ok     bool
+		}{{arkPro, 9, 0, 3, true}, {arkPro, 9, 0, 4, false}, {"doubao-seedance-2-5-pro", 30, 10, 10, true}, {"doubao-seedance-2-5-pro", 30, 10, 11, false}} {
+			in := input("volcengine-ark-video", tc.model)
+			for i := 0; i < tc.images; i++ {
+				in.ReferenceImages = append(in.ReferenceImages, MediaRef{URL: "https://example.com/a.png", Width: 800, Height: 800})
+			}
+			for i := 0; i < tc.videos; i++ {
+				in.ReferenceVideos = append(in.ReferenceVideos, MediaRef{URL: "https://example.com/a.mp4", DurationMs: 2000, Width: 1280, Height: 720})
+			}
+			for i := 0; i < tc.audios; i++ {
+				in.ReferenceAudios = append(in.ReferenceAudios, MediaRef{URL: "https://example.com/a.mp3", DurationMs: 2000})
+			}
+			err := ValidateVideoReferenceMedia(profile("volcengine-ark-video", tc.model), in)
+			if tc.ok && err != nil {
+				t.Fatalf("%s within cap rejected: %v", tc.model, err)
+			}
+			if !tc.ok && (err == nil || !strings.Contains(err.Error(), "合计最多")) {
+				t.Fatalf("%s over cap accepted: %v", tc.model, err)
+			}
+		}
+	})
 	t.Run("image count follows 2.0 and 2.5 limits", func(t *testing.T) {
 		for _, tc := range []struct {
 			model string

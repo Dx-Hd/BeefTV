@@ -671,6 +671,11 @@ func openFileProjectService(t *testing.T, path string) (*Service, *gorm.DB) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
 	if err := db.AutoMigrate(
 		&model.Project{},
 		&model.ProjectFolder{},

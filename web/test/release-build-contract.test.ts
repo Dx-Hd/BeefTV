@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { runIsolatedPool } from "../scripts/run-test-suite.mjs";
 
 const root = resolve(import.meta.dir, "../..");
@@ -58,6 +59,17 @@ describe("desktop release build contract", () => {
         });
         expect(failCode).toBe(7);
         expect(afterFail).toEqual(["1.test.ts"]);
+    });
+
+    test("runs Node browser tests with Node skip semantics", async () => {
+        const directory = mkdtempSync(join(tmpdir(), "beeftv-browser-test-"));
+        const file = join(directory, "fixture.browser.test.mjs");
+        try {
+            writeFileSync(file, 'import { test } from "node:test"; test("skipped", { skip: true }, () => { throw new Error("must not run"); });');
+            expect(await runIsolatedPool([file], 1)).toBe(0);
+        } finally {
+            rmSync(directory, { recursive: true, force: true });
+        }
     });
 
     test("keeps published deployment aligned with binaries present in public source", () => {

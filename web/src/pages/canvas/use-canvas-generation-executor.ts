@@ -1,6 +1,6 @@
 import { isCanvasNodeGenerating } from "@/lib/canvas/canvas-node-task-state";
 import { createClientId } from "@/lib/client-id";
-import { useCallback, useRef, type Dispatch, type SetStateAction } from "react";
+import { createElement, useCallback, useRef, type Dispatch, type SetStateAction } from "react";
 import { App } from "antd";
 
 import { compileNodeGenerationReferences, buildNodeGenerationContext, hydrateNodeGenerationContext } from "@/components/canvas/canvas-node-generation";
@@ -12,6 +12,7 @@ import { canReleaseCanvasGenerationSource, canvasGenerationPromptMetadata, canva
 import { resolvedCanvasGenerationRequirements } from "@/lib/canvas/canvas-generation-config";
 import { isGenerationTaskCapacityError } from "@/lib/canvas/canvas-generation-batch";
 import { buildPortraitTexturePrompt } from "@/lib/canvas/canvas-portrait-texture";
+import { reconcileImageBatchRoot } from "@/lib/canvas/canvas-image-batch-retry";
 import { buildCameraPrompt } from "@/lib/canvas/camera-prompt-library";
 import { buildTextRewritePrompt } from "@/lib/prompts";
 import { resolveCanvasStyleExecution } from "@/lib/canvas/canvas-style-execution";
@@ -24,21 +25,25 @@ import { skillRuntime } from "@/services/skill-runtime";
 import { loadWorkspaceAssetsForUse } from "@/services/workspace-asset-read";
 import { recordDiagnosticEvent } from "@/services/diagnostics/client-diagnostics";
 import { findGenerationTaskByOperation, queryGenerationTask, waitForGenerationTask, type GenerationTask } from "@/services/api/task-center";
+import { retryStoredCanvasGeneration, retryStoredCanvasVideo } from "@/services/canvas-video-retry";
 import { useConfigStore, useEffectiveConfig, resolveModelRequestConfig } from "@/stores/use-config-store";
 import { seedanceReferenceRatioWarning } from "@/lib/seedance-channel-warning";
 import { useAssetStore, type Asset } from "@/stores/use-asset-store";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
 
 import { executeImageGeneration } from "./canvas-image-generation-executor";
-import { executeAudioGeneration, executeVideoGeneration } from "./canvas-media-generation-executors";
+import { CanvasVideoPartialFailure, executeAudioGeneration, executeVideoGeneration } from "./canvas-media-generation-executors";
 import { executeTextGeneration } from "./canvas-text-generation-executor";
 import { canvasGenerationFailureMetadata, canvasImagePendingResultMessage } from "./canvas-generation-failure";
 import { canvasNodeHasPendingOutcomeResult, isNodeRegenerateBlocked, isNodeRegenerateConfirm, readNodeTaskOutcome, taskOutcomeCopy } from "@/lib/task-outcome";
 import { createReferenceLinkResolver } from "@/components/generation-reference-links";
 import { emitPluginEvent } from "@/lib/plugins/plugin-events";
 import { runGenerationBeforeSubmitHooks } from "@/lib/plugins/slot-registry";
-import { confirmCanvasGeneration, waitForCanvasPreparation } from "./canvas-generation-preflight";
+import { confirmCanvasGeneration, showTeamGenerationFeedback, waitForCanvasPreparation } from "./canvas-generation-preflight";
 import { startOperation } from "@/stores/use-operation-progress";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
+import { TeamGenerationQuoteError, TeamGenerationUncertainError } from "@/services/team-canvas-generation";
+import { teamVideoFrameSummary } from "./team-canvas-video-frames";
 import type { CanvasPageUiStoreHook } from "@/stores/canvas/use-canvas-page-ui-store";
 
 type UseCanvasGenerationExecutorOptions = {
@@ -55,7 +60,7 @@ type UseCanvasGenerationExecutorOptions = {
     startGenerationRequest: (targetNodeId: string, originNodeId: string, runningId?: string, controller?: AbortController) => AbortController;
     finishGenerationRequest: (targetNodeId: string, controller: AbortController) => void;
     bindGenerationTask: (targetNodeId: string, task: GenerationTask) => void;
-    applyGenerationTaskResult: (targetNodeId: string, task: GenerationTask) => Promise<void>;
+    applyGenerationTaskResult: (targetNodeId: string, task: GenerationTask, isNodeOwned?: () => boolean) => Promise<void>;
 };
 
 const NODE_STATUS_IDLE = "idle" as const;
@@ -97,6 +102,8 @@ export function useCanvasGenerationExecutor({
     const effectiveConfig = useEffectiveConfig();
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const submissionLocksRef = useRef(new Map<string, Promise<unknown>>());
+    const projectIdRef = useRef(projectId);
+    projectIdRef.current = projectId;
     const confirmDuplicateSubmission = useCallback(
         (signal: AbortSignal) =>
             confirmCanvasGeneration((callbacks) => modal.confirm({
@@ -141,8 +148,12 @@ export function useCanvasGenerationExecutor({
                     };
                     const reportError = (error: unknown) => {
                         if (controller.signal.aborted || isGenerationCanceled(error)) return;
-                        const errText = generationErrorMessage(error);
+                        const errText = error instanceof TeamGenerationUncertainError || error instanceof TeamGenerationQuoteError ? error.message : generationErrorMessage(error);
                         diagnostic(error instanceof Error && error.name === "CanvasPreparationTimeoutError" ? "generation_preflight_timeout" : "generation_preflight_failed", "error", errText);
+                        if (stage === "team") {
+                            showTeamGenerationFeedback(modal, getTeamCanvasSession(), error instanceof TeamGenerationUncertainError ? error : new Error(errText), errText);
+                            return;
+                        }
                         if (["validation", "references", "skills", "parameters"].includes(stage)) {
                             setPreflightNotice(errText);
                         }
@@ -150,6 +161,36 @@ export function useCanvasGenerationExecutor({
                     };
                     try {
                         controller.signal.throwIfAborted();
+                        const team = getTeamCanvasSession();
+                        if (team) {
+                            stage = "team";
+                            if (team.canvasId !== projectId) throw new Error("当前团队画布已切换，请重新打开");
+                            if (options?.confirmedInputs || options?.confirmedModelKey || options?.clientOperationId || options?.retryContext || options?.onSubmissionPlan || options?.context || options?.waitForTaskCapacity) throw new Error("该批量或助手生成入口暂不支持团队积分结算");
+                            startGenerationRequest(nodeId, nodeId, nodeId, controller);
+                            preparing = true;
+                            setRunningNodeId(nodeId);
+                            const { executeTeamCanvasGeneration } = await import("./team-canvas-generation-executor");
+                            const result = await executeTeamCanvasGeneration({
+                                session: team, nodeId, mode, prompt, config: effectiveConfig, nodesRef, connectionsRef, setNodes, setConnections,
+                                signal: controller.signal,
+                                confirm: (quote, count, points, actualPrompt) => {
+                                    const audio = quote.pricing.kind === "video" ? `生成声音：${quote.pricing.generateAudio ? "开启" : "关闭"}。` : "";
+                                    const role = "audioCharacter" in quote ? quote.audioCharacter : undefined;
+                                    const voice = role && "audioVoice" in quote.pricing ? `配音角色：${nodesRef.current.find((node) => node.id === role.nodeId)?.title || "未命名角色"}，${role.usesSample ? "使用角色声音样本" : `音色 ${quote.pricing.audioVoice}`}。` : "";
+                                    const frames = "videoFramePlan" in quote ? teamVideoFrameSummary(quote, nodesRef.current) : "";
+                                    const summary = `本次生成 ${count} 项，预计使用 ${points} 积分。${voice}${audio}${frames ? `${frames}。` : ""}`;
+                                    return confirmCanvasGeneration((callbacks) => modal.confirm({
+                                        title: "确认团队积分生成",
+                                        content: actualPrompt ? createElement("div", null, summary, createElement("div", { style: { marginTop: 12 } }, "实际发送的提示词"), createElement("pre", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 240, overflowY: "auto" } }, actualPrompt)) : summary,
+                                        okText: "确认生成", cancelText: "取消", centered: true, ...callbacks,
+                                    }), controller.signal);
+                                },
+                            });
+                            if (result.recovered) modal.info({ title: "已核对原生成操作", content: "已恢复上次生成，请查看画布任务状态；本次没有重新生成。", okText: "知道了", centered: true });
+                            else if ("textPending" in result && result.textPending) message.info("文本任务已提交，请查看任务状态并等待结果同步");
+                            else if (result.submitted) message.success("生成任务已提交");
+                            return;
+                        }
                         const frozen = structuredClone(options?.confirmedInputs ?? { nodes: nodesRef.current, connections: connectionsRef.current, config: effectiveConfig, assets, skills: addedSkills });
                         const inputNodes = frozen.nodes;
                         const inputConnections = frozen.connections;
@@ -202,6 +243,46 @@ export function useCanvasGenerationExecutor({
                             const blockedText = blockedMeta?.errorDetails || taskOutcomeCopy(readNodeTaskOutcome(blockedMeta)).message;
                             setPreflightNotice(blockedText);
                             message.warning(blockedText);
+                            return;
+                        }
+                        if (options?.retryContext) {
+                            const originalTaskId = options.retryContext.retryOf;
+                            const isCurrentRetryTarget = () => projectIdRef.current === projectId && !controller.signal.aborted && nodesRef.current.some((node) =>
+                                node.id === nodeId && (node.metadata?.taskId === originalTaskId || (!node.metadata?.taskId && node.metadata?.retryOf === originalTaskId)),
+                            );
+                            startGenerationRequest(nodeId, nodeId, nodeId, controller);
+                            preparing = true;
+                            setRunningNodeId(nodeId);
+                            try {
+                                const imageRoot = mode === "image" && sourceNode?.metadata?.isBatchRoot;
+                                const targetIds = imageRoot
+                                    ? nodesRef.current.filter((node) => node.metadata?.batchRootId === nodeId && node.metadata?.taskId === originalTaskId).map((node) => node.id)
+                                    : [nodeId];
+                                if (!targetIds.length) throw new Error("原任务的输出节点已变化，请先查看生成历史");
+                                if (imageRoot && targetIds.some((id) => nodesRef.current.some((node) => node.id === id && (node.metadata?.content || node.metadata?.storageKey)))) {
+                                    throw new Error("该任务已有结果，请先取回原任务，避免重复生成");
+                                }
+                                const identity = { projectId, nodeIds: targetIds };
+                                const ownsOutput = (id: string) => isCurrentRetryTarget() && nodesRef.current.some((node) => node.id === id && (id === nodeId || node.metadata?.taskId === originalTaskId));
+                                const onTaskUpdate = (task: GenerationTask) => {
+                                    if (!isCurrentRetryTarget()) return;
+                                    if (imageRoot) bindGenerationTask(nodeId, task);
+                                    targetIds.filter(ownsOutput).forEach((id) => bindGenerationTask(id, task));
+                                };
+                                const task = mode === "video"
+                                    ? await retryStoredCanvasVideo(originalTaskId, controller.signal, onTaskUpdate, undefined, identity)
+                                    : await retryStoredCanvasGeneration(originalTaskId, mode, controller.signal, onTaskUpdate, identity);
+                                for (const id of targetIds.filter(ownsOutput)) await applyGenerationTaskResult(id, task, () => ownsOutput(id));
+                                if (imageRoot && isCurrentRetryTarget()) setNodes((current) => current.map((node) => node.id === nodeId ? reconcileImageBatchRoot(node, current) : node));
+                            } catch (error) {
+                                if (!isCurrentRetryTarget() || isGenerationCanceled(error)) return;
+                                if (options.waitForTaskCapacity && isGenerationTaskCapacityError(error)) return;
+                                const failure = canvasGenerationFailureMetadata(error, { mode, prompt });
+                                message.error(failure.errorDetails);
+                                setNodes((current) => current.map((node) => node.id === nodeId && (node.metadata?.taskId === originalTaskId || (!node.metadata?.taskId && node.metadata?.retryOf === originalTaskId))
+                                    ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, taskId: originalTaskId, ...failure } }
+                                    : node));
+                            }
                             return;
                         }
                         if (sourceNode?.type === CanvasNodeType.Video && sourceNode.metadata?.videoEditOperation === "concat") {
@@ -484,6 +565,10 @@ export function useCanvasGenerationExecutor({
                                 ),
                             );
 
+                        const videoOutputCount: 1 | 2 | 4 = mode === "video" && !options?.confirmedInputs && !options?.retryContext
+                            && !options?.clientOperationId && !options?.onSubmissionPlan && !options?.waitForTaskCapacity
+                            && (sourceNode?.metadata?.videoOutputCount === 2 || sourceNode?.metadata?.videoOutputCount === 4)
+                            ? sourceNode.metadata.videoOutputCount : 1;
                         let pendingNodeIds: string[] = [];
                         const boundTaskIds = new Set<string>();
                         const execution = {
@@ -506,6 +591,8 @@ export function useCanvasGenerationExecutor({
                             skillMetadata: skillExecution.metadata,
                             taskContext: options?.context,
                             retryContext: options?.retryContext,
+                            // 助手确认及单任务重试只授权一个目标；画布普通生成使用独立视频份数。
+                            videoOutputCount,
                             onSubmissionPlan: options?.onSubmissionPlan,
                                 clientOperationId:
                                     options?.clientOperationId ||
@@ -524,7 +611,7 @@ export function useCanvasGenerationExecutor({
                                     emitPluginEvent("generation.submitted", { nodeId: targetNodeId, nodeType: mode, model: generationConfig.model, prompt: effectivePrompt, taskId: task.id });
                                 }
                                 bindGenerationTask(targetNodeId, task);
-                                if (!sourceReleased && !controller.signal.aborted && canReleaseCanvasGenerationSource(nodeId, targetNodeId, task)) {
+                                if (videoOutputCount === 1 && !sourceReleased && !controller.signal.aborted && canReleaseCanvasGenerationSource(nodeId, targetNodeId, task)) {
                                     sourceReleased = true;
                                     preparing = false;
                                     finishGenerationRequest(nodeId, controller);
@@ -554,6 +641,10 @@ export function useCanvasGenerationExecutor({
                             emitPluginEvent("generation.completed", { nodeId, nodeType: mode });
                         } catch (error) {
                             if (isGenerationCanceled(error)) return;
+                            if (error instanceof CanvasVideoPartialFailure) {
+                                emitPluginEvent("generation.failed", { nodeId, nodeType: mode, error: error.message });
+                                return;
+                            }
                             const failure = canvasGenerationFailureMetadata(error, { ...generationContext, mode });
                             emitPluginEvent("generation.failed", { nodeId, nodeType: mode, error: failure.errorDetails });
                             if (options?.waitForTaskCapacity && isGenerationTaskCapacityError(error)) {

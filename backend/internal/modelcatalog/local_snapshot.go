@@ -127,7 +127,7 @@ func localSnapshotChannelModel(item LocalChannelModel) model.ChannelModel {
 // PublicPrices returns the validated quotes a public catalog may show: the
 // video quote, and the price row only on the managed channel that wrote it.
 // Arbitrary profile fields are never forwarded.
-func (item LocalChannelModel) PublicPrices() (map[string]any, *pricing.Table) {
+func (item LocalChannelModel) PublicDetails() (map[string]any, *pricing.Table, *string) {
 	var quote map[string]any
 	if item.Capability == "video" {
 		quote, _ = NormalizeCatalogVideoPricing(item.VideoPricing)
@@ -136,5 +136,5 @@ func (item LocalChannelModel) PublicPrices() (map[string]any, *pricing.Table) {
 	if item.ChannelID == managedChannelID {
 		table, _ = pricing.Normalize(item.Pricing)
 	}
-	return quote, table
+	return quote, table, item.VideoCapabilitiesVersion
 }

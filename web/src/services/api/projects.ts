@@ -1,6 +1,7 @@
 import { http } from "@/services/api/request";
 import { normalizeAssetCategory, type AssetCategory } from "@/lib/asset-category";
 import type { GenerationTask } from "@/services/api/task-center";
+import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 
 
 export type Project = {
@@ -343,8 +344,45 @@ export function createProjectFolder(input: { name: string; parentId?: string }) 
 export function duplicateProject(projectId: string) { return http.post<{ project: Project }>(`/projects/${encodeURIComponent(projectId)}/duplicate`, {}); }
 export function moveProjectToFolder(projectId: string, folderId: string) { return http.patch<{ id: string; folderId: string }>(`/projects/${encodeURIComponent(projectId)}/folder`, { folderId }); }
 
-export function getProject(id: string) {
-    return http.get<ProjectDetail>(`/projects/${encodeURIComponent(id)}`).then(normalizeProjectDetail);
+const canvasProjectSessions = new WeakMap<TeamCanvasSession, number>();
+let nextCanvasProjectSession = 0;
+
+export function canvasProjectQueryKey(projectId: string, session = getTeamCanvasSession()) {
+    if (!session) return isTeamCanvasContext() ? ["team-canvas-project-unavailable", projectId] : ["project", projectId];
+    let identity = canvasProjectSessions.get(session);
+    if (!identity) { identity = ++nextCanvasProjectSession; canvasProjectSessions.set(session, identity); }
+    return ["team-canvas-project", session.scope, session.canvasId, projectId, identity];
+}
+
+export async function getTeamCanvasProject(session: TeamCanvasSession, id: string, signal?: AbortSignal): Promise<ProjectDetail> {
+    requireCurrentTeamCanvasSession(session);
+    const result = await http.get<Pick<ProjectDetail, "project" | "units" | "assets" | "assetFolders">>(`/team/projects/${encodeURIComponent(id)}/canvas-detail`, {
+        headers: { Authorization: `Bearer ${session.auth.session}` }, params: { canvasId: session.canvasId }, signal,
+    });
+    requireCurrentTeamCanvasSession(session);
+    if (!result?.project || result.project.id !== id || !Number.isSafeInteger(result.project.revision) || result.project.revision < 1 || !Array.isArray(result.units) || !Array.isArray(result.assets) || !Array.isArray(result.assetFolders)) throw new Error("团队项目详情无效，请刷新后重试");
+    return normalizeProjectDetail(result as ProjectDetail);
+}
+
+export function getProject(id: string, signal?: AbortSignal) {
+    const session = getTeamCanvasSession();
+    if (session) return getTeamCanvasProject(session, id, signal);
+    if (isTeamCanvasContext()) return Promise.reject(new Error("团队画布会话不可用"));
+    return http.get<ProjectDetail>(`/projects/${encodeURIComponent(id)}`, { signal }).then((detail) => {
+        if (isTeamCanvasContext()) throw new Error("团队已切换，请重新打开画布");
+        return normalizeProjectDetail(detail);
+    });
+}
+
+export async function updateTeamCanvasProjectStyle(session: TeamCanvasSession, projectId: string, revision: number, stylePresetId: string, styleProfileJson: string, signal?: AbortSignal) {
+    requireCurrentTeamCanvasSession(session);
+    if (session.auth.member.role === "viewer") throw new Error("查看成员不能修改项目画风");
+    const result = await http.patch<{ project: Project }>(`/team/projects/${encodeURIComponent(projectId)}/canvas-style`, { canvasId: session.canvasId, revision, stylePresetId, styleProfileJson }, {
+        headers: { Authorization: `Bearer ${session.auth.session}` }, signal,
+    });
+    requireCurrentTeamCanvasSession(session);
+    if (result.project?.id !== projectId || !Number.isSafeInteger(result.project.revision) || result.project.revision <= revision || result.project.stylePresetId !== stylePresetId) throw new Error("项目画风回执无效，请刷新后核对");
+    return result;
 }
 
 export function getProjectCore(id: string) {
@@ -455,8 +493,24 @@ export function createProjectUnit(projectId: string, input: { kind: string; titl
     return http.post<{ unit: ProjectUnit }>(`/projects/${encodeURIComponent(projectId)}/units`, input);
 }
 
+export async function getTeamCanvasProjectUnit(session: TeamCanvasSession, projectId: string, unitId: string, signal?: AbortSignal) {
+    requireCurrentTeamCanvasSession(session);
+    const result = await http.get<{ unit: ProjectUnit }>(`/team/projects/${encodeURIComponent(projectId)}/units/${encodeURIComponent(unitId)}`, {
+        headers: { Authorization: `Bearer ${session.auth.session}` }, params: { canvasId: session.canvasId }, signal,
+    });
+    requireCurrentTeamCanvasSession(session);
+    if (result.unit?.id !== unitId || result.unit.projectId !== projectId || typeof result.unit.sourceText !== "string") throw new Error("团队章节回执无效，请刷新后重试");
+    return result;
+}
+
 export function getProjectUnit(projectId: string, unitId: string, signal?: AbortSignal) {
-    return http.get<{ unit: ProjectUnit }>(`/projects/${encodeURIComponent(projectId)}/units/${encodeURIComponent(unitId)}`, { signal });
+    const session = getTeamCanvasSession();
+    if (session) return getTeamCanvasProjectUnit(session, projectId, unitId, signal);
+    if (isTeamCanvasContext()) return Promise.reject(new Error("团队画布会话不可用"));
+    return http.get<{ unit: ProjectUnit }>(`/projects/${encodeURIComponent(projectId)}/units/${encodeURIComponent(unitId)}`, { signal }).then((result) => {
+        if (isTeamCanvasContext()) throw new Error("团队已切换，请重新打开画布");
+        return result;
+    });
 }
 
 export function importProjectUnits(projectId: string, units: Array<{ kind: string; title: string; sourceText?: string }>) {
@@ -531,8 +585,8 @@ export function createProjectCharacter(projectId: string, input: { name: string;
     return http.post<ProjectCharacterDetail>(`/projects/${encodeURIComponent(projectId)}/characters`, input);
 }
 
-export function getProjectCharacter(projectId: string, assetId: string) {
-    return http.get<ProjectCharacterDetail>(`/projects/${encodeURIComponent(projectId)}/characters/${encodeURIComponent(assetId)}`);
+export function getProjectCharacter(projectId: string, assetId: string, versionId?: string) {
+    return http.get<ProjectCharacterDetail>(`/projects/${encodeURIComponent(projectId)}/characters/${encodeURIComponent(assetId)}`, versionId ? { params: { versionId } } : undefined);
 }
 
 export function updateProjectCharacter(projectId: string, assetId: string, input: { name: string; definition: Record<string, unknown> }) {

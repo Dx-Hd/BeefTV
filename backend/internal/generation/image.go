@@ -16,6 +16,7 @@ import (
 	"infinite-canvas/backend/internal/channelurl"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/modelcatalog"
+	"infinite-canvas/backend/internal/protocol"
 	"infinite-canvas/backend/internal/providerpreset"
 )
 
@@ -67,7 +68,7 @@ func RunImageTask(ctx context.Context, input Input) (map[string]interface{}, err
 	if input.ImageCapability != nil && input.ImageCapability.FixedOutputs > 0 {
 		outputCount = input.ImageCapability.FixedOutputs
 	}
-	if _, ok := DeclarativeProtocolAdapterForContext(ctx, input.Config.InterfaceType); ok {
+	if _, ok := DeclarativeProtocolAdapterForContext(ctx, input.Config.InterfaceType); ok && !teamImageEdit(ctx) {
 		return RunDeclarativeProtocolTask(ctx, input)
 	}
 	var payload ImageResponse
@@ -120,6 +121,11 @@ func RunImageTask(ctx context.Context, input Input) (map[string]interface{}, err
 		if err := writer.Close(); err != nil {
 			return nil, err
 		}
+		if runtime, ok := RuntimeFromContext(ctx); ok && runtime.TeamPricing != nil {
+			if err := runtime.TeamPricing.CheckImageEdit(ctx, input.Config, writer.FormDataContentType(), body.Bytes()); err != nil {
+				return nil, RequestPreparationError{Cause: err}
+			}
+		}
 		if err := PostForm(ctx, input.Config, "/images/edits", writer.FormDataContentType(), body, &payload); err != nil {
 			return nil, err
 		}
@@ -148,6 +154,12 @@ func RunImageTask(ctx context.Context, input Input) (map[string]interface{}, err
 			if maxImages := sequentialMaxImagesForInput(input); maxImages > 1 {
 				body["sequential_image_generation"] = "auto"
 				body["sequential_image_generation_options"] = map[string]interface{}{"max_images": maxImages}
+			}
+		}
+		if runtime, ok := RuntimeFromContext(ctx); ok && runtime.TeamPricing != nil {
+			spec := protocol.RequestSpec{Method: http.MethodPost, Path: "/images/generations", ContentType: "application/json", Body: body}
+			if err := runtime.TeamPricing.CheckSpec(WithRequestKind(ctx, "create"), input.Config, &spec); err != nil {
+				return nil, RequestPreparationError{Cause: err}
 			}
 		}
 		if err := PostJSON(ctx, input.Config, "/images/generations", body, &payload); err != nil {

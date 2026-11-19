@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"infinite-canvas/backend/internal/skillhub"
@@ -189,10 +191,15 @@ func TestSkillBundleAcceptsScriptsExecutablesAndLargeFilesWhileRejectingSecretsA
 		t.Fatal(err)
 	}
 
-	if err = os.Symlink(metadata, filepath.Join(directory, "external.json")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = inspectBundle(directory, metadata); err == nil {
-		t.Fatal("symbolic link accepted")
-	}
+	t.Run("reject symbolic link", func(t *testing.T) {
+		if err := os.Symlink(metadata, filepath.Join(directory, "external.json")); err != nil {
+			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+				t.Skip("creating symbolic links requires Windows developer mode or the symlink privilege")
+			}
+			t.Fatal(err)
+		}
+		if _, err := inspectBundle(directory, metadata); err == nil {
+			t.Fatal("symbolic link accepted")
+		}
+	})
 }

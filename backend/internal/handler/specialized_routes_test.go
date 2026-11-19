@@ -25,10 +25,10 @@ import (
 )
 
 type captureTaskPort struct {
-	mu     sync.Mutex
-	userID string
-	render localtask.TimelineRenderCreateRequest
-	trans  localtask.TimelineTranscriptionCreateRequest
+	mu             sync.Mutex
+	userID         string
+	render         localtask.TimelineRenderCreateRequest
+	trans          localtask.TimelineTranscriptionCreateRequest
 	depth          localtask.DepthCaptureCreateRequest
 	gen            localtask.CreateRequest
 	recovered      string
@@ -86,6 +86,7 @@ func TestSpecializedRoutesBindLocalExecutorRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeHandlerTestDB(t, db)
 	if err := database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}

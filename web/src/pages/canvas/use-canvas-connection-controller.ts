@@ -13,7 +13,8 @@ import { attachNodeToStoryboardRow, createCanvasNode, getConnectionTargetAnchor,
 import { createCanvasDrawingFromImage } from "@/lib/canvas/canvas-drawing-storage";
 import type { CanvasDrawingEngine } from "@/lib/canvas/canvas-drawing-engine";
 import { isFrameNode, isNodeHiddenByCollapsedFrame } from "@/lib/canvas/canvas-frame";
-import { preferredMediaGeneratorMetadata } from "@/lib/canvas/canvas-generation-config";
+import { buildGenerationConfig, preferredMediaGeneratorMetadata } from "@/lib/canvas/canvas-generation-config";
+import { resizeEmptyVideoNode } from "@/lib/canvas/canvas-node-size";
 import { canOpenCanvasNodePromptPanel } from "@/lib/canvas/canvas-node-semantics";
 import { canNodeAcceptInputConnection, canNodeOutputConnection } from "@/lib/canvas/node-registry";
 import type { AiConfig } from "@/stores/use-config-store";
@@ -406,7 +407,9 @@ export function useCanvasConnectionController({
         // A pin click has no dragged endpoint, so place its new node beside
         // the source. A dragged connection must use its recorded drop point.
         const sourceNodeForQuickCreate = nodesRef.current.find((node) => node.id === pending.connection.nodeId);
-        const spec = getNodeSpec(nodeType);
+        let newNode = createCanvasNode(nodeType, pending.position, metadata);
+        if (nodeType === CanvasNodeType.Video) newNode = resizeEmptyVideoNode(newNode, buildGenerationConfig(config, newNode, "video").size);
+        const spec = { ...getNodeSpec(nodeType), width: newNode.width, height: newNode.height };
         const anchorY = sourceNodeForQuickCreate ? sourceNodeForQuickCreate.position.y + sourceNodeForQuickCreate.height * (pending.connection.anchorRatio ?? 0.5) : pending.position.y;
         const position = pending.quick && sourceNodeForQuickCreate
             ? placeConnectedNodeWithoutOverlap(
@@ -419,7 +422,7 @@ export function useCanvasConnectionController({
             : batchSourceNodeIds.length
               ? pending.position
               : connectedNodeCenterFromEdgeDrop(pending.position, spec, pending.connection.handleType);
-        const newNode = createCanvasNode(nodeType, position, metadata);
+        newNode = { ...newNode, position: { x: position.x - newNode.width / 2, y: position.y - newNode.height / 2 } };
         if (storyboardRow) newNode.title = `镜头 ${storyboardRow.shotNumber} · 视频`;
         if (batchSourceNodeIds.length && nodeType === CanvasNodeType.Drawing) {
             message.error("批量连接暂不支持创建绘图，请先连接到普通节点");

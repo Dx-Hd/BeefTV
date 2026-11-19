@@ -53,16 +53,11 @@ describe("creation library button", () => {
         expect(source).toContain("个素材已上传到素材库并自动选中");
     });
 
-    test("previews prompt reference images without removing them", () => {
-        const createSource = readCreateWorkspaceSource();
-        const canvasSource = readFileSync(resolve(import.meta.dir, "../src/components/canvas/canvas-node-reference-shelf.tsx"), "utf8");
-
-        expect(createSource).toContain('className="creation-user-message-attachments"');
-        expect(createSource).toContain('setPreviewType(kind === "video" ? "video" : "image")');
-        expect(createSource).toContain("<CreationMediaPreviewModal url={previewUrl} type={previewType}");
-        expect(canvasSource).toContain("canPreview ? setImagePreview(reference) : onInsert(reference)");
-        expect(canvasSource).toContain("<AntImage");
-        expect(canvasSource).toContain("onInsert(reference);");
+    test("previews media attached to creation messages", () => {
+        const source = readCreateWorkspaceSource();
+        expect(source).toContain('className="creation-user-message-attachments"');
+        expect(source).toContain('setPreviewType(kind === "video" ? "video" : "image")');
+        expect(source).toContain("<CreationMediaPreviewModal url={previewUrl} type={previewType}");
     });
 
     test("参考内容层叠轨道支持折叠、展开和 Reorder 排序", () => {

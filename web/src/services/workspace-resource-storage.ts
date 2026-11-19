@@ -1,6 +1,7 @@
 import { isLocalRuntimeMode, isNativeDesktopRuntime } from "@/lib/runtime-mode";
 import { isEmbeddedRuntime } from "@/lib/embedded-runtime";
 import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 
 /**
  * Resource storage policy for the two local runtimes:
@@ -9,7 +10,7 @@ import { resourceIdFromStorageKey } from "@/services/api/resources";
  * Hosted mode always attempts the remote resource API first.
  */
 export function usesBrowserLocalResourceStore() {
-    return isLocalRuntimeMode() && !isNativeDesktopRuntime() && !isEmbeddedRuntime();
+    return !getTeamCanvasSession() && isLocalRuntimeMode() && !isNativeDesktopRuntime() && !isEmbeddedRuntime();
 }
 
 export function usesNativeLocalResourceStore() {

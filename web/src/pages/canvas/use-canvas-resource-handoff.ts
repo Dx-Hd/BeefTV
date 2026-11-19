@@ -9,7 +9,8 @@ import { refreshCanvasCharacterReferenceNodes } from "@/lib/canvas/canvas-charac
 import { canvasAssetHandoffIds, consumeCanvasAssetHandoff } from "@/lib/canvas/canvas-asset-handoff";
 import { createCanvasNode } from "@/lib/canvas/canvas-project-domain";
 import { createStyleProfileSnapshot, resolveStyleProfile, serializeStyleProfile } from "@/lib/canvas/style-profile";
-import { getProject } from "@/services/api/projects";
+import { canvasProjectQueryKey, getProject, getTeamCanvasProject } from "@/services/api/projects";
+import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
 import { canRecoverTaskOutcome, canReloadCanvasNodeResource, readTaskOutcome, taskOutcomeCopy } from "@/lib/task-outcome";
 import { queryGenerationTask, recoverTask, waitForGenerationTask, type GenerationTask } from "@/services/api/task-center";
 import { loadAssetsForUse } from "@/services/local-workspace-sync";
@@ -70,7 +71,15 @@ export function useCanvasResourceHandoff({
     projectIdRef.current = projectId;
     const { lifetime, mountedRef, userScope } = useCanvasOwnerLifetime(projectId);
     useEffect(() => () => message.destroy(`canvas-handoff:${projectId}`), [message, projectId, userScope]);
-    const linkedProjectQuery = useQuery({ queryKey: ["project", linkedProjectId], queryFn: () => getProject(linkedProjectId), enabled: Boolean(linkedProjectId) });
+    const teamSession = getTeamCanvasSession();
+    const teamContext = isTeamCanvasContext();
+    const linkedProjectQuery = useQuery({
+        queryKey: canvasProjectQueryKey(linkedProjectId, teamSession),
+        queryFn: ({ signal }) => teamSession ? getTeamCanvasProject(teamSession, linkedProjectId, signal) : isTeamCanvasContext() ? Promise.reject(new Error("团队画布会话不可用")) : getProject(linkedProjectId, signal),
+        enabled: Boolean(linkedProjectId) && (!teamContext || Boolean(teamSession)),
+    });
+    const projectData = teamContext ? (teamSession && getTeamCanvasSession() === teamSession ? linkedProjectQuery.data : undefined) : (isTeamCanvasContext() ? undefined : linkedProjectQuery.data);
+    const canProjectToCanvas = useCallback(() => teamContext ? Boolean(teamSession && teamSession.auth.member.role !== "viewer" && getTeamCanvasSession() === teamSession) : !isTeamCanvasContext(), [teamContext, teamSession]);
     const refetchLinkedProject = linkedProjectQuery.refetch;
 
     const archiveNodesToLinkedFolder = useCallback(
@@ -112,14 +121,14 @@ export function useCanvasResourceHandoff({
     );
 
     useEffect(() => {
-        if (!projectLoaded || !linkedProjectQuery.data) return;
-        setNodes((current) => refreshCanvasCharacterReferenceNodes(current, linkedProjectQuery.data.assets));
-    }, [linkedProjectQuery.data, projectLoaded, setNodes]);
+        if (!projectLoaded || !projectData || !canProjectToCanvas()) return;
+        setNodes((current) => canProjectToCanvas() ? refreshCanvasCharacterReferenceNodes(current, projectData.assets) : current);
+    }, [canProjectToCanvas, projectData, projectLoaded, setNodes]);
 
     useEffect(() => {
-        const project = linkedProjectQuery.data?.project;
+        const project = projectData?.project;
         const preset = resolveProjectCanvasStyle(project?.stylePresetId, project?.styleProfileJson);
-        if (!projectLoaded || !preset) return;
+        if (!projectLoaded || !preset || !canProjectToCanvas()) return;
         const profile = resolveStyleProfile(project?.stylePresetId, project?.styleProfileJson, preset.profile || createStyleProfileSnapshot(preset));
         if (!profile) return;
         const current = nodesRef.current.find((node) => node.type === CanvasNodeType.Text && node.metadata?.workflowKind === "styleboard");
@@ -137,21 +146,22 @@ export function useCanvasResourceHandoff({
         };
         if (current) {
             if (current.metadata?.stylePresetId === profile.presetId && current.metadata?.content === profile.prompt && current.metadata?.styleProfileJson === nextMetadata.styleProfileJson && current.metadata?.locked) return;
-            setNodes((currentNodes) => currentNodes.map((node) => (node.id === current.id ? { ...node, title: `项目画风 · ${profile.title}`, metadata: { ...node.metadata, ...nextMetadata } } : node)));
+            setNodes((currentNodes) => canProjectToCanvas() ? currentNodes.map((node) => (node.id === current.id ? { ...node, title: `项目画风 · ${profile.title}`, metadata: { ...node.metadata, ...nextMetadata } } : node)) : currentNodes);
             return;
         }
         const node = createCanvasNode(CanvasNodeType.Text, getCanvasCenter(), nextMetadata);
         node.title = `项目画风 · ${profile.title}`;
         node.width = 420;
         node.height = 240;
-        setNodes((currentNodes) => [...currentNodes, node]);
-    }, [getCanvasCenter, linkedProjectQuery.data?.project, nodesRef, projectLoaded, setNodes]);
+        setNodes((currentNodes) => canProjectToCanvas() ? [...currentNodes, node] : currentNodes);
+    }, [canProjectToCanvas, getCanvasCenter, projectData?.project, nodesRef, projectLoaded, setNodes]);
 
     useEffect(() => {
-        const folders = linkedProjectQuery.data?.assetFolders;
-        if (!folders?.length) return;
+        const folders = projectData?.assetFolders;
+        if (!folders?.length || !canProjectToCanvas()) return;
         const byId = new Map(folders.map((folder) => [folder.id, folder]));
         setNodes((current) => {
+            if (!canProjectToCanvas()) return current;
             let changed = false;
             const next = current.map((node) => {
                 const folderId = node.metadata?.folder?.assetFolderId;
@@ -164,12 +174,12 @@ export function useCanvasResourceHandoff({
             });
             return changed ? next : current;
         });
-    }, [linkedProjectQuery.data?.assetFolders, setNodes]);
+    }, [canProjectToCanvas, projectData?.assetFolders, setNodes]);
 
     useEffect(() => {
-        if (!projectLoaded || searchParams.get("mode") !== "handoff") return;
+        if (!projectLoaded || !canProjectToCanvas() || searchParams.get("mode") !== "handoff") return;
         void loadAssetsForUse(canvasAssetHandoffIds(searchParams)).catch((error) => message.error(error instanceof Error ? error.message : "转入素材读取失败"));
-    }, [projectLoaded, searchParams, message]);
+    }, [canProjectToCanvas, projectLoaded, searchParams, message]);
 
     const requestHandoffRetry = useCallback(() => {
         if (assetHandoffRef.current) return;
@@ -188,6 +198,7 @@ export function useCanvasResourceHandoff({
     }, [setSearchParams]);
 
     useEffect(() => {
+        if (!canProjectToCanvas()) return;
         const plan = resolveCanvasAssetHandoffPlan({
             projectLoaded,
             assetsHydrated,
@@ -291,7 +302,7 @@ export function useCanvasResourceHandoff({
                 message.error(error instanceof Error ? error.message : "项目资产引入失败");
             }
         })();
-    }, [assets, assetsHydrated, consumeForeignHandoff, createHandoffNodes, getCanvasCenter, handoffRetryNonce, lifetime, message, mountedRef, nodesRef, projectId, projectLoaded, requestHandoffRetry, searchParams, setNodes, setSearchParams, userScope]);
+    }, [assets, assetsHydrated, canProjectToCanvas, consumeForeignHandoff, createHandoffNodes, getCanvasCenter, handoffRetryNonce, lifetime, message, mountedRef, nodesRef, projectId, projectLoaded, requestHandoffRetry, searchParams, setNodes, setSearchParams, userScope]);
 
     const reloadCanvasNodeResource = useCallback(
         async (node: CanvasNodeData) => {
@@ -390,7 +401,7 @@ export function useCanvasResourceHandoff({
     );
 
     return {
-        linkedProjectQuery,
+        linkedProjectQuery: { ...linkedProjectQuery, data: projectData },
         refetchLinkedProject,
         archiveNodesToLinkedFolder,
         reloadCanvasNodeResource,

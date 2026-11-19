@@ -10,6 +10,16 @@ fi
 source_directory=${1%/}
 destination_directory=${2%/}
 
+# rsync 把 Windows 盘符冒号当远程主机；纯 shell 转 /c/… 本地形式（cygpath 会被 Git 的 /tmp 挂载污染），POSIX 路径原样保留。
+posix_path() {
+    case "$1" in
+        [A-Za-z]:*) printf '/%s%s\n' "$(printf '%s' "$1" | cut -c1 | tr 'A-Z' 'a-z')" "$(printf '%s' "${1#?:}" | tr '\\' '/')" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+source_directory=$(posix_path "$source_directory")
+destination_directory=$(posix_path "$destination_directory")
+
 if [ ! -d "$source_directory" ]; then
     echo "source directory does not exist: $source_directory" >&2
     exit 66

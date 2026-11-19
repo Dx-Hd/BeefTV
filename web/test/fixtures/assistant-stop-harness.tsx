@@ -1,15 +1,24 @@
 import { createRoot } from "react-dom/client";
+import { useState } from "react";
 import { useCanvasAssistant } from "@/pages/canvas/use-canvas-assistant";
+import { startTeamCanvasSession } from "@/services/team-canvas-session";
+import type { TeamSession } from "@/services/api/team-member";
 import { setActiveUserScope } from "@/lib/user-scope";
 import { hydrateModelConfig } from "@/services/model-config-repository";
 
-await hydrateModelConfig();
+const teamGate = location.search.includes("team-gate");
+if (teamGate) {
+    startTeamCanvasSession({ session: "synthetic-session", member: { id: "member", teamId: "team", role: location.search.includes("viewer") ? "viewer" : "editor", active: true } } as TeamSession, "c1");
+} else if (!location.search.includes("personal-gate")) await hydrateModelConfig();
 if (location.search.includes("scope-test")) { document.cookie = "test-user=A"; setActiveUserScope("user-A"); }
 
-
 function Harness() {
-    const assistant = useCanvasAssistant({ canvasId: "c1" });
+    const [enabled, setEnabled] = useState<boolean | undefined>(undefined);
+    const assistant = useCanvasAssistant({ canvasId: "c1", enabled });
     return <main>
+        {teamGate ? <><button onClick={() => setEnabled(true)}>启用团队助手</button><button onClick={() => void assistant.startNewSession()}>新建对话</button><button onClick={() => void assistant.activateSession("synthetic")}>切换对话</button></> : null}
+        <output data-testid="assistant-open">{String(assistant.open)}</output>
+        {teamGate && assistant.teamModelQuote ? <><output data-testid="team-quote">{assistant.teamModelQuote.points}</output><button onClick={() => void assistant.decideQuote(true)}>确认积分</button><button onClick={() => void assistant.decideQuote(false)}>拒绝积分</button></> : null}
         <button onClick={() => void assistant.restartHost()}>刷新状态</button>
         <output data-testid="status-reason">{assistant.status?.reason || ""}</output>
         <button onClick={() => { document.cookie = "test-user=B"; setActiveUserScope("user-B"); }}>切换用户</button>

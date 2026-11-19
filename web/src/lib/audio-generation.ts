@@ -1,3 +1,6 @@
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
+import { teamCanvasCatalog, teamCanvasModel } from "@/services/team-canvas-models";
+
 export const audioVoiceOptions = [
     { value: "alloy", label: "Alloy" },
     { value: "ash", label: "Ash" },
@@ -95,6 +98,28 @@ export function audioSpeechKind(model: string): AudioSpeechKind {
 
 export function audioSpeechProfile(model = ""): AudioSpeechProfile {
     const kind = audioSpeechKind(model);
+    const session = getTeamCanvasSession();
+    if (session) {
+        const item = teamCanvasModel(session, model);
+        const options = item?.audioOptions;
+        const rates = teamCanvasCatalog(session).audioRates.filter((rate) => rate.modelKey === model);
+        const voices = [...new Set(rates.map((rate) => rate.voice))].map((value) => ({ value, label: options?.voices?.find((voice) => voice.id === value)?.name || value }));
+        const formats = [...new Set(rates.map((rate) => rate.format))].map((value) => ({ value, label: value.toUpperCase() }));
+        const configuredSpeedMin = options?.speed?.min;
+        const configuredSpeedMax = options?.speed?.max;
+        const speedMin = configuredSpeedMin !== undefined && configuredSpeedMin > 0 ? configuredSpeedMin : 0.25;
+        const speedMax = configuredSpeedMax !== undefined && configuredSpeedMax >= speedMin ? configuredSpeedMax : 4;
+        return {
+            kind, voices, formats,
+            defaultVoice: voices.find((voice) => voice.value === options?.defaultVoice)?.value || voices[0]?.value || "",
+            defaultFormat: formats.find((format) => format.value === options?.defaultFormat)?.value || formats[0]?.value || "",
+            speedMin, speedMax, speedOptions: ["0.5", "0.75", "1", "1.25", "1.5", "2"].filter((value) => Number(value) >= speedMin && Number(value) <= speedMax),
+            showVoice: voices.length > 0, showSpeed: true,
+            showPitch: rates.some((rate) => rate.advancedRates?.some((entry) => entry.audioPitch !== "0")),
+            showVolume: rates.some((rate) => rate.advancedRates?.some((entry) => entry.audioVolume !== "1")),
+            showInstructions: false,
+        };
+    }
     if (kind === "seed-audio") {
         return {
             kind,
@@ -168,6 +193,7 @@ export function normalizeAudioVoiceValue(value: string, model?: string) {
     if (!profile.showVoice) return "";
     const trimmed = String(value || "").trim();
     if (profile.voices.some((item) => item.value === trimmed)) return trimmed;
+    if (getTeamCanvasSession()) return profile.defaultVoice;
     if (profile.kind === "seed-audio") {
         if (!trimmed || OPENAI_SPEECH_VOICES.has(trimmed) || MINIMAX_SPEECH_VOICES.has(trimmed) || trimmed === "中文") return profile.defaultVoice;
         return trimmed;

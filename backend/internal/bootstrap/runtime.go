@@ -3,6 +3,8 @@ package bootstrap
 import (
 	"context"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log"
@@ -28,8 +30,10 @@ import (
 	"infinite-canvas/backend/internal/modelcatalog"
 	"infinite-canvas/backend/internal/pluginhost"
 	"infinite-canvas/backend/internal/plugins"
+	"infinite-canvas/backend/internal/points"
 	"infinite-canvas/backend/internal/repository"
 	"infinite-canvas/backend/internal/runtimeinfo"
+	"infinite-canvas/backend/internal/team"
 	httptransport "infinite-canvas/backend/internal/transport/http"
 	"infinite-canvas/backend/internal/workspace"
 
@@ -40,25 +44,32 @@ import (
 )
 
 type Runtime struct {
-	workspaceLock    *os.File
-	cfg              Config
-	db               *gorm.DB
-	service          *app.Service
-	localApp         *localapp.App
-	handler          http.Handler
-	status           *systemStatus
-	launchToken      string
-	uiBootstrapToken string
-	beefTV           *beeftv.Service
-	assistantHost    *assistantruntime.Host
-	listener         net.Listener
-	httpServer       *http.Server
-	serveErr         chan error
-	started          atomic.Bool
-	closed           atomic.Bool
-	closeOnce        sync.Once
-	backgroundDone   chan struct{}
-	closeErr         error
+	workspaceLock      *os.File
+	cfg                Config
+	db                 *gorm.DB
+	service            *app.Service
+	localApp           *localapp.App
+	handler            http.Handler
+	status             *systemStatus
+	launchToken        string
+	uiBootstrapToken   string
+	beefTV             *beeftv.Service
+	assistantHost      *assistantruntime.Host
+	listener           net.Listener
+	httpServer         *http.Server
+	teamHandler        http.Handler
+	teamListener       net.Listener
+	teamHTTPServer     *http.Server
+	teamTLSConfig      *tls.Config
+	personalWorkspaces *personalWorkspaceManager
+	personalChild      bool
+	serveErr           chan error
+	started            atomic.Bool
+	closed             atomic.Bool
+	closeOnce          sync.Once
+	backgroundDone     chan struct{}
+	teamReconcileDone  chan struct{}
+	closeErr           error
 }
 
 func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
@@ -71,6 +82,35 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 	}
 	if cfg.Profile == ProfileDesktop && !strings.HasPrefix(cfg.ListenAddr, "127.0.0.1:") {
 		return nil, errors.New("桌面运行时只能监听 127.0.0.1")
+	}
+	var teamTLSConfig *tls.Config
+	if cfg.TeamListenAddr != "" {
+		host, _, err := net.SplitHostPort(cfg.TeamListenAddr)
+		ip := net.ParseIP(host)
+		if err != nil || (host != "" && ip == nil) {
+			return nil, errors.New("团队入口监听地址必须使用 IP 地址")
+		}
+		certFile, keyFile := strings.TrimSpace(cfg.TeamTLSCertFile), strings.TrimSpace(cfg.TeamTLSKeyFile)
+		if (certFile == "") != (keyFile == "") {
+			return nil, errors.New("团队入口必须同时配置 TLS 证书和私钥")
+		}
+		if certFile != "" {
+			cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+			if err != nil {
+				return nil, fmt.Errorf("团队入口 TLS 证书不可用：%w", err)
+			}
+			teamTLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+		}
+		if ip == nil || !ip.IsLoopback() {
+			if teamTLSConfig == nil {
+				return nil, errors.New("远程团队入口必须配置 TLS 证书和私钥")
+			}
+			ownerHost, _, err := net.SplitHostPort(cfg.ListenAddr)
+			ownerIP := net.ParseIP(ownerHost)
+			if err != nil || ownerIP == nil || !ownerIP.IsLoopback() {
+				return nil, errors.New("启用远程团队入口时，工作区管理员接口必须监听本机回环地址")
+			}
+		}
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, err
@@ -252,6 +292,10 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		Eagle:              eagle.New(),
 		DesktopTrust:       desktopTrust(launchToken, uiBootstrapToken),
 	})
+	var runtimeRef *Runtime
+	canvasHandler.RegisterTeamEntryStatus(api, svc, func() canvasHandler.TeamEntryStatus {
+		return runtimeRef.teamEntryStatus()
+	})
 	businessCatalog := canvasHandler.NewBusinessCatalog(router.Routes())
 	canvasHandler.RegisterBusinessDiscovery(api, businessCatalog, svc)
 	router.NoRoute(func(c *gin.Context) {
@@ -317,20 +361,54 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		}
 		protected.ServeHTTP(w, r)
 	})
-	return &Runtime{
-		workspaceLock:    workspaceLock,
-		cfg:              cfg,
-		db:               db,
-		service:          svc,
-		localApp:         localRoot,
-		handler:          rootHandler,
-		status:           status,
-		launchToken:      launchToken,
-		uiBootstrapToken: uiBootstrapToken,
-		beefTV:           beefTVConnection,
-		assistantHost:    assistantHost,
-		serveErr:         make(chan error, 1),
-	}, nil
+	var teamHandler http.Handler
+	var personalWorkspaces *personalWorkspaceManager
+	if cfg.TeamListenAddr != "" {
+		accounts := team.New(db)
+		workspace := team.NewCanvasWorkspace(db, svc.CanvasService(), svc.ResourceService(), svc)
+		generation := team.NewGeneration(db, svc, svc.TaskService())
+		textGeneration := generation.WithTextBinder(svc.TeamTextDomainBinder())
+		svc.SetStoryboardSkillSendPort(textGeneration)
+		svc.SetTeamMediaSkillSendPort(generation)
+		upscaleGeneration := team.NewGeneration(db, svc.TeamUpscaleDomainBinder(), svc.TaskService())
+		teamRouter := canvasHandler.TeamMemberHandler(accounts, points.New(db), workspace, generation, textGeneration, owner.ID)
+		teamAPI := teamRouter.Group("/api/team")
+		canvasHandler.RegisterTeamUpscaleRoutes(teamAPI, upscaleGeneration)
+		canvasHandler.RegisterTeamAssistantRoutes(teamAPI, accounts, workspace, textGeneration)
+		canvasHandler.RegisterTeamAssistantModelDispatchRoutes(teamAPI, accounts, workspace, textGeneration)
+		canvasHandler.RegisterTeamAssistantRuntimeRoutes(teamAPI, accounts, workspace, textGeneration, assistantHost)
+		// 主服务同源挂载团队 API：主界面账号入口与内嵌团队空间直接走本机 /api/team，
+		// 会话 Cookie 不区分端口，独立团队监听仍保留原入口。
+		router.Any("/api/team/*path", gin.WrapH(teamRouter))
+		teamHandler, err = canvasHandler.NewTeamWebHandler(teamRouter, cfg.TeamWebDir)
+		if err == nil && strings.TrimSpace(cfg.TeamWebDir) != "" {
+			personalWorkspaces = newPersonalWorkspaceManager(cfg.DataDir)
+			teamHandler, err = canvasHandler.NewPersonalAccountWebHandler(teamHandler, rootHandler, accounts, personalWorkspaces, cfg.TeamWebDir)
+		}
+		if err != nil {
+			beefTVConnection.Close()
+			cleanupService()
+			return nil, err
+		}
+	}
+	runtimeRef = &Runtime{
+		workspaceLock:      workspaceLock,
+		cfg:                cfg,
+		db:                 db,
+		service:            svc,
+		localApp:           localRoot,
+		handler:            rootHandler,
+		teamHandler:        teamHandler,
+		teamTLSConfig:      teamTLSConfig,
+		personalWorkspaces: personalWorkspaces,
+		status:             status,
+		launchToken:        launchToken,
+		uiBootstrapToken:   uiBootstrapToken,
+		beefTV:             beefTVConnection,
+		assistantHost:      assistantHost,
+		serveErr:           make(chan error, 2),
+	}
+	return runtimeRef, nil
 }
 
 // wirePluginPackages connects installed plugin packages to the skill catalog
@@ -363,6 +441,29 @@ func initializeService(svc *app.Service) error {
 
 func (r *Runtime) Handler() http.Handler { return r.handler }
 
+func (r *Runtime) teamEntryStatus() canvasHandler.TeamEntryStatus {
+	if r == nil || r.teamListener == nil || r.closed.Load() {
+		return canvasHandler.TeamEntryStatus{}
+	}
+	host, port, err := net.SplitHostPort(r.teamListener.Addr().String())
+	if err != nil {
+		return canvasHandler.TeamEntryStatus{}
+	}
+	status := canvasHandler.TeamEntryStatus{Enabled: true, PageAvailable: strings.TrimSpace(r.cfg.TeamWebDir) != "", Secure: r.teamTLSConfig != nil, Port: port}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() && status.PageAvailable {
+		scheme := "http"
+		if status.Secure {
+			cert, err := x509.ParseCertificate(r.teamTLSConfig.Certificates[0].Certificate[0])
+			if err != nil || cert.VerifyHostname(host) != nil {
+				return status
+			}
+			scheme = "https"
+		}
+		status.LocalURL = scheme + "://" + net.JoinHostPort(host, port) + "/team"
+	}
+	return status
+}
+
 func (r *Runtime) Start() error {
 	if r == nil || r.closed.Load() {
 		return errors.New("运行时已关闭")
@@ -375,13 +476,29 @@ func (r *Runtime) Start() error {
 		r.started.Store(false)
 		return err
 	}
+	var teamListener net.Listener
+	if r.teamHandler != nil {
+		teamListener, err = net.Listen("tcp", r.cfg.TeamListenAddr)
+		if err != nil {
+			_ = listener.Close()
+			r.started.Store(false)
+			return err
+		}
+		if r.teamTLSConfig != nil {
+			teamListener = tls.NewListener(teamListener, r.teamTLSConfig)
+		}
+	}
 	r.listener = listener
+	r.teamListener = teamListener
 	httpContext, cancelHTTP := context.WithCancel(context.Background())
 	r.httpServer = &http.Server{Handler: r.handler, ReadHeaderTimeout: 10 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return httpContext }}
 	// Shutdown waits for streams but does not cancel them. Its callback runs
 	// after Durable releases its invocations while the ops listener is alive.
 	r.httpServer.RegisterOnShutdown(cancelHTTP)
+	if teamListener != nil {
+		r.teamHTTPServer = &http.Server{Handler: r.teamHandler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10, BaseContext: func(net.Listener) context.Context { return httpContext }}
+	}
 	if r.localApp != nil {
 		r.localApp.Start()
 	} else {
@@ -392,17 +509,48 @@ func (r *Runtime) Start() error {
 		defer close(r.backgroundDone)
 		r.service.RecoverPlaybackTranscodes()
 	}()
+	r.teamReconcileDone = make(chan struct{})
+	go func() {
+		defer close(r.teamReconcileDone)
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		teams := team.New(r.db)
+		cursor := ""
+		for {
+			batchCtx, cancel := context.WithTimeout(httpContext, 5*time.Second)
+			var err error
+			cursor, err = teams.ReconcileBatch(batchCtx, cursor)
+			cancel()
+			if err != nil && httpContext.Err() == nil {
+				log.Printf("团队积分后台核对失败：%T", err)
+			}
+			select {
+			case <-httpContext.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 	// 精选插件跟着精选列表自动更新；HTTP 服务关闭时一起停下。
-	go r.service.PluginDomain().RunOfficialUpdates(httpContext)
+	if !r.personalChild {
+		go r.service.PluginDomain().RunOfficialUpdates(httpContext)
+	}
 	// The assistant loads its operation catalog from this server before becoming
 	// healthy. Accept requests before synchronously waiting for child readiness.
-	go func() {
-		err := r.httpServer.Serve(listener)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			r.serveErr <- fmt.Errorf("HTTP 服务异常退出：%w", err)
+	var serving sync.WaitGroup
+	serve := func(server *http.Server, listener net.Listener, name string) {
+		defer serving.Done()
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			r.serveErr <- fmt.Errorf("%s异常退出：%w", name, err)
 		}
-		close(r.serveErr)
-	}()
+	}
+	serving.Add(1)
+	go serve(r.httpServer, listener, "HTTP 服务")
+	if teamListener != nil {
+		serving.Add(1)
+		go serve(r.teamHTTPServer, teamListener, "团队入口")
+	}
+	go func() { serving.Wait(); close(r.serveErr) }()
 	// 桌面形态：按本机配置拉起内置创作助手宿主（未配置时 no-op），
 	// 关闭时由 Runtime.Close 收尾，保证「应用启动链」而不是手工点按钮。
 	if r.cfg.Profile == ProfileDesktop {
@@ -412,13 +560,13 @@ func (r *Runtime) Start() error {
 		if err := runtimeinfo.Write(r.cfg.DataDir, opsURL, buildinfo.Current().Version); err != nil {
 			log.Printf("未能写入运行时地址（外部 Agent 需手动指定 BEEFTV_BASE_URL）：%v", err)
 		}
-		if r.assistantHost != nil {
+		if r.assistantHost != nil && !r.personalChild {
 			if err := r.assistantHost.Start(opsURL, r.launchToken); err != nil {
 				log.Printf("内置创作助手宿主未启动（不影响应用启动）：%v", err)
 			}
 		}
 	}
-	if r.beefTV != nil {
+	if r.beefTV != nil && !r.personalChild {
 		_ = r.beefTV.Recover(context.Background())
 	}
 	r.status.markStarted()
@@ -487,6 +635,14 @@ func (r *Runtime) Close(ctx context.Context) error {
 				failures = append(failures, fmt.Errorf("清理运行时地址：%w", err))
 			}
 		}
+		if r.teamHTTPServer != nil {
+			httpCtx, cancel := context.WithTimeout(ctx, min(30*time.Second, r.cfg.ShutdownTimeout))
+			if err := r.teamHTTPServer.Shutdown(httpCtx); err != nil {
+				_ = r.teamHTTPServer.Close()
+				failures = append(failures, fmt.Errorf("关闭团队入口：%w", err))
+			}
+			cancel()
+		}
 		if r.httpServer != nil {
 			httpCtx, cancel := context.WithTimeout(ctx, min(30*time.Second, r.cfg.ShutdownTimeout))
 			if err := r.httpServer.Shutdown(httpCtx); err != nil {
@@ -506,6 +662,13 @@ func (r *Runtime) Close(ctx context.Context) error {
 			failures = append(failures, fmt.Errorf("等待后台任务退出：%w", workerErr))
 		}
 		cancel()
+		if r.teamReconcileDone != nil {
+			select {
+			case <-r.teamReconcileDone:
+			case <-ctx.Done():
+				failures = append(failures, fmt.Errorf("等待团队积分核对退出：%w", ctx.Err()))
+			}
+		}
 		if r.backgroundDone != nil {
 			select {
 			case <-r.backgroundDone:
@@ -517,8 +680,15 @@ func (r *Runtime) Close(ctx context.Context) error {
 				}
 			}
 		}
+		if r.personalWorkspaces != nil {
+			if err := r.personalWorkspaces.Close(ctx); err != nil {
+				failures = append(failures, fmt.Errorf("关闭个人工作区：%w", err))
+			}
+		}
 		// 生成任务和 HTTP 请求都停了才关插件宿主：早关会杀掉还在提交的调用，后来的调用又会拉起新进程。
-		pluginhost.Close()
+		if !r.personalChild {
+			pluginhost.Close()
+		}
 		var serviceErr error
 		if r.localApp != nil {
 			serviceErr = r.localApp.Close()

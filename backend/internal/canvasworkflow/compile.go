@@ -577,7 +577,7 @@ func Materialize(host CompileHost, user, operation string, recipe Recipe, nodes 
 // variables remain part of the immutable generation recipe.
 func cleanBindings(input map[string]any) {
 	metadata, _ := input["metadata"].(map[string]any)
-	for _, key := range []string{"nodeId", "projectId", "canvasId", "source", "conversationId", "messageId", "clientOperationId", "clientOperationHash", "retryTaskId", "retryOfTaskId", "retryOf", "attemptGroupId", "resumeTaskId", "resumeOf", "providerRequestId", "providerTaskId", "upstreamTaskId", "pollStage", "nextPollAt", "taskId", "generationId", "workflowStepId", "shotId", "operationId", "turnId", "proposalId", "requestId", "traceId", "effectKey", "domainProjectId", "chapterId", "batchIndex", "batchCount"} {
+	for _, key := range []string{"nodeId", "projectId", "canvasId", "source", "conversationId", "messageId", "clientOperationId", "clientOperationHash", "retryTaskId", "retryOfTaskId", "retryOf", "retryOutcome", "retryInputHash", "attemptGroupId", "resumeTaskId", "resumeOf", "providerRequestId", "providerTaskId", "upstreamTaskId", "pollStage", "nextPollAt", "taskId", "generationId", "workflowStepId", "shotId", "operationId", "turnId", "proposalId", "requestId", "traceId", "effectKey", "domainProjectId", "chapterId", "batchIndex", "batchCount"} {
 		delete(metadata, key)
 		delete(input, key)
 	}

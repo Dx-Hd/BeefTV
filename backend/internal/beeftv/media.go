@@ -26,6 +26,7 @@ type MediaDiscovery struct {
 	TaskQueryURLTemplate string                          `json:"task_query_url_template"`
 	UploadsURL           string                          `json:"uploads_url"`
 	Models               map[string]MediaModelCapability `json:"-"`
+	AmbiguousModels      map[string]bool                 `json:"-"`
 }
 
 type MediaTaskControl struct {
@@ -46,6 +47,8 @@ type MediaCapability struct {
 type MediaModelCapability struct {
 	Version      string                     `json:"media_capabilities_version"`
 	Capabilities map[string]MediaCapability `json:"media_capabilities"`
+	VideoCapabilities json.RawMessage       `json:"video_capabilities,omitempty"`
+	VideoCapabilitiesVersion string         `json:"video_capabilities_version,omitempty"`
 }
 type MediaReference struct {
 	Kind string `json:"kind"`
@@ -175,6 +178,16 @@ type MediaStatePort interface {
 type MediaProjectionPort interface {
 	Project(context.Context, MediaTask)
 }
+
+// ReferenceInspection describes the source actually sent to the upload service.
+type ReferenceInspection struct {
+	Source       io.ReaderAt
+	Bytes        int64
+	MIME         string
+	OriginalMIME string
+	Transcoded   bool
+}
+
 type MediaClient struct {
 	BaseURL            string
 	APIKey             string
@@ -186,7 +199,7 @@ type MediaClient struct {
 	Progress           func(label string, loaded, total int64, phase string)
 	Observe            func(*http.Request, *http.Response, []byte, error)
 	StorageObserve     func(UploadObservation)
-	InspectReference   func(context.Context, LocalMediaReference, io.ReaderAt, int64, string) error
+	InspectReference   func(context.Context, LocalMediaReference, ReferenceInspection) error
 	ReferenceUploaded  func(LocalMediaReference, UploadedMedia)
 	Poll               func(context.Context) error
 	Project            func(context.Context, MediaTask)
@@ -285,6 +298,20 @@ func (c *MediaClient) send(req *http.Request, limit int64) ([]byte, http.Header,
 	client := *c.httpClient()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return c.sendWith(&client, req, limit)
+}
+
+// sendSubmission records whether the standard transport ever acquired a connection.
+func (c *MediaClient) sendSubmission(req *http.Request, limit int64) ([]byte, http.Header, error, bool) {
+	trace := &outbound.TransportTrace{}
+	req = trace.Attach(req)
+	data, headers, err := c.send(req, limit)
+	connected, _ := trace.Result(err)
+	trusted := c.Client == nil || c.Client.Transport == nil
+	if c.Client != nil && c.Client.Transport != nil {
+		_, trusted = c.Client.Transport.(*http.Transport)
+	}
+	var responseErr *MediaHTTPError
+	return data, headers, err, err != nil && trusted && !connected && !errors.As(err, &responseErr)
 }
 
 func (c *MediaClient) sendWith(client *http.Client, req *http.Request, limit int64) ([]byte, http.Header, error) {
@@ -386,7 +413,9 @@ func (c *MediaClient) Discover(ctx context.Context) (MediaDiscovery, error) {
 		return MediaDiscovery{}, errors.New("媒体服务任务接口声明无效，本次尚未开始生成")
 	}
 	d.Models = make(map[string]MediaModelCapability, len(payload.Data))
+	d.AmbiguousModels = make(map[string]bool)
 	for _, model := range payload.Data {
+		if _, exists := d.Models[model.ID]; exists { d.AmbiguousModels[model.ID] = true }
 		d.Models[model.ID] = model.MediaModelCapability
 	}
 	c.discovery = &d
@@ -459,15 +488,25 @@ func (c *MediaClient) Execute(ctx context.Context, request MediaRequest, refs []
 	req.Header.Set("Idempotency-Key", request.TaskRef)
 	already, err := c.State.Begin(req)
 	if err != nil {
+		completeMediaSend(req, true)
 		return nil, err
 	}
 	if !already {
-		data, _, sendErr := c.send(req, 4<<20)
-		if sendErr == nil {
-			task, decodeErr := decodeMediaTask(data, request.TaskRef, request.MediaType)
-			if decodeErr == nil && c.Project != nil {
-				c.Project(ctx, task)
+		var task MediaTask
+		var decodeErr error
+		sendErr := func() error {
+			notSent := false
+			defer func() { completeMediaSend(req, notSent) }()
+			data, _, sendErr, notSent := c.sendSubmission(req, 4<<20)
+			if sendErr == nil {
+				task, decodeErr = decodeMediaTask(data, request.TaskRef, request.MediaType)
+				if decodeErr == nil && c.Project != nil {
+					c.Project(ctx, task)
+				}
 			}
+			return sendErr
+		}()
+		if sendErr == nil {
 			if decodeErr == nil && task.Status == "completed" {
 				return c.Result(ctx, task, false)
 			}
@@ -479,6 +518,8 @@ func (c *MediaClient) Execute(ctx context.Context, request MediaRequest, refs []
 		}
 		// Any dispatched result, including 429 or a lost response, is observed by
 		// GET thereafter. Never automatically create another request/key here.
+	} else {
+		completeMediaSend(req, true)
 	}
 	return c.Wait(ctx, request.TaskRef, request.MediaType, false)
 }
@@ -518,8 +559,11 @@ func (c *MediaClient) Resubmit(ctx context.Context, rawURL string, header http.H
 	req.Header = header.Clone()
 	req.Header.Del("Content-Length")
 	req.GetBody = nil
-	data, _, err := c.send(req, 4<<20)
+	data, _, err, notSent := c.sendSubmission(req, 4<<20)
 	if err != nil {
+		if notSent {
+			return MediaTask{}, MediaRequestNotSentError{Cause: err}
+		}
 		return MediaTask{}, err
 	}
 	task, err := decodeMediaTask(data, ref, kind)
@@ -528,6 +572,11 @@ func (c *MediaClient) Resubmit(ctx context.Context, rawURL string, header http.H
 	}
 	return task, err
 }
+
+type MediaRequestNotSentError struct{ Cause error }
+
+func (e MediaRequestNotSentError) Error() string { return e.Cause.Error() }
+func (e MediaRequestNotSentError) Unwrap() error { return e.Cause }
 
 func (c *MediaClient) Query(ctx context.Context, ref, kind string) (MediaTask, error) {
 	if ref == "" {

@@ -26,6 +26,8 @@ export type CanvasNodeActionContextValue = {
     /** 打开视频片段剪辑工作流（智能剪辑节点复用）。 */
     openVideoSegment?: (node: CanvasNodeData) => void;
     startUpscaleBatch?: (node: CanvasNodeData) => Promise<void>;
+    startTeamUpscale?: (processor: CanvasNodeData, source: CanvasNodeData) => Promise<void>;
+    startTeamUpscaleBatch?: (processor: CanvasNodeData, sources: CanvasNodeData[]) => Promise<void>;
     recoverUpscaleResult?: (node: CanvasNodeData) => Promise<void>;
 };
 

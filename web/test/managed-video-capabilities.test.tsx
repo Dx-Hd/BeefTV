@@ -118,6 +118,20 @@ test("operation-specific counts preserve attachments and reject an incompatible 
     }
 });
 
+test("operation frame roles preserve exact combinations without repairing malformed declarations", () => {
+    const video = sanitizeServerVideoCapability(supplied[0].video_capabilities)!;
+    const declared = { ...video, operations: ["image_to_video", "reference_to_video"], defaultOperation: "reference_to_video", operationReferences: undefined };
+    delete declared.operationReferences;
+    const operationFrameRoles = { image_to_video: ["first", "first,last,middle"], reference_to_video: ["last,middle"] };
+    expect(sanitizeServerVideoCapability({ ...declared, operationFrameRoles })?.operationFrameRoles).toEqual(operationFrameRoles);
+    expect(sanitizeServerVideoCapability({ ...declared, operationFrameRoles: { reference_to_video: [] } })?.operationFrameRoles).toEqual({ reference_to_video: [] });
+    for (const invalid of [
+        { text_to_video: ["first"] }, { unknown: ["first"] }, { image_to_video: ["last,first"] },
+        { image_to_video: ["first,first"] }, { image_to_video: ["first", "first"] }, { image_to_video: [" first"] },
+        { image_to_video: [""] }, { image_to_video: [1] }, { image_to_video: "first" }, null,
+    ]) expect(sanitizeServerVideoCapability({ ...declared, operationFrameRoles: invalid })).toBeNull();
+});
+
 test("a managed model without any profile falls back to default video controls without blocking", () => {
     const channel = createModelChannel({ id: "beeftv", models: ["seedance-2.5", "hy-image-v3"], baseUrl: "https://beeftv.app" });
     const config = configured(channel, "seedance-2.5");

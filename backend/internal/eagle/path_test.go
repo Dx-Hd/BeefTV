@@ -1,9 +1,12 @@
 package eagle
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -111,6 +114,9 @@ func TestPathJailCanonicalizesLibrarySymlinkAndRejectsEscapingSymlinks(t *testin
 
 	linkedRoot := filepath.Join(t.TempDir(), "library-link")
 	if err := os.Symlink(realRoot, linkedRoot); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skip("creating symbolic links requires Windows developer mode or the symlink privilege")
+		}
 		t.Fatal(err)
 	}
 	got, err := originalPath(thumbnail, itemID, linkedRoot)

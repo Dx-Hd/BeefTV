@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { spawn, type Subprocess } from "bun";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -42,7 +42,8 @@ const { useAssetStore } = await import("@/stores/use-asset-store");
 const { useCanvasStore } = await import("@/stores/canvas/use-canvas-store");
 
 const backendDir = resolve(import.meta.dir, "../../backend");
-const serverBin = join(tmpdir(), `beeftv-archive-restore-server-${process.pid}`);
+const serverBin = join(tmpdir(), `beeftv-archive-restore-server-${process.pid}${process.platform === "win32" ? ".exe" : ""}`);
+const syntheticOwnerToken = "synthetic-owner-token-for-isolated-archive-test";
 const videoBytes = new Uint8Array([9, 8, 7, 6]);
 const audioBytes = new Uint8Array([5, 4, 3, 2, 1]);
 const drawingPreviewBytes = new Uint8Array([11, 12, 13, 14, 15]);
@@ -106,13 +107,20 @@ function freePort() {
 
 async function startServer(dataDir: string): Promise<RunningServer> {
     await buildServer();
+    const ownerFile = join(dataDir, "agent_owner_token");
+    if (!existsSync(ownerFile)) writeFileSync(ownerFile, syntheticOwnerToken, { mode: 0o600, flag: "wx" });
     const port = freePort();
     const child = spawn([serverBin], {
         cwd: backendDir,
         stdout: "pipe",
         stderr: "pipe",
         env: {
-            ...process.env,
+            PATH: process.env.PATH,
+            SystemRoot: process.env.SystemRoot,
+            TEMP: dataDir,
+            TMP: dataDir,
+            HOME: dataDir,
+            USERPROFILE: dataDir,
             CANVAS_BACKEND_DATA_DIR: dataDir,
             CANVAS_BACKEND_ADDR: `127.0.0.1:${port}`,
             CANVAS_AUTO_MIGRATE: "true",
@@ -132,6 +140,7 @@ async function stopServer(server: RunningServer | undefined) {
 
 function connect(port: number) {
     configureApiRuntime(`http://127.0.0.1:${port}/api`, "");
+    apiClient.defaults.headers.common["X-Beeftv-Owner"] = syntheticOwnerToken;
     apiClient.defaults.timeout = 20_000;
 }
 
@@ -256,10 +265,13 @@ async function fixtureZip() {
 }
 
 beforeEach(() => {
-    globalThis.window = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout } as unknown as Window & typeof globalThis;
+    const windowStub = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, location: { search: "" }, parent: undefined as unknown };
+    windowStub.parent = windowStub;
+    globalThis.window = windowStub as unknown as Window & typeof globalThis;
 });
 afterEach(() => {
     configureApiRuntime("/api", "");
+    delete apiClient.defaults.headers.common["X-Beeftv-Owner"];
     resetStores();
     globalThis.window = originalWindow;
 });

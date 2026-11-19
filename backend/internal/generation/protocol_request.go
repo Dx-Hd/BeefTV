@@ -122,6 +122,9 @@ func ProtocolRequestFromInput(input Input) protocol.GenerationRequest {
 		Watermark: request.Watermark, Format: input.Config.AudioFormat,
 	}
 	if input.Mode == "image" {
+		if input.Config.TransparentBackground != "" {
+			request.Extra["transparentBackground"] = input.Config.TransparentBackground
+		}
 		// Project saved UI options without interpreting provider/model rules.
 		// Only the selected plugin decides which fields it accepts and sends.
 		request.Output.Options = map[string]any{
@@ -276,6 +279,22 @@ func ExecuteProtocolBinaryRequest(ctx context.Context, config Config, spec proto
 }
 
 func ExecuteProtocolBinaryRequestWithConsumer(ctx context.Context, config Config, spec protocol.RequestSpec, consume func(string, []byte)) ([]byte, string, error) {
+	if runtime, ok := RuntimeFromContext(ctx); ok && runtime.TeamPricing != nil {
+		handled := false
+		marked, _ := ctx.Value(teamTextDispatchContext{}).(bool)
+		if marked || strings.HasPrefix(strings.TrimSpace(runtime.Call.TaskType), "canvas_text") {
+			var err error
+			handled, err = runtime.TeamPricing.CheckTeamTextSpec(ctx, config, &spec)
+			if err != nil {
+				return nil, "", RequestPreparationError{Cause: err}
+			}
+		}
+		if !handled {
+			if err := runtime.TeamPricing.CheckSpec(ctx, config, &spec); err != nil {
+				return nil, "", RequestPreparationError{Cause: err}
+			}
+		}
+	}
 	if err := spec.Validate(); err != nil {
 		return nil, "", RequestPreparationError{Cause: err}
 	}

@@ -137,6 +137,7 @@ func TestAgentModelCatalogDesktopUsesActualSnapshotWithoutCredentials(t *testing
 		t.Fatalf("refresh=%#v %v", refreshed, err)
 	}
 }
+
 // BeefTV publishes image models without a prompt limit as promptMaxChars 0.
 func TestAgentModelCatalogKeepsUnlimitedPromptImageModelsPriced(t *testing.T) {
 	svc, _ := newModelCatalogTestService(t)
@@ -155,9 +156,9 @@ func TestAgentModelCatalogKeepsUnlimitedPromptImageModelsPriced(t *testing.T) {
 	if len(catalog.Channels) != 1 || len(catalog.Channels[0].Models) != 1 || catalog.Channels[0].Models[0].ModelKey != "gpt-image-2" {
 		t.Fatalf("the image model left the assistant catalog: %#v", catalog)
 	}
-	got := operations.EstimateGenerationCost(session, []operations.EstimateTarget{{ModelKey: "beeftv::gpt-image-2", Kind: "image", Parameters: map[string]string{"count": "2"}}})
-	if got.Items[0].Amount == nil || *got.Items[0].Amount != 0.7 {
-		t.Fatalf("estimate: %+v", got.Items[0])
+	got := operations.EstimateGenerationCost(session, nil, []operations.EstimateTarget{{ModelKey: "beeftv::gpt-image-2", Kind: "image", Parameters: map[string]string{"count": "2"}}})
+	if got.Items[0].Amount != nil || got.Summary.Unknown != 1 {
+		t.Fatalf("unconfigured image points: %+v", got.Items[0])
 	}
 }
 
@@ -225,7 +226,7 @@ func TestAgentModelCatalogPreservesDesktopGenerationProfiles(t *testing.T) {
 	}
 }
 
-func TestAgentCatalogFiltersCapabilityAndExposesOnlyValidatedQuote(t *testing.T) {
+func TestAgentCatalogFiltersCapabilityAndHidesProviderCosts(t *testing.T) {
 	svc, _ := newModelCatalogTestService(t)
 	svc.mode = serviceModeLocal
 	body := []byte(`{"channels":[{"id":"beeftv","enabled":true,"models":["text-model","video-model","unknown-price"],"modelProfiles":[{"model":"text-model","capability":"text","protocol":"chat-completion"},{"model":"video-model","capability":"video","protocol":"openai-videos","videoPricing":{"currency":"CNY","mode":"seconds","rates":{"720p":{"output":0.25,"reference_video":0,"apiKey":"private-rate"}},"token":"private-quote"}},{"model":"unknown-price","capability":"video","protocol":"openai-videos","videoPricing":{"currency":"USD","mode":"seconds","rates":{"720p":{"output":1,"reference_video":0}}}}]}]}`)
@@ -244,8 +245,10 @@ func TestAgentCatalogFiltersCapabilityAndExposesOnlyValidatedQuote(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(wire), "private-") {
-			t.Fatalf("quote leaked unknown fields: %s", wire)
+		for _, forbidden := range []string{"private-", `"videoPricing"`, `"pricing"`, `"CNY"`, `"USD"`} {
+			if strings.Contains(string(wire), forbidden) {
+				t.Fatalf("model catalog exposed provider cost: %s", wire)
+			}
 		}
 		var catalog modelcatalog.CatalogResponse
 		if err := json.Unmarshal(wire, &catalog); err != nil {
@@ -258,8 +261,8 @@ func TestAgentCatalogFiltersCapabilityAndExposesOnlyValidatedQuote(t *testing.T)
 		t.Fatalf("video catalog: %#v", video)
 	}
 	models := video.Channels[0].Models
-	if models[0].VideoPricing["currency"] != "CNY" || models[1].VideoPricing != nil {
-		t.Fatalf("quotes: %#v", models)
+	if models[0].VideoPricing != nil || models[0].Pricing != nil || models[1].VideoPricing != nil || models[1].Pricing != nil {
+		t.Fatalf("provider cost was not removed: %#v", models)
 	}
 	if got := read(`{"capability":"image"}`); len(got.Channels) != 0 || got.Channels == nil || got.Models == nil {
 		t.Fatalf("empty catalog: %#v", got)

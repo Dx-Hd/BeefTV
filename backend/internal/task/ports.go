@@ -6,6 +6,9 @@ import (
 
 	"infinite-canvas/backend/internal/generation"
 	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/repository"
+
+	"gorm.io/gorm"
 )
 
 // Store is the durable task ledger. Callers pass user identity on every read
@@ -15,7 +18,6 @@ type Store interface {
 	TaskByClientOperation(userID, key string) (*model.Task, error)
 	ActiveTaskCount(userID string) (int64, error)
 	CreateWithLimit(task *model.Task, limit int) error
-	Retry(userID string, prepared *model.Task, limit int) (*model.Task, error)
 	CancelIfStatus(userID, id string, expected model.TaskStatus, now time.Time) (bool, error)
 	List(userID string, limit int, projectID string, activeOnly bool) ([]model.Task, error)
 	Logs(userID, id string) ([]model.TaskLog, error)
@@ -27,6 +29,16 @@ type Store interface {
 // quota read and the insert so a concurrent admit cannot slip past the cap.
 type Persistence interface {
 	CreateAdmitted(task *model.Task, limit int) error
+}
+
+type RetryAdmissionPersistence interface {
+	CreateAdmittedWithGuard(task *model.Task, limit int, guard repository.TaskAdmissionGuard) error
+}
+
+// RetryGuardStore must evaluate the guard within the same transaction that
+// changes the existing task from failed/cancelled to queued.
+type RetryGuardStore interface {
+	RetryWithGuard(userID string, prepared *model.Task, limit int, expectedInputJSON *string, guard repository.TaskAdmissionGuard) (*model.Task, error)
 }
 
 // Catalog is the typed model/config admission seam. Task never imports the
@@ -108,6 +120,10 @@ type Runtime interface {
 // provider receipt cannot become a new paid attempt on retry.
 type Images interface {
 	ValidateRetry(task *model.Task) error
+}
+
+type TransactionalImages interface {
+	ValidateRetryTx(tx *gorm.DB, task *model.Task) error
 }
 
 // Failures classifies persisted errors so unknown acceptance stays distinct

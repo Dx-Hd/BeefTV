@@ -3,22 +3,93 @@ package mediaattempt
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"gorm.io/gorm"
 	"infinite-canvas/backend/internal/beeftv"
 	"infinite-canvas/backend/internal/generation"
+	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/outbound"
 	localtask "infinite-canvas/backend/internal/task"
+	"io"
 	"net/http"
+	"reflect"
 	"strings"
+	"sync"
 	"time"
 )
 
 // This adapter owns only the existing local send fence. BeefTV owns the
 // asynchronous task, provider retry and recovery after the first write.
 type managedMediaPort struct{ service *Service }
+
+func managedTaskInputHash(input string) string {
+	digest := sha256.Sum256([]byte(input))
+	return hex.EncodeToString(digest[:])
+}
+
+// Worker tasks contain decrypted credentials. Compare the entire decoded input,
+// then pass the stored ciphertext into the transactional fence unchanged.
+func (s *Service) sameManagedTaskInput(stored, executing model.Task) bool {
+	if s == nil || stored.ID != executing.ID || stored.UserID != executing.UserID || stored.RouteRun != executing.RouteRun || stored.ProjectID != executing.ProjectID || stored.Type != executing.Type || stored.Prompt != executing.Prompt || !reflect.DeepEqual(stored.ClientOperationID, executing.ClientOperationID) {
+		return false
+	}
+	storedInput, err := s.secrets.DecryptInputJSON(stored.InputJSON)
+	if err != nil {
+		return false
+	}
+	if executing.InputJSON != stored.InputJSON && executing.InputJSON != storedInput {
+		return false
+	}
+	decode := func(raw string) (map[string]any, bool) {
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		decoder.UseNumber()
+		var value map[string]any
+		if decoder.Decode(&value) != nil || value == nil {
+			return nil, false
+		}
+		var extra any
+		return value, decoder.Decode(&extra) == io.EOF && s.secrets.DecryptValue(value) == nil
+	}
+	storedValue, validStored := decode(stored.InputJSON)
+	executingValue, validExecuting := decode(executing.InputJSON)
+	return validStored && validExecuting && reflect.DeepEqual(storedValue, executingValue)
+}
+
+func (p managedMediaPort) ValidateTeamMediaCharacterUpload(ctx context.Context, character *model.TeamMediaCharacterContext) error {
+	if p.service == nil || p.service.runtime == nil {
+		return errTeamMediaAdmission
+	}
+	task, ok := ctx.Value(TaskContext{}).(model.Task)
+	if !ok {
+		return generation.ErrImageOwnerMissing
+	}
+	charge, _, err := p.service.teamMediaCharge(ctx, task)
+	if err != nil {
+		return err
+	}
+	if charge == nil {
+		if character != nil {
+			return errTeamMediaAdmission
+		}
+		return nil
+	}
+	fingerprint := model.TeamGenerationChargeFingerprint(*charge)
+	stored, err := p.service.repo.TaskForUser(task.UserID, task.ID)
+	if err != nil || stored == nil || !p.service.sameManagedTaskInput(*stored, task) {
+		return errTeamMediaAdmission
+	}
+	return p.service.repo.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current model.TeamGenerationCharge
+		if err := tx.Where("team_id = ? AND task_id = ?", task.UserID, task.ID).First(&current).Error; err != nil || model.TeamGenerationChargeFingerprint(current) != fingerprint || current.RouteRun != task.RouteRun || current.Status != "reserved" {
+			return errTeamMediaAdmission
+		}
+		return p.service.teamMediaCharacterSendCheck(ctx, *stored, character)(tx, current)
+	})
+}
 
 func ManagedTaskConnection(task model.Task) bool {
 	return beeftv.IsManagedTaskInput(task.InputJSON)
@@ -77,7 +148,64 @@ func (p managedMediaPort) Begin(req *http.Request) (bool, error) {
 		return false, errors.New("媒体任务原始提交身份不一致")
 	}
 	task := req.Context().Value(TaskContext{}).(model.Task)
-	if err := p.service.repo.ClaimImageSubmissionSend(row, task.LeaseOwner, 1); err != nil {
+	charge, _, err := p.service.teamMediaCharge(req.Context(), task)
+	if err != nil {
+		return false, err
+	}
+	if charge != nil {
+		if charge.Status != "reserved" || charge.Kind != wire.MediaType {
+			return false, errTeamMediaAdmission
+		}
+		fingerprint := model.TeamGenerationChargeFingerprint(*charge)
+		witness := generation.TeamManagedChargeFingerprint(req.Context())
+		if witness != "" && (witness != fingerprint || wire.TeamChargeFingerprint != witness) {
+			return false, errTeamMediaAdmission
+		}
+		if witness == "" && wire.TeamChargeFingerprint != "" && wire.TeamChargeFingerprint != fingerprint {
+			return false, errTeamMediaAdmission
+		}
+		if witness != "" {
+			fingerprint = witness
+		}
+		current, err := p.service.repo.TaskForUser(task.UserID, task.ID)
+		if err != nil {
+			return false, err
+		}
+		if current == nil || !p.service.sameManagedTaskInput(*current, task) {
+			return false, errTeamMediaAdmission
+		}
+		if wire.TeamTaskInputHash != "" && wire.TeamTaskInputHash != managedTaskInputHash(current.InputJSON) {
+			return false, errTeamMediaAdmission
+		}
+		deadline := time.Now().Add(5 * time.Minute)
+		if existing, ok := req.Context().Deadline(); ok && existing.Before(deadline) {
+			deadline = existing
+		}
+		bounded, cancel := context.WithDeadline(req.Context(), deadline)
+		*req = *req.WithContext(bounded)
+		token := kernel.NewID()
+		previouslyUncertain, err := p.service.repo.ClaimTeamMediaSubmissionSend(row, task, wire.MediaType, 1, fingerprint, &current.InputJSON, "", token, deadline.Add(time.Minute), false, p.service.teamMediaSkillSendCheck(req.Context(), wire.TeamSkillContext), p.service.teamMediaCharacterSendCheck(req.Context(), *current, wire.TeamCharacterContext))
+		if err != nil {
+			cancel()
+			return false, err
+		}
+		if previouslyUncertain {
+			if err := p.service.repo.ReleaseTeamMediaSubmissionSend(row, token, false, true); err != nil && p.service.log != nil {
+				_ = p.service.log(task.UserID, task.ID, "warn", "团队媒体发送标记释放失败，将等待超时", "")
+			}
+			cancel()
+			return false, generation.SubmissionUnknownError{Cause: errTeamMediaAdmission}
+		}
+		var once sync.Once
+		beeftv.AttachMediaSendCompletion(req, func(notSent bool) {
+			once.Do(func() {
+				if err := p.service.repo.ReleaseTeamMediaSubmissionSend(row, token, notSent, previouslyUncertain); err != nil && p.service.log != nil {
+					_ = p.service.log(task.UserID, task.ID, "warn", "团队媒体发送标记释放失败，将等待超时", "")
+				}
+				cancel()
+			})
+		})
+	} else if err := p.service.repo.ClaimImageSubmissionSend(row, task.LeaseOwner, 1); err != nil {
 		current, loadErr := p.service.repo.ImageSubmission(row.AttemptID, row.TaskID, row.UserID)
 		if loadErr == nil && (current.SendCount > 0 || current.ResponseAccepted) {
 			return true, nil
@@ -182,6 +310,9 @@ func (s *Service) ManagedTaskQuery(ctx context.Context, task model.Task, row *mo
 	if attempt, err := s.repo.LatestRouteAttempt(task.ID); err == nil && attempt != nil && attempt.ID == row.AttemptID && attempt.ChannelID == beeftv.ChannelID {
 		managed = true
 	}
+	if !managed && row.QueryCipher == "" && row.RequestCipher == "" {
+		return Query{}, false, nil
+	}
 	var wire WireRequest
 	var err error
 	if row.QueryCipher != "" {
@@ -255,14 +386,29 @@ func (s *Service) ManagedTaskQuery(ctx context.Context, task model.Task, row *mo
 	return Query{Client: client, Key: key, Kind: kind, Legacy: wire.ReplayProtocol != beeftv.MediaProtocolVersion}, true, nil
 }
 
-// CollectManagedImage 在生成过程中（含重启后接着跟进）等待原任务结果。查不到编号也继续等：
-// 原请求可能还在路上，这时下「被拒」的结论会让用户重新生成而原请求之后照样扣费。
+// CollectManagedImage follows the original submission after a restart. A
+// missing character request becomes retrievable, never a safe-to-retry result.
 func (s *Service) CollectManagedImage(ctx context.Context, task model.Task, row *model.ImageSubmission) (map[string]any, bool, error) {
 	query, managed, err := s.ManagedTaskQuery(ctx, task, row)
 	if err != nil || !managed {
 		return nil, managed, err
 	}
-	result, err := query.Client.Wait(ctx, query.Key, query.Kind, query.Legacy)
+	var result map[string]any
+	if task.Type == "canvas_image" {
+		_, character, contextErr := s.teamMediaContexts(task)
+		if contextErr != nil {
+			return nil, true, contextErr
+		}
+		if character != nil {
+			// Keep an unresolved original retrievable and regeneration blocked,
+			// while allowing its authorized member to request same-key recovery.
+			result, err = query.Client.Collect(ctx, query.Key, query.Kind, query.Legacy)
+		} else {
+			result, err = query.Client.Wait(ctx, query.Key, query.Kind, query.Legacy)
+		}
+	} else {
+		result, err = query.Client.Wait(ctx, query.Key, query.Kind, query.Legacy)
+	}
 	if err != nil {
 		return nil, true, imageRecoveryError{err}
 	}

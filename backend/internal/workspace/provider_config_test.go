@@ -6,10 +6,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -595,6 +597,9 @@ func TestProviderConfigSymlinkAliasSharesLock(t *testing.T) {
 	}
 	alias := filepath.Join(base, "alias")
 	if err := os.Symlink(real, alias); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skip("Windows symlink privilege is unavailable")
+		}
 		t.Fatal(err)
 	}
 	first, err := NewProviderConfig(real)
@@ -626,6 +631,9 @@ func TestProviderConfigSymlinkLoopFailsSafely(t *testing.T) {
 	left := filepath.Join(dir, "left")
 	right := filepath.Join(dir, "right")
 	if err := os.Symlink(right, left); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skip("Windows symlink privilege is unavailable")
+		}
 		t.Fatal(err)
 	}
 	if err := os.Symlink(left, right); err != nil {

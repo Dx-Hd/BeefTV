@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -206,7 +207,9 @@ func (s *operationSession) admitProductionTargets(userID, canvasID string, plan 
 		return nil, err
 	}
 	var doc map[string]any
-	if err = json.Unmarshal(raw, &doc); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err = decoder.Decode(&doc); err != nil {
 		return nil, err
 	}
 	nodes := map[string]map[string]any{}
@@ -321,39 +324,5 @@ func (s *operationSession) productionTaskInput(userID string, target operations.
 	if err != nil {
 		return nil, err
 	}
-	input := map[string]any{"mode": target.Kind, "prompt": target.Prompt, "config": config, "metadata": map[string]any{"nodeId": target.NodeID, "sourceNodeId": target.NodeID, "outputNodeIds": []string{target.NodeID}, "source": "assistant-production"}}
-	for key, value := range target.Metadata {
-		input["metadata"].(map[string]any)[key] = value
-	}
-	for _, key := range []string{"videoStartFrameNodeId", "videoEndFrameNodeId", "videoMiddleFrameNodeId"} {
-		if value := target.Parameters[key]; value != "" {
-			input["metadata"].(map[string]any)[key] = value
-		}
-	}
-	for _, id := range target.ReferenceNodeIDs {
-		node := nodes[id]
-		meta, _ := node["metadata"].(map[string]any)
-		if meta["status"] == "loading" || meta["taskStatus"] == "queued" || meta["taskStatus"] == "running" || meta["generationSubmissionState"] == "submitting" {
-			return nil, operations.PreconditionFailed("generation_dependencies_not_ready", "参考素材仍在生成，请等待原任务保存", nil)
-		}
-		key, _ := meta["storageKey"].(string)
-		if !strings.HasPrefix(key, "resource:") {
-			return nil, operations.PreconditionFailed("generation_dependencies_not_ready", "参考素材尚未保存", nil)
-		}
-		resource, err := s.repo.Resource(strings.TrimPrefix(key, "resource:"))
-		if err != nil {
-			return nil, err
-		}
-		if resource.UserID != userID || resource.Status != "ready" {
-			return nil, operations.PreconditionFailed("generation_dependencies_not_ready", "参考素材尚未就绪或不属于当前工作区", nil)
-		}
-		kind := fmt.Sprint(node["type"])
-		field := map[string]string{"image": "referenceImages", "video": "referenceVideos", "audio": "referenceAudios"}[kind]
-		if field == "" {
-			return nil, operations.InvalidArg("unsupported_reference", "本次制作只支持已保存的图片、视频和声音参考")
-		}
-		list, _ := input[field].([]any)
-		input[field] = append(list, map[string]any{"id": id, "storageKey": key, "mimeType": resource.MimeType, "width": resource.Width, "height": resource.Height, "durationMs": resource.DurationMs})
-	}
-	return input, nil
+	return operations.BuildGenerationTaskInput(userID, target, nodes, config, s.repo.Resource)
 }

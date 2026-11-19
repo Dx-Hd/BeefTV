@@ -8,6 +8,7 @@ import { WorkspaceState } from "@/components/layout/workspace-state";
 import { PageHeader } from "@/components/layout/workspace-page";
 import { applyFetchedChannelModelCatalog } from "@/lib/channel-model-catalog";
 import { ensureModelProfilesWithUiDefaults } from "@/lib/model-protocols";
+import { isPersonalAccountWorkspace } from "@/lib/runtime-mode";
 import { fetchChannelModels } from "@/services/api/image";
 import { channelHasGenerationCredential, channelHasManagedBeefTVCredential, createModelChannel, defaultBaseUrlForApiFormat, isBuiltinBeefTVChannel, normalizeConfigSnapshot, useConfigStore, type ModelChannel } from "@/stores/use-config-store";
 import { ChannelModelSettings } from "./channel-model-settings";
@@ -59,7 +60,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenModels }: Channel
         setLoadingChannelIds((items) => items.filter((item) => item !== id));
     };
 
-    const userChannels = config.channels.filter((channel) => channel.scope !== "system");
+    const userChannels = config.channels.filter((channel) => channel.scope !== "system" && (!isPersonalAccountWorkspace() || (!isBuiltinBeefTVChannel(channel) && !isTopazUpscaleChannel(channel))));
     useEffect(() => {
         let cancelled = false;
         void fetchPluginProviderCatalog("user.custom-channel")
@@ -279,12 +280,13 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenModels }: Channel
                     <Button className="h-10 flex-1 sm:h-8 sm:flex-none" icon={<RefreshCw className="size-4" />} loading={loadingChannelIds.includes("all")} disabled={loadingChannelIds.some((id) => id !== "all") || !userChannels.some(channel => !isTopazUpscaleChannel(channel))} onClick={() => void refreshAllModels()}>
                         拉取全部渠道模型
                     </Button>
-                    <Button type="primary" className="h-10 flex-1 sm:h-8 sm:flex-none" icon={<Plus className="size-4" />} onClick={addChannel}>
+                    <Button type="primary" data-onboarding="add-model-service" className="h-10 flex-1 sm:h-8 sm:flex-none" icon={<Plus className="size-4" />} onClick={addChannel}>
                         添加模型服务
                     </Button>
                     </div>
                 )}
             />
+            {isPersonalAccountWorkspace() ? <p className="mb-3 text-sm text-foreground/65">个人工作区支持公网 HTTPS 模型服务地址。</p> : null}
             {userChannels.length ? (
                 <div className="settings-channel-list space-y-2">
                     {userChannels.map((channel) => {

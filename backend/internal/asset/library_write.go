@@ -84,6 +84,9 @@ func (l *Library) ReplaceUserAssets(userID string, req AssetsSyncRequest) ([]jso
 				if err := scoped.requireOwnedFolder(userID, items[index].FolderID); err != nil {
 					return err
 				}
+				if err := scoped.requireOwnedPrimaryVersion(userID, items[index]); err != nil {
+					return err
+				}
 			}
 			return tx.ReplaceAssets(userID, items)
 		}); err != nil {
@@ -180,6 +183,9 @@ func (l *Library) prepareOwnedAssetWrite(userID string, item model.Asset) (exist
 	if err := l.requireOwnedFolder(userID, item.FolderID); err != nil {
 		return 0, false, err
 	}
+	if err := l.requireOwnedPrimaryVersion(userID, item); err != nil {
+		return 0, false, err
+	}
 	existing, existingErr := l.repo.AssetForUser(userID, item.ID)
 	if existingErr != nil && !isNotFound(existingErr) {
 		return 0, false, existingErr
@@ -203,6 +209,9 @@ func (l *Library) persistPreparedAsset(userID string, item *model.Asset) error {
 	if err := l.requireOwnedFolder(userID, item.FolderID); err != nil {
 		return err
 	}
+	if err := l.requireOwnedPrimaryVersion(userID, *item); err != nil {
+		return err
+	}
 	if err := l.validateOwnedResources(userID, item.PayloadJSON); err != nil {
 		return err
 	}
@@ -216,6 +225,25 @@ func (l *Library) persistPreparedAsset(userID string, item *model.Asset) error {
 		}
 	}
 	return l.repo.UpsertAsset(item)
+}
+
+func (l *Library) requireOwnedPrimaryVersion(userID string, item model.Asset) error {
+	if item.PrimaryVersionID == "" {
+		return nil
+	}
+	if _, err := l.repo.AssetForUser(userID, item.ID); err != nil {
+		if isNotFound(err) {
+			return kernel.BadAuthRequest("素材主版本不属于当前素材")
+		}
+		return err
+	}
+	if _, err := l.repo.AssetVersionForAsset(item.ID, item.PrimaryVersionID); err != nil {
+		if isNotFound(err) {
+			return kernel.BadAuthRequest("素材主版本不属于当前素材")
+		}
+		return err
+	}
+	return nil
 }
 
 func (l *Library) requireOwnedFolder(userID, folderID string) error {

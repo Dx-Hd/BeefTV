@@ -17,6 +17,7 @@ func (s *Service) Get(userID, id string) (*model.Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	task.RetryInputHash = RetryInputHash(*task)
 	s.hydrateProviderRequestID(task)
 	return presentTask(s.deps.Present, *task)
 }
@@ -41,6 +42,7 @@ func (s *Service) FindOperation(userID, projectID, operationID string) (*model.T
 	if task == nil || task.ProjectID != projectID {
 		return nil, kernel.NotFound("尚未找到这次提交的任务")
 	}
+	task.RetryInputHash = RetryInputHash(*task)
 	s.hydrateProviderRequestID(task)
 	return presentTask(s.deps.Present, *task)
 }

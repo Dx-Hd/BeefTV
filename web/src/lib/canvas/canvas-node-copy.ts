@@ -79,6 +79,7 @@ export function isolateCopiedNodeMetadata(node: CanvasNodeData, idMap: ReadonlyM
     metadata.referenceAssetNodeIds = node.metadata?.referenceAssetNodeIds
         ?.map((nodeId) => remapOwnedNodeId(nodeId, idMap))
         .filter((nodeId): nodeId is string => Boolean(nodeId));
+    metadata.imageMaskNodeId = remapReferenceId(node.metadata?.imageMaskNodeId, idMap);
     metadata.videoStartFrameNodeId = remapReferenceId(node.metadata?.videoStartFrameNodeId, idMap);
     metadata.videoEndFrameNodeId = remapReferenceId(node.metadata?.videoEndFrameNodeId, idMap);
     metadata.videoMiddleFrameNodeId = remapReferenceId(node.metadata?.videoMiddleFrameNodeId, idMap);

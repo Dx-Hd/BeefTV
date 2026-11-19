@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -316,6 +317,42 @@ func TestRepeatedStatusStartStopShareHostOwnership(t *testing.T) {
 	}
 	if !strings.Contains(inspect.Body.String(), `"supervisorRunning":true`) {
 		t.Fatalf("共享 Host 应报告运行中: %s", inspect.Body.String())
+	}
+}
+
+func TestHostStopRefusesBusyTeam(t *testing.T) {
+	dataDir := t.TempDir()
+	svc := app.NewLocal(nil, dataDir)
+	owner, err := agentops.EnsureOwnerToken(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status atomic.Int32
+	status.Store(http.StatusConflict)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/host/prepare-team-idle-stop" || r.Header.Get(assistantruntime.InstanceHeader) != "fixture-nonce" {
+			t.Error("unexpected team idle check")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer server.Close()
+	host := assistantruntime.New(assistantruntime.Options{DataDir: dataDir, HostToken: func() string { return "fixture-host-token" }})
+	host.TestingUseOwnedEndpoint(server.URL, "fixture-nonce", "team-only:v1")
+	if _, err := host.EnsureTeam("http://127.0.0.1:18090/api"); err != nil {
+		t.Fatal(err)
+	}
+	router := gin.New()
+	RegisterAgentHostLifecycleRoutes(router.Group("/api"), svc, host)
+	response := lifecycleRequest(router, http.MethodPost, "/api/assistant/host/stop", owner, "{}")
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"reason":"host_busy"`) || !host.Running() {
+		t.Fatalf("busy team stop: %d %s", response.Code, response.Body.String())
+	}
+	status.Store(http.StatusOK)
+	response = lifecycleRequest(router, http.MethodPost, "/api/assistant/host/stop", owner, "{}")
+	if response.Code != http.StatusOK || host.Running() {
+		t.Fatalf("idle team stop: %d %s", response.Code, response.Body.String())
 	}
 }
 

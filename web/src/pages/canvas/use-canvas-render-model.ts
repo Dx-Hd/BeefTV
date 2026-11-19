@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 
 import { buildNodeGenerationInputs, type NodeGenerationInput } from "@/components/canvas/canvas-node-generation";
-import { isFrameNode } from "@/lib/canvas/canvas-frame";
+import { createCollapsedFrameLookup, isFrameNode } from "@/lib/canvas/canvas-frame";
 import { CANVAS_LOD_ENTER_SCREEN_PX, canvasLodTypicalNodeExtent, resolveCanvasLodActive } from "@/lib/canvas/canvas-lod";
 import { prewarmCanvasLodThumbnails } from "@/lib/canvas/canvas-lod-thumbnails";
 import { sameNodeSemanticData } from "@/lib/canvas/canvas-project-domain";
@@ -125,6 +125,7 @@ export function useCanvasRenderModel({
         const batchRoots: CanvasNodeData[] = [];
         const batchMotionById = new Map<string, { x: number; y: number; index: number }>();
         const batchChildIndexByRootId = new Map<string, Map<string, number>>();
+        const collapsedParent = createCollapsedFrameLookup(nodeById);
 
         for (const node of nodes) {
             const rootId = node.metadata?.batchRootId;
@@ -140,13 +141,14 @@ export function useCanvasRenderModel({
                 const children = frameChildrenById.get(parent.id);
                 if (children) children.push(node);
                 else frameChildrenById.set(parent.id, [node]);
-                if (parent.metadata?.frame?.collapsed) renderHiddenNodeIds.add(node.id);
             }
+            const hiddenByFrame = Boolean(collapsedParent(node));
+            if (hiddenByFrame) renderHiddenNodeIds.add(node.id);
 
             if (node.metadata?.isBatchRoot) batchRoots.push(node);
             // 资产托盘与节点渲染共用同一份可视内容：生成结果在资源尚未
             // 完成持久化时可能只有 previewContent，不能因此从“当前画布”中消失。
-            if (node.type === CanvasNodeType.Image && (node.metadata?.content || node.metadata?.previewContent) && !collapsedBatchChildIds.has(node.id) && !(parent && isFrameNode(parent) && parent.metadata?.frame?.collapsed)) {
+            if (node.type === CanvasNodeType.Image && (node.metadata?.content || node.metadata?.previewContent) && !collapsedBatchChildIds.has(node.id) && !hiddenByFrame) {
                 canvasImageNodes.push(node);
             }
         }
@@ -378,6 +380,7 @@ export function useCanvasRenderModel({
         // Store identities, not media/metadata snapshots. A title or task-status
         // update must refresh the endpoints below without rebuilding the grid.
         const geometryById = new Map(geometryNodes.map(node => [node.id, node]));
+        const collapsedParent = createCollapsedFrameLookup(geometryById);
         const entries: CanvasSpatialIndexEntry<IndexedConnection>[] = [];
         const connectionIdsByNodeId = new Map<string, Set<string>>();
         const hiddenByBatch = (node: CanvasNodeData) => {
@@ -389,10 +392,8 @@ export function useCanvasRenderModel({
             const toNode = geometryById.get(connection.toNodeId);
             if (!fromNode || !toNode) return;
             if (hiddenByBatch(fromNode) || hiddenByBatch(toNode)) return;
-            const fromParent = fromNode.parentId ? geometryById.get(fromNode.parentId) : null;
-            const toParent = toNode.parentId ? geometryById.get(toNode.parentId) : null;
-            const displayFrom = fromParent && isFrameNode(fromParent) && fromParent.metadata?.frame?.collapsed ? fromParent : fromNode;
-            const displayTo = toParent && isFrameNode(toParent) && toParent.metadata?.frame?.collapsed ? toParent : toNode;
+            const displayFrom = collapsedParent(fromNode) || fromNode;
+            const displayTo = collapsedParent(toNode) || toNode;
             if (displayFrom.id === displayTo.id) return;
             const left = Math.min(displayFrom.position.x, displayTo.position.x);
             const top = Math.min(displayFrom.position.y, displayTo.position.y);

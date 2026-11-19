@@ -1,17 +1,13 @@
-import { executeWorkspaceOperation } from "@/services/api/operations";
+import { http } from "@/services/api/request";
+import { getTeamCanvasSession, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
 
-/** 后端按 BeefTV 官方算力价格目录算出的单项费用；amount 为 null 表示暂无价格，text 写明原因。 */
+/** 服务端积分估算；amount 为 null 表示当前参数尚未配置积分。 */
 export type CostEstimate = {
     amount: number | null;
-    approx?: boolean;
-    /** 服务端生成的按钮旁紧凑标签；自带 Key 或缺价格表时为空。 */
+    /** 服务端生成的按钮旁积分标签。 */
     label?: string;
-    /** 按实际产出量事后结算（如拆图层、含参考视频）。 */
-    variable?: boolean;
     basis: string;
     text: string;
-    /** 先扣、出账后结算的金额，不计入合计。 */
-    reserve?: number;
 };
 
 export type CostSummary = {
@@ -28,6 +24,7 @@ export type CostEstimateTarget = {
     parameters?: Record<string, string>;
     referenceImages?: number;
     referenceVideos?: number;
+    referenceAudios?: number;
     text?: string;
 };
 
@@ -36,8 +33,13 @@ export type GenerationCostEstimate = {
     summary: CostSummary;
 };
 
-/** 只读估算：不联网、不扣费、不建任务。 */
+/** 只读积分估算，不建任务或扣减积分。 */
 export async function estimateGenerationCost(targets: CostEstimateTarget[], signal?: AbortSignal) {
-    const response = await executeWorkspaceOperation<GenerationCostEstimate>("generation.estimate", { params: { targets } }, signal);
-    return response.result;
+    const team = getTeamCanvasSession();
+    if (team) {
+        const result = await http.post<GenerationCostEstimate>("/team/points/estimate", { targets }, { signal, headers: { Authorization: `Bearer ${team.auth.session}` } });
+        requireCurrentTeamCanvasSession(team);
+        return result;
+    }
+    return http.post<GenerationCostEstimate>("/points/estimate", { targets }, { signal });
 }

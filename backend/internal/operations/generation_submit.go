@@ -9,20 +9,25 @@ import (
 	"strings"
 	"time"
 
+	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/providerpreset"
 )
 
 // GenerationTarget freezes the paid inputs confirmed by the user. Delivered
 // resource IDs may change as dependencies finish; their source node IDs may not.
 type GenerationTarget struct {
-	NodeID           string            `json:"nodeId"`
-	Title            string            `json:"title"`
-	Kind             string            `json:"kind"`
-	ModelKey         string            `json:"modelKey"`
-	Prompt           string            `json:"prompt"`
-	Parameters       map[string]string `json:"parameters"`
-	Metadata         map[string]any    `json:"metadata,omitempty"`
-	ReferenceNodeIDs []string          `json:"referenceNodeIds"`
+	NodeID                string                           `json:"nodeId"`
+	Title                 string                           `json:"title"`
+	Kind                  string                           `json:"kind"`
+	ModelKey              string                           `json:"modelKey"`
+	Prompt                string                           `json:"prompt"`
+	Parameters            map[string]string                `json:"parameters"`
+	Metadata              map[string]any                   `json:"metadata,omitempty"`
+	ReferenceNodeIDs      []string                         `json:"referenceNodeIds"`
+	MaskNodeID            string                           `json:"maskNodeId,omitempty"`
+	ResolvedReferenceKeys map[string]string                `json:"-"` // Set only by the server after ownership and revision checks.
+	TeamSkillContext      *model.TeamMediaSkillContext     `json:"-"`
+	TeamCharacterContext  *model.TeamMediaCharacterContext `json:"-"`
 }
 
 type GenerationAuthorization struct {
@@ -45,7 +50,6 @@ type GenerationOrderTargetView struct {
 	Kind             string            `json:"kind"`
 	Model            string            `json:"model"`
 	ModelKey         string            `json:"modelKey"`
-	Pricing          any               `json:"pricing"`
 	Prompt           string            `json:"prompt"`
 	Parameters       map[string]string `json:"parameters"`
 	Metadata         map[string]any    `json:"metadata,omitempty"`
@@ -69,7 +73,6 @@ type GenerationOrder struct {
 	Kind                string                      `json:"kind"`
 	Model               string                      `json:"model"`
 	ModelKey            string                      `json:"modelKey"`
-	Pricing             any                         `json:"pricing"`
 	Note                string                      `json:"note,omitempty"`
 	NodeIDs             []string                    `json:"nodeIds"`
 	ProductionNodeIDs   []string                    `json:"productionNodeIds,omitempty"`
@@ -102,31 +105,6 @@ type GenerationOrderRecorder interface {
 	LookupGenerationOrder(userID, proposalID string) (*GenerationOrder, error)
 }
 
-func ResolveModelPricing(domain Domain, modelKey string) any {
-	rawKey := strings.TrimSpace(modelKey)
-	shortKey := rawKey
-	channelID := ""
-	if i := strings.Index(rawKey, "::"); i >= 0 {
-		channelID = strings.TrimSpace(rawKey[:i])
-		shortKey = strings.TrimSpace(rawKey[i+2:])
-	}
-	if reader, ok := domain.(ModelCatalogReader); ok {
-		if catalog, err := reader.AgentModelCatalog(); err == nil && catalog != nil {
-			for _, ch := range catalog.Channels {
-				if channelID != "" && ch.ID != channelID {
-					continue
-				}
-				for _, m := range ch.Models {
-					if (m.ModelKey == shortKey || m.ID == shortKey || ch.ID+"::"+m.ModelKey == rawKey) && len(m.VideoPricing) > 0 {
-						return m.VideoPricing
-					}
-				}
-			}
-		}
-	}
-	return "unknown"
-}
-
 func BuildGenerationOrderTargetViews(domain Domain, targets []GenerationTarget) []GenerationOrderTargetView {
 	views := make([]GenerationOrderTargetView, 0, len(targets))
 	for _, target := range targets {
@@ -134,7 +112,6 @@ func BuildGenerationOrderTargetViews(domain Domain, targets []GenerationTarget) 
 		if i := strings.LastIndex(display, "::"); i >= 0 {
 			display = display[i+2:]
 		}
-		pricing := ResolveModelPricing(domain, target.ModelKey)
 		params := target.Parameters
 		if params == nil {
 			params = map[string]string{}
@@ -149,7 +126,6 @@ func BuildGenerationOrderTargetViews(domain Domain, targets []GenerationTarget) 
 			Kind:             target.Kind,
 			Model:            display,
 			ModelKey:         target.ModelKey,
-			Pricing:          pricing,
 			Prompt:           target.Prompt,
 			Parameters:       params,
 			Metadata:         target.Metadata,
@@ -456,7 +432,6 @@ func buildSubmittedExternalOrder(
 		Kind:                kind,
 		Model:               choice.Display,
 		ModelKey:            choice.ModelKey,
-		Pricing:             ResolveModelPricing(ctx.Domain, choice.ModelKey),
 		NodeIDs:             nodeIDs,
 		Targets:             targets,
 		TargetViews:         BuildGenerationOrderTargetViews(ctx.Domain, targets),
@@ -570,10 +545,18 @@ func GenerationTargets(domain Domain, doc map[string]any, ids []string) ([]Gener
 		if count := parameters["count"]; count != "" && count != "1" {
 			return nil, InvalidArg("production_image_count", "整片制作请为每张图片建立独立节点")
 		}
+		maskNodeID := ""
+		if raw, exists := meta["imageMaskNodeId"]; exists && raw != nil {
+			value, ok := raw.(string)
+			if !ok || strings.TrimSpace(value) != value || len(value) > 128 || value == id || (kind != "image" && value != "") {
+				return nil, InvalidArg("invalid_generation_mask", "请选择当前画布中已保存的 PNG 蒙版图片")
+			}
+			maskNodeID = value
+		}
 		refs := graph.references(id, kind)
 		sort.Strings(refs)
 		refs = uniqueTargetIDs(refs)
-		targets = append(targets, GenerationTarget{NodeID: id, Title: dependencyString(n, "title"), Kind: kind, ModelKey: choice.ModelKey, Prompt: prompt, Parameters: parameters, Metadata: metadata, ReferenceNodeIDs: refs})
+		targets = append(targets, GenerationTarget{NodeID: id, Title: dependencyString(n, "title"), Kind: kind, ModelKey: choice.ModelKey, Prompt: prompt, Parameters: parameters, Metadata: metadata, ReferenceNodeIDs: refs, MaskNodeID: maskNodeID})
 	}
 	return targets, nil
 }

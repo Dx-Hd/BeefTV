@@ -1,6 +1,8 @@
 import type { Asset } from "@/stores/use-asset-store";
 import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
-import { http, compactApiParams, type HttpRequestConfig } from "@/services/api/request";
+import { guardedTeamDrawingOperation, type TeamDrawingExportGuard } from "@/lib/canvas/canvas-drawing-guard";
+import { ApiError, http, compactApiParams, type HttpRequestConfig } from "@/services/api/request";
+import { getTeamCanvasSession, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
 
 export type AssetFolder = {
     id: string;
@@ -81,11 +83,35 @@ export function deleteCanvasLibraryFolder(id: string, config?: HttpRequestConfig
     return http.delete<{ id: string }>(`/canvas-folders/${encodeURIComponent(id)}`, config);
 }
 
-export function getCanvasDrawing(canvasId: string, drawingId: string, config?: HttpRequestConfig) {
-    return http.get<{ drawing: CanvasDrawingRecord }>(`/canvas-projects/${encodeURIComponent(canvasId)}/drawings/${encodeURIComponent(drawingId)}`, config);
+function canvasDrawingRequest(canvasId: string, drawingId: string, write: boolean, config?: HttpRequestConfig) {
+    const team = getTeamCanvasSession();
+    if (team && team.canvasId !== canvasId) throw new Error("请从团队页面打开其他画布");
+    if (team && write && team.auth.member.role === "viewer") throw new ApiError("查看成员不能修改绘图", { status: 403 });
+    const base = team ? `/team/canvases/${encodeURIComponent(canvasId)}` : `/canvas-projects/${encodeURIComponent(canvasId)}`;
+    return {
+        path: `${base}/drawings/${encodeURIComponent(drawingId)}`,
+        config: team ? { ...config, headers: { ...config?.headers, Authorization: `Bearer ${team.auth.session}` } } : config,
+        team,
+    };
 }
 
-export function putCanvasDrawing(canvasId: string, drawingId: string, drawing: {
+function validateTeamDrawing(record: CanvasDrawingRecord, drawingId: string, revision?: number) {
+    if (!record || record.drawingId !== drawingId || record.engine !== "excalidraw" || !Number.isSafeInteger(record.revision) || record.revision < 1 || (revision !== undefined && record.revision !== revision)) {
+        throw new Error("团队绘图回执无效，请保留草稿并重新核对");
+    }
+}
+
+export const getCanvasDrawing = guardedTeamDrawingOperation(async (canvasId: string, drawingId: string, config?: HttpRequestConfig, exportGuard?: TeamDrawingExportGuard) => {
+    const request = canvasDrawingRequest(canvasId, drawingId, false, config);
+    const result = await http.get<{ drawing: CanvasDrawingRecord }>(request.path, request.config);
+    if (request.team) {
+        requireCurrentTeamCanvasSession(request.team);
+        validateTeamDrawing(result?.drawing, drawingId);
+    }
+    return result;
+}, (...args) => args[2]);
+
+export const putCanvasDrawing = guardedTeamDrawingOperation(async (canvasId: string, drawingId: string, drawing: {
     drawingId: string;
     engine: "excalidraw";
     revision: number;
@@ -94,13 +120,24 @@ export function putCanvasDrawing(canvasId: string, drawingId: string, drawing: {
     pageCount: number;
     previewResourceId?: string;
     render?: CanvasDrawingRenderRecord;
-}, config?: HttpRequestConfig) {
-    return http.put<{ drawing: CanvasDrawingRecord }>(`/canvas-projects/${encodeURIComponent(canvasId)}/drawings/${encodeURIComponent(drawingId)}`, { drawing }, config);
-}
+}, config?: HttpRequestConfig) => {
+    const request = canvasDrawingRequest(canvasId, drawingId, true, config);
+    return http.put<{ drawing: CanvasDrawingRecord }>(request.path, { drawing }, request.config).then((result) => {
+        if (request.team) {
+            requireCurrentTeamCanvasSession(request.team);
+            validateTeamDrawing(result?.drawing, drawingId, drawing.revision + 1);
+        }
+        return result;
+    });
+});
 
-export function deleteCanvasDrawing(canvasId: string, drawingId: string, config?: HttpRequestConfig) {
-    return http.delete<{ id: string }>(`/canvas-projects/${encodeURIComponent(canvasId)}/drawings/${encodeURIComponent(drawingId)}`, config);
-}
+export const deleteCanvasDrawing = guardedTeamDrawingOperation(async (canvasId: string, drawingId: string, config?: HttpRequestConfig) => {
+    const request = canvasDrawingRequest(canvasId, drawingId, true, config);
+    return http.delete<{ id: string }>(request.path, request.config).then((result) => {
+        if (request.team) requireCurrentTeamCanvasSession(request.team);
+        return result;
+    });
+});
 
 export function moveAssetsToFolder(assetIds: string[], folderId = "", config?: HttpRequestConfig) {
     return http.patch<{ assetIds: string[]; folderId: string }>("/assets/folder", { assetIds, folderId }, config);
@@ -142,12 +179,22 @@ export type CanvasHistoryEntry = {
     contentUpdatedAt: string;
 };
 
+function canvasHistoryRequest(id: string) {
+    const team = getTeamCanvasSession();
+    if (team && team.canvasId !== id) throw new Error("请从团队页面打开其他画布");
+    return team
+        ? { path: `/team/canvases/${encodeURIComponent(id)}/history`, headers: { Authorization: `Bearer ${team.auth.session}` } }
+        : { path: `/canvas-projects/${encodeURIComponent(id)}/history`, headers: undefined };
+}
+
 export function listCanvasHistory(id: string, signal?: AbortSignal) {
-    return http.get<{ snapshots: CanvasHistoryEntry[]; currentRevision: number }>(`/canvas-projects/${encodeURIComponent(id)}/history`, { signal });
+    const request = canvasHistoryRequest(id);
+    return http.get<{ snapshots: CanvasHistoryEntry[]; currentRevision: number }>(request.path, { signal, headers: request.headers });
 }
 
 export function getCanvasHistoryEntry(id: string, snapshotId: string, signal?: AbortSignal) {
-    return http.get<{ snapshot: CanvasHistoryEntry; project: CanvasProject }>(`/canvas-projects/${encodeURIComponent(id)}/history/${encodeURIComponent(snapshotId)}`, { signal });
+    const request = canvasHistoryRequest(id);
+    return http.get<{ snapshot: CanvasHistoryEntry; project: CanvasProject }>(`${request.path}/${encodeURIComponent(snapshotId)}`, { signal, headers: request.headers });
 }
 
 export type CanvasHistoryRestoreSummary = Pick<CanvasProject, "id" | "title" | "createdAt" | "updatedAt"> & {
@@ -155,9 +202,10 @@ export type CanvasHistoryRestoreSummary = Pick<CanvasProject, "id" | "title" | "
 };
 
 export function restoreCanvasHistory(id: string, snapshotId: string, revision: number, config?: HttpRequestConfig) {
+    const request = canvasHistoryRequest(id);
     return http.post<{ project: CanvasHistoryRestoreSummary }>(
-        `/canvas-projects/${encodeURIComponent(id)}/history/${encodeURIComponent(snapshotId)}/restore`,
+        `${request.path}/${encodeURIComponent(snapshotId)}/restore`,
         { revision },
-        config,
+        { ...config, headers: { ...config?.headers, ...request.headers } },
     );
 }

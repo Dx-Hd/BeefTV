@@ -383,6 +383,39 @@ describe("画布连线能力", () => {
         expect(canvasConnectionError(config, nodes, [], { fromNodeId: "video", toNodeId: "target" })).toContain("不能连接参考视频");
     });
 
+    test("Seedance 2.0 合计 12 个素材后拒绝再添加，2.5 为 50 个", () => {
+        for (const [model, total] of [["seedance-2.0", 12], ["seedance-2.5", 50]] as const) {
+            const value = `relay::${model}`;
+            const profile = defaultModelCapabilityConfig("full-video", model);
+            const config: AiConfig = {
+                ...defaultConfig,
+                channels: [{ id: "relay", name: "渠道", baseUrl: "https://api.example.com", apiKey: "test-key", apiFormat: "openai", models: [model], modelProfiles: [{ model, capability: "video", billingMode: "per_second", unitPriceMicrocredits: 1, capabilityConfig: profile, capabilitySource: "user" }] }],
+                models: [value],
+                videoModels: [value],
+                videoModel: value,
+                model: value,
+            };
+            const nodes = [node("target", CanvasNodeType.Config, "video")];
+            const connections: CanvasConnection[] = [];
+            const imageCount = profile.video!.references.maxImages;
+            const audioCount = profile.video!.references.maxAudios;
+            const videoCount = total - imageCount - audioCount;
+            let index = 0;
+            for (const [type, count] of [[CanvasNodeType.Image, imageCount], [CanvasNodeType.Video, videoCount], [CanvasNodeType.Audio, audioCount]] as const) {
+                for (let i = 0; i < count; i += 1) {
+                    const id = `source-${index++}`;
+                    nodes.push(node(id, type));
+                    expect(canvasConnectionError(config, nodes, connections, { fromNodeId: id, toNodeId: "target" })).toBe("");
+                    connections.push({ id: `c-${id}`, fromNodeId: id, toNodeId: "target" });
+                }
+            }
+            expect(connections).toHaveLength(total);
+            const extra = node("extra", CanvasNodeType.Image);
+            nodes.push(extra);
+            expect(canvasConnectionError(config, nodes, connections, { fromNodeId: "extra", toNodeId: "target" })).toContain(`合计最多 ${total} 个`);
+        }
+    });
+
     test("单个角色卡可以连接到音频生成节点", () => {
         const config = policyConfig();
         const character = { ...node("character", CanvasNodeType.Image), metadata: { workflowKind: "character" as const, characterAssetId: "character-asset" } };

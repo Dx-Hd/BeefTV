@@ -1,6 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 
-import { acquireCanvasVideoPreview, CANVAS_VIDEO_PREVIEW_VERSION, canvasVideoPreviewNeedsHydration } from "../src/services/canvas-video-preview";
+import { acquireCanvasVideoPreview, CANVAS_VIDEO_PREVIEW_VERSION, canvasVideoPreviewNeedsHydration, getCachedCanvasVideoPreviewBlob, hasCachedCanvasVideoPreview } from "../src/services/canvas-video-preview";
+import { endTeamCanvasSession, getTeamCanvasSession, startTeamCanvasSession } from "../src/services/team-canvas-session";
 import * as canvasVideoSourceModule from "../src/services/canvas-video-source";
 import { capturePresentedVideoPoster } from "../src/lib/video-poster";
 import { CanvasNodeType, type CanvasNodeData } from "../src/types/canvas";
@@ -98,6 +99,7 @@ test("video preview retries with compatible playback when first poster capture r
     });
     Object.assign(globalThis, {
         window: {
+            location: { origin: "http://fixture.test", search: "" },
             requestIdleCallback: (cb: () => void) => { cb(); return 1; },
             cancelIdleCallback: () => {},
             setTimeout: globalThis.setTimeout.bind(globalThis),
@@ -159,7 +161,51 @@ test("video preview retries with compatible playback when first poster capture r
         expect(preview).not.toBeNull();
         expect(preview?.width).toBe(1280);
         expect(preview?.height).toBe(720);
+
+        const auth = { session: "synthetic-session", member: { id: "member", teamId: "team", login: "fixture", displayName: "测试成员", active: true, role: "editor" as const } };
+        const sharedNode = { metadata: { storageKey: "resource:session-video", content: "/api/resources/session-video/file" } };
+        const first = startTeamCanvasSession(auth, "canvas");
+        const firstLease = acquireCanvasVideoPreview(sharedNode);
+        expect(await firstLease.promise).not.toBeNull();
+        expect(hasCachedCanvasVideoPreview(sharedNode)).toBe(true);
+        expect(getCachedCanvasVideoPreviewBlob(sharedNode)).not.toBeNull();
+        endTeamCanvasSession(first);
+        const second = startTeamCanvasSession(auth, "canvas");
+        expect(hasCachedCanvasVideoPreview(sharedNode)).toBe(false);
+        expect(getCachedCanvasVideoPreviewBlob(sharedNode)).toBeNull();
+        const callsBeforeSecond = acquireCalls.length;
+        const secondLease = acquireCanvasVideoPreview(sharedNode);
+        expect(await secondLease.promise).not.toBeNull();
+        expect(acquireCalls.length).toBe(callsBeforeSecond + 1);
+        firstLease.release();
+        secondLease.release();
+
+        let sourceStarted!: () => void;
+        let finishSource!: (value: { url: string; release: () => void }) => void;
+        let released = false;
+        const started = new Promise<void>((resolve) => { sourceStarted = resolve; });
+        acquireSpy.mockImplementation(() => {
+            sourceStarted();
+            return new Promise((resolve) => { finishSource = resolve; });
+        });
+        const pendingNode = { metadata: { storageKey: "resource:pending-video" } };
+        const pendingLease = acquireCanvasVideoPreview(pendingNode);
+        await started;
+        endTeamCanvasSession(second);
+        const third = startTeamCanvasSession(auth, "canvas");
+        finishSource({ url: "blob:old-session", release: () => { released = true; } });
+        expect(await pendingLease.promise).toBeNull();
+        expect(released).toBe(true);
+        expect(hasCachedCanvasVideoPreview(pendingNode)).toBe(false);
+        pendingLease.release();
+        endTeamCanvasSession(third);
+        (globalThis.window.location as unknown as { search: string }).search = "?editor=1";
+        const noSessionLease = acquireCanvasVideoPreview(sharedNode);
+        expect(await noSessionLease.promise).toBeNull();
+        noSessionLease.release();
     } finally {
+        const active = getTeamCanvasSession();
+        if (active) endTeamCanvasSession(active);
         acquireSpy.mockRestore();
         globalThis.window = originalWindow;
         globalThis.document = originalDocument;

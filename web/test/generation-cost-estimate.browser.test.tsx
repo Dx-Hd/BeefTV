@@ -31,12 +31,13 @@ beforeAll(async () => {
     const js = await bundle.outputs.find((output) => output.path.endsWith(".js"))!.text();
     const css = await productCss();
     server = Bun.serve({
+        hostname: "127.0.0.1",
         port: 0,
         async fetch(req) {
             const path = new URL(req.url).pathname;
             if (path === "/harness.js") return new Response(js, { headers: { "Content-Type": "application/javascript" } });
             if (path === "/harness.css") return new Response(css, { headers: { "Content-Type": "text/css" } });
-            if (path === "/api/ops/generation.estimate") {
+            if (path === "/api/points/estimate") {
                 estimateRequestCount += 1;
                 if (estimateMode === "gate") {
                     await new Promise<void>((resolve) => {
@@ -46,11 +47,8 @@ beforeAll(async () => {
                 return Response.json({
                     code: 0,
                     data: {
-                        operation: "generation.estimate",
-                        result: {
-                            items: [{ amount: 1.8, label: "预计 ¥1.8", basis: "1K ¥1.8/张 × 1 张", text: "预计 ¥1.8（1K ¥1.8/张 × 1 张）" }],
-                            summary: { amount: 1.8, priced: 1, unknown: 0, text: "预计费用：¥1.8" },
-                        },
+                        items: [{ amount: 27, label: "预计 27 积分", basis: "1 秒 × 27 积分/秒", text: "预计 27 积分（1 秒 × 27 积分/秒）；积分扣减尚未启用" }],
+                        summary: { amount: 27, priced: 1, unknown: 0, text: "预计积分：27 积分；积分扣减尚未启用" },
                     },
                 });
             }
@@ -87,17 +85,17 @@ test("切换生成参数时立即清空旧价格、忽略过期慢响应，且�
         await page.evaluate(() => {
             const items = (window as unknown as { __resolvers: Array<{ seconds: string; aborted: boolean; resolve: (v: unknown) => void }> }).__resolvers;
             items.findLast((item) => item.seconds === "4" && !item.aborted)?.resolve({
-                items: [{ amount: 3.9744, approx: true, label: "约 ¥3.97", basis: "4s", text: "约 ¥3.97（720p ¥0.9936/秒 × 4 秒）" }],
-                summary: { amount: 3.97, priced: 1, unknown: 0, approx: true, text: "预计费用：约 ¥3.97" },
+                items: [{ amount: 108, label: "预计 108 积分", basis: "4s", text: "预计 108 积分（720p，4 秒 × 27 积分/秒）" }],
+                summary: { amount: 108, priced: 1, unknown: 0, text: "预计积分：108 积分" },
             });
         });
         const badge = page.getByTestId("generation-cost-badge");
         await badge.waitFor({ state: "visible" });
-        expect(await badge.textContent()).toBe("约 ¥3.97");
+        expect(await badge.textContent()).toBe("预计 108 积分");
 
         await badge.focus();
         await page.getByRole("tooltip").waitFor({ state: "visible" });
-        expect(await page.getByRole("tooltip").textContent()).toContain("720p ¥0.9936/秒 × 4 秒");
+        expect(await page.getByRole("tooltip").textContent()).toContain("720p，4 秒 × 27 积分/秒");
         await page.keyboard.press("Escape");
         await page.getByRole("tooltip").waitFor({ state: "hidden" });
 
@@ -112,8 +110,8 @@ test("切换生成参数时立即清空旧价格、忽略过期慢响应，且�
             const items = (window as unknown as { __resolvers: Array<{ seconds: string; aborted: boolean; resolve: (v: unknown) => void }> }).__resolvers;
             const stale = items.findLast((item) => item.seconds === "6");
             stale?.resolve({
-                items: [{ amount: 5.9616, approx: true, label: "约 ¥5.96", basis: "6s", text: "约 ¥5.96（720p ¥0.9936/秒 × 6 秒）" }],
-                summary: { amount: 5.96, priced: 1, unknown: 0, approx: true, text: "预计费用：约 ¥5.96" },
+                items: [{ amount: 162, label: "预计 162 积分", basis: "6s", text: "预计 162 积分（720p，6 秒 × 27 积分/秒）" }],
+                summary: { amount: 162, priced: 1, unknown: 0, text: "预计积分：162 积分" },
             });
             return stale?.aborted ?? false;
         });
@@ -123,12 +121,12 @@ test("切换生成参数时立即清空旧价格、忽略过期慢响应，且�
         await page.evaluate(() => {
             const items = (window as unknown as { __resolvers: Array<{ seconds: string; aborted: boolean; resolve: (v: unknown) => void }> }).__resolvers;
             items.findLast((item) => item.seconds === "10" && !item.aborted)?.resolve({
-                items: [{ amount: 9.936, approx: true, label: "约 ¥9.94", basis: "10s", text: "约 ¥9.94（720p ¥0.9936/秒 × 10 秒）" }],
-                summary: { amount: 9.94, priced: 1, unknown: 0, approx: true, text: "预计费用：约 ¥9.94" },
+                items: [{ amount: 270, label: "预计 270 积分", basis: "10s", text: "预计 270 积分（720p，10 秒 × 27 积分/秒）" }],
+                summary: { amount: 270, priced: 1, unknown: 0, text: "预计积分：270 积分" },
             });
         });
         await badge.waitFor({ state: "visible" });
-        expect(await badge.textContent()).toBe("约 ¥9.94");
+        expect(await badge.textContent()).toBe("预计 270 积分");
         expect(warnings.filter((line) => line.includes("Focusable") || line.includes("ARIA"))).toEqual([]);
     } finally {
         await page.close();
@@ -160,7 +158,7 @@ test("批量创作表防连点重入并正常确认入队", async () => {
         const dialog = page.getByRole("dialog");
         await dialog.waitFor({ state: "visible" });
         expect(await dialog.count()).toBe(1);
-        expect(await dialog.textContent()).toContain("预计费用：¥1.8");
+        expect(await dialog.textContent()).toContain("预计积分：27 积分；积分扣减尚未启用");
         await page.getByRole("button", { name: /确\s*认\s*生\s*成/ }).click();
         await dialog.waitFor({ state: "hidden" });
         expect(await page.getByTestId("enqueued").textContent()).toBe("[1]");

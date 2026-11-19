@@ -37,6 +37,9 @@ func videoReferencesForOperation(profile *VideoCapabilityConfig, operation strin
 }
 
 func validateVideoReferenceCounts(refs VideoReferenceConfig, input TaskInput) error {
+	if refs.TotalReferences > 0 && len(input.ReferenceImages)+len(input.ReferenceVideos)+len(input.ReferenceAudios) > refs.TotalReferences {
+		return kernel.BadAuthRequest(fmt.Sprintf("当前模型参考素材合计最多支持 %d 个（含图片、视频与音频）", refs.TotalReferences))
+	}
 	if len(input.ReferenceImages) > refs.MaxImages {
 		return kernel.BadAuthRequest(fmt.Sprintf("当前生成模式最多支持 %d 张参考图", refs.MaxImages))
 	}

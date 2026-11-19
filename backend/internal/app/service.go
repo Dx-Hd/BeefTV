@@ -36,14 +36,15 @@ import (
 )
 
 type Service struct {
-	canvasWorkflowMu         sync.Mutex
-	canvasWorkflowLoop       bool
-	repo                     *repository.Repository
-	dataDir                  string
-	mode                     serviceMode
-	cancelMu                 sync.Mutex
-	storageMu                sync.Mutex
-	workerRuntimeMu          sync.Mutex
+	canvasWorkflowMu   sync.Mutex
+	canvasWorkflowLoop bool
+	repo               *repository.Repository
+	dataDir            string
+	mode               serviceMode
+	cancelMu           sync.Mutex
+	storageMu          sync.Mutex
+	workerRuntimeMu    sync.Mutex
+	storyboardSkillFence
 	characterTaskMu          sync.Mutex
 	activeCancels            map[string]context.CancelFunc
 	fileQuotaService         *localasset.FileQuota
@@ -90,7 +91,7 @@ type Service struct {
 	playbackOnce             sync.Once
 	depthCapture             *depthcapture.Service
 	depthCaptureOnce         sync.Once
-	beefTV                  *beeftv.Service
+	beefTV                   *beeftv.Service
 	generationDeliveryMedia  taskdelivery.Media
 	generationDelivery       *taskdelivery.Deliverer
 	deliveryMu               sync.Mutex
@@ -117,18 +118,7 @@ type Service struct {
 const taskWorkerConcurrency = 3
 const taskLogPayloadLimit = 4000
 
-type CreateTaskRequest struct {
-	ProjectID      string         `json:"projectId"`
-	Type           string         `json:"type"`
-	Operation      string         `json:"operation"`
-	Prompt         string         `json:"prompt"`
-	Provider       string         `json:"provider"`
-	Model          string         `json:"model"`
-	LogicalModelID string         `json:"logicalModelId"`
-	Input          map[string]any `json:"input"`
-	TraceID        string         `json:"-"`
-	RequestID      string         `json:"-"`
-}
+type CreateTaskRequest = localtask.CreateRequest
 
 type TaskListOptions = localtask.ListOptions
 

@@ -13,6 +13,7 @@ import (
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/platform"
 	"infinite-canvas/backend/internal/repository"
+	localtask "infinite-canvas/backend/internal/task"
 	"io"
 	"net"
 	"net/http"
@@ -36,12 +37,16 @@ type AttemptContext struct{}
 type TaskContext struct{}
 
 type WireRequest struct {
-	ChannelID      string
-	URL            string
-	Header         http.Header
-	Body           []byte
-	ReplayProtocol string
-	MediaType      string
+	ChannelID             string
+	URL                   string
+	Header                http.Header
+	Body                  []byte
+	ReplayProtocol        string
+	MediaType             string
+	TeamChargeFingerprint string
+	TeamTaskInputHash     string                           `json:",omitempty"`
+	TeamSkillContext      *model.TeamMediaSkillContext     `json:",omitempty"`
+	TeamCharacterContext  *model.TeamMediaCharacterContext `json:",omitempty"`
 }
 
 func (s *Service) ValidateImageTaskRetry(task *model.Task) error {
@@ -183,6 +188,12 @@ func (s *Service) ShouldDeferImageRecovery(task model.Task, taskErr error, provi
 	if task.Type != "canvas_image" || errors.Is(taskErr, context.Canceled) || imageTaskEnded(taskErr) {
 		return false
 	}
+	// A confirmed missing original must reach the retrievable failure state;
+	// otherwise the worker keeps polling forever and no user can request the
+	// authorized original-key recovery. Background recovery still queries it.
+	if beeftv.IsMediaTaskNotFound(taskErr) {
+		return false
+	}
 	attempt, err := s.repo.LatestRouteAttempt(task.ID)
 	if err != nil {
 		return false
@@ -320,7 +331,27 @@ func PrepareImageSubmission(s *Service, req *http.Request) (*model.ImageSubmissi
 		}
 		mediaType = envelope.MediaType
 	}
-	raw, err := json.Marshal(WireRequest{ChannelID: channelID, URL: req.URL.String(), Header: header, Body: body, ReplayProtocol: protocol, MediaType: mediaType})
+	wire := WireRequest{ChannelID: channelID, URL: req.URL.String(), Header: header, Body: body, ReplayProtocol: protocol, MediaType: mediaType}
+	if managed {
+		wire.TeamChargeFingerprint = generation.TeamManagedChargeFingerprint(req.Context())
+		wire.TeamSkillContext, wire.TeamCharacterContext, err = s.teamMediaContexts(task)
+		if err != nil {
+			return nil, true, err
+		}
+		if wire.TeamCharacterContext != nil {
+			stored, err := s.repo.TaskForUser(task.UserID, task.ID)
+			if err != nil || stored == nil || !s.sameManagedTaskInput(*stored, task) {
+				return nil, true, errTeamMediaAdmission
+			}
+			wire.TeamTaskInputHash = managedTaskInputHash(stored.InputJSON)
+		}
+	}
+	if !managed {
+		if _, err := s.admitTeamImage(req.Context(), task, nil, &wire); err != nil {
+			return nil, true, err
+		}
+	}
+	raw, err := json.Marshal(wire)
 	if err != nil {
 		return nil, true, err
 	}
@@ -329,10 +360,6 @@ func PrepareImageSubmission(s *Service, req *http.Request) (*model.ImageSubmissi
 		return nil, true, err
 	}
 	row = &model.ImageSubmission{AttemptID: attemptID, TaskID: task.ID, UserID: task.UserID, RequestCipher: cipher, CreatedAt: time.Now()}
-	var wire WireRequest
-	if err := json.Unmarshal(raw, &wire); err != nil {
-		return nil, true, err
-	}
 	row.QueryCipher, err = s.ManagedImageQueryCipher(task, wire)
 	if err != nil {
 		return nil, true, err
@@ -387,12 +414,17 @@ func (s *Service) SendImageSubmissionWithMode(ctx context.Context, task model.Ta
 	if managedFrozenImage(task, wire) {
 		return nil, "", imageRecoveryError{errors.New("BeefTV 图片任务只能按原编号查询")}
 	}
+	admission, err := s.admitTeamImage(ctx, task, row, &wire)
+	if err != nil {
+		return nil, "", imageRecoveryError{err}
+	}
 	deadline := time.Now().Add(RecoveryWait)
 	if expires := row.CreatedAt.Add(RecoveryLifetime); expires.Before(deadline) {
 		deadline = expires
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	sendDeadline, _ := ctx.Deadline()
 	initialSendCount := row.SendCount
 	for {
 		if err := ctx.Err(); err != nil {
@@ -414,11 +446,13 @@ func (s *Service) SendImageSubmissionWithMode(ctx context.Context, task model.Ta
 		if !RecoverableImageEndpoint(req) || req.Header.Get("Idempotency-Key") == "" {
 			return nil, "", imageRecoveryError{errors.New("图片恢复记录无效")}
 		}
+		var teamSendToken string
+		var previouslyUncertain bool
 		data, mime, sendErr := send(req, func() error {
 			if err := ctx.Err(); err != nil {
 				return imageRecoveryError{err}
 			}
-			if singleReplay || row.SendCount > 0 || row.ResponseAccepted {
+			if admission != nil || singleReplay || row.SendCount > 0 || row.ResponseAccepted {
 				attempt, err := s.repo.LatestRouteAttempt(task.ID)
 				if err != nil {
 					return imageRecoveryError{err}
@@ -434,11 +468,64 @@ func (s *Service) SendImageSubmissionWithMode(ctx context.Context, task model.Ta
 					return imageRecoveryError{ErrIdentityUnavailable}
 				}
 			}
+			if admission != nil {
+				if admission.workflow {
+					charge, checkCtx, err := s.teamMediaCharge(ctx, task)
+					if err != nil || charge == nil {
+						return imageRecoveryError{errTeamMediaAdmission}
+					}
+					if err := generation.NewTeamPricingGuard(s.repo).CheckTeamWorkflowUnsent(checkCtx, charge); err != nil {
+						return imageRecoveryError{err}
+					}
+					current, err := s.repo.TaskForUser(task.UserID, task.ID)
+					if err != nil || current.RouteRun != task.RouteRun {
+						return imageRecoveryError{errTeamMediaAdmission}
+					}
+					verified, err := s.verifyTeamImageWire(s.runtime.ForTask(ctx, *current), *current, wire)
+					if err != nil || verified == nil || model.TeamGenerationChargeFingerprint(*verified) != admission.fingerprint {
+						return imageRecoveryError{errTeamMediaAdmission}
+					}
+				}
+				teamSendToken = kernel.NewID()
+				expires := sendDeadline.Add(time.Minute)
+				checks := []repository.TeamMediaSendCheck{s.teamMediaSkillSendCheck(ctx, wire.TeamSkillContext), s.teamMediaCharacterSendCheck(ctx, task, wire.TeamCharacterContext)}
+				if localtask.ManualRecovery(ctx) {
+					memberID, sessionHash, ok := localtask.TeamRecoveryActor(ctx)
+					if !ok {
+						teamSendToken = ""
+						return imageRecoveryError{errTeamMediaAdmission}
+					}
+					checks = append(checks, func(tx *gorm.DB, charge model.TeamGenerationCharge) error {
+						if err := localtask.CheckTeamRecoveryCharge(ctx, task, &charge); err != nil {
+							return err
+						}
+						return generation.ValidateTeamManualRecoverySendTx(tx, charge, memberID, sessionHash)
+					})
+				}
+				var err error
+				previouslyUncertain, err = s.repo.ClaimTeamMediaSubmissionSend(row, task, "image", maxSends, admission.fingerprint, admission.expectedInput, admission.promotedCipher, teamSendToken, expires, false, checks...)
+				if err != nil {
+					teamSendToken = ""
+					return imageRecoveryError{err}
+				}
+				if (admission.workflow || wire.TeamCharacterContext != nil) && previouslyUncertain {
+					return imageRecoveryError{errTeamMediaAdmission}
+				}
+				admission.expectedInput, admission.promotedCipher = nil, ""
+				return nil
+			}
 			if err := s.repo.ClaimImageSubmissionSend(row, task.LeaseOwner, maxSends); err != nil {
 				return imageRecoveryError{err}
 			}
 			return nil
 		})
+		releaseTeamSend := func(notSent bool) {
+			if teamSendToken != "" {
+				if err := s.repo.ReleaseTeamMediaSubmissionSend(row, teamSendToken, notSent, previouslyUncertain); err != nil && s.log != nil {
+					_ = s.log(task.UserID, task.ID, "warn", "团队媒体发送标记释放失败，将等待超时", "")
+				}
+			}
+		}
 		if sendErr == nil {
 			if len(data) > 0 && s.repo != nil {
 				if jobID := generation.ExtractBeefTVImageJobID(nil, data); jobID != "" {
@@ -446,8 +533,10 @@ func (s *Service) SendImageSubmissionWithMode(ctx context.Context, task model.Ta
 				}
 			}
 			if err := s.repo.MarkImageSubmissionAccepted(row); err != nil {
+				releaseTeamSend(false)
 				return nil, "", imageRecoveryError{err}
 			}
+			releaseTeamSend(false)
 			if singleReplay {
 				return data, mime, nil
 			} // 自动扫描还需区分 2xx 正文中的业务失败。
@@ -459,6 +548,15 @@ func (s *Service) SendImageSubmissionWithMode(ctx context.Context, task model.Ta
 				return nil, "", imageRecoveryError{err}
 			}
 			return data, mime, nil
+		}
+		var notSent generation.RequestNotSentError
+		definitelyNotSent := errors.As(sendErr, &notSent)
+		releaseTeamSend(definitelyNotSent)
+		if admission != nil && admission.workflow {
+			if definitelyNotSent && !previouslyUncertain {
+				return nil, "", sendErr
+			}
+			return nil, "", imageRecoveryError{sendErr}
 		}
 		if s.repo != nil {
 			var httpErr generation.HTTPError

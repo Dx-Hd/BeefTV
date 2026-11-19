@@ -41,6 +41,7 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatalf("取底层连接失败: %v", err)
 	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 	if err := database.MigrateLocalSchema(db); err != nil {

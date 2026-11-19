@@ -5,7 +5,10 @@ package assistantruntime
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"runtime"
 	"strings"
@@ -31,10 +34,19 @@ type Options struct {
 // Host 是一个助手宿主监督器实例。bootstrap 为每个运行时持有一个；
 // 路由通过 RuntimeDependencies 拿到同一实例，而不是进程级全局变量。
 type Host struct {
-	opts      Options
-	proc      *supervisor
-	lifecycle sync.Mutex
-	closed    bool
+	opts             Options
+	proc             *supervisor
+	lifecycle        sync.Mutex
+	closed           bool
+	teamUsed         bool
+	teamBridgeOwner  *TeamBridge
+	teamBridgeServer *http.Server
+	teamBridgeURL    string
+	teamBridgeToken  string
+}
+
+type TeamBridge struct {
+	Handler http.Handler
 }
 
 func New(opts Options) *Host {
@@ -175,6 +187,42 @@ func (h *Host) Stop() error {
 	return h.proc.stop()
 }
 
+func (h *Host) StopIfTeamIdle() (bool, error) {
+	if h == nil {
+		return true, nil
+	}
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
+	if !h.proc.running() {
+		return true, nil
+	}
+	if h.teamUsed {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		request, err := h.NewChildRequest(ctx, http.MethodPost, "/host/prepare-team-idle-stop", nil)
+		if err != nil {
+			return false, err
+		}
+		client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		response, err := client.Do(request)
+		if err != nil {
+			return false, err
+		}
+		response.Body.Close()
+		if response.StatusCode == http.StatusConflict {
+			return false, nil
+		}
+		if response.StatusCode != http.StatusOK {
+			return false, invalidArg("host_unreachable", "无法确认团队助手空闲")
+		}
+	}
+	if err := h.proc.stop(); err != nil {
+		return false, err
+	}
+	h.teamUsed = false
+	return true, nil
+}
+
 // StopContext 在应用关闭时停止**本 Host 启动的**内置宿主子进程。
 //
 // 只对它自己启动过的进程生效（未启动时是 no-op），不会去清理外接宿主或别人的 PID；
@@ -188,6 +236,11 @@ func (h *Host) StopContext(ctx context.Context) error {
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 	h.closed = true
+	defer func() {
+		if h.teamBridgeServer != nil {
+			_ = h.teamBridgeServer.Close()
+		}
+	}()
 	if !h.proc.running() {
 		return nil
 	}
@@ -235,6 +288,117 @@ func (h *Host) Ensure(provider assistant.Provider, opsURL, desktopToken string, 
 		return false, startErr
 	}
 	return true, nil
+}
+
+func (h *Host) RestartIfIdle(provider assistant.Provider, opsURL, desktopToken string, force bool) (bool, error) {
+	if h == nil {
+		return false, invalidArg("host_command_missing", "未配置宿主启动命令")
+	}
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
+	config, configured := h.EffectiveConfig()
+	if !configured || strings.TrimSpace(config.HostCommand) == "" {
+		return false, invalidArg("host_command_missing", "未配置宿主启动命令")
+	}
+	state := h.proc.state()
+	if state.Running {
+		if !force && state.Fingerprint == provider.Fingerprint() {
+			return false, nil
+		}
+		if h.teamUsed {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			request, err := h.NewChildRequest(ctx, http.MethodPost, "/host/prepare-idle-restart", nil)
+			if err != nil {
+				return false, err
+			}
+			client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			response, err := client.Do(request)
+			if err != nil {
+				return false, err
+			}
+			response.Body.Close()
+			if response.StatusCode == http.StatusConflict {
+				return false, nil
+			}
+			if response.StatusCode != http.StatusOK {
+				return false, invalidArg("host_unreachable", "无法确认助手宿主空闲")
+			}
+		}
+		if err := h.proc.stop(); err != nil {
+			return false, err
+		}
+		h.teamUsed = false
+	}
+	if err := h.startOwned(config, provider, opsURL, desktopToken); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (h *Host) EnsureTeamBridge(bridge *TeamBridge) (string, string, error) {
+	if h == nil || bridge == nil || bridge.Handler == nil {
+		return "", "", invalidArg("host_unreachable", "团队助手连接不可用")
+	}
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
+	if h.closed {
+		return "", "", invalidArg("host_stopping", "应用正在退出，不能启动助手宿主")
+	}
+	if h.teamBridgeServer != nil {
+		if h.teamBridgeOwner != bridge {
+			return "", "", invalidArg("host_unreachable", "团队助手连接不匹配")
+		}
+		return h.teamBridgeURL, h.teamBridgeToken, nil
+	}
+	token, err := randomNonce()
+	if err != nil {
+		return "", "", err
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", "", err
+	}
+	handler := bridge.Handler
+	server := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		values := r.Header.Values("X-Beeftv-Team-Bridge")
+		if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte(token)) != 1 {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})}
+	h.teamBridgeOwner, h.teamBridgeServer = bridge, server
+	h.teamBridgeURL, h.teamBridgeToken = "http://"+listener.Addr().String(), token
+	go func() { _ = server.Serve(listener) }()
+	return h.teamBridgeURL, h.teamBridgeToken, nil
+}
+
+func (h *Host) EnsureTeam(opsURL string) (bool, error) {
+	if h == nil {
+		return false, invalidArg("host_command_missing", "未配置宿主启动命令")
+	}
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
+	if h.closed {
+		return false, invalidArg("host_stopping", "应用正在退出，不能启动助手宿主")
+	}
+	if h.proc.running() {
+		h.teamUsed = true
+		return false, nil
+	}
+	config, configured := h.EffectiveConfig()
+	if !configured || strings.TrimSpace(config.HostCommand) == "" {
+		return false, invalidArg("host_command_missing", "未配置宿主启动命令")
+	}
+	err := h.proc.startOwned(config, "team-only:v1", h.readyTimeout(), func(port int, nonce, listenFD string) []string {
+		env := h.buildEnv(assistant.Provider{}, childPin{Port: port, Nonce: nonce, ListenFD: listenFD, Lifetime: true, OpsURL: opsURL})
+		return setEnvValue(env, "BEEFTV_AGENT_TEAM_ONLY", "1")
+	}, h.hostToken())
+	if err == nil {
+		h.teamUsed = true
+	}
+	return err == nil, err
 }
 
 func (h *Host) startOwned(config HostConfig, provider assistant.Provider, opsURL, desktopToken string) error {

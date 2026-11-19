@@ -429,6 +429,134 @@ test("Scenario 10: 按 Tab 补全角色引用时保留角色名", async () => {
     expect(promptText.split("唐妙菱").length - 1).toBe(1);
 }, 30000);
 
+async function videoGraph() {
+    return JSON.parse((await page.locator("#video-graph").textContent()) || "{}");
+}
+
+async function resetVideoGraph() {
+    await page.locator("#reset-video-replacement").click();
+}
+
+test("video chips render numbered previews and update when numbered display is toggled", async () => {
+    await resetVideoGraph();
+    const editor = page.getByRole("textbox", { name: "video-replacement-editor" });
+    const oldChip = editor.locator('[data-mention-reference-id="old"]').first();
+    expect(await oldChip.innerText()).toBe("图片1");
+    expect(await oldChip.locator("img").count()).toBe(1);
+    expect(await oldChip.getAttribute("title")).not.toContain("旧参考图");
+    await page.locator("#toggle-numbered").click();
+    expect(await oldChip.textContent()).toBe("@旧参考图");
+    await page.locator("#toggle-numbered").click();
+    expect(await oldChip.innerText()).toBe("图片1");
+    expect(await oldChip.locator("img").count()).toBe(1);
+}, 15000);
+
+test("a new preview updates a numbered chip without replacing the editor selection or prompt", async () => {
+    await resetVideoGraph();
+    const editor = page.getByRole("textbox", { name: "video-replacement-editor" });
+    const oldChip = editor.locator('[data-mention-reference-id="old"]').first();
+    const before = await videoGraph();
+    await editor.focus();
+    await oldChip.evaluate((element) => { (window as unknown as { savedChip: Element }).savedChip = element; });
+    await page.locator("#update-video-preview").evaluate((button) => (button as HTMLButtonElement).click());
+    await page.waitForFunction(() => document.querySelector('[data-mention-reference-id="old"] img')?.getAttribute("src")?.startsWith("data:image/svg+xml"));
+    expect(await oldChip.evaluate((element) => element === (window as unknown as { savedChip: Element }).savedChip)).toBe(true);
+    expect(await editor.evaluate((element) => document.activeElement === element)).toBe(true);
+    expect((await videoGraph()).nodes.find((node: { id: string }) => node.id === "video")).toEqual(before.nodes.find((node: { id: string }) => node.id === "video"));
+    expect(await oldChip.textContent()).toBe("图片1");
+}, 15000);
+
+test("clicking a video reference opens choices and cancellation or choosing itself leaves the graph unchanged", async () => {
+    await resetVideoGraph();
+    const editor = page.getByRole("textbox", { name: "video-replacement-editor" });
+    const oldChip = editor.locator('[data-mention-reference-id="old"]').first();
+    const menu = page.locator("[data-canvas-resource-mention-menu]");
+    const before = await videoGraph();
+    await oldChip.click();
+    await menu.waitFor({ state: "visible" });
+    expect(await menu.locator(".canvas-resource-mention-item", { hasText: "已连接图" }).count()).toBe(1);
+    expect(await menu.locator(".canvas-resource-mention-item", { hasText: "新参考图" }).count()).toBe(1);
+    expect(await menu.locator(".canvas-resource-mention-item", { hasText: "道具钥匙" }).count()).toBe(1);
+    await menu.getByRole("button", { name: "取消重新选择" }).click();
+    await menu.waitFor({ state: "hidden" });
+    expect(await videoGraph()).toEqual(before);
+    await oldChip.click();
+    await menu.locator(".canvas-resource-mention-item", { hasText: "旧参考图" }).click();
+    await menu.waitFor({ state: "hidden" });
+    expect(await videoGraph()).toEqual(before);
+    await oldChip.click();
+    const search = menu.getByRole("textbox", { name: "搜索引用素材" });
+    await search.fill("没有这个素材");
+    await search.press("Escape");
+    await menu.waitFor({ state: "hidden" });
+    expect(await videoGraph()).toEqual(before);
+    await oldChip.click();
+    await page.locator("#reset-video-replacement").click();
+    await menu.waitFor({ state: "hidden" });
+    expect(await videoGraph()).toEqual(before);
+}, 20000);
+
+test("selecting an already connected source replaces every affected prompt without duplicate edges", async () => {
+    await resetVideoGraph();
+    const editor = page.getByRole("textbox", { name: "video-replacement-editor" });
+    await editor.locator('[data-mention-reference-id="old"]').first().click();
+    await page.locator("[data-canvas-resource-mention-menu] .canvas-resource-mention-item", { hasText: "已连接图" }).click();
+    const graph = await videoGraph();
+    expect(graph.connections.filter((edge: { fromNodeId: string }) => edge.fromNodeId === "connected")).toHaveLength(1);
+    expect(graph.connections.some((edge: { fromNodeId: string }) => edge.fromNodeId === "old")).toBe(false);
+    expect(graph.nodes.find((node: { id: string }) => node.id === "video").metadata.composerContent).toBe("@[node:connected] @[node:connected] @[node:connected] @图片1");
+    expect(graph.nodes.find((node: { id: string }) => node.id === "config").metadata.composerContent).toBe("@[node:connected] @图片1");
+    expect(graph.nodes.find((node: { id: string }) => node.id === "other-video").metadata.composerContent).toBe("@[node:connected]");
+    expect(await editor.locator('[data-mention-reference-id="connected"]').first().innerText()).toBe("图片1");
+}, 15000);
+
+test("a disconnected reference chip can be clicked and replaced", async () => {
+    await resetVideoGraph();
+    await page.locator("#disconnect-video-reference").click();
+    const editor = page.getByRole("textbox", { name: "video-replacement-editor" });
+    const invalid = editor.locator('.canvas-resource-inline-mention.is-invalid').first();
+    expect(await invalid.textContent()).toBe("!图片1");
+    expect(await invalid.locator("img").count()).toBe(1);
+    await invalid.click();
+    await page.locator("[data-canvas-resource-mention-menu] .canvas-resource-mention-item", { hasText: "新参考图" }).click();
+    const graph = await videoGraph();
+    expect(graph.connections.find((edge: { id: string }) => edge.id === "added-edge")).toMatchObject({ fromNodeId: "next", toNodeId: "config" });
+    expect(graph.nodes.find((node: { id: string }) => node.id === "video").metadata.composerContent).toBe("@[node:next]和@[node:next]");
+    expect(await editor.locator('[data-mention-reference-id="next"]').count()).toBe(2);
+}, 15000);
+
+test("replacement can move between an unconnected node and library assets", async () => {
+    await resetVideoGraph();
+    const editor = page.getByRole("textbox", { name: "video-replacement-editor" });
+    const item = (name: string) => page.locator("[data-canvas-resource-mention-menu] .canvas-resource-mention-item", { hasText: name });
+    await editor.locator('[data-mention-reference-id="old"]').first().click();
+    await item("新参考图").click();
+    let graph = await videoGraph();
+    expect(graph.connections.find((edge: { id: string }) => edge.id === "old-edge").fromNodeId).toBe("next");
+    expect(graph.nodes.find((node: { id: string }) => node.id === "video").metadata.composerContent).toBe("@[node:next] @[node:next] @[node:next] @图片2");
+    await editor.locator('[data-mention-reference-id="next"]').first().click();
+    await item("道具钥匙").click();
+    graph = await videoGraph();
+    expect(graph.connections.some((edge: { fromNodeId: string }) => edge.fromNodeId === "next")).toBe(false);
+    expect(graph.nodes.find((node: { id: string }) => node.id === "video").metadata.composerContent).toBe("@[asset:asset-prop-1] @[asset:asset-prop-1] @[asset:asset-prop-1] @图片1");
+    const assetChip = editor.locator('[data-mention-reference-id="asset:asset-prop-1"]').first();
+    expect(await assetChip.innerText()).toBe("图片2");
+    expect(await assetChip.locator("img").count()).toBe(1);
+    expect(await assetChip.innerText()).not.toContain("道具钥匙");
+    await assetChip.click();
+    await item("生成图片").click();
+    graph = await videoGraph();
+    expect(graph.nodes.find((node: { id: string }) => node.id === "config").metadata.composerContent).toBe("@[asset:asset-img-5] @图片1");
+    expect(graph.nodes.find((node: { id: string }) => node.id === "other-video").metadata.composerContent).toBe("@[asset:asset-img-5]");
+    await editor.locator('[data-mention-reference-id="asset:asset-img-5"]').first().click();
+    await item("新参考图").click();
+    graph = await videoGraph();
+    expect(graph.connections.find((edge: { id: string }) => edge.id === "added-edge")).toMatchObject({ fromNodeId: "next", toNodeId: "config" });
+    expect(graph.nodes.find((node: { id: string }) => node.id === "video").metadata.composerContent).toBe("@[node:next] @[node:next] @[node:next] @图片1");
+    expect(graph.nodes.find((node: { id: string }) => node.id === "config").metadata.composerContent).toBe("@[node:next] @图片1");
+    expect(graph.nodes.find((node: { id: string }) => node.id === "other-video").metadata.composerContent).toBe("@[node:next]");
+}, 20000);
+
 test("Scenario 11: 输入角色名按 Tab 自动补全引用时保留角色名", async () => {
     const input = page.getByRole("textbox", { name: "autolink-editor" });
     await clearRichEditor(page, input);

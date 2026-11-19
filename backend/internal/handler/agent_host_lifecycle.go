@@ -96,8 +96,13 @@ func RegisterAgentHostLifecycleRoutes(r gin.IRouter, svc ownerCredentialDirs, ho
 		if missingAssistantHost(c, host) {
 			return
 		}
-		if err := host.Stop(); err != nil {
+		stopped, err := host.StopIfTeamIdle()
+		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"code": http.StatusInternalServerError, "reason": "host_stop_failed", "msg": err.Error()})
+			return
+		}
+		if !stopped {
+			c.JSON(http.StatusConflict, gin.H{"code": http.StatusConflict, "reason": "host_busy", "msg": "团队助手仍在处理任务，请稍后重试"})
 			return
 		}
 		ok(c, gin.H{"stopped": true})

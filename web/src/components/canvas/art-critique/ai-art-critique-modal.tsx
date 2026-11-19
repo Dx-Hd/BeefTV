@@ -1,5 +1,6 @@
+import { useTeamCanvasMediaUrl } from "@/components/cached-resource-image";
 import { canvasThemes } from "@/lib/canvas-theme";
-import { Button, Tag } from "antd";
+import { Button, Select, Tag } from "antd";
 import { AppModal } from "@/components/ui/product/app-modal";
 import { EmptyState } from "@/components/ui/product/empty-state";
 import { ArrowLeft, ArrowRight, CheckCircle2, ChevronDown, ChevronRight, Copy, FileText, Image as ImageIcon, LoaderCircle, RefreshCw, Sparkles, Target, X } from "lucide-react";
@@ -22,17 +23,20 @@ import {
     type ArtCritiqueReport,
 } from "@/lib/art-critique/contracts";
 import { ART_CRITIQUE_CATEGORY_COLORS, ART_CRITIQUE_SEVERITY_COLORS, layoutArtCritiqueLabels, repairIssueTarget, targetBounds } from "@/lib/art-critique/annotation";
-import { executeArtCritique } from "@/services/art-critique-execution";
+import { executeArtCritique, TEAM_ART_CRITIQUE_UNAVAILABLE } from "@/services/art-critique-execution";
 import { ApprovedToolExecution } from "@/services/approved-tool-execution";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { resolveImageUrl } from "@/services/image-storage";
+import { isTeamCanvasContext } from "@/services/team-canvas-session";
 import { modelOptionLabel, useEffectiveConfig } from "@/stores/use-config-store";
 import { usePluginStore } from "@/stores/use-plugin-store";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import type { CanvasNodeData } from "@/types/canvas";
 import { IconButton } from "@/components/ui/base/buttons";
 import { Callout } from "@/components/ui/product/callout";
+import { useTeamArtCritique } from "./use-team-art-critique";
+import { TeamArtCritiqueApproval } from "./team-art-critique-approval";
 
 type AiArtCritiqueModalProps = {
     startRequestId?: string;
@@ -68,12 +72,18 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
     const configuredCritiqueModelLabel = selectedCritiqueModel ? modelOptionLabel(effectiveConfig, selectedCritiqueModel) : "未配置文本/视觉理解模型";
     const enabled = usePluginStore((state) => state.pluginStates[ART_CRITIQUE_PLUGIN_ID]?.effectiveEnabled ?? (ART_CRITIQUE_PLUGIN_ID in state.runtimeStatuses ? state.runtimeStatuses[ART_CRITIQUE_PLUGIN_ID] === "enabled" : Boolean(state.installations.find((item) => item.manifest.id === ART_CRITIQUE_PLUGIN_ID)?.enabled)));
     const input = useMemo(() => { const images = upstreamNodes.filter(isArtCritiqueImageInput); return images.length === 1 ? images[0] : undefined; }, [upstreamNodes]);
-    const state = node?.metadata?.artCritique || createDefaultArtCritiqueState();
+    const teamContext = isTeamCanvasContext();
+    const team = useTeamArtCritique(open && teamContext, node, input);
+    const verifiedTeamState = team.report.status === "verified" || team.report.status === "stale" ? team.report.state : undefined;
+    const state = teamContext ? verifiedTeamState || createDefaultArtCritiqueState() : node?.metadata?.artCritique || createDefaultArtCritiqueState();
     const currentFingerprint = input ? artCritiqueSourceFingerprint(input) : "";
-    const stale = Boolean(state.report && currentFingerprint && state.report.sourceFingerprint !== currentFingerprint);
+    const stale = Boolean(state.report && currentFingerprint && state.report.sourceFingerprint !== currentFingerprint) || (teamContext && team.report.status === "stale");
     const visibleState: ArtCritiqueNodeState = stale && state.status !== "running" ? { ...state, status: "stale" } : state;
-    const [previewUrl, setPreviewUrl] = useState("");
-    const [running, setRunning] = useState(false);
+    const [personalPreviewUrl, setPersonalPreviewUrl] = useState("");
+    const teamPreviewUrl = useTeamCanvasMediaUrl(open ? input?.metadata?.storageKey : undefined, open ? input?.metadata?.content || input?.metadata?.previewContent || "" : "");
+    const previewUrl = teamContext ? teamPreviewUrl : personalPreviewUrl;
+    const [personalRunning, setRunning] = useState(false);
+    const running = teamContext ? team.running : personalRunning;
     const [activeStage, setActiveStage] = useState<ArtCritiquePipelineStage>();
     const [localError, setLocalError] = useState("");
     const [filter, setFilter] = useState<ArtCritiqueCategory | "all">("all");
@@ -87,23 +97,24 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
     currentRunTargetRef.current = `${getActiveUserScope()}:${node?.id || ""}:${currentFingerprint}`;
 
     useEffect(() => {
+        if (teamContext) return;
         if (!open || !input) {
-            setPreviewUrl("");
+            setPersonalPreviewUrl("");
             return;
         }
         let cancelled = false;
         const source = input.metadata?.content || input.metadata?.previewContent || "";
         void resolveImageUrl(input.metadata?.storageKey, source, { cacheMiss: true })
             .then((url) => {
-                if (!cancelled) setPreviewUrl(url);
+                if (!cancelled) setPersonalPreviewUrl(url);
             })
             .catch(() => {
-                if (!cancelled) setPreviewUrl(source);
+                if (!cancelled) setPersonalPreviewUrl(source);
             });
         return () => {
             cancelled = true;
         };
-    }, [input, open]);
+    }, [input, open, teamContext]);
 
     useEffect(() => {
         setSelectedIssueId(null);
@@ -117,7 +128,8 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
 
     useEffect(() => () => abortRef.current?.abort(), []);
     useEffect(() => () => abortRef.current?.abort(), [node?.id, currentFingerprint]);
-    useEffect(() => { if (!enabled) abortRef.current?.abort(); }, [enabled]);
+    useEffect(() => { if (!enabled || teamContext) abortRef.current?.abort(); }, [enabled, teamContext]);
+    useEffect(() => { if (teamContext) onRunningChange?.(team.running); }, [teamContext, team.running, onRunningChange]);
 
     const issues = visibleState.report?.issues || [];
     const reportOptions = visibleState.report?.options || [];
@@ -136,6 +148,7 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
 
     const close = () => {
         abortRef.current?.abort();
+        team.stop();
         onClose();
     };
 
@@ -153,6 +166,12 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
 
     const runReview = async (resume = false) => {
         if (abortRef.current) return;
+        if (isTeamCanvasContext()) {
+            if (!teamContext) setLocalError(TEAM_ART_CRITIQUE_UNAVAILABLE);
+            else if (!enabled) setLocalError("插件尚未启用，请先到插件管理中开启 AI 审美批改");
+            else await team.run();
+            return;
+        }
         if (!node || !input) {
             setLocalError("请连接且仅连接一张已有图片");
             return;
@@ -269,19 +288,19 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
         }
     };
 
-    const progressStage = activeStage || visibleState.analysisStage || "preparing";
+    const progressStage = (teamContext ? team.stage : activeStage) || visibleState.analysisStage || "preparing";
     const displayedModelLabel = visibleState.report?.modelLabel || configuredCritiqueModelLabel;
     useEffect(() => {
-        if (!open || !node || !startRequestId || running || startedRequestRef.current === startRequestId) return;
+        if (!open || !node || !startRequestId || running || (teamContext && (team.loading || !team.modelKey)) || startedRequestRef.current === startRequestId) return;
         startedRequestRef.current = startRequestId;
         void runReview(Boolean(!restartRequested && state.executionRunId && state.status !== "completed" && state.sourceFingerprint === currentFingerprint && state.lastRunModel === selectedCritiqueModel));
-    }, [open, node?.id, startRequestId, running]);
+    }, [open, node?.id, startRequestId, running, teamContext, team.loading, team.modelKey]);
 
     const modelStatusLabel = running ? "正在使用" : visibleState.report?.modelLabel ? "报告使用" : selectedCritiqueModel ? "待使用" : "需要配置";
-    const modelStatusColor = selectedCritiqueModel || visibleState.report?.modelLabel ? theme.node.muted : "var(--status-warning)";
-    const modelInlineLabel = selectedCritiqueModel || visibleState.report?.modelLabel ? `${modelStatusLabel} · ${displayedModelLabel}` : "请到设置中选择支持图片理解的文本模型";
+    const modelStatusColor = selectedCritiqueModel || visibleState.report?.modelLabel || (teamContext && team.modelKey) ? theme.node.muted : "var(--status-warning)";
+    const modelInlineLabel = teamContext ? (team.models.find((item) => item.modelKey === team.modelKey)?.displayName || "暂无可用团队模型") : selectedCritiqueModel || visibleState.report?.modelLabel ? `${modelStatusLabel} · ${displayedModelLabel}` : "请到设置中选择支持图片理解的文本模型";
 
-    return (
+    return (<>
         <AppModal
             open={open}
             title={null}
@@ -361,6 +380,9 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
 
                     <aside className="min-h-0 flex-1 overflow-y-auto" data-canvas-wheel-scroll>
                         <div className="flex min-h-full flex-col gap-4 p-4">
+                            {teamContext && team.report.status === "checking" ? <Callout tone="info" title="正在核对团队批改报告">请稍候。</Callout> : null}
+                            {teamContext && (team.report.status === "unverified" || team.report.status === "changed") ? <Callout tone="warning" title="报告尚未核对">请先保存画布并核对原批改记录。</Callout> : null}
+                            {teamContext && team.report.status === "error" ? <Callout tone="error" title="无法核对批改报告">{team.report.message}</Callout> : null}
                             {running || visibleState.status === "running" ? <ArtCritiqueProgress stage={progressStage} theme={theme} /> : null}
                             {draftReportVisible && visibleState.status === "running" && visibleState.report ? (
                                 <Callout tone="info" title="报告初稿已生成">
@@ -377,9 +399,9 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
                                     当前报告针对旧图片生成，请重新批改。
                                 </Callout>
                             ) : null}
-                            {localError || visibleState.errorMessage ? (
+                            {localError || (teamContext && team.error) || visibleState.errorMessage ? (
                                 <Callout tone="error" title="批改失败">
-                                    {localError || visibleState.errorMessage}
+                                    {localError || (teamContext && team.error) || visibleState.errorMessage}
                                 </Callout>
                             ) : null}
 
@@ -465,23 +487,23 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
                             )}
 
                             <div className="sticky bottom-0 z-10 -mx-4 mt-auto flex flex-wrap items-center gap-2 border-t px-4 py-2" style={{ borderColor: theme.node.edge, background: theme.canvas.background }}>
-                                <div className="min-w-0 flex-1 basis-full truncate text-[var(--fs-micro)] sm:basis-auto" title={modelInlineLabel} style={{ color: modelStatusColor }}>
+                                {teamContext && team.models.length ? <Select aria-label="团队批改模型" className="min-w-0 flex-1 basis-full sm:basis-auto" size="small" disabled={running} value={team.modelKey} onChange={team.setModelKey} options={team.models.map((item) => ({ value: item.modelKey, label: item.displayName }))} /> : <div className="min-w-0 flex-1 basis-full truncate text-[var(--fs-micro)] sm:basis-auto" title={modelInlineLabel} style={{ color: modelStatusColor }}>
                                     {modelInlineLabel}
-                                </div>
+                                </div>}
                                 <div className="ml-auto flex shrink-0 items-center gap-2">
                                     {running ? (
-                                        <Button type="text" size="small" onClick={() => abortRef.current?.abort()}>
+                                        <Button type="text" size="small" onClick={() => teamContext ? team.stop() : abortRef.current?.abort()}>
                                             取消分析
                                         </Button>
                                     ) : null}
-                                    {!running && state.executionRunId && state.status !== "completed" && !stale && state.lastRunModel === selectedCritiqueModel ? <Button size="small" disabled={!input || !enabled} onClick={() => void runReview(true)}>继续上次分析</Button> : null}
+                                    {!running && state.executionRunId && state.status !== "completed" && !stale && state.lastRunModel === selectedCritiqueModel ? <Button size="small" disabled={teamContext || !input || !enabled} onClick={() => void runReview(true)}>继续上次分析</Button> : null}
                                     <Button
                                         type="primary"
                                         size="small"
                                         className="shrink-0"
                                         icon={running ? <LoaderCircle className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
                                         loading={running}
-                                        disabled={running || !input || !enabled || !selectedCritiqueModel}
+                                        disabled={running || !input || !enabled || (teamContext ? !team.canEdit || team.loading : !selectedCritiqueModel)}
                                         onClick={() => void runReview()}
                                     >
                                         {visibleState.report ? "重新批改" : "开始批改"}
@@ -493,7 +515,8 @@ export function AiArtCritiqueModal({ node, upstreamNodes, open, onClose, onUpdat
                 </div>
             </div>
         </AppModal>
-    );
+        <TeamArtCritiqueApproval quote={team.approval?.quote} decide={team.decide} />
+    </>);
 }
 
 function ArtCritiqueProgress({ stage, theme }: { stage: ArtCritiquePipelineStage; theme: CanvasTheme }) {

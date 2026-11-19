@@ -4,34 +4,32 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
-	"infinite-canvas/backend/internal/beeftv"
-	"infinite-canvas/backend/internal/generation"
 	"infinite-canvas/backend/internal/modelcatalog"
-	"infinite-canvas/backend/internal/pricing"
+	"infinite-canvas/backend/internal/points"
 )
 
-// EstimateTarget is one planned generation as the canvas would submit it.
 type EstimateTarget struct {
 	ModelKey        string            `json:"modelKey"`
 	Kind            string            `json:"kind"`
 	Parameters      map[string]string `json:"parameters,omitempty"`
 	ReferenceImages int               `json:"referenceImages,omitempty"`
 	ReferenceVideos int               `json:"referenceVideos,omitempty"`
+	ReferenceAudios int               `json:"referenceAudios,omitempty"`
 	Text            string            `json:"text,omitempty"`
 }
 
-type GenerationEstimate struct {
-	Items   []pricing.Estimate `json:"items"`
-	Summary pricing.Summary    `json:"summary"`
+type GenerationEstimate = points.Result
+
+type GenerationPointEstimator interface {
+	Estimate([]points.Target) (points.Result, error)
 }
 
 const maxEstimateTargets = 2000
 
 func registerGenerationEstimateOp(r *Registry) {
-	r.Register(Op{ID: "generation.estimate", Summary: "按已保存的价格目录估算一组生成的费用；不联网、不写入、不建任务，没有价格的项目会写明原因", ReadOnly: true, Scope: ScopeWorkspaceRead,
-		Params: json.RawMessage(`{"type":"object","properties":{"targets":{"type":"array","minItems":1,"maxItems":2000,"items":{"type":"object","properties":{"modelKey":{"type":"string"},"kind":{"type":"string","enum":["image","video","audio"]},"parameters":{"type":"object","additionalProperties":{"type":"string"},"description":"与节点相同的生成参数，如 size、quality、count、vquality、seconds"},"referenceImages":{"type":"integer","minimum":0},"referenceVideos":{"type":"integer","minimum":0},"text":{"type":"string","description":"配音台词"}},"required":["modelKey","kind"]}}},"required":["targets"]}`),
+	r.Register(Op{ID: "generation.estimate", Summary: "按积分配置预估一组生成的积分；不联网、不写入、不建任务", ReadOnly: true, Scope: ScopeWorkspaceRead,
+		Params: json.RawMessage(`{"type":"object","properties":{"targets":{"type":"array","minItems":1,"maxItems":2000,"items":{"type":"object","properties":{"modelKey":{"type":"string"},"kind":{"type":"string","enum":["image","video","audio"]},"parameters":{"type":"object","additionalProperties":{"type":"string"},"description":"与节点相同的生成参数，如 size、quality、count、vquality、seconds"},"referenceImages":{"type":"integer","minimum":0},"referenceVideos":{"type":"integer","minimum":0},"referenceAudios":{"type":"integer","minimum":0},"text":{"type":"string","description":"配音台词"}},"required":["modelKey","kind"]}}},"required":["targets"]}`),
 		Handler: func(ctx *Context, raw json.RawMessage) (any, error) {
 			var args struct {
 				Targets []EstimateTarget `json:"targets"`
@@ -46,75 +44,57 @@ func registerGenerationEstimateOp(r *Registry) {
 				if target.Kind != "image" && target.Kind != "video" && target.Kind != "audio" {
 					return nil, InvalidArg("invalid_kind", "kind 只能是 image、video 或 audio")
 				}
-				if target.ReferenceImages < 0 || target.ReferenceVideos < 0 {
+				if target.ReferenceImages < 0 || target.ReferenceVideos < 0 || target.ReferenceAudios < 0 {
 					return nil, InvalidArg("invalid_params", "参考素材数量不能为负数")
 				}
 			}
-			return EstimateGenerationCost(ctx.Domain, args.Targets), nil
+			return EstimateGenerationCost(ctx.Domain, ctx.Points, args.Targets), nil
 		}})
 }
 
-// EstimateGenerationCost prices planned targets from the saved model catalog.
-// It reads no network, writes nothing and creates no task.
-func EstimateGenerationCost(domain Domain, targets []EstimateTarget) GenerationEstimate {
+func EstimateGenerationCost(domain Domain, estimator GenerationPointEstimator, targets []EstimateTarget) GenerationEstimate {
 	var catalog *modelcatalog.CatalogResponse
 	if reader, ok := domain.(ModelCatalogReader); ok {
 		catalog, _ = reader.AgentModelCatalog()
 	}
-	items := make([]pricing.Estimate, 0, len(targets))
+	items := make([]points.Target, 0, len(targets))
 	for _, target := range targets {
-		items = append(items, estimateTarget(catalog, target))
-	}
-	return GenerationEstimate{Items: items, Summary: pricing.Summarize(items)}
-}
-
-func estimateTarget(catalog *modelcatalog.CatalogResponse, target EstimateTarget) pricing.Estimate {
-	channelID, model, ok := findEstimateModel(catalog, target.ModelKey)
-	if !ok {
-		return pricing.Unknown("找不到这个模型，暂无价格")
-	}
-	table := model.Pricing
-	if table == nil && target.Kind == "video" {
-		table = pricing.FromVideoQuote(model.VideoPricing)
-	}
-	if table == nil {
-		if channelID != beeftv.ChannelID {
-			return pricing.Unknown("自带 Key 的渠道暂无价格，按该渠道实际计费")
+		params := make(map[string]string, len(target.Parameters))
+		for key, value := range target.Parameters {
+			params[key] = value
 		}
-		return pricing.Unknown("这个模型暂无价格")
-	}
-	params := target.Parameters
-	count, _ := strconv.Atoi(strings.TrimSpace(params["count"]))
-	request := pricing.Target{Kind: target.Kind, Count: count, ReferenceImages: target.ReferenceImages, ReferenceVideos: target.ReferenceVideos}
-	capability := estimateCapability(model.CapabilityConfig)
-	switch target.Kind {
-	case "image":
-		var image *modelcatalog.ImageCapabilityConfig
-		if capability != nil {
-			image = capability.Image
-		}
-		request.Size, request.Quality = generation.ManagedImageSizeAndQuality(image, params["size"], params["quality"])
-		request.Layers = params["seedreamMode"] == "layers"
-		// A group request bills each returned image, up to this many.
-		if outputs := generation.SequentialMaxImages(params["seedreamMaxImages"], target.ReferenceImages); outputs > 1 && (image == nil || image.SequentialGeneration.Supported) {
-			request.Count = outputs
-		}
-	case "video":
-		resolution, seconds := params["vquality"], params["seconds"]
-		if capability != nil && capability.Video != nil {
-			if strings.TrimSpace(resolution) == "" {
-				resolution = capability.Video.DefaultResolution
-			}
-			if strings.TrimSpace(seconds) == "" && capability.Video.Duration.Default > 0 {
-				seconds = strconv.Itoa(capability.Video.Duration.Default)
+		if target.Kind == "video" {
+			_, model, found := findEstimateModel(catalog, target.ModelKey)
+			if found {
+				capability := estimateCapability(model.CapabilityConfig)
+				if capability != nil && capability.Video != nil {
+					if strings.TrimSpace(params["size"]) == "" {
+						params["size"] = capability.Video.DefaultRatio
+					}
+					if strings.TrimSpace(params["vquality"]) == "" {
+						params["vquality"] = capability.Video.DefaultResolution
+					}
+					if strings.TrimSpace(params["seconds"]) == "" && capability.Video.Duration.Default > 0 {
+						params["seconds"] = strconv.Itoa(capability.Video.Duration.Default)
+					}
+				}
 			}
 		}
-		request.Resolution = resolution
-		request.Seconds, _ = strconv.ParseFloat(strings.TrimSpace(seconds), 64)
-	case "audio":
-		request.Characters = utf8.RuneCountInString(strings.TrimSpace(target.Text))
+		items = append(items, points.Target{ModelKey: target.ModelKey, Kind: target.Kind, Text: target.Text, Parameters: params, ReferenceImages: target.ReferenceImages, ReferenceVideos: target.ReferenceVideos, ReferenceAudios: target.ReferenceAudios})
 	}
-	return pricing.Quote(table, request)
+	if estimator != nil {
+		result, err := estimator.Estimate(items)
+		if err == nil && len(result.Items) == len(items) {
+			return result
+		}
+	}
+	result := GenerationEstimate{Items: make([]points.Estimate, len(items))}
+	for i := range result.Items {
+		result.Items[i] = points.Estimate{Label: "积分暂不可用", Basis: "无法读取积分配置", Text: "积分暂不可用，请稍后重试"}
+	}
+	result.Summary.Unknown = len(items)
+	result.Summary.Text = "积分暂不可用，请稍后重试"
+	return result
 }
 
 func findEstimateModel(catalog *modelcatalog.CatalogResponse, modelKey string) (string, modelcatalog.PublicChannelModel, bool) {
@@ -158,11 +138,9 @@ func estimateCapability(config map[string]any) *modelcatalog.ModelCapabilityConf
 
 type estimatedGenerationTarget struct {
 	GenerationTarget
-	Estimate pricing.Estimate `json:"estimate"`
+	Estimate points.Estimate `json:"estimate"`
 }
 
-// estimateGenerationTargets describes canvas targets for the estimate. A
-// reference counts as a video when its node generates video.
 func estimateGenerationTargets(nodes map[string]map[string]any, targets []GenerationTarget) []EstimateTarget {
 	result := make([]EstimateTarget, 0, len(targets))
 	for _, target := range targets {
@@ -172,6 +150,7 @@ func estimateGenerationTargets(nodes map[string]map[string]any, targets []Genera
 			case "video":
 				item.ReferenceVideos++
 			case "audio":
+				item.ReferenceAudios++
 			default:
 				item.ReferenceImages++
 			}

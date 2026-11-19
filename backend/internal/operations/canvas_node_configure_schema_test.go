@@ -7,7 +7,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"infinite-canvas/backend/internal/canvas/capability"
 	"infinite-canvas/backend/internal/modelcatalog"
-	"infinite-canvas/backend/internal/pricing"
+	"infinite-canvas/backend/internal/points"
 )
 
 func TestConfigureAdvertisesExecutableMediaDraftFields(t *testing.T) {
@@ -48,6 +48,7 @@ func TestConfigureAdvertisesExecutableMediaDraftFields(t *testing.T) {
 type configuredVideoQuoteProbe struct {
 	*configureProbe
 	catalog *modelcatalog.CatalogResponse
+	service *points.Service
 	order   GenerationOrder
 }
 
@@ -81,6 +82,7 @@ func TestConfiguredVideoProposalFreezesResolutionAndEstimate(t *testing.T) {
 		}},
 	}}}})
 	p.catalog = &catalog
+	p.service = testPointService(t, points.Rate{ModelKey: modelKey, Resolution: "480p", PointsPerSecond: 13, APICostMicros: 250000})
 	registry := &Registry{}
 	registerCanvasNodeConfigureOps(registry)
 	configure, _ := registry.Descriptor("canvas.node.configure")
@@ -99,7 +101,7 @@ func TestConfiguredVideoProposalFreezesResolutionAndEstimate(t *testing.T) {
 	}
 	delete(request, "operationId")
 	raw, _ := json.Marshal(request)
-	ctx := &Context{UserID: "owner", Domain: p}
+	ctx := &Context{UserID: "owner", Domain: p, Points: p.service}
 	if _, err := registry.ops["canvas.node.configure"].Handler(ctx, raw); err != nil {
 		t.Fatal(err)
 	}
@@ -118,8 +120,8 @@ func TestConfiguredVideoProposalFreezesResolutionAndEstimate(t *testing.T) {
 			t.Fatalf("proposal did not freeze configured %s=%s: %v", name, want, parameters)
 		}
 	}
-	estimate := payload["estimate"].(pricing.Summary)
-	if estimate.Amount != 0.7629 || estimate.Unknown != 0 || estimate.Approx {
+	estimate := payload["estimate"].(points.Summary)
+	if estimate.Amount != 65 || estimate.Unknown != 0 {
 		t.Fatalf("proposal did not use the configured resolution: %+v", estimate)
 	}
 	if p.order.CanvasRevision != 5 {

@@ -114,7 +114,7 @@ func (s *Service) deliveryMedia() taskdelivery.Media {
 	if s == nil || strings.TrimSpace(s.dataDir) == "" {
 		return nil
 	}
-	return generationDeliveryMediaAdapter{service: s}
+	return localtask.WithEmotionComposition(generationDeliveryMediaAdapter{service: s}, generationDeliveryMediaAdapter{service: s}.deps())
 }
 
 func modelTaskOutputs(outputs []localtask.CanonicalOutput) []model.TaskOutput {

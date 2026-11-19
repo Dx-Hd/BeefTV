@@ -19,6 +19,8 @@ import { connectWorkflowPromptReference, normalizeWorkflowNodeMentions, remapWor
 import "./canvas-workflow.css";
 import { numberWorkflowNodeTitles } from "@/lib/canvas/workflow-editor";
 import { IMAGE_PROMPT_REVERSE } from "@/lib/prompts";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
+import { useTeamCanvasCatalog } from "@/services/team-canvas-models";
 
 const mediaLabels = { image: "图片", video: "视频", audio: "音频", text: "文本" };
 
@@ -45,6 +47,8 @@ export function CanvasWorkflowEditor({ initial, operations, canvasNodes, canvasC
     const returnToCanvas = useRef(false);
     const [capabilityId, setCapabilityId] = useState<string>();
     const [libraryOpen, setLibraryOpen] = useState(true);
+    const teamSession = getTeamCanvasSession();
+    const teamCatalog = useTeamCanvasCatalog(teamSession);
     const fileInput = useRef<HTMLInputElement>(null);
     const alive = useRef(true);
     useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
@@ -62,6 +66,7 @@ export function CanvasWorkflowEditor({ initial, operations, canvasNodes, canvasC
     const fields = node ? workflowEditableFields(node, operation) : [];
     const modelOptions = operation?.fields.find(field => field.key === "modelOption")?.options || [];
     const videoProfile = modelOptions.find(option => option.value === node?.config?.modelOption)?.capabilities?.video;
+    const imageRates = teamCatalog.imageRates.filter(rate => rate.modelKey === node?.config?.modelOption);
     const capabilities = listCanvasWorkflowCapabilities(operations);
     const capability = capabilities.find(item => item.id === capabilityId);
     const updateNode = (patch: Partial<WorkflowNode>) => { if (selected) commit(current => ({ ...current, definition: { ...current.definition, nodes: current.definition.nodes.map(item => item.id === selected ? { ...item, ...patch } : item) } })); };
@@ -84,7 +89,8 @@ export function CanvasWorkflowEditor({ initial, operations, canvasNodes, canvasC
         const options = operation.fields.find(field => field.key === "modelOption")?.options || [];
         const chosen = options.find(option => mediaType === "video" && option.value === "beeftv::seedance-2.0-fast") || options[0];
         const video = chosen?.capabilities?.video;
-        addNode({title:`生成${mediaLabels[mediaType]}`,role:"operation",mediaType,operationId:operation.id,operationVersion:operation.version,config:{prompt:"",...(chosen ? {modelOption:chosen.value} : {}),...(mediaType === "video" ? {size:video?.defaultRatio || "16:9",vquality:video?.defaultResolution || "480p",videoSeconds:5} : mediaType === "image" ? {size:"1:1"} : {})}});
+        const imageRate = teamSession && mediaType === "image" ? teamCatalog.imageRates.find(rate => rate.modelKey === chosen?.value) : undefined;
+        addNode({title:`生成${mediaLabels[mediaType]}`,role:"operation",mediaType,operationId:operation.id,operationVersion:operation.version,config:{prompt:"",...(chosen ? {modelOption:chosen.value} : {}),...(mediaType === "video" ? {size:video?.defaultRatio || "16:9",vquality:video?.defaultResolution || "480p",videoSeconds:5} : mediaType === "image" ? teamSession ? {size:imageRate?.size || "",quality:imageRate?.quality || ""} : {size:"1:1"} : {})}});
     };
     const connect = (id: string, port: string, source = connecting) => {
         if (!source || readOnly || saving || uploading) return;
@@ -202,7 +208,8 @@ export function CanvasWorkflowEditor({ initial, operations, canvasNodes, canvasC
                         </div> : null}
                         {videoProfile?.references ? <p className="text-sm text-muted-foreground">所选模型：{modelOptions.find(option => option.value === node.config?.modelOption)?.label}；最多 {videoProfile.references.maxVideos || 0} 段参考视频，合计不超过 {videoProfile.references.maxVideoTotalDurationSeconds || "未声明"} 秒。原视频与深度结果分别计入总时长。</p> : null}
                         {fields.map(field => <label key={field.key} className="flex flex-col gap-2 text-sm">{field.label}
-                            {field.key === "modelOption" && workflowOperationId(node).startsWith("generate.") ? <Select aria-label="生成模型" showSearch optionFilterProp="label" value={node.config?.modelOption} options={modelOptions} disabled={readOnly || saving} onChange={value => { const profile = modelOptions.find(option => option.value === value)?.capabilities?.video; updateNode({config:{...node.config, modelOption:value, ...(profile ? {size:profile.defaultRatio || "16:9", vquality:profile.defaultResolution || profile.resolutions?.[0]} : {})}}); }} />
+                            {field.key === "modelOption" && workflowOperationId(node).startsWith("generate.") ? <Select aria-label="生成模型" showSearch optionFilterProp="label" value={node.config?.modelOption} options={modelOptions} disabled={readOnly || saving} onChange={value => { const profile = modelOptions.find(option => option.value === value)?.capabilities?.video; const rate = teamSession && node.mediaType === "image" ? teamCatalog.imageRates.find(item => item.modelKey === value) : undefined; updateNode({config:{...node.config, modelOption:value, ...(profile ? {size:profile.defaultRatio || "16:9", vquality:profile.defaultResolution || profile.resolutions?.[0]} : {}), ...(teamSession && node.mediaType === "image" ? {size:rate?.size || "",quality:rate?.quality || ""} : {})}}); }} />
+                                : teamSession && workflowOperationId(node) === "generate.image" && (field.key === "size" || field.key === "quality") ? <Select aria-label={field.label} placeholder="请选择已配置的定价" value={node.config?.[field.key] || undefined} options={[...new Set(imageRates.filter(rate => field.key === "size" || rate.size === node.config?.size).map(rate => rate[field.key as "size" | "quality"]))].map(value => ({ value, label: value }))} disabled={readOnly || saving} onChange={value => { const rate = field.key === "size" ? imageRates.find(item => item.size === value) : undefined; updateNode({config:{...node.config,[field.key]:value,...(rate ? {quality:rate.quality} : {})}}); }} />
                                 : field.key === "vquality" || field.key === "size" && videoProfile ? <Select aria-label={field.label} value={node.config?.[field.key]} options={(field.key === "vquality" ? videoProfile?.resolutions || [] : videoProfile?.ratios || []).map(value => ({value,label:value}))} disabled={readOnly || saving} onChange={value => updateNode({config:{...node.config,[field.key]:value}})} />
                                 : field.key === "prompt" && workflowOperationId(node) === "image.describe" ? <Input.TextArea aria-label="反推要求" value={String(node.config?.prompt || "")} disabled={readOnly || saving} autoSize={{minRows:3,maxRows:8}} onChange={event => updateNode({config:{...node.config,prompt:event.target.value}})} /> : field.key === "prompt" ? <CanvasResourceMentionTextarea aria-label="工作流提示词" nodeSectionLabel="工作流节点" value={String(node.config?.prompt || "")} references={promptReferences} disabled={readOnly || saving} sendOnEnter={false} includeAssetLibrary={false} placeholder="输入 @ 选择工作流节点" containerClassName="min-h-32 max-h-64 overflow-y-auto rounded-md bg-[var(--bg-secondary)]" className="min-h-32 p-3 text-sm outline-none"
                                 onSelectReference={reference => {

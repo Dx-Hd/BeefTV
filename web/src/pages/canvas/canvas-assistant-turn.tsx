@@ -8,19 +8,20 @@ import { ASSISTANT_PROPOSAL_INVALIDATED_TEXT, ASSISTANT_PROPOSAL_UNDONE_TEXT, ag
 import { ASSISTANT_UNDONE_INCOMPLETE_TEXT, assistantChangeSummary, assistantSkillLabel, assistantChangedNodeIds, assistantOrderTargetLines, assistantProductionProposalParts, assistantProposalText, assistantProposalProgress, assistantScriptProposalLines, assistantScriptResultStatusText, assistantTurnCanContinue, assistantUnresolvedFailures, assistantUndoFailureText, assistantVisibleReply } from "./canvas-assistant-copy";
 import type { CanvasNodeData } from "@/types/canvas";
 import { dismissedProposalKey, type AssistantTurnStatus } from "./use-canvas-assistant";
-import { modelOptionName, resolveModelChannel, useEffectiveConfig } from "@/stores/use-config-store";
-import { portraitPriceLines, seedancePortraitModel } from "@/lib/seedance-portrait";
+import { useEffectiveConfig } from "@/stores/use-config-store";
+import { seedancePortraitModel } from "@/lib/seedance-portrait";
 import { portraitGenerationError } from "@/lib/model-selection";
 import { CanvasAssistantAttachments } from "./canvas-assistant-attachments";
 import { CanvasAssistantOutputs } from "./canvas-assistant-outputs";
 import { CanvasAssistantMediaFacts } from "./canvas-assistant-media-facts";
 import { AssistantReasoning } from "@/components/ai/message-reasoning";
-import { usePluginSlot } from "@/lib/plugins/slot-registry";
+import { usePluginSlot, type SlotContributionEntry } from "@/lib/plugins/slot-registry";
 import { formatAssistantDiagnostics } from "@/services/diagnostics/assistant-diagnostics";
 
 type Props = {
     canvasId?: string;
     sessionId?: string | null;
+    team?: boolean;
     turn: AssistantTurn;
     status?: AssistantTurnStatus;
     handledProposals: Set<string>;
@@ -29,7 +30,7 @@ type Props = {
     runningProposalIds?: ReadonlySet<string>;
     generationDisabled?: boolean;
     onLocate: (nodeIds: string[]) => void;
-    onUndo: (turnId: string) => void;
+    onUndo?: (turnId: string) => void;
     onRunProposal: (proposal: AssistantGenerationProposal, turnId: string) => void;
     onRunScriptProposal?: (proposal: AssistantScriptProposal, turnId: string, alwaysAllowSession: boolean) => void;
     runningScriptProposalIds?: ReadonlySet<string>;
@@ -72,10 +73,18 @@ export function CanvasAssistantUserMessage({ text, selectedCount, continuationId
     );
 }
 
-export function CanvasAssistantTurnView({ turn, canvasId, sessionId, status, handledProposals, proposalFeedback, runningProposalIds, generationDisabled, onLocate, onUndo, onRunProposal, onRunScriptProposal, runningScriptProposalIds, scriptProposalFeedback, onDismissProposal, onContinue, nodes, onCheckResults, reasoningOpen, onReasoningOpenChange }: Props) {
-    const { message } = App.useApp();
+export function CanvasAssistantTurnView(props: Props) {
+    return props.team ? <CanvasAssistantTurnContent {...props} config={null} toolCardEntries={[]} /> : <PersonalAssistantTurn {...props} />;
+}
+
+function PersonalAssistantTurn(props: Props) {
     const config = useEffectiveConfig();
     const toolCardEntries = usePluginSlot("assistant.toolCard");
+    return <CanvasAssistantTurnContent {...props} config={config} toolCardEntries={toolCardEntries} />;
+}
+
+function CanvasAssistantTurnContent({ turn, canvasId, sessionId, team, status, handledProposals, proposalFeedback, runningProposalIds, generationDisabled, onLocate, onUndo, onRunProposal, onRunScriptProposal, runningScriptProposalIds, scriptProposalFeedback, onDismissProposal, onContinue, nodes, onCheckResults, reasoningOpen, onReasoningOpenChange, config, toolCardEntries }: Props & { config: ReturnType<typeof useEffectiveConfig> | null; toolCardEntries: ReadonlyArray<SlotContributionEntry<"assistant.toolCard">> }) {
+    const { message } = App.useApp();
     const summary = assistantChangeSummary(turn.change);
     const changedNodeIds = assistantChangedNodeIds(turn.change);
     const changedCanvasCount = new Set(turn.change?.canvasChanges?.map(item => item.canvasId) || []).size;
@@ -143,7 +152,10 @@ export function CanvasAssistantTurnView({ turn, canvasId, sessionId, status, han
                     </> : null}
                 </div>
             ) : null}
-            {turn.error || turn.cancelled ? <Button size="small" onClick={() => void copyDiagnostics()}>复制排查信息</Button> : null}
+            {!team && (turn.error || turn.cancelled) ? <Button size="small" onClick={() => void copyDiagnostics()}>复制排查信息</Button> : null}
+            {team && turn.teamModelCalls?.length ? <div className="canvas-assistant-feedback" role="status">
+                {turn.teamModelCalls.map(call => <span key={call.callId}>模型调用结果仍在核对，{call.points} 积分暂时保留；请先核对团队积分记录。</span>)}
+            </div> : null}
 
             {failedActions.length > 0 ? (
                 <div className="canvas-assistant-feedback" role="status">
@@ -169,9 +181,9 @@ export function CanvasAssistantTurnView({ turn, canvasId, sessionId, status, han
                                         在画布上查看
                                     </Button>
                                 ) : null}
-                                <Button type="text" size="small" icon={<Undo2 className="size-3.5" />} loading={status?.undoing} onClick={() => onUndo(turn.turnId)}>
+                                {onUndo ? <Button type="text" size="small" icon={<Undo2 className="size-3.5" />} loading={status?.undoing} onClick={() => onUndo(turn.turnId)}>
                                     撤销这一轮
-                                </Button>
+                                </Button> : null}
                             </div>
                             {status?.undoFailure ? <span className="canvas-assistant-meta">{changedCanvasCount > 1 && status.undoFailure === "canvas_changed" ? "其中一个画布后来又改过，这一轮未撤销。" : assistantUndoFailureText(status.undoFailure)}</span> : null}
                         </>
@@ -188,8 +200,7 @@ export function CanvasAssistantTurnView({ turn, canvasId, sessionId, status, han
                 const videoModels = proposal.production
                     ? proposal.production.targets.filter((target) => target.kind === "video").map((target) => target.modelKey)
                     : [selectedModel];
-                const profile = proposal.kind === "video" ? resolveModelChannel(config, selectedModel).modelProfiles?.find((item) => item.model === modelOptionName(selectedModel)) : undefined;
-                const priceError = videoModels.filter((model) => seedancePortraitModel(model)).map((model) => portraitGenerationError(config, model)).find(Boolean) || "";
+                const priceError = config ? videoModels.filter((model) => seedancePortraitModel(model)).map((model) => portraitGenerationError(config, model)).find(Boolean) || "" : "";
                 const running = Boolean(runningProposalIds?.has(proposal.proposalId));
                 const progress = started && nodes ? assistantProposalProgress(proposal, nodes) : null;
                 const awaitingConfirmation = !started && !skipped && !undone && !turn.proposalsInvalidated;
@@ -229,7 +240,7 @@ export function CanvasAssistantTurnView({ turn, canvasId, sessionId, status, han
                         ) : (
                             <>
                                 <div className="canvas-assistant-proposal-lines">
-                                    {assistantProposalText(proposal, portraitPriceLines(profile?.videoPricing), awaitingConfirmation).split("\n").map((part, partIndex) => <div key={partIndex} className={part.length > 80 ? "canvas-assistant-pretty-line" : undefined}>{part}</div>)}
+                                    {assistantProposalText(proposal, awaitingConfirmation).split("\n").map((part, partIndex) => <div key={partIndex} className={part.length > 80 ? "canvas-assistant-pretty-line" : undefined}>{part}</div>)}
                                 </div>
                                 {orderTargetLines.length > 0 ? (
                                     <details className="canvas-assistant-proposal-details">

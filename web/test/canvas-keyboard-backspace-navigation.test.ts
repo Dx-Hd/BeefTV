@@ -69,6 +69,8 @@ function mountHook() {
             deleteNodes: (ids) => { deleted.push(ids); },
             deleteConnection: noop,
             deselectCanvas: noop,
+            duplicateSelectedNodes: noop,
+            createReferenceGroup: noop,
             zoomCanvasIn: noop,
             zoomCanvasOut: noop,
             autoArrangeCanvasNodes: noop,

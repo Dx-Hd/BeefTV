@@ -34,6 +34,8 @@ const resourcesStubPath = join(dir, "api-resources.ts");
 const userScopeStubPath = join(dir, "user-scope.ts");
 const canvasContentStubPath = join(dir, "canvas-content.ts");
 const rebaseStubPath = join(dir, "canvas-document-rebase.ts");
+const canvasReadPath = join(dir, "workspace-canvas-read.ts");
+const canvasComparisonPath = join(dir, "workspace-canvas-comparison.ts");
 
 writeFileSync(storePath, `
 export type CanvasProject = any;
@@ -180,6 +182,14 @@ export const newCanvasCommitOperationId = () => "op";
 export const newCanvasProjectionIdentity = () => "proj-test";
 export const resetCanvasOperationJournalMemory = () => { memory.clear(); };
 `);
+writeFileSync(canvasReadPath, readFileSync(new URL("../src/services/workspace-canvas-read.ts", import.meta.url), "utf8")
+    .replace('"@/services/api/request"', JSON.stringify(pathToFileURL(requestPath).href))
+    .replace('"@/lib/canvas/canvas-content"', JSON.stringify(pathToFileURL(canvasContentStubPath).href)));
+writeFileSync(canvasComparisonPath, readFileSync(new URL("../src/services/workspace-canvas-comparison.ts", import.meta.url), "utf8")
+    .replace('"@/stores/canvas/use-canvas-store"', JSON.stringify(pathToFileURL(storePath).href))
+    .replace('"@/lib/user-scope"', JSON.stringify(pathToFileURL(userScopeStubPath).href))
+    .replace('"@/lib/canvas/canvas-content"', JSON.stringify(pathToFileURL(canvasContentStubPath).href))
+    .replace('"@/lib/canvas/canvas-document-rebase"', JSON.stringify(pathToFileURL(rebaseStubPath).href)));
 writeFileSync(join(dir, "repository.ts"), repositorySource
     .replace('"./canvas-hydration-health"', JSON.stringify(new URL("../src/services/canvas-hydration-health.ts", import.meta.url).href))
     .replace('"@/stores/canvas/use-canvas-store"', JSON.stringify(pathToFileURL(storePath).href))
@@ -191,6 +201,8 @@ writeFileSync(join(dir, "repository.ts"), repositorySource
     .replace('"@/services/canvas-revision-conflict"', JSON.stringify(pathToFileURL(conflictStubPath).href))
     .replace('"@/stores/use-asset-store"', JSON.stringify(pathToFileURL(assetStubPath).href))
     .replace('"@/services/workspace-mode"', JSON.stringify(pathToFileURL(modeStubPath).href))
+    .replaceAll('"@/services/workspace-canvas-read"', JSON.stringify(pathToFileURL(canvasReadPath).href))
+    .replaceAll('"@/services/workspace-canvas-comparison"', JSON.stringify(pathToFileURL(canvasComparisonPath).href))
     .replaceAll('"@/lib/user-scope"', JSON.stringify(pathToFileURL(userScopeStubPath).href))
     .replace('"@/lib/canvas/canvas-content"', JSON.stringify(pathToFileURL(canvasContentStubPath).href))
     .replace('"@/lib/canvas/canvas-document-rebase"', JSON.stringify(pathToFileURL(rebaseStubPath).href))

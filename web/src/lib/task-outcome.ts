@@ -319,16 +319,16 @@ function formatClockTime(timestampMs: number): string {
 
 export function formatReconcileDeadlineCopy(reconcileDeadline?: string, nowMs = Date.now()): string {
     if (!reconcileDeadline?.trim()) {
-        return "BeefTV 正在核对上次提交，请稍候";
+        return "DXTV 正在核对上次提交，请稍候";
     }
     const deadlineMs = Date.parse(reconcileDeadline);
     if (Number.isNaN(deadlineMs)) {
-        return "BeefTV 正在核对上次提交，请稍候";
+        return "DXTV 正在核对上次提交，请稍候";
     }
     if (deadlineMs <= nowMs) {
-        return "BeefTV 正在核对，已超过预计时间，可联系客服";
+        return "DXTV 正在核对，已超过预计时间，可联系客服";
     }
-    return `BeefTV 正在核对上次提交，预计 ${formatClockTime(deadlineMs)} 前有结论`;
+    return `DXTV 正在核对上次提交，预计 ${formatClockTime(deadlineMs)} 前有结论`;
 }
 
 /**
@@ -393,6 +393,8 @@ export function taskOutcomeCopy(outcome?: TaskOutcome | null, nowMs = Date.now()
                 reason = "正在查询并取回上次生成的图片结果";
             } else if (outcome.reason === "provider_result_pending") {
                 reason = "上次任务仍在处理，系统正在自动取回结果";
+            } else if (outcome.reason === "team_character_audio_recovery_pending") {
+                return { badge: "配音待核对", reason: "上次配音的状态尚未确认", action: "请取回原任务", message: "上次配音的状态尚未确认，请取回原任务。" };
             } else if (outcome.reason === "evidence_unavailable") {
                 reason = "正在核实并取回上次生成结果";
             }
@@ -418,7 +420,7 @@ export function taskOutcomeCopy(outcome?: TaskOutcome | null, nowMs = Date.now()
                 }
                 const reason = outcome.reconcileDeadline
                     ? formatReconcileDeadlineCopy(outcome.reconcileDeadline, nowMs)
-                    : "BeefTV 正在核对上次提交，请稍候";
+                    : "DXTV 正在核对上次提交，请稍候";
                 const action = "核对完成前请勿重新生成";
                 return {
                     badge: "正在核对",

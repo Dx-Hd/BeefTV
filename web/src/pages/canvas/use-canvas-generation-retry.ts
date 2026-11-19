@@ -24,15 +24,18 @@ import {
 } from "@/lib/canvas/canvas-project-generation";
 import { isDepthCaptureResultNode } from "@/lib/canvas/canvas-depth-capture";
 import { buildPortraitTexturePrompt } from "@/lib/canvas/canvas-portrait-texture";
+import { pinRetryCharacterReferences, requireRetryCharacterVoice } from "@/lib/canvas/canvas-character-retry";
+import { reconcileImageBatchRoot } from "@/lib/canvas/canvas-image-batch-retry";
 import { resolveCanvasStyleExecution } from "@/lib/canvas/canvas-style-execution";
 import { generationFailureMetadata } from "@/lib/generation-error";
-import { isRegenerateAllowed, isRegenerateBlocked, isRegenerateConfirm, readNodeTaskOutcome, taskOutcomeCopy } from "@/lib/task-outcome";
+import { isRegenerateBlocked, isRegenerateConfirm, readNodeTaskOutcome, taskOutcomeCopy } from "@/lib/task-outcome";
 import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
 import { navigateToSettings } from "@/lib/settings-navigation";
 import type { Skill } from "@/services/api/skills";
 import { skillRuntime, type SkillRuntimeMetadata } from "@/services/skill-runtime";
-import type { GenerationTask } from "@/services/api/task-center";
-import { retryStoredCanvasVideo } from "@/services/canvas-video-retry";
+import { queryGenerationTask, type GenerationTask } from "@/services/api/task-center";
+import { assertStoredCanvasTaskIdentity, authorizeNewCanvasRetry, requireRetryableNewTaskOutcome, retryStoredCanvasGeneration, retryStoredCanvasVideo } from "@/services/canvas-video-retry";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import { resolveImageUrl } from "@/services/image-storage";
 import { resolveModelRequestConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import type { Asset } from "@/stores/use-asset-store";
@@ -52,8 +55,9 @@ type UseCanvasGenerationRetryOptions = {
     startGenerationRequest: (targetNodeId: string, originNodeId: string, runningId?: string, controller?: AbortController) => AbortController;
     finishGenerationRequest: (targetNodeId: string, controller: AbortController) => void;
     bindGenerationTask: (targetNodeId: string, task: GenerationTask) => void;
-    applyGenerationTaskResult: (targetNodeId: string, task: GenerationTask) => Promise<void>;
+    applyGenerationTaskResult: (targetNodeId: string, task: GenerationTask, isNodeOwned?: () => boolean) => Promise<void>;
     regenerateImageBatch: (nodeId: string, prompt: string) => Promise<void>;
+    regenerateTeamNode: (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => Promise<void>;
 };
 
 const NODE_STATUS_LOADING = "loading" as const;
@@ -74,13 +78,14 @@ export function useCanvasGenerationRetry({
     bindGenerationTask,
     applyGenerationTaskResult,
     regenerateImageBatch,
+    regenerateTeamNode,
 }: UseCanvasGenerationRetryOptions) {
     const { message, modal } = App.useApp();
     const effectiveConfig = useEffectiveConfig();
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const projectIdRef = useRef(projectId);
     projectIdRef.current = projectId;
-    const retryingVideos = useRef(new Set<string>());
+    const retryingTasks = useRef(new Set<string>());
 
     return useCallback(
         async (node: CanvasNodeData) => {
@@ -97,9 +102,11 @@ export function useCanvasGenerationRetry({
                 surfaceRetryFailure(node.id, reason, setNodes);
                 return;
             }
-            let storedVideoFallbackError: unknown;
-            let confirmedStoredVideoRetry = false;
-            if (retryMode === "video" && node.metadata?.taskId && node.metadata.status === "error") {
+            if (getTeamCanvasSession()) {
+                await regenerateTeamNode(node.id, retryMode, node.metadata?.composerContent || node.metadata?.prompt || "");
+                return;
+            }
+            if (node.metadata?.taskId && node.metadata.status === "error") {
                 const outcome = readNodeTaskOutcome(node.metadata);
                 if (isRegenerateBlocked(outcome)) {
                     const reason = node.metadata?.errorDetails || taskOutcomeCopy(outcome).message;
@@ -109,32 +116,57 @@ export function useCanvasGenerationRetry({
                 }
                 if (!isRegenerateConfirm(outcome)) {
                     const taskId = node.metadata.taskId;
-                    if (retryingVideos.current.has(taskId)) return;
-                    retryingVideos.current.add(taskId);
+                    const rootId = node.type === CanvasNodeType.Image ? node.metadata.batchRootId || (node.metadata.isBatchRoot ? node.id : undefined) : undefined;
+                    const targets = rootId
+                        ? nodesRef.current.filter((item) => item.metadata?.batchRootId === rootId && item.metadata?.taskId === taskId)
+                        : [node];
+                    if (!targets.length) {
+                        const reason = "原任务的输出节点已变化，请先查看生成历史";
+                        message?.warning?.(reason);
+                        surfaceRetryFailure(node.id, reason, setNodes);
+                        return;
+                    }
+                    if (targets.some((item) => item.metadata?.content || item.metadata?.storageKey)) {
+                        const reason = "该任务已有结果，请先取回原任务，避免重复生成";
+                        message?.warning?.(reason);
+                        surfaceRetryFailure(node.id, reason, setNodes);
+                        return;
+                    }
+                    if (retryingTasks.current.has(taskId)) return;
+                    retryingTasks.current.add(taskId);
                     const requestProjectId = projectId;
                     const controller = startGenerationRequest(node.id, node.id);
                     setRunningNodeId(node.id);
-                    let taskUpdated = false;
+                    const targetIds = targets.map((item) => item.id);
+                    const identity = { projectId, nodeIds: targetIds };
+                    const ownsTarget = (id: string) => nodesRef.current.some((item) => item.id === id && item.metadata?.taskId === taskId);
                     try {
-                        const task = await retryStoredCanvasVideo(taskId, controller.signal, (update) => {
-                            taskUpdated = true;
-                            if (projectIdRef.current === requestProjectId) bindGenerationTask(node.id, update);
-                        });
-                        if (projectIdRef.current === requestProjectId && !controller.signal.aborted) await applyGenerationTaskResult(node.id, task);
+                        const onTaskUpdate = (update: GenerationTask) => {
+                            if (projectIdRef.current === requestProjectId && !controller.signal.aborted) {
+                                const root = rootId && nodesRef.current.find((item) => item.id === rootId && item.metadata?.taskId === taskId && !item.metadata?.content && !item.metadata?.storageKey);
+                                if (root) bindGenerationTask(root.id, update);
+                                targetIds.filter(ownsTarget).forEach((id) => bindGenerationTask(id, update));
+                            }
+                        };
+                        const task = retryMode === "video"
+                            ? await retryStoredCanvasVideo(taskId, controller.signal, onTaskUpdate, undefined, identity)
+                            : await retryStoredCanvasGeneration(taskId, retryMode, controller.signal, onTaskUpdate, identity);
+                        if (projectIdRef.current === requestProjectId && !controller.signal.aborted) {
+                            for (const id of targetIds.filter(ownsTarget)) {
+                                await applyGenerationTaskResult(id, task, () => projectIdRef.current === requestProjectId && !controller.signal.aborted && ownsTarget(id));
+                            }
+                            if (rootId) setNodes((current) => current.map((item) => item.id === rootId ? reconcileImageBatchRoot(item, current) : item));
+                        }
                         return;
                     } catch (error) {
                         if (isGenerationCanceled(error) || projectIdRef.current !== requestProjectId) return;
-                        if (!taskUpdated) {
-                            storedVideoFallbackError = error;
-                        } else {
-                            const reason = error instanceof Error ? error.message : "原视频任务重试失败";
-                            const failure = canvasGenerationFailureMetadata(error, { mode: "video", prompt: node.metadata?.prompt || "" });
-                            message?.error?.(reason);
-                            setNodes((current) => current.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, ...failure, generationErrorSummary: failure.generationErrorSummary || reason, generationFailure: undefined } } : item)));
-                            return;
-                        }
+                        const reason = error instanceof Error ? error.message : "原任务重试失败";
+                        const failure = canvasGenerationFailureMetadata(error, { mode: retryMode, prompt: node.metadata?.prompt || "" });
+                        message?.error?.(reason);
+                        setNodes((current) => current.map((item) => targetIds.includes(item.id) && item.metadata?.taskId === taskId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, ...failure, generationErrorSummary: failure.generationErrorSummary || reason, generationFailure: undefined } } : item));
+                        return;
                     } finally {
-                        retryingVideos.current.delete(taskId);
+                        retryingTasks.current.delete(taskId);
                         finishGenerationRequest(node.id, controller);
                         if (projectIdRef.current === requestProjectId) setRunningNodeId(null);
                     }
@@ -179,7 +211,7 @@ export function useCanvasGenerationRetry({
             const nativeOutputs = retryMode === "image" ? modelCapabilityConfigFor(generationConfig, generationConfig.model).image?.fixedOutputs || 0 : 0;
             const groupRoot = batchRoot || node;
             const multipleNativeBatches = nativeOutputs > 0 && (groupRoot.metadata?.batchChildIds?.length || 0) > nativeOutputs;
-            if (nativeOutputs && !multipleNativeBatches) {
+            if (nativeOutputs && !multipleNativeBatches && !node.metadata?.taskId) {
                 await regenerateImageBatch(groupRoot.id, retryPromptSource);
                 return;
             }
@@ -189,8 +221,8 @@ export function useCanvasGenerationRetry({
                 surfaceRetryFailure(node.id, reason, setNodes);
                 return;
             }
-            const nativeRetryTargets = multipleNativeBatches ? nodesRef.current.filter((item) => item.metadata?.batchRootId === batchRoot?.id && Boolean(node.metadata?.taskId) && item.metadata?.taskId === node.metadata?.taskId) : [];
-            if (multipleNativeBatches && (nativeRetryTargets.length !== nativeOutputs || nativeRetryTargets.some((item) => item.metadata?.content || item.metadata?.storageKey))) {
+            const nativeRetryTargets = nativeOutputs && batchRoot && node.metadata?.taskId ? nodesRef.current.filter((item) => item.metadata?.batchRootId === batchRoot.id && item.metadata?.taskId === node.metadata?.taskId) : [];
+            if ((multipleNativeBatches || nativeRetryTargets.length > 0) && (nativeRetryTargets.length !== nativeOutputs || nativeRetryTargets.some((item) => item.metadata?.content || item.metadata?.storageKey))) {
                 const reason = "该批次已有结果或任务状态不完整，请先取回原任务，避免重复生成";
                 message?.warning?.(reason);
                 surfaceRetryFailure(node.id, reason, setNodes);
@@ -198,13 +230,20 @@ export function useCanvasGenerationRetry({
             }
             const retryContextPrompt = retryMode === "image" && sourceNode.metadata?.portraitTexture ? buildPortraitTexturePrompt(retryPromptSource, sourceNode.metadata.portraitTexture) : retryPromptSource;
             let rawContext: Awaited<ReturnType<typeof hydrateNodeGenerationContext>> | null;
+            let originalRetryTask: GenerationTask | undefined;
             try {
                 const promptOnly = retryMode === "video";
-                if (useStoredSource) rawContext = null;
-                else {
-                    const baseContext = buildNodeGenerationContext(sourceNode.id, nodesRef.current, connectionsRef.current, retryContextPrompt, assets, promptOnly, { preserveMediaBindings: retryMode === "video" });
-                    rawContext = await hydrateNodeGenerationContext(baseContext, projectId, domainProjectId, retryMode, retryMode === "video" && supportsVideoReferenceAudio(generationConfig), !promptOnly && retryMode !== "audio");
+                let baseContext = useStoredSource ? null : buildNodeGenerationContext(sourceNode.id, nodesRef.current, connectionsRef.current, retryContextPrompt, assets, promptOnly, { preserveMediaBindings: retryMode === "video" });
+                if (node.metadata?.taskId) {
+                    const originalTask = await queryGenerationTask(node.metadata.taskId);
+                    if (projectIdRef.current !== projectId) return;
+                    if (originalTask.id !== node.metadata.taskId) throw new Error("原任务标识不一致，请查询原任务后再继续");
+                    assertStoredCanvasTaskIdentity(originalTask, retryMode, { projectId, nodeIds: nativeRetryTargets.length ? nativeRetryTargets.map((item) => item.id) : [node.id] });
+                    requireRetryableNewTaskOutcome(originalTask);
+                    baseContext = pinRetryCharacterReferences(baseContext, originalTask);
+                    originalRetryTask = originalTask;
                 }
+                rawContext = baseContext ? await hydrateNodeGenerationContext(baseContext, projectId, domainProjectId, retryMode, retryMode === "video" && supportsVideoReferenceAudio(generationConfig), !promptOnly && retryMode !== "audio") : null;
             } catch (error) {
                 const failure = generationFailureMetadata(error, retryPromptSource, sourceNodeReferenceImages(generationSourceNode));
                 message?.error?.(failure.errorDetails);
@@ -232,9 +271,8 @@ export function useCanvasGenerationRetry({
             }
             const prompt = (context?.prompt || savedImageMetadata?.prompt || "").trim();
             if (!prompt) {
-                const reason = storedVideoFallbackError instanceof Error ? storedVideoFallbackError.message : "找不到提示词，无法重试";
-                if (storedVideoFallbackError) message?.error?.(reason);
-                else message?.warning?.(reason);
+                const reason = "找不到提示词，无法重试";
+                message?.warning?.(reason);
                 surfaceRetryFailure(node.id, reason, setNodes);
                 return;
             }
@@ -260,6 +298,15 @@ export function useCanvasGenerationRetry({
                     message?.error?.(reason);
                     surfaceRetryFailure(node.id, reason, setNodes);
                     return;
+                }
+                if (originalRetryTask) {
+                    try { requireRetryCharacterVoice(context, originalRetryTask); }
+                    catch (error) {
+                        const reason = error instanceof Error ? error.message : "原任务的角色声音无法确认";
+                        message?.error?.(reason);
+                        surfaceRetryFailure(node.id, reason, setNodes);
+                        return;
+                    }
                 }
                 const voice = context.resolvedCharacterVoices[0];
                 const hasReferenceMedia = context.referenceImages.length > 0 || context.referenceAudios.length > 0;
@@ -320,16 +367,11 @@ export function useCanvasGenerationRetry({
             let submittedInput: CanvasGenerationFailureInput = { ...context, prompt: mediaPrompt };
             const runAndConsumeRetry = async (input: Parameters<typeof runBackendCanvasGenerationTask>[0]) => {
                 submittedInput = input;
-                const outcome = readNodeTaskOutcome(node.metadata);
-                if (isRegenerateBlocked(outcome)) {
-                    const reason = node.metadata?.errorDetails || taskOutcomeCopy(outcome).message;
-                    message?.warning?.(reason);
-                    surfaceRetryFailure(node.id, reason, setNodes);
-                    return;
-                }
-                if (!confirmedStoredVideoRetry && isRegenerateConfirm(outcome) && modal?.confirm) {
+                const targetIds = nativeRetryTargets.length ? nativeRetryTargets.map((item) => item.id) : [node.id];
+                const confirmRetry = async (outcome: NonNullable<GenerationTask["outcome"]>) => {
+                    if (!modal?.confirm) throw new Error("无法显示重新生成确认，请稍后重试");
                     const copy = taskOutcomeCopy(outcome);
-                    const confirmed = await confirmCanvasGeneration(
+                    return confirmCanvasGeneration(
                         (callbacks) =>
                             modal.confirm({
                                 title: copy.confirmTitle || "确认重新生成？",
@@ -341,15 +383,27 @@ export function useCanvasGenerationRetry({
                             }),
                         controller.signal,
                     );
-                    if (!confirmed) return;
+                };
+                let outcome = readNodeTaskOutcome(node.metadata);
+                if (originalRetryTask) {
+                    outcome = await authorizeNewCanvasRetry(originalRetryTask, retryMode, { projectId, nodeIds: targetIds }, controller.signal, confirmRetry) || undefined;
+                    if (!outcome) return;
+                    if (!isCurrent()) return;
+                    if (targetIds.some((id) => !nodesRef.current.some((item) => item.id === id && item.metadata?.taskId === originalRetryTask?.id && !item.metadata?.content && !item.metadata?.storageKey))) throw new Error("原任务的画布节点已变化，请重新核对");
+                } else {
+                    if (isRegenerateBlocked(outcome)) {
+                        const reason = node.metadata?.errorDetails || taskOutcomeCopy(outcome).message;
+                        message?.warning?.(reason);
+                        surfaceRetryFailure(node.id, reason, setNodes);
+                        return;
+                    }
+                    if (outcome && isRegenerateConfirm(outcome) && !(await confirmRetry(outcome))) return;
                 }
-                // Edited input after a non-retryable failure is a new submission, not replay of the old retry operation.
-                const retryContext = !storedVideoFallbackError && node.metadata?.taskId && isRegenerateAllowed(outcome)
-                    ? await createGenerationRetryContext(node.metadata.taskId, node.metadata.attemptGroupId)
+                const retryContext = originalRetryTask
+                    ? await createGenerationRetryContext(originalRetryTask.id, node.metadata?.attemptGroupId)
                     : node.metadata?.taskClientOperationId && !node.metadata?.taskId
                       ? { clientOperationId: node.metadata.taskClientOperationId }
                       : { clientOperationId: createClientId() };
-                const targetIds = nativeRetryTargets.length ? nativeRetryTargets.map((item) => item.id) : [node.id];
                 const targetIdSet = new Set(targetIds);
                 setNodes((current) => current.map((item) => targetIdSet.has(item.id) ? {
                     ...item,
@@ -359,7 +413,7 @@ export function useCanvasGenerationRetry({
                     },
                 } : item));
                 await runCanvasGenerationTaskToConsumer(
-                    { ...input, ...(nativeRetryTargets.length ? { config: { ...input.config, count: String(nativeOutputs) }, metadata: { ...input.metadata, outputNodeIds: targetIds } } : {}), ...retryContext },
+                    { ...input, ...(nativeRetryTargets.length ? { config: { ...input.config, count: String(nativeOutputs) } } : {}), metadata: { ...input.metadata, ...(nativeRetryTargets.length ? { outputNodeIds: targetIds } : {}), ...(originalRetryTask && outcome ? { retryInputHash: originalRetryTask.retryInputHash, retryOutcome: { phase: outcome.phase, regenerate: outcome.regenerate, reason: outcome.reason } } : {}) }, ...retryContext },
                     {
                         onSubmission: (metadata) => setNodes((current) => current.map((item) => targetIdSet.has(item.id) ? { ...item, metadata: { ...item.metadata, ...metadata } } : item)),
                         bindTask: (task) => targetIds.forEach((id) => bindGenerationTask(id, task)),
@@ -533,7 +587,7 @@ export function useCanvasGenerationRetry({
                 setRunningNodeId(null);
             }
         },
-        [addedSkills, applyGenerationTaskResult, assets, bindGenerationTask, connectionsRef, domainProjectId, effectiveConfig, finishGenerationRequest, isAiConfigReady, message, modal, nodesRef, projectId, regenerateImageBatch, setNodes, setRunningNodeId, startGenerationRequest],
+        [addedSkills, applyGenerationTaskResult, assets, bindGenerationTask, connectionsRef, domainProjectId, effectiveConfig, finishGenerationRequest, isAiConfigReady, message, modal, nodesRef, projectId, regenerateImageBatch, regenerateTeamNode, setNodes, setRunningNodeId, startGenerationRequest],
     );
 }
 

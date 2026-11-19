@@ -4,6 +4,7 @@ import { Callout } from "@/components/ui/product/callout";
 import { Bubble, Sender, type BubbleItemType } from "@ant-design/x";
 import { ArrowUp, Check, ChevronDown, FileText, Image as ImageIcon, LoaderCircle, Music2, Sparkles, UserRound, Video, X } from "lucide-react";
 
+import { CanvasResourceImage } from "@/components/cached-resource-image";
 import { ModelPicker } from "@/components/model-picker";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import type { PromptOptimizationMode, PromptOptimizationResult, PromptOptimizerProvider } from "@/lib/plugins/plugin-types";
@@ -819,7 +820,7 @@ function ReferenceSelection({ references, selectedReferences, onToggle }: { refe
 
 function ReferencePreview({ reference }: { reference: CanvasResourceReference }) {
     if ((reference.kind === "image" || reference.kind === "character") && reference.previewUrl) {
-        return <img className="canvas-prompt-optimizer-reference-chip-preview" src={reference.previewUrl} alt="" />;
+        return <CanvasResourceImage className="canvas-prompt-optimizer-reference-chip-preview" src={reference.previewUrl} storageKey={reference.storageKey} alt="" />;
     }
     const Icon = reference.kind === "text" ? FileText : reference.kind === "video" ? Video : reference.kind === "audio" ? Music2 : reference.kind === "character" ? UserRound : ImageIcon;
     return (

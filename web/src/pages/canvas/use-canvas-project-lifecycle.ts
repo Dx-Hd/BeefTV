@@ -27,6 +27,11 @@ import { projectSyncProgress, useSyncProgressStore } from "@/stores/use-sync-pro
 import { readCanvasSyncDrafts } from "@/services/canvas-sync-drafts";
 import { useUserStore } from "@/stores/use-user-store";
 import { isLocalWorkspaceMode } from "@/services/workspace-mode";
+import { deleteTeamCanvas, teamCanvas } from "@/services/api/team-member";
+import { ApiError } from "@/services/api/request";
+import { getTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
+import { teamCanvasSkillCatalog } from "@/services/team-canvas-skills";
+import { onStorageNamespaceChange } from "@/lib/user-scope";
 import type { CanvasAssistantSession, CanvasConnection, CanvasNodeData, ViewportTransform } from "@/types/canvas";
 import type { CanvasHistorySnapshot } from "./use-canvas-history";
 import { backfillCanvasTaskOutcomes } from "@/services/canvas-task-outcome-backfill";
@@ -35,6 +40,7 @@ import { queryGenerationTask } from "@/services/api/task-center";
 import { persistCanvasNodeFailure } from "@/lib/canvas/canvas-node-failure-state";
 
 const CANVAS_VIEWPORT_SAVE_DELAY_MS = 2000;
+const EMPTY_SKILLS: Skill[] = [];
 
 function isExpectedLocalOnlySyncError(error: unknown) {
     const message = error instanceof Error ? error.message : String(error || "");
@@ -160,6 +166,7 @@ function mergeIncomingEditorDocument(
 type UseCanvasProjectLifecycleOptions = {
     projectId: string;
     projectLoaded: boolean;
+    readOnly?: boolean;
     nodes: CanvasNodeData[];
     connections: CanvasConnection[];
     chatSessions: CanvasAssistantSession[];
@@ -185,7 +192,7 @@ type UseCanvasProjectLifecycleOptions = {
     setViewport: Dispatch<SetStateAction<ViewportTransform>>;
     setProjectLoaded: Dispatch<SetStateAction<boolean>>;
     resetHistory: (snapshot: CanvasHistorySnapshot) => void;
-    adoptExternalSnapshot: (overrides: Pick<CanvasHistorySnapshot, "nodes" | "connections">) => void;
+    adoptExternalSnapshot: (overrides: Pick<CanvasHistorySnapshot, "nodes" | "connections"> & Partial<Pick<CanvasHistorySnapshot, "chatSessions" | "activeChatId">>) => void;
     cleanupAssetImages: (options?: unknown) => void;
     cleanupCanvasFiles: (extra?: unknown) => void;
 };
@@ -193,6 +200,7 @@ type UseCanvasProjectLifecycleOptions = {
 export function useCanvasProjectLifecycle({
     projectId,
     projectLoaded,
+    readOnly = false,
     nodes,
     connections,
     chatSessions,
@@ -231,7 +239,9 @@ export function useCanvasProjectLifecycle({
     const updateProject = useCanvasStore((state) => state.updateProject);
     const renameProject = useCanvasStore((state) => state.renameProject);
     const currentProject = useCanvasStore((state) => state.projects.find((project) => project.id === projectId));
-    const [addedSkills, setAddedSkills] = useState<Skill[]>([]);
+    const [skillsScopeVersion, setSkillsScopeVersion] = useState(0);
+    const [skillSnapshot, setSkillSnapshot] = useState<{ session: TeamCanvasSession | undefined; scopeVersion: number; skills: Skill[] }>({ session: undefined, scopeVersion: 0, skills: [] });
+    const addedSkills = skillSnapshot.session === getTeamCanvasSession() && skillSnapshot.scopeVersion === skillsScopeVersion ? skillSnapshot.skills : EMPTY_SKILLS;
     const [loadError, setLoadError] = useState("");
     const [loadAttempt, setLoadAttempt] = useState(0);
     const [initialReadComplete, setInitialReadComplete] = useState(false);
@@ -248,7 +258,7 @@ export function useCanvasProjectLifecycle({
     // that transition render can never persist A's snapshot into B (or vice versa).
     const editorProjectIdRef = useRef<string | null>(null);
     useEffect(() => {
-        if (!projectLoaded || !initialReadComplete || editorProjectIdRef.current !== projectId) return;
+        if (readOnly || !projectLoaded || !initialReadComplete || editorProjectIdRef.current !== projectId) return;
         const controller = new AbortController();
         // Do not turn cache-open restoration into a pending local write while
         // the first authoritative read is still merging into that cache.
@@ -272,7 +282,7 @@ export function useCanvasProjectLifecycle({
             update: adoptDerived,
         });
         return () => controller.abort();
-    }, [projectId, projectLoaded, initialReadComplete, nodesRef, connectionsRef, setNodes, adoptExternalSnapshot]);
+    }, [projectId, projectLoaded, initialReadComplete, readOnly, nodesRef, connectionsRef, setNodes, adoptExternalSnapshot]);
     // The stored document the editor last lined up with, before editor-only
     // normalization. Anything another writer changed since then is merged into
     // editor writes instead of being overwritten by the editor's older copy.
@@ -314,7 +324,7 @@ export function useCanvasProjectLifecycle({
             setActiveChatId((current) => current === from.activeChatId ? merged.activeChatId : current);
         }
         // 外部投影不是用户手工编辑：采用为历史基线，Ctrl+Z 不会倒退外部新值。
-        adoptExternalSnapshotRef.current({ nodes: merged.nodes, connections: merged.connections });
+        adoptExternalSnapshotRef.current({ nodes: merged.nodes, connections: merged.connections, chatSessions: merged.chatSessions, activeChatId: merged.activeChatId });
     };
 
     /**
@@ -437,7 +447,7 @@ export function useCanvasProjectLifecycle({
                 // the graph from before the read. What was read is restored by the
                 // same open rules as below; the editor's own content is kept as is.
                 const { migration, hasNodeMigration } = openCanvasNodes(targetProject);
-                if (hasNodeMigration) updateProject(targetProject.id, migration);
+                if (hasNodeMigration && !readOnly) updateProject(targetProject.id, migration);
                 adoptIncomingEditorDocument(observedStore, hasNodeMigration ? (storedEditorProject() ?? targetProject) : targetProject, { openRules: true });
                 return;
             }
@@ -446,7 +456,7 @@ export function useCanvasProjectLifecycle({
                 ? normalizeCanvasAppearance(targetProject.appearance, fallbackTheme)
                 : canvasAppearanceForTheme(fallbackTheme);
             const { nodes: initialNodes, migration, hasNodeMigration } = openCanvasNodes(targetProject);
-            if (hasNodeMigration) updateProject(targetProject.id, migration);
+            if (hasNodeMigration && !readOnly) updateProject(targetProject.id, migration);
             const restoredConnections = Array.isArray(targetProject.connections) ? targetProject.connections : [];
             const restoredViewport = targetProject.viewport || { x: 0, y: 0, k: 1 };
             const snapshot: CanvasHistorySnapshot = {
@@ -546,26 +556,38 @@ export function useCanvasProjectLifecycle({
         return () => {
             cancelled = true;
         };
-    }, [hydrated, sessionHydrated, loadAttempt, message, navigate, openProject, projectId, resetHistory, setActiveChatId, setBackgroundMode, setCanvasAppearance, setChatSessions, setConnections, setNodes, adoptNodes, setShowImageInfo, setViewport]);
+    }, [hydrated, sessionHydrated, loadAttempt, message, navigate, openProject, projectId, readOnly, resetHistory, setActiveChatId, setBackgroundMode, setCanvasAppearance, setChatSessions, setConnections, setNodes, adoptNodes, setShowImageInfo, setViewport]);
+
+    useEffect(() => onStorageNamespaceChange(() => setSkillsScopeVersion((version) => version + 1)), []);
 
     useEffect(() => {
         if (!projectLoaded) return;
-        let cancelled = false;
-        if (localMode) {
-            setAddedSkills([]);
-            return () => { cancelled = true; };
-        }
-        listAddedSkills()
-            .then(({ skills }) => {
-                if (!cancelled) setAddedSkills(skills);
-            })
-            .catch(() => {
-                if (!cancelled) setAddedSkills([]);
+        const session = getTeamCanvasSession();
+        const controller = new AbortController();
+        let request = 0;
+        const load = () => {
+            const current = ++request;
+            const read = session ? teamCanvasSkillCatalog(session, controller.signal) : localMode ? Promise.resolve(EMPTY_SKILLS) : listAddedSkills().then(({ skills }) => skills);
+            void read.then((skills) => {
+                if (!controller.signal.aborted && request === current && getTeamCanvasSession() === session) setSkillSnapshot({ session, scopeVersion: skillsScopeVersion, skills });
+            }).catch(() => {
+                if (!controller.signal.aborted && request === current && getTeamCanvasSession() === session) setSkillSnapshot({ session, scopeVersion: skillsScopeVersion, skills: EMPTY_SKILLS });
             });
-        return () => {
-            cancelled = true;
         };
-    }, [localMode, projectLoaded]);
+        setSkillSnapshot({ session, scopeVersion: skillsScopeVersion, skills: EMPTY_SKILLS });
+        load();
+        if (session && typeof window !== "undefined") {
+            window.addEventListener("focus", load);
+            window.addEventListener("online", load);
+        }
+        return () => {
+            controller.abort();
+            if (session && typeof window !== "undefined") {
+                window.removeEventListener("focus", load);
+                window.removeEventListener("online", load);
+            }
+        };
+    }, [localMode, projectId, projectLoaded, skillsScopeVersion]);
 
     useEffect(() => subscribeCanvasRefresh((project, previous) => {
         if (!projectLoaded || editorProjectIdRef.current !== projectId || project.id !== projectId) return;
@@ -579,7 +601,7 @@ export function useCanvasProjectLifecycle({
     }), [adoptExternalSnapshot, projectId, projectLoaded, nodesRef, connectionsRef, setNodes, setConnections]);
 
     useEffect(() => {
-        if (!projectLoaded || editorProjectIdRef.current !== projectId || historyPausedRef.current) return;
+        if (readOnly || !projectLoaded || editorProjectIdRef.current !== projectId || historyPausedRef.current) return;
         // An earlier load/refresh effect can advance the baseline and enqueue new React state
         // in this same effect batch. This render still owns the old graph, not a user deletion.
         if (observedContentRef.current !== observedAtRender) return;
@@ -609,10 +631,10 @@ export function useCanvasProjectLifecycle({
         updateProject(projectId, patch);
         observedStoreRef.current = storedEditorProject() ?? observedStoreRef.current;
         if (localMode) scheduleLocalCanvasBackendSync(projectId);
-    }, [activeChatId, backgroundMode, canvasAppearance, chatSessions, connections, historyPausedRef, nodes, observedAtRender, projectId, projectLoaded, showImageInfo, updateProject]);
+    }, [activeChatId, backgroundMode, canvasAppearance, chatSessions, connections, historyPausedRef, nodes, observedAtRender, projectId, projectLoaded, readOnly, showImageInfo, updateProject]);
 
     useEffect(() => {
-        if (!projectLoaded || editorProjectIdRef.current !== projectId) return;
+        if (readOnly || !projectLoaded || editorProjectIdRef.current !== projectId) return;
         if (viewportSaveTimerRef.current) clearTimeout(viewportSaveTimerRef.current);
         // Persisting reconciles and serializes the whole canvas store. Wait
         // until the camera has rested so the write never lands between wheel
@@ -625,13 +647,13 @@ export function useCanvasProjectLifecycle({
         return () => {
             if (viewportSaveTimerRef.current) clearTimeout(viewportSaveTimerRef.current);
         };
-    }, [projectId, projectLoaded, updateProject, viewport, viewportRef]);
+    }, [projectId, projectLoaded, readOnly, updateProject, viewport, viewportRef]);
 
     useEffect(() => () => {
-        if (!projectLoaded || editorProjectIdRef.current !== projectId) return;
+        if (readOnly || !projectLoaded || editorProjectIdRef.current !== projectId) return;
         if (viewportSaveTimerRef.current) clearTimeout(viewportSaveTimerRef.current);
         updateProject(projectId, { viewport: viewportRef.current });
-    }, [projectId, projectLoaded, updateProject, viewportRef]);
+    }, [projectId, projectLoaded, readOnly, updateProject, viewportRef]);
 
     // Non-ref editor state for the leave flush. Synced in a layout effect, not
     // during render, so the route-change render cannot hand B's state to A's flush.
@@ -643,7 +665,7 @@ export function useCanvasProjectLifecycle({
     // Leaving the canvas (route change, project switch, unmount) or hiding the
     // page must not depend on the 400 ms store timer or the 500 ms backend timer.
     useEffect(() => {
-        if (!projectLoaded) return;
+        if (readOnly || !projectLoaded) return;
         const flushOnLeave = (reason: string) => {
             if (editorProjectIdRef.current !== projectId) return;
             if (!useCanvasStore.getState().openProject(projectId)) return;
@@ -684,7 +706,7 @@ export function useCanvasProjectLifecycle({
             document.removeEventListener("visibilitychange", handleVisibilityChange);
             flushOnLeave("leave");
         };
-    }, [connectionsRef, localMode, nodesRef, projectId, projectLoaded, updateProject, viewportRef]);
+    }, [connectionsRef, localMode, nodesRef, projectId, projectLoaded, readOnly, updateProject, viewportRef]);
 
     const createAndOpenCanvas = useCallback(() => {
         const workspaceProjectId = currentProject ? canvasWorkspaceProjectId(currentProject) : undefined;
@@ -703,6 +725,30 @@ export function useCanvasProjectLifecycle({
     }, [currentProject, localMode, message, navigate]);
 
     const deleteCurrentProject = useCallback(async () => {
+        const team = getTeamCanvasSession();
+        if (team) {
+            if (team.auth.member.role !== "admin") throw new Error("只有团队管理员可以删除画布");
+            await syncLocalCanvasProjectToBackend(projectId);
+            const revision = useCanvasStore.getState().openProject(projectId)?.revision;
+            if (!revision) throw new Error("画布版本无法确认，请刷新后重试");
+            try {
+                await deleteTeamCanvas(team.auth.session, projectId, revision);
+            } catch (error) {
+                if (error instanceof ApiError && error.status && error.status < 500 && error.status !== 408) throw error;
+                try { await teamCanvas(team.auth.session, projectId); }
+                catch (readError) { if (readError instanceof ApiError && readError.status === 404) {
+                    useCanvasStore.getState().deleteProjects([projectId]);
+                    await flushCanvasStorePersistence();
+                    navigate("/canvas");
+                    return;
+                } }
+                throw new Error("画布删除结果未确认，请返回团队列表核对");
+            }
+            useCanvasStore.getState().deleteProjects([projectId]);
+            await flushCanvasStorePersistence();
+            navigate("/canvas");
+            return;
+        }
         const siblingCanvases = listCanvasWorkspaceProjectCanvases(useCanvasStore.getState().projects, projectId);
         const nextCanvas = siblingCanvases.find((canvas) => canvas.id !== projectId);
         let drawingIds = nodesRef.current.flatMap((node) => node.type === "drawing" && node.metadata?.drawingId ? [node.metadata.drawingId] : []);
@@ -720,11 +766,13 @@ export function useCanvasProjectLifecycle({
 
     const renameCurrentProject = useCallback((title: string) => {
         if (!currentProject) return;
-        renameProject(canvasWorkspaceProjectId(currentProject), title);
-    }, [currentProject, renameProject]);
+        const id = getTeamCanvasSession() ? projectId : canvasWorkspaceProjectId(currentProject);
+        renameProject(id, title);
+        if (localMode) scheduleLocalCanvasBackendSync(id);
+    }, [currentProject, localMode, projectId, renameProject]);
 
     const persistLocalEdits = useCallback(async () => {
-        if (!projectLoaded || editorProjectIdRef.current !== projectId) return;
+        if (readOnly || !projectLoaded || editorProjectIdRef.current !== projectId) return;
         const snapshot = { nodes: nodesRef.current, connections: connectionsRef.current, chatSessions, activeChatId, canvasAppearance, backgroundMode, showImageInfo };
         if (observedContentRef.current && !canvasDocumentMatchesFields(observedContentRef.current, snapshot)) {
             traceCanvasGraph("editor.explicitSave", { observed: { id: projectId, ...observedContentRef.current }, live: { id: projectId, ...snapshot }, stored: useCanvasStore.getState().openProject(projectId) });
@@ -745,7 +793,7 @@ export function useCanvasProjectLifecycle({
         updateProject(projectId, { viewport: viewportRef.current });
         await flushCanvasStorePersistence();
         if (localMode) await syncLocalCanvasProjectToBackend(projectId);
-    }, [activeChatId, backgroundMode, canvasAppearance, chatSessions, connectionsRef, localMode, nodesRef, projectId, projectLoaded, showImageInfo, updateProject, viewportRef]);
+    }, [activeChatId, backgroundMode, canvasAppearance, chatSessions, connectionsRef, localMode, nodesRef, projectId, projectLoaded, readOnly, showImageInfo, updateProject, viewportRef]);
 
     useEffect(() => {
         if (!projectLoaded) return;
@@ -779,7 +827,7 @@ export function useCanvasProjectLifecycle({
             return false;
         }
         if (!hasRemoteUserDataSyncSession()) {
-            message.success("画布已保存到本地");
+            message.success(getTeamCanvasSession() ? "画布已保存到团队" : "画布已保存到本地");
             return true;
         }
         try {

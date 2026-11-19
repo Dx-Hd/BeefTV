@@ -9,7 +9,10 @@ import (
 )
 
 func MediaHydrationPolicyFor(ctx context.Context, input Input) MediaHydrationPolicy {
-	if managedConnection(input.Config) && (input.Mode == "image" || input.Mode == "video") {
+	if teamImageEdit(ctx) {
+		return MediaHydrationPolicy{}
+	}
+	if managedConnection(input.Config) && (input.Mode == "image" || input.Mode == "video" || input.Mode == "audio") {
 		return MediaHydrationPolicy{KeepLocal: true}
 	}
 	if input.Mode == "video" && IsBeefTVVideoConfig(ctx, input.Config) {
@@ -57,6 +60,9 @@ func MediaHydrationPolicyFor(ctx context.Context, input Input) MediaHydrationPol
 // One protocol can accept inline images while requiring URLs for video/audio.
 // Explicit custom-channel choices override that protocol's default only.
 func mediaPolicyForKind(ctx context.Context, input Input, kind string, policy MediaHydrationPolicy) MediaHydrationPolicy {
+	if teamImageEdit(ctx) {
+		return MediaHydrationPolicy{}
+	}
 	if policy.KeepLocal {
 		return policy // Provider-owned upload flows must retain their local bytes.
 	}

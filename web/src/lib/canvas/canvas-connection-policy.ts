@@ -1,4 +1,4 @@
-import { maxModelInputCapacity, type ModelInputSummary } from "@/lib/model-selection";
+import { maxModelInputCapacity, maxModelTotalReferenceCapacity, type ModelInputSummary } from "@/lib/model-selection";
 import { isCanvasMediaNode } from "@/lib/canvas/canvas-node-semantics";
 import { canNodeAcceptInputConnection, getNodeAcceptedInputKinds, getNodeGenerationMode, getNodeInputKind, getNodeMaxInputCount } from "@/lib/canvas/node-registry";
 import type { AiConfig } from "@/stores/use-config-store";
@@ -69,6 +69,9 @@ export function canvasConnectionError(config: AiConfig, nodes: CanvasNodeData[],
         return options.ignoreCapacity ? "" : capacityError(config, mode, "image", visualInputCount, "参考图");
     }
     if (mode === "video") {
+        const maximum = options.ignoreCapacity ? null : maxModelTotalReferenceCapacity(config);
+        const total = visualInputCount + input.videoCount + input.audioCount;
+        if (maximum !== null && total > maximum) return `已配置模型参考素材合计最多 ${maximum} 个（含图片、视频与音频）`;
         return options.ignoreCapacity ? "" : capacityError(config, mode, "image", visualInputCount, "参考图") || capacityError(config, mode, "video", input.videoCount, "参考视频") || capacityError(config, mode, "audio", input.audioCount, "参考音频");
     }
     if (mode === "text" && input.audioCount > 0) return "文本生成节点不能连接参考音频";

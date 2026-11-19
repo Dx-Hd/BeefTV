@@ -34,11 +34,12 @@ describe("canvas screen-space background", () => {
             for (const theme of ["light", "dark"] as const) {
                 const initial = renderGrid(mode, viewports[0], theme);
                 expect(initial).not.toBeNull();
-                expect(initial).toContain("background-size:48px 48px");
+                expect(initial).toContain("background-size:24px 24px");
                 expect(initial).toContain("inset:0");
                 expect(initial).not.toContain("transform:");
                 expect(initial).not.toContain("var(--canvas-");
-                if (mode === "dots") expect(initial).toContain("0.8px, transparent 1px");
+                expect(initial).toContain(mode === "dots" ? "opacity:1" : "opacity:0.46");
+                if (mode === "dots") expect(initial).toContain("1.2px, transparent 1.6px");
                 for (const viewport of viewports) expect(renderGrid(mode, viewport, theme)).toBe(initial);
             }
         });

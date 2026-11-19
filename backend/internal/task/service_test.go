@@ -23,7 +23,7 @@ func TestNewServiceAdmitsWithoutFacade(t *testing.T) {
 	}
 }
 
-func TestRetryOfRejectsNonStringAndPreservesStringContract(t *testing.T) {
+func TestRetryOfRejectsNonStringAndRequiresAtomicGuard(t *testing.T) {
 	store := newMemStore()
 	svc := domainService(store, nil)
 	parent, err := svc.CreateTask("user", imageReq("a cat", "proposal:gp-1:parent"))
@@ -44,15 +44,12 @@ func TestRetryOfRejectsNonStringAndPreservesStringContract(t *testing.T) {
 		t.Fatalf("non-string retryOf persisted extra tasks: %+v", listed)
 	}
 
-	created, err := svc.CreateTask("user", CreateRequest{
+	_, err = svc.CreateTask("user", CreateRequest{
 		Type: "canvas_image", Prompt: "retry", ProjectID: "canvas-1",
 		Input: map[string]any{"metadata": map[string]any{"retryOf": parent.ID, "clientOperationId": "proposal:gp-1:string-retry"}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if created.ID == parent.ID {
-		t.Fatal("string retryOf reused the parent instead of creating a new task")
+	if err == nil {
+		t.Fatal("retryOf without a transactional persistence guard was admitted")
 	}
 
 	for _, raw := range []any{nil, ""} {

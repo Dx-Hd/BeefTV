@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -125,7 +126,7 @@ func TestHarnessBridgeServesSPAAndAssetsWithoutCredentials(t *testing.T) {
 }
 
 func TestDesktopAcceptsSeparatedDataDirectoryFlag(t *testing.T) {
-	if err := validateDesktopArgs([]string{"--data-dir", "/Users/example/BeefTV"}); err != nil {
+	if err := validateDesktopArgs([]string{"--data-dir", filepath.Join(t.TempDir(), "BeefTV")}); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"--data-dir"}, {"--data-dir", "relative"}, {"--data-dir", "/"}} {

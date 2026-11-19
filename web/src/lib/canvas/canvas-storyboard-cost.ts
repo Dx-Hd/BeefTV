@@ -41,14 +41,15 @@ export function storyboardCostTargets(
             : storyboardRowReferenceNodeIds(scriptNode, row, nodes, connections, flow === "image_to_video", existing?.id);
         const types = references.map((id) => byId.get(id)?.type);
         const parameters = kind === "image"
-            ? { size: generation.size, quality: generation.quality, count: generation.count, seedreamMode: generation.seedreamMode, seedreamMaxImages: generation.seedreamMaxImages }
-            : { vquality: generation.vquality, seconds: generation.videoSeconds, count: "1" };
+            ? { size: generation.size, quality: generation.quality, count: generation.count, transparentBackground: generation.transparentBackground, seedreamMode: generation.seedreamMode, seedreamMaxImages: generation.seedreamMaxImages }
+            : { size: generation.size, vquality: generation.vquality, seconds: generation.videoSeconds, generateAudio: generation.videoGenerateAudio, count: "1" };
         return {
             modelKey: generation.model,
             kind,
             parameters: Object.fromEntries(Object.entries(parameters).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1] !== "")),
             referenceImages: types.filter((type) => type === CanvasNodeType.Image).length,
             referenceVideos: types.filter((type) => type === CanvasNodeType.Video).length,
+            referenceAudios: types.filter((type) => type === CanvasNodeType.Audio).length,
         };
     });
 }

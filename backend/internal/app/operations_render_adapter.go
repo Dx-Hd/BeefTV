@@ -4,7 +4,10 @@ import (
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/operations"
 	"infinite-canvas/backend/internal/repository"
+	"infinite-canvas/backend/internal/resource"
 	localtask "infinite-canvas/backend/internal/task"
+
+	"gorm.io/gorm"
 )
 
 // All database collaborators use the operation-bound repository. The normal
@@ -36,9 +39,12 @@ func (a operationRenderDependencies) EnsureActive(userID, scopeID string) error 
 	return repository.RequireTaskScopeActiveTx(a.s.tx, userID, scopeID)
 }
 func (a operationRenderDependencies) CreateAdmitted(task *model.Task, limit int) error {
+	return a.CreateAdmittedWithGuard(task, limit, nil)
+}
+func (a operationRenderDependencies) CreateAdmittedWithGuard(task *model.Task, limit int, guard repository.TaskAdmissionGuard) error {
 	policy := a.policy
 	policy.Task.ActiveTaskLimit = limit
-	return createTaskWithStorageQuotaRepository(a.s.repo, task, policy)
+	return resource.CreateTaskWithStorageQuota(a.s.repo, task, policy, guard)
 }
 
 type operationRenderPresenter struct{}
@@ -48,5 +54,26 @@ func (operationRenderPresenter) Summaries(tasks []model.Task) []localtask.Summar
 	return taskSummariesForOutput(tasks)
 }
 func (operationRenderPresenter) Logs(logs []model.TaskLog) []model.TaskLog { return logs }
+
+func (s *Service) TeamTextDomainBinder() operations.DomainBinder {
+	return operations.TeamTextDomainBinder{Base: s, Load: s.assistantConfig, Build: s.assistantGenerationConfig, Resolve: s.resolveProviderConfig, CreateTask: operations.TeamTextTaskCreator(s.teamTaskDependencies, s.decryptTaskInputJSON, s.resolveProviderConfig)}
+}
+
+func (s *Service) TeamUpscaleDomainBinder() operations.DomainBinder {
+	return operations.TeamUpscaleDomainBinder{Base: s, Config: s.upscaleConfig, CreateTask: operations.TeamUpscaleTaskCreator(s.teamTaskDependencies), Recover: s.RecoverMediaUpscale}
+}
+
+func (s *Service) teamTaskDependencies(tx *gorm.DB) (*repository.Repository, localtask.Dependencies, error) {
+	session := s.BindDomain(tx).(*operationSession)
+	policy, err := s.runtimePolicyWithRepo(session.repo)
+	if err != nil {
+		return nil, localtask.Dependencies{}, err
+	}
+	adapter := operationRenderDependencies{s: session, policy: policy}
+	deps := s.taskDependencies()
+	deps.Projects, deps.Policy, deps.Persist = adapter, adapter, adapter
+	deps.Present, deps.Logs, deps.Activity = operationRenderPresenter{}, nil, nil
+	return session.repo, deps, nil
+}
 
 var _ operations.TimelineRenderAdmission = (*operationSession)(nil)

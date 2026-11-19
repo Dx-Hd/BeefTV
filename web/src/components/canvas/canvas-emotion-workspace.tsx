@@ -4,11 +4,12 @@ import { createPortal } from "react-dom";
 import { LoaderCircle, ScanFace, SquareDashedMousePointer, X } from "lucide-react";
 
 import { CanvasNodeEmotionPanel, type CanvasEmotionCharacter, type CanvasImageEmotionPayload } from "@/components/canvas/canvas-node-emotion-panel";
+import { useNodeResourceUrl } from "@/components/canvas/use-node-resource-url";
 import { CanvasNodePanelOverlay } from "@/components/canvas/canvas-workspace-overlays";
 import { SpotlightSurface } from "@/components/ui/aceternity/spotlight-surface";
 import { aceternityMotion } from "@/lib/aceternity-motion";
 import { canvasThemes } from "@/lib/canvas-theme";
-import { buildEmotionImageArtifacts, buildEmotionPrompt, neutralEmotionPreset, type CanvasEmotionPreset, type CanvasFaceBox } from "@/lib/canvas/canvas-emotion";
+import { buildEmotionImageArtifacts, buildEmotionPrompt, clampFaceBox, neutralEmotionPreset, type CanvasEmotionPreset, type CanvasFaceBox } from "@/lib/canvas/canvas-emotion";
 import { detectCanvasFaces } from "@/lib/canvas/canvas-face-detection";
 import { subscribeCanvasViewportPreview } from "@/lib/canvas/canvas-live-viewport";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
@@ -27,7 +28,7 @@ type CanvasEmotionWorkspaceProps = {
 };
 
 export function CanvasEmotionWorkspace({ node, viewport, containerRef, dragOffset, isDragging = false, onClose, onConfirm }: CanvasEmotionWorkspaceProps) {
-    const dataUrl = node.metadata?.content || "";
+    const { url: dataUrl, error: resourceError, retry: retryResource } = useNodeResourceUrl(node, true);
     const [status, setStatus] = useState<WorkspaceStatus>("detecting");
     const [faces, setFaces] = useState<CanvasFaceBox[]>([]);
     const [characters, setCharacters] = useState<CanvasEmotionCharacter[]>([]);
@@ -46,6 +47,7 @@ export function CanvasEmotionWorkspace({ node, viewport, containerRef, dragOffse
         setCharacters([]);
         setActiveCharacterId("");
         setPreset(neutralEmotionPreset);
+        if (!dataUrl) return () => controller.abort();
         void detectCanvasFaces(dataUrl, controller.signal)
             .then((result) => {
                 setImageSize({ width: result.imageWidth, height: result.imageHeight });
@@ -93,7 +95,7 @@ export function CanvasEmotionWorkspace({ node, viewport, containerRef, dragOffse
         setError("");
         try {
             const artifacts = await buildEmotionImageArtifacts(dataUrl, character.faceBox, imageSize.width, imageSize.height);
-            const params = { presetId: preset.id, intimacy: preset.intimacy, arousal: preset.arousal, characterName: character.name, faceBox: character.faceBox };
+            const params = { presetId: preset.id, intimacy: preset.intimacy, arousal: preset.arousal, characterName: character.name, faceBox: clampFaceBox(character.faceBox, artifacts.imageWidth, artifacts.imageHeight) };
             onConfirm({
                 ...params,
                 label: preset.label,
@@ -111,7 +113,11 @@ export function CanvasEmotionWorkspace({ node, viewport, containerRef, dragOffse
         }
     };
 
-    if (!portalTarget || !dataUrl) return null;
+    if (!portalTarget) return null;
+    if (!dataUrl) return createPortal(
+        <SelectionToolbar node={node} viewport={viewport} containerRef={containerRef} status={resourceError ? "error" : "detecting"} faceCount={0} error="图片读取失败" onManualSelect={retryResource} onClose={onClose} actionLabel="重新读取" loadingLabel="正在读取图片" />,
+        portalTarget,
+    );
     const activeCharacter = characters.find((character) => character.id === activeCharacterId);
     return createPortal(
         <>
@@ -342,6 +348,8 @@ function SelectionToolbar({
     error,
     onManualSelect,
     onClose,
+    actionLabel = "手动框选",
+    loadingLabel = "正在识别人脸",
 }: {
     node: CanvasNodeData;
     viewport: ViewportTransform;
@@ -351,13 +359,15 @@ function SelectionToolbar({
     error: string;
     onManualSelect: () => void;
     onClose: () => void;
+    actionLabel?: string;
+    loadingLabel?: string;
 }) {
     const theme = canvasThemes[useActiveTheme()];
     const reducedMotion = useReducedMotion();
     const toolbarRef = useRef<HTMLDivElement>(null);
     useScreenAnchor(toolbarRef, node, viewport, containerRef, (next, container) => toolbarScreenRect(node, next, container, toolbarRef.current));
     if (status === "editing" || status === "generating") return null;
-    const label = status === "detecting" ? "正在识别人脸" : status === "manual" ? "拖动鼠标框选需要调节的人脸" : status === "selecting" ? `识别到 ${faceCount} 张人脸，请选择人物` : error || "请选择人物";
+    const label = status === "detecting" ? loadingLabel : status === "manual" ? "拖动鼠标框选需要调节的人脸" : status === "selecting" ? `识别到 ${faceCount} 张人脸，请选择人物` : error || "请选择人物";
     return (
         <SpotlightSurface
             ref={toolbarRef}
@@ -378,7 +388,7 @@ function SelectionToolbar({
                 <span className="grid size-8 shrink-0 place-items-center rounded-full" style={{ background: theme.toolbar.itemHover }}>
                     {status === "detecting" ? <LoaderCircle className="size-4 animate-spin" /> : <ScanFace className="size-4" />}
                 </span>
-                <span className="min-w-0 flex-1 truncate px-2 text-[var(--fs-label)] font-medium leading-none">{label}</span>
+                <span className={`min-w-0 flex-1 px-2 text-[var(--fs-label)] font-medium leading-none ${status === "error" ? "whitespace-normal" : "truncate"}`}>{label}</span>
                 {status !== "detecting" ? (
                     <button
                         type="button"
@@ -386,7 +396,7 @@ function SelectionToolbar({
                         onClick={onManualSelect}
                     >
                         <SquareDashedMousePointer className="size-3.5" />
-                        手动框选
+                        {actionLabel}
                     </button>
                 ) : null}
             </div>

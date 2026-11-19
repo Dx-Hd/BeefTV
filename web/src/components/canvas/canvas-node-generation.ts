@@ -473,7 +473,7 @@ function buildAssetGenerationInputs(assets: Asset[]): NodeGenerationInput[] {
         if (asset.kind === "image") return [{ nodeId, type: "image", title: asset.title, image: { id: asset.id, name: asset.title, type: asset.data.mimeType, dataUrl: asset.data.dataUrl, storageKey: asset.data.storageKey, bytes: asset.data.bytes, width: asset.data.width, height: asset.data.height, ...(asset.arkAssetId ? { arkAssetId: asset.arkAssetId } : {}) } }];
         if (asset.kind === "video") return [{ nodeId, type: "video", title: asset.title, previewUrl: canvasVideoAssetPreviewUrl(asset.data.url, asset.coverUrl), video: { id: asset.id, name: asset.title, type: asset.data.mimeType, url: asset.data.url, storageKey: asset.data.storageKey, bytes: asset.data.bytes, width: asset.data.width, height: asset.data.height, durationMs: asset.data.durationMs } }];
         if (asset.kind === "audio") return [{ nodeId, type: "audio", title: asset.title, audio: { id: asset.id, name: asset.title, type: asset.data.mimeType, url: asset.data.url, storageKey: asset.data.storageKey, bytes: asset.data.bytes, durationMs: asset.data.durationMs } }];
-        if (asset.kind === "entity" && asset.category === "character") return [{ nodeId, type: "character", title: asset.title, character: { nodeId, assetId: asset.id, requestedVersionId: asset.primaryVersionId } }];
+        if (asset.kind === "entity" && asset.category === "character") return [{ nodeId, type: "character", title: asset.title, character: { nodeId, assetId: asset.id } }];
         return [];
     });
 }
@@ -564,9 +564,19 @@ export async function hydrateNodeGenerationContext(context: NodeGenerationContex
     );
     if (!context.characterReferences.length) return { ...context, referenceImages };
     if (!domainProjectId) throw new Error("角色引用未关联短剧项目，无法解析角色版本");
+    for (const reference of context.characterReferences) {
+        if (!reference.assetId) throw new Error("角色素材不可用，请重新添加角色");
+        if (reference.requestedVersionId === "") throw new Error("固定的角色版本不可用，请重新选择角色版本");
+    }
     const { getProjectCharacter } = await import("@/services/api/projects");
     const { getResource, resourceFileUrl, resourceStorageKey } = await import("@/services/api/resources");
-    const details = await Promise.all(context.characterReferences.map((reference) => getProjectCharacter(domainProjectId, reference.assetId)));
+    const details = await Promise.all(context.characterReferences.map(async (reference) => {
+        const detail = await getProjectCharacter(domainProjectId, reference.assetId, reference.requestedVersionId);
+        if (detail.asset.id !== reference.assetId || (reference.requestedVersionId && detail.character.versionId !== reference.requestedVersionId)) {
+            throw new Error("角色版本与画布引用不一致，请重新选择角色");
+        }
+        return detail;
+    }));
     // 没有可信的能力声明时不知道上游能收几张图：只带每个角色的一张主参考图，补充视图交给用户自己连线，
     // 避免自动塞进用户没选过的素材把请求撑爆。有声明时才按剩余容量补充正/侧/背面。
     const remainingBudget = referenceLimits ? Math.max(0, referenceLimits.maxImages - referenceImages.length) : 0;
@@ -693,8 +703,10 @@ function readNodeTextInput(node: CanvasNodeData) {
 }
 
 function readCharacterReference(node: CanvasNodeData): CharacterGenerationReference | null {
-    const assetId = node.metadata?.workflowKind === "character" ? node.metadata.characterAssetId?.trim() : "";
-    return assetId ? { nodeId: node.id, assetId, requestedVersionId: node.metadata?.characterVersionPolicy === "pinned" ? node.metadata.characterVersionId : undefined } : null;
+    if (node.metadata?.workflowKind !== "character") return null;
+    const assetId = node.metadata.characterAssetId?.trim() || "";
+    const requestedVersionId = node.metadata.characterVersionPolicy === "pinned" ? node.metadata.characterVersionId?.trim() || "" : undefined;
+    return { nodeId: node.id, assetId, requestedVersionId };
 }
 
 function preferredCharacterRepresentation(representations: Array<{ id: string; resourceId: string; role: string }>) {

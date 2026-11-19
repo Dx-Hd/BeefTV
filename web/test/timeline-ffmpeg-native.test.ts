@@ -88,38 +88,49 @@ test.skipIf(process.env.BEEFTV_NATIVE_FFMPEG_TEST !== "1")("native FFmpeg: share
         const frame = (name: string) => run(["-ss", "1", "-i", name, "-frames:v", "1", "-vf", "crop=320:60:0:120", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]).stdout;
         const withText = frame("out.mp4"), withoutText = frame("timeline-mixed.mp4");
         expect(withText.some((value, index) => Math.abs(value - withoutText[index]) > 80)).toBe(true);
-        const { chromium } = await import("playwright");
         const executablePath = [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find((path): path is string => Boolean(path && existsSync(path)));
-        const browser = await chromium.launch({ executablePath, headless: true });
-        try {
-            const page = await browser.newPage();
-            await page.addScriptTag({ content: `window.rasterize = ${rasterizeTimelineSubtitle.toString()}` });
-            const png = await page.evaluate(async () => Array.from(await (window as any).rasterize("中文字幕完整性验证", 320, 180)));
-            writeFileSync(join(dir, "subtitle.png"), Buffer.from(png as number[]));
-            const glyphs = await page.evaluate(async () => [Array.from(await (window as any).rasterize("中文", 320, 180)), Array.from(await (window as any).rasterize("测试", 320, 180))]);
-            expect(glyphs[0]).not.toEqual(glyphs[1]);
-            const bounds = await page.evaluate(async () => {
-                const bytes = new Uint8Array(await (window as any).rasterize("新的一天，从一口热面包开始。", 720, 1280));
-                const picture = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
-                const canvas = document.createElement("canvas"); canvas.width = 720; canvas.height = 1280;
-                const ctx = canvas.getContext("2d")!; ctx.drawImage(picture, 0, 0); picture.close();
-                const pixels = ctx.getImageData(0, 0, 720, 1280).data;
-                let minX = 720, maxX = 0, minY = 1280, maxY = 0, count = 0;
-                for (let y = 0; y < 1280; y++) for (let x = 0; x < 720; x++) {
-                    const i = (y * 720 + x) * 4;
-                    if (pixels[i] > 180 && pixels[i + 1] > 180 && pixels[i + 2] > 180 && pixels[i + 3] > 180) {
-                        minX = Math.min(minX, x); maxX = Math.max(maxX, x);
-                        minY = Math.min(minY, y); maxY = Math.max(maxY, y); count++;
+        // Use Node for Playwright because Bun's Windows DevTools pipe can hang during startup.
+        const raster = spawnSync("node", ["--input-type=module", "-e", `
+            import { readFileSync } from "node:fs";
+            import { chromium } from "playwright";
+            const browser = await chromium.launch({ executablePath: process.argv[1] || undefined, headless: true });
+            try {
+                const page = await browser.newPage();
+                await page.addScriptTag({ content: "window.rasterize = " + readFileSync(0, "utf8") });
+                const result = await page.evaluate(async () => {
+                    const png = Array.from(await window.rasterize("中文字幕完整性验证", 320, 180));
+                    const glyphs = await Promise.all(["中文", "测试"].map(async text => Array.from(await window.rasterize(text, 320, 180))));
+                    const bytes = new Uint8Array(await window.rasterize("新的一天，从一口热面包开始。", 720, 1280));
+                    const picture = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+                    const canvas = document.createElement("canvas");
+                    canvas.width = 720;
+                    canvas.height = 1280;
+                    const ctx = canvas.getContext("2d");
+                    ctx.drawImage(picture, 0, 0);
+                    picture.close();
+                    const pixels = ctx.getImageData(0, 0, 720, 1280).data;
+                    let minX = 720, maxX = 0, minY = 1280, maxY = 0, count = 0;
+                    for (let y = 0; y < 1280; y++) for (let x = 0; x < 720; x++) {
+                        const i = (y * 720 + x) * 4;
+                        if (pixels[i] > 180 && pixels[i + 1] > 180 && pixels[i + 2] > 180 && pixels[i + 3] > 180) {
+                            minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+                            minY = Math.min(minY, y); maxY = Math.max(maxY, y); count++;
+                        }
                     }
-                }
-                return { minX, maxX, minY, maxY, count };
-            });
-            expect(bounds.count).toBeGreaterThan(100);
-            expect(bounds.minX).toBeGreaterThanOrEqual(36);
-            expect(bounds.maxX).toBeLessThan(684);
-            expect(bounds.minY).toBeGreaterThan(640);
-            expect(bounds.maxY).toBeLessThan(1244);
-        } finally { await browser.close(); }
+                    return { png, glyphs, bounds: { minX, maxX, minY, maxY, count } };
+                });
+                console.log(JSON.stringify(result));
+            } finally { await browser.close(); }
+        `, executablePath || ""], { cwd: join(import.meta.dir, ".."), input: rasterizeTimelineSubtitle.toString(), encoding: "utf8", timeout: 60_000 });
+        if (raster.error || raster.status !== 0) throw new Error(raster.error?.message || raster.stderr);
+        const { png, glyphs, bounds } = JSON.parse(raster.stdout);
+        writeFileSync(join(dir, "subtitle.png"), Buffer.from(png));
+        expect(glyphs[0]).not.toEqual(glyphs[1]);
+        expect(bounds.count).toBeGreaterThan(100);
+        expect(bounds.minX).toBeGreaterThanOrEqual(36);
+        expect(bounds.maxX).toBeLessThan(684);
+        expect(bounds.minY).toBeGreaterThan(640);
+        expect(bounds.maxY).toBeLessThan(1244);
         await render("browser-fonts.mp4", canonical, ["subtitle.png"]);
         expect(frame("browser-fonts.mp4").some((value, index) => Math.abs(value - withoutText[index]) > 80)).toBe(true);
         const outside = (name: string, time: string) => run(["-ss", time, "-i", name, "-frames:v", "1", "-vf", "crop=320:60:0:120", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]).stdout;

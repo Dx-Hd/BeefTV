@@ -15,9 +15,10 @@ type AudioSettingsPanelProps = {
     theme: CanvasTheme;
     showTitle?: boolean;
     className?: string;
+    characterVoiceName?: string;
 };
 
-export function AudioSettingsPanel({ config, onConfigChange, theme, showTitle = true, className = "w-[var(--panel-width-compact)] space-y-4 rounded-2xl px-1 py-0.5" }: AudioSettingsPanelProps) {
+export function AudioSettingsPanel({ config, onConfigChange, theme, showTitle = true, className = "w-[var(--panel-width-compact)] space-y-4 rounded-2xl px-1 py-0.5", characterVoiceName }: AudioSettingsPanelProps) {
     const model = config.model || config.audioModel;
     const profile = audioSpeechProfile(model);
     const voice = normalizeAudioVoiceValue(config.audioVoice, model);
@@ -35,7 +36,11 @@ export function AudioSettingsPanel({ config, onConfigChange, theme, showTitle = 
         <ImageSettingsTheme theme={theme}>
             <div className={className} style={{ color: theme.node.text }} onMouseDown={(event) => event.stopPropagation()}>
                 {showTitle ? <div className="text-lg font-semibold">音频设置</div> : null}
-                {profile.showVoice ? (
+                {characterVoiceName ? (
+                    <SettingGroup title="音色" color={theme.node.muted}>
+                        <p className="text-sm leading-5">使用角色「{characterVoiceName}」绑定的声音</p>
+                    </SettingGroup>
+                ) : profile.showVoice ? (
                     <SettingGroup
                         title="音色"
                         color={theme.node.muted}

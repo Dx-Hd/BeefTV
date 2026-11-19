@@ -78,15 +78,15 @@ func PrepareBeefTVVideoReferences(ctx context.Context, config Config, input *Inp
 			client.ReferenceUploaded = func(_ beeftv.LocalMediaReference, uploaded beeftv.UploadedMedia) {
 				media.Bytes, media.MimeType = uploaded.Bytes, uploaded.Mime
 			}
-			client.InspectReference = func(_ context.Context, ref beeftv.LocalMediaReference, source io.ReaderAt, size int64, _ string) error {
-				media.Bytes = size
+			client.InspectReference = func(_ context.Context, ref beeftv.LocalMediaReference, actual beeftv.ReferenceInspection) error {
+				media.Bytes = actual.Bytes
 				if group.kind == "image" && (media.Width <= 0 || media.Height <= 0) {
-					if w, h, err := imageHeaderDimensions(io.NewSectionReader(source, 0, size)); err == nil {
+					if w, h, err := imageHeaderDimensions(io.NewSectionReader(actual.Source, 0, actual.Bytes)); err == nil {
 						media.Width, media.Height = w, h
 					}
 				}
 				if group.kind == "video" && (media.Width <= 0 || media.Height <= 0 || media.DurationMs <= 0) {
-					w, h, duration := playback.ProbeVideoReader(source, size)
+					w, h, duration := playback.ProbeVideoReader(actual.Source, actual.Bytes)
 					if w > 0 && h > 0 {
 						media.Width, media.Height = w, h
 					}
@@ -94,7 +94,7 @@ func PrepareBeefTVVideoReferences(ctx context.Context, config Config, input *Inp
 						media.DurationMs = duration
 					}
 				}
-				return validateSeedanceReferenceCapability(input, group.kind, index, *media, size)
+				return validateSeedanceReferenceCapability(input, group.kind, index, *media, actual.Bytes)
 			}
 			if runtime.Resources == nil && read != nil {
 				client.Open = func(_ context.Context, _ string) (io.ReadCloser, string, int64, error) {

@@ -183,6 +183,11 @@ func RunUpscaleTask(ctx context.Context, input Input) (map[string]any, error) {
 	if unified {
 		return runManagedUpscaleTask(ctx, client, input)
 	}
+	if runtime, ok := RuntimeFromContext(ctx); ok && runtime.TeamPricing != nil {
+		if err := runtime.TeamPricing.rejectManagedFallback(ctx); err != nil {
+			return nil, RequestPreparationError{Cause: err}
+		}
+	}
 	id := ResumedProviderRequestID(ctx)
 	if id == "" {
 		prepared, err := PrepareUpscale(ctx, input)
@@ -220,12 +225,6 @@ func runManagedUpscaleTask(ctx context.Context, client *beeftv.MediaClient, inpu
 	if err != nil {
 		return nil, err
 	}
-	if !sent {
-		input, err = prepareOwnedUpscaleSource(ctx, input)
-		if err != nil {
-			return nil, RequestPreparationError{Cause: err}
-		}
-	}
 	media := input.ReferenceImages
 	if input.Mode == "video" {
 		media = input.ReferenceVideos
@@ -244,6 +243,31 @@ func runManagedUpscaleTask(ctx context.Context, client *beeftv.MediaClient, inpu
 		options["H264_output"] = true
 	}
 	request := beeftv.MediaRequest{TaskRef: SubmissionKeyFromContext(ctx), MediaType: "upscale", Model: input.Config.Model, Operation: "upscale", Options: options}
+	if !sent {
+		if runtime.TeamPricing != nil {
+			if err := runtime.TeamPricing.checkManagedUpscale(ctx, input, request, []beeftv.LocalMediaReference{ref}, client); err != nil {
+				var unknown SubmissionUnknownError
+				if errors.As(err, &unknown) {
+					return nil, err
+				}
+				return nil, RequestPreparationError{Cause: err}
+			}
+		}
+		input, err = prepareOwnedUpscaleSource(ctx, input)
+		if err != nil {
+			return nil, RequestPreparationError{Cause: err}
+		}
+		media = input.ReferenceImages
+		if input.Mode == "video" {
+			media = input.ReferenceVideos
+		}
+		ref = managedReference(media[0], "source")
+		ref.Kind = input.Mode
+		ref.MaxBytes = 30 << 20
+		if input.Mode == "video" {
+			ref.MaxBytes = 200 << 20
+		}
+	}
 	client.ExpectedOutputKind = input.Mode
 	return executeManagedMedia(ctx, client, request, []beeftv.LocalMediaReference{ref})
 }

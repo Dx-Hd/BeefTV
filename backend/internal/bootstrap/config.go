@@ -23,6 +23,10 @@ type Config struct {
 	DatabaseDriver   string
 	DatabaseURL      string
 	ListenAddr       string
+	TeamListenAddr   string
+	TeamWebDir       string
+	TeamTLSCertFile  string
+	TeamTLSKeyFile   string
 	LaunchToken      string
 	AutoMigrate      bool
 	ShutdownTimeout  time.Duration

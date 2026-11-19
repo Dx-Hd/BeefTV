@@ -291,6 +291,10 @@ func (r *Repository) TaskByClientOperation(userID, key string) (*model.Task, err
 }
 
 func (r *Repository) CreateTaskWithActiveLimit(task *model.Task, limit int) error {
+	return r.CreateTaskWithActiveLimitGuarded(task, limit, nil)
+}
+
+func (r *Repository) CreateTaskWithActiveLimitGuarded(task *model.Task, limit int, guard TaskAdmissionGuard) error {
 	return withImmediateTransaction(r.db, func(tx *gorm.DB) error {
 		if task.ClientOperationID != nil && strings.TrimSpace(*task.ClientOperationID) != "" {
 			var existing model.Task
@@ -301,6 +305,13 @@ func (r *Repository) CreateTaskWithActiveLimit(task *model.Task, limit int) erro
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
+		}
+		if guard != nil {
+			if err := guard(tx, task); err != nil {
+				return err
+			}
+		} else if taskRequiresRetryAdmissionGuard(task.InputJSON) {
+			return ErrTaskRetryGuardRequired
 		}
 		if err := r.requireActiveLogicalModelForTask(tx, task); err != nil {
 			return err
@@ -331,15 +342,9 @@ func (r *Repository) CreateTaskWithActiveLimit(task *model.Task, limit int) erro
 	})
 }
 
-func (r *Repository) RetryTask(userID string, prepared *model.Task, limit int) (*model.Task, error) {
-	return r.retryTask(userID, prepared, limit, nil)
-}
-
-func (r *Repository) RetryTaskWithExpectedInput(userID string, prepared *model.Task, limit int, expectedInputJSON string) (*model.Task, error) {
-	return r.retryTask(userID, prepared, limit, &expectedInputJSON)
-}
-
-func (r *Repository) retryTask(userID string, prepared *model.Task, limit int, expectedInputJSON *string) (*model.Task, error) {
+// RetryTaskGuarded evaluates the original task under the same write lock as
+// the state transition. The guard must authorize the current persisted facts.
+func (r *Repository) RetryTaskGuarded(userID string, prepared *model.Task, limit int, expectedInputJSON *string, guard TaskAdmissionGuard) (*model.Task, error) {
 	var task model.Task
 	err := withImmediateTransaction(r.db, func(tx *gorm.DB) error {
 		if err := RequireTaskScopeActiveTx(tx, userID, prepared.ProjectID); err != nil {
@@ -353,6 +358,19 @@ func (r *Repository) retryTask(userID string, prepared *model.Task, limit int, e
 			return err
 		}
 		if err := enforceActiveTaskLimit(tx, userID, limit); err != nil {
+			return err
+		}
+		if guard == nil {
+			return ErrTaskRetryGuardRequired
+		}
+		var current model.Task
+		if err := tx.First(&current, "id = ? AND user_id = ?", prepared.ID, userID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrTaskNotRetryable
+			}
+			return err
+		}
+		if err := guard(tx, &current); err != nil {
 			return err
 		}
 		updates := map[string]any{

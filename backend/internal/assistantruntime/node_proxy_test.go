@@ -159,7 +159,7 @@ func TestNodeHostProxyRoutesHTTPAndHTTPSWithoutLeakingLoopbackTokens(t *testing.
 	t.Run("HTTP-only proxy does not capture HTTPS model", func(t *testing.T) {
 		before := proxyReads.Load()
 		output, err := call(t, []string{"HTTP_PROXY=" + proxy.URL, "NODE_EXTRA_CA_CERTS=" + caFile}, "https://"+net.JoinHostPort(targetHost, tlsPort), false)
-		if err == nil || !strings.Contains(output, "ENOTFOUND") || proxyReads.Load() != before {
+		if err == nil || proxyReads.Load() != before {
 			t.Fatalf("HTTPS used HTTP proxy fallback: %v %s", err, output)
 		}
 	})

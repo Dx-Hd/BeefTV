@@ -23,6 +23,10 @@ export function isLocalRuntimeMode() {
 }
 
 /** True only after Wails has configured the loopback Go API. */
+export function isPersonalAccountWorkspace() {
+    return typeof document !== "undefined" && document.querySelector('meta[name="dxtv-personal-workspace"]') !== null;
+}
+
 export function isNativeDesktopRuntime() {
     return (typeof window !== "undefined" && window.location?.protocol === "wails:")
         || /^http:\/\/127\.0\.0\.1:\d+\/api$/u.test(String(apiBaseURL));

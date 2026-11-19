@@ -1,5 +1,6 @@
 import { ArrowRight, CheckCircle2, CircleAlert, Image as ImageIcon, LoaderCircle, RefreshCw, ScanSearch } from "lucide-react";
 
+import { useTeamCanvasMediaUrl } from "@/components/cached-resource-image";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { ART_CRITIQUE_PLUGIN_ID, artCritiqueSourceFingerprint, artCritiqueStageLabel, createDefaultArtCritiqueState, isArtCritiqueImageInput, type ArtCritiqueNodeState } from "@/lib/art-critique/contracts";
 import { usePluginStore } from "@/stores/use-plugin-store";
@@ -25,7 +26,7 @@ export function ArtCritiqueNodeContent({ node }: ArtCritiqueNodeProps) {
     const currentFingerprint = input ? artCritiqueSourceFingerprint(input) : "";
     const hasStaleReport = Boolean(state.report && currentFingerprint && state.report.sourceFingerprint !== currentFingerprint);
     const status = hasStaleReport ? "stale" : state.status;
-    const preview = input?.metadata?.previewContent || input?.metadata?.content || "";
+    const preview = useTeamCanvasMediaUrl(input?.metadata?.storageKey, input?.metadata?.previewContent || input?.metadata?.content || "");
     const issueCount = state.report?.issues.length || 0;
     const optionCount = state.report?.options?.length || 0;
     const canOpen = Boolean(state.report) || (enabled && Boolean(input));

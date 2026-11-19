@@ -10,10 +10,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"infinite-canvas/backend/internal/editing"
+	"infinite-canvas/backend/internal/outbound"
 )
 
 func TestDecodeVerboseJSON(t *testing.T) {
@@ -117,6 +119,30 @@ func TestClientTranscribeRejectsEmptySpeech(t *testing.T) {
 	client.HTTP = server.Client()
 	if _, _, err := client.Transcribe(context.Background(), wav, "zh"); err == nil || !strings.Contains(err.Error(), "未识别出语音内容") {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestPersonalTranscriptionCannotReachLocalService(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"language":"zh","segments":[{"start":0,"end":1,"text":"你好"}]}`))
+	}))
+	defer server.Close()
+	wav := filepath.Join(t.TempDir(), "audio.wav")
+	if err := os.WriteFile(wav, []byte("RIFF"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(server.URL)
+	client.HTTP = server.Client()
+	if _, _, err := client.Transcribe(outbound.WithPersonalEgress(context.Background()), wav, "zh"); err == nil {
+		t.Fatal("personal transcription reached a local service")
+	}
+	if calls.Load() != 0 {
+		t.Fatal("personal transcription contacted a local service")
+	}
+	if _, _, err := client.Transcribe(context.Background(), wav, "zh"); err != nil || calls.Load() != 1 {
+		t.Fatalf("owner transcription failed: %v, calls=%d", err, calls.Load())
 	}
 }
 

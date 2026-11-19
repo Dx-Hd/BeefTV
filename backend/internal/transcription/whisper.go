@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"infinite-canvas/backend/internal/outbound"
 )
 
 type whisperSegment struct {
@@ -45,7 +47,9 @@ func (c *Client) Transcribe(ctx context.Context, wavPath string, language string
 		return nil, "", fmt.Errorf("本地转写服务未配置：请设置 %s", BaseURLEnv)
 	}
 	httpClient := c.HTTP
-	if httpClient == nil {
+	if outbound.IsPersonalEgress(ctx) {
+		httpClient = outbound.OutboundHTTPClient(20 * time.Minute)
+	} else if httpClient == nil {
 		httpClient = &http.Client{Timeout: 20 * time.Minute}
 	}
 	var body bytes.Buffer

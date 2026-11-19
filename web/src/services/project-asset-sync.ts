@@ -17,11 +17,13 @@ import { generationArtifactStorageKey, loadOrStoreGenerationArtifact } from "@/s
 import { createProviderNeutralGenerationTaskEffectStore } from "@/services/provider-neutral-generation-effects";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { runGenerationConsumer } from "@/services/generation-consumer-lifecycle";
-import { flushAssetStorePersistence, useAssetStore, type Asset, type AssetCategory, type NewAsset } from "@/stores/use-asset-store";
+import { ackAssetStoreDraft, flushAssetStorePersistence, peekAssetStoreDraft, useAssetStore, type Asset, type AssetCategory, type NewAsset } from "@/stores/use-asset-store";
 import type { CanvasNodeData } from "@/types/canvas";
 import { persistWorkspaceAssetLink } from "@/services/workspace-asset-repository";
 import { usesBrowserLocalResourceStore, workspaceAssetHasCanonicalMediaPersist } from "@/services/workspace-resource-storage";
 import { bindBackendConversationMessageResult, type BindBackendConversationMessageRuntime } from "@/services/conversation-generation-consumer";
+import { getTeamCanvasSession, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
+import { persistTeamCanvasAsset } from "@/services/team-canvas-asset";
 import type { StoredCreationConversation } from "@/services/creation-conversation-store";
 
 function throwIfAborted(signal?: AbortSignal) {
@@ -180,6 +182,14 @@ async function persistCanvasNodeAsset(options: EnsureCanvasNodeAssetOptions): Pr
     if (!confirmed) {
         await flushAssetStorePersistence();
         return { assetId: asset.id, created, linkedToProject: false, confirmed: false };
+    }
+    const team = getTeamCanvasSession();
+    if (team) {
+        const version = peekAssetStoreDraft(getActiveUserScope(), asset.id)?.version;
+        await persistTeamCanvasAsset(team, asset, options.signal);
+        requireCurrentTeamCanvasSession(team);
+        if (version) ackAssetStoreDraft(asset.id, version);
+        return { assetId: asset.id, created, linkedToProject: false, confirmed: true };
     }
     // Browser-local IndexedDB is the durable store, but a proxied Go canvas
     // repository still requires an owned Asset for resource: keys. Desktop and

@@ -57,6 +57,11 @@ func RunProtocolAdapterTaskWithPolicy(ctx context.Context, input Input, adapter 
 		policy = videoPollPolicyForConfig(ctx, input.Config, policy)
 	}
 	if provider, ok := adapter.(protocol.ModuleProvider); ok {
+		if runtime, exists := RuntimeFromContext(ctx); exists && runtime.TeamPricing != nil && ResumedProviderRequestID(ctx) == "" {
+			if err := runtime.TeamPricing.CheckSpec(WithRequestKind(ctx, "create"), input.Config, nil); err != nil {
+				return nil, RequestPreparationError{Cause: err}
+			}
+		}
 		return runModuleProviderTask(ctx, input, provider, policy)
 	}
 	if ResumedProviderRequestID(ctx) == "" {

@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import type LocalForage from "localforage";
 
 import { CanvasNodeContextMenu } from "@/components/canvas/canvas-context-menu";
+import { installLocalForageStoreFactoryForTests, MEDIA_FILES_STORE_NAME } from "@/lib/localforage-storage";
+import { deleteLocalMedia } from "@/services/local-media-repository";
 import {
     batchDownloadCanvasMediaNodes,
     buildBatchDownloadFilename,
@@ -154,6 +157,68 @@ describe("canvas-batch-download", () => {
         assert.equal(triggered[1]?.href, "https://cdn.example.com/2.png");
     });
 
+    test("downloads locally stored audio after its previous object URL expires", async () => {
+        const key = "audio:test:batch-download";
+        const audio = new Blob(["local audio"], { type: "audio/wav" });
+        installLocalForageStoreFactoryForTests((name) => ({
+            ready: async () => undefined,
+            getItem: async (itemKey: string) => name === MEDIA_FILES_STORE_NAME && itemKey === key ? audio : null,
+            removeItem: async () => undefined,
+        }) as unknown as LocalForage);
+        const node = makeNode({ id: "local-audio", type: CanvasNodeType.Audio, metadata: { storageKey: key, content: "blob:http://localhost/expired", mimeType: "audio/wav" } });
+        let downloadedUrl = "";
+        try {
+            assert.equal(collectDownloadableMediaNodes([node], [node.id]).length, 1);
+            const result = await batchDownloadCanvasMediaNodes([node], { staggerMs: 0, triggerDownload: (url) => { downloadedUrl = url; } });
+            assert.deepEqual(result, { downloaded: 1, failed: 0 });
+            assert.equal(await (await fetch(downloadedUrl)).text(), "local audio");
+            const missing = makeNode({ id: "missing", type: CanvasNodeType.Audio, metadata: { content: "blob:http://localhost/expired" } });
+            assert.deepEqual(await batchDownloadCanvasMediaNodes([missing], { staggerMs: 0, triggerDownload: () => { throw new Error("must not download missing blob"); } }), { downloaded: 0, failed: 1 });
+        } finally {
+            await deleteLocalMedia([key]);
+            installLocalForageStoreFactoryForTests();
+        }
+    });
+
+    test("media menus expose distinct actions and disable unavailable content", () => {
+        const noop = () => {};
+        const props = {
+            menu: { type: "node" as const, x: 100, y: 100, nodeId: "media" },
+            canUndo: false, canRedo: false, canPaste: false,
+            onClose: noop, onAddNode: noop, onAddFolder: noop, onChooseStyle: noop,
+            onOpenDirector: noop, onUpload: noop, onOpenAssets: noop, onOpenProjectCharacters: noop,
+            onOpenGenerationHistory: noop, onUndo: noop, onRedo: noop, onPaste: noop,
+            onCopyNode: noop, onCreateGenerationCopy: noop, onDuplicate: noop, onDelete: noop,
+            onSaveAsset: noop, onDownload: noop, onViewMedia: noop, onEditText: noop,
+            onOpenDrawing: noop, onGenerateImage: noop, onCopyContent: noop, onCopyMediaUrl: noop,
+            onUploadToArkPrivateAsset: noop, onSetAssetCategory: noop, onToggleFrame: noop,
+        };
+        const buttons = (node: CanvasNodeData, extra = {}) => {
+            const html = renderToStaticMarkup(createElement(CanvasNodeContextMenu, { ...props, ...extra, node }));
+            return [...html.matchAll(/<button\b[^>]*>[\s\S]*?<\/button>/g)].map((match) => match[0]);
+        };
+        const button = (items: string[], label: string) => {
+            const found = items.find((item) => item.includes(`>${label}<`));
+            assert.ok(found, `missing ${label}`);
+            return found;
+        };
+        const image = makeNode({ id: "media", type: CanvasNodeType.Image, metadata: { content: "https://example.com/a.png" } });
+        const imageButtons = buttons(image, { canPaste: true, isProjectLinked: true });
+        for (const label of ["下载", "保存到项目资产", "复制节点", "复制图片", "创建副本", "粘贴", "复制图片地址到剪贴板", "删除节点"]) {
+            assert.doesNotMatch(button(imageButtons, label), /\sdisabled(?:=|\s|>)/);
+        }
+        const emptyButtons = buttons({ ...image, metadata: {} });
+        for (const label of ["下载", "保存到我的素材", "复制图片", "粘贴", "复制图片地址到剪贴板"]) {
+            assert.match(button(emptyButtons, label), /\sdisabled(?:=|\s|>)/);
+        }
+        assert.doesNotMatch(button(emptyButtons, "创建副本"), /\sdisabled(?:=|\s|>)/);
+        const localVideo = buttons(makeNode({ id: "media", type: CanvasNodeType.Video, metadata: { content: "blob:local" } }));
+        assert.match(button(localVideo, "复制视频地址到剪贴板"), /\sdisabled(?:=|\s|>)/);
+        assert.equal(localVideo.some((item) => item.includes(">复制图片<")), false);
+        const storedVideo = buttons(makeNode({ id: "media", type: CanvasNodeType.Video, metadata: { content: "blob:local", storageKey: "resource:123" } }));
+        assert.doesNotMatch(button(storedVideo, "复制视频地址到剪贴板"), /\sdisabled(?:=|\s|>)/);
+    });
+
     test("CanvasNodeContextMenu renders batch download action for multi-selection on node and canvas menus", () => {
         const noop = () => {};
         const baseProps = {
@@ -179,6 +244,7 @@ describe("canvas-batch-download", () => {
             onDuplicate: noop,
             onDelete: noop,
             onSaveAsset: noop,
+            onDownload: noop,
             onViewMedia: noop,
             onEditText: noop,
             onOpenDrawing: noop,

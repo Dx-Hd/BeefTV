@@ -5,10 +5,10 @@ import { Popover } from "antd";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
 import { compatibleModelInGroup, configuredModelDisplayName, groupModelsByDisplayName, modelCompatibilityError, resolveCompatibleModel, type ModelRequirements } from "@/lib/model-selection";
 import { cn } from "@/lib/utils";
-import { modelDisplayName, modelIcon, modelOptionName, resolveModelChannel, selectableModelsByCapability, type AiConfig, type ModelCapability } from "@/stores/use-config-store";
+import { modelDisplayName, modelIcon, resolveModelChannel, selectableModelsByCapability, type AiConfig, type ModelCapability } from "@/stores/use-config-store";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import { ModelLogo } from "@/components/model-logo";
-import { portraitPriceLines, seedancePortraitLabel, seedancePortraitModel } from "@/lib/seedance-portrait";
+import { seedancePortraitLabel, seedancePortraitModel } from "@/lib/seedance-portrait";
 
 type ModelPickerProps = {
     config: AiConfig;
@@ -23,6 +23,7 @@ type ModelPickerProps = {
     variant?: "default" | "creation";
     requirements?: ModelRequirements;
     showConfiguredModelName?: boolean;
+    flatVideoList?: boolean;
 };
 
 export function ModelPicker({
@@ -38,6 +39,7 @@ export function ModelPicker({
     variant = "creation",
     requirements,
     showConfiguredModelName = false,
+    flatVideoList = false,
 }: ModelPickerProps) {
     const pickerId = useId();
     // 双保险：即使 store merge 写出非法 theme，这里也兜底到 dark，避免 "reading 'node'" 崩溃
@@ -72,8 +74,6 @@ export function ModelPicker({
     // 旧画布可能保存过已下架或前端历史内置模型；它们不能重新进入当前可选目录。
     const current = options.includes(resolvedCurrent) ? resolvedCurrent : "";
     const portrait = seedancePortraitModel(current || storedCurrent);
-    const portraitQuote = current ? resolveModelChannel(config, current).modelProfiles?.find((item) => item.model === modelOptionName(current))?.videoPricing : undefined;
-    const priceLines = portraitPriceLines(portraitQuote);
     const creationVariant = variant === "creation";
     const triggerLabel = current
         ? (creationVariant ? pickerModelDisplayName(config, current, showConfiguredModelName) : pickerModelOptionLabel(config, current, showConfiguredModelName))
@@ -178,7 +178,27 @@ export function ModelPicker({
             onPointerDown={(event) => event.stopPropagation()}
         >
             {optionGroups.length ? (
-                activeGroupKey === null ? (
+                flatVideoList ? (
+                    <div className="thin-scrollbar max-h-[min(50vh,400px)] w-[min(400px,calc(100vw-48px))] overflow-y-auto p-1">
+                        {optionGroups.flatMap((group) => group.models.map((modelGroup) => {
+                            const selected = modelGroup.models.includes(current);
+                            const model = compatibleModelInGroup(config, modelGroup.models, selectionRequirements, selected ? current : undefined);
+                            const displayModel = model || (selected ? current : modelGroup.models[0]);
+                            const disabledReason = model ? "" : modelCompatibilityError(config, modelGroup.models[0], selectionRequirements) || "当前输入不符合该模型能力";
+                            return (
+                                <button key={`${group.key}:${modelGroup.key}`} type="button" role="option" aria-selected={selected} disabled={Boolean(disabledReason)} title={disabledReason || pickerModelOptionLabel(config, displayModel, showConfiguredModelName)}
+                                    className="flex min-h-12 w-full items-center gap-3 rounded-[var(--r-md)] px-2 text-left transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                                    style={{ background: selected ? theme.toolbar.activeBg : undefined, color: theme.node.text }}
+                                    onClick={() => { if (model) { onChange(model); setOpen(false); window.requestAnimationFrame(() => triggerRef.current?.focus()); } }}>
+                                    <span className="grid size-8 shrink-0 place-items-center rounded-[var(--r-sm)]" style={{ background: theme.toolbar.itemHover }}><ModelIcon config={config} model={displayModel} /></span>
+                                    <span className="min-w-0 flex-1 truncate text-sm font-medium">{pickerModelDisplayName(config, displayModel, showConfiguredModelName)}</span>
+                                    <span className="shrink-0 text-xs" style={{ color: theme.node.muted }}>{group.label}</span>
+                                    {selected ? <Check className="size-4 shrink-0" aria-hidden /> : null}
+                                </button>
+                            );
+                        }))}
+                    </div>
+                ) : activeGroupKey === null ? (
                     <div className="canvas-model-picker-brands" aria-label="选择模型品牌">
                         {optionGroups.map((group) => {
                             return <button key={group.key} type="button" className="canvas-model-picker-brand" aria-expanded={false} onClick={() => toggleGroup(group)}>
@@ -249,7 +269,7 @@ export function ModelPicker({
                 open={open}
                 onOpenChange={setPickerOpen}
                 trigger="click"
-                placement="bottomLeft"
+                placement={flatVideoList ? "topLeft" : "bottomLeft"}
                 arrow={false}
                 content={content}
                 classNames={{
@@ -274,15 +294,6 @@ export function ModelPicker({
                     <ChevronDown className={cn("canvas-model-picker-chevron", open && "is-open")} aria-hidden="true" />
                 </button>
             </Popover>
-            {portrait || priceLines.length > 0 ? <Popover trigger="click" placement="topLeft" content={
-                <div className="max-w-[min(26rem,calc(100vw-3rem))] text-xs leading-relaxed" role="note">
-                    {priceLines.length ? <><p>视频参考单价</p>{priceLines.map((line) => <p key={line}>{line}</p>)}<p>实际费用见生成账单。素材仍需通过审核。</p></> : <p>价格暂不可用，请刷新模型列表后再生成。</p>}
-                </div>
-            }>
-                <button type="button" className="shrink-0 rounded px-1 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" style={{ color: theme.node.muted }} aria-label="视频参考单价" title={priceLines.join("\n") || "价格暂不可用，请刷新模型列表后再生成。"}>
-                    {priceLines.length ? "价格" : "价格暂不可用"}
-                </button>
-            </Popover> : null}
         </div>
     );
 }

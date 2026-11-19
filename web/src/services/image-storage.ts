@@ -4,11 +4,12 @@ import { readImageMeta } from "@/lib/image-utils";
 import { IMAGE_FILES_STORE_NAME, localForageInstance } from "@/lib/localforage-storage";
 import { isLocalRuntimeMode } from "@/lib/runtime-mode";
 import { getActiveUserScope } from "@/lib/user-scope";
-import { importResourceFromUrl, isResourceUrl, resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, resolveResourceUrl, ResourceUploadError, uploadResourceFile } from "@/services/api/resources";
+import { importResourceFromUrl, isResourceUrl, ownedResourceIdFromMediaRef, resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, resolveResourceUrl, ResourceUploadError, uploadResourceFile } from "@/services/api/resources";
 import { resolveEmbeddedAssetUrl } from "@/lib/embedded-runtime";
 import { cacheResourceObjectUrl, getCachedResourceBlob, getCachedResourceObjectUrl, primeResourceBlobCache } from "@/services/resource-blob-cache";
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 import { startOperation } from "@/stores/use-operation-progress";
+import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
 
 export type UploadedImage = {
     url: string;
@@ -31,11 +32,12 @@ const store = localForageInstance(IMAGE_FILES_STORE_NAME);
 const objectUrls = new Map<string, string>();
 
 export async function uploadImage(input: string | Blob, onProgress?: (uploadedBytes: number, totalBytes: number) => void): Promise<UploadedImage> {
+    const team = getTeamCanvasSession();
     // 同一个逻辑上传在本地资源服务不可用后会退回 IndexedDB。
     // 提前生成稳定 key，确保恢复路径仍能定位同一份本地媒体。
     const storageKey = `image:${getActiveUserScope()}:${nanoid()}`;
     const localRuntime = isLocalRuntimeMode();
-    if (!localRuntime && typeof input === "string" && shouldImportRemoteImage(input)) {
+    if (!team && !localRuntime && typeof input === "string" && shouldImportRemoteImage(input)) {
         try {
             const resource = await importResourceFromUrl(input, "image", { idempotencyKey: storageKey });
             return {
@@ -60,6 +62,7 @@ export async function uploadImage(input: string | Blob, onProgress?: (uploadedBy
     const previewUrl = URL.createObjectURL(blob);
     try {
         const meta = await readImageMeta(previewUrl);
+        if (team) requireCurrentTeamCanvasSession(team);
         if (usesBrowserLocalResourceStore()) {
             const progress = startOperation(input instanceof File ? input.name : "保存图片", { totalBytes: blob.size, detail: "正在保存图片到本机" });
             try { await store.setItem(storageKey, blob); progress.done("图片已保存到本机"); }
@@ -73,10 +76,12 @@ export async function uploadImage(input: string | Blob, onProgress?: (uploadedBy
         // browser fallback when the backend is temporarily unavailable.
         try {
             const resource = await uploadResourceFile(blob, "image", { width: meta.width, height: meta.height, fileName: input instanceof File ? input.name : undefined, idempotencyKey: storageKey }, onProgress);
+            if (team) requireCurrentTeamCanvasSession(team);
             try {
                 await primeResourceBlobCache(resourceStorageKey(resource.id), blob);
             } catch (error) {
             }
+            if (team) requireCurrentTeamCanvasSession(team);
             URL.revokeObjectURL(previewUrl);
             return {
                 url: resource.publicUrl || resourceFileUrl(resource.id),
@@ -88,7 +93,7 @@ export async function uploadImage(input: string | Blob, onProgress?: (uploadedBy
             };
         } catch (error) {
             // 鉴权失效、越权、体积超限这类失败重传也是同样结果，不能退化成"稍后自动同步"。
-            if (error instanceof ResourceUploadError && error.permanent) throw error;
+            if (team || (error instanceof ResourceUploadError && error.permanent)) throw error;
             remoteUploadError = error instanceof Error ? error.message : "图片直传失败";
         }
         // 本地服务暂时不可用时退回浏览器本地缓存，确保当前创作不中断。
@@ -107,18 +112,24 @@ function shouldImportRemoteImage(input: string) {
 }
 
 export async function resolveImageUrl(storageKey?: string, fallback = "", options?: { cacheMiss?: boolean }) {
+    const team = getTeamCanvasSession();
+    if (!team && isTeamCanvasContext()) return "";
     const fallbackUrl = resolveEmbeddedAssetUrl(resolveResourceUrl(undefined, fallback));
-    if (!storageKey) return fallbackUrl;
-    const resourceId = resourceIdFromStorageKey(storageKey);
+    const resourceId = resourceIdFromStorageKey(storageKey) || (team && !storageKey ? ownedResourceIdFromMediaRef(undefined, fallback) : "");
     if (resourceId) {
-        const cached = await getCachedResourceObjectUrl(storageKey).catch(() => "");
+        const resourceKey = resourceStorageKey(resourceId);
+        const cached = await getCachedResourceObjectUrl(resourceKey).catch(() => "");
+        if (team) requireCurrentTeamCanvasSession(team);
         if (cached) return cached;
-        if (options?.cacheMiss) {
-            const populated = await cacheResourceObjectUrl(storageKey).catch(() => "");
+        if (options?.cacheMiss || team) {
+            const populated = await cacheResourceObjectUrl(resourceKey).catch(() => "");
+            if (team) requireCurrentTeamCanvasSession(team);
             if (populated) return populated;
+            if (team) throw new Error("团队图片读取失败，请重试");
         }
         return resourceFileUrl(resourceId);
     }
+    if (!storageKey) return fallbackUrl;
     const cached = objectUrls.get(storageKey);
     if (cached) return cached;
     const blob = await store.getItem<Blob>(storageKey);
@@ -138,7 +149,8 @@ export async function resolveImageUrl(storageKey?: string, fallback = "", option
 export async function resolvePreviewImageUrl(storageKey?: string, fallback = "", options?: { cacheMiss?: boolean }) {
     try {
         return await resolveImageUrl(storageKey, fallback, options);
-    } catch {
+    } catch (error) {
+        if (isTeamCanvasContext()) throw error;
         return resolveEmbeddedAssetUrl(resolveResourceUrl(undefined, fallback));
     }
 }

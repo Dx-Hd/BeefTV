@@ -58,6 +58,8 @@ try {
   const active = await (await api('/history?canvasId=' + config.canvasId)).json();
   assert(active.active); assert.equal(active.active.turnId, config.turnId);
   assert.equal((await backend('/assistant/runtime/turns/' + config.turnId)).value.data.open, true);
+  assert.equal((await api('/host/prepare-idle-restart', {})).status, 409);
+  assert.equal((await api('/host/prepare-team-idle-stop', {})).status, 200);
   await kill('SIGKILL'); await pending;
   // The same genuine Go turn remains open across the host process boundary.
   assert.equal((await backend('/assistant/runtime/turns/' + config.turnId)).value.data.open, true);

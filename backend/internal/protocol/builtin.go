@@ -217,28 +217,14 @@ func newAPIVideosAdapter() Adapter {
 	info := metadata("newapi-channel-2", "NewAPI Video Generations", "NewAPI", CapabilityVideo, "POST /v1/video/generations", "GET /v1/video/generations/{task_id}", "application/json")
 	info.LegacyAliases = []string{"newapi-video-generations"}
 	info.Parameters = videoParams()
-	return videoAdapter(info, func(r GenerationRequest) (RequestSpec, error) {
+	adapter := videoAdapter(info, func(r GenerationRequest) (RequestSpec, error) {
 		body := map[string]any{"model": r.Model, "prompt": r.Prompt, "seconds": strconv.Itoa(defaultInt(r.Duration, 6)), "aspect_ratio": defaultValue(r.AspectRatio, "16:9")}
 		copyIf(body, "resolution", r.Resolution)
 		if r.GenerateAudio {
 			body["generate_audio"] = true
 		}
 		if len(r.Images) > 0 {
-			urls := mediaValues(r.Images)
-			body["image_urls"] = urls
-			if len(urls) > 0 {
-				firstURL := urls[0]
-				for _, image := range r.Images {
-					if strings.TrimSpace(image.Role) == "first_frame" {
-						if candidate := mediaValue(image); candidate != "" {
-							firstURL = candidate
-							break
-						}
-					}
-				}
-				body["image"] = firstURL
-				body["image_url"] = firstURL
-			}
+			body["image_urls"] = mediaValues(r.Images)
 		}
 		if len(r.Videos) > 0 {
 			body["video_urls"] = mediaValues(r.Videos)
@@ -247,7 +233,17 @@ func newAPIVideosAdapter() Adapter {
 			body["audio_urls"] = mediaValues(r.Audios)
 		}
 		return jsonSpec(http.MethodPost, "/v1/video/generations", body), nil
-	})
+	}).(builtinAdapter)
+	adapter.parsePoll = func(c PollContext, payload map[string]any) (PollResult, error) {
+		data := object(payload["data"])
+		nested := object(data["data"])
+		if videoURL := firstString(object(nested["metadata"]), "url"); videoURL != "" {
+			data = mergeMaps(map[string]any{"video_url": videoURL}, data)
+			payload = mergeMaps(map[string]any{"data": data}, payload)
+		}
+		return parseAsyncMediaPoll(c, payload, CapabilityVideo)
+	}
+	return adapter
 }
 
 func newAPIChannel1Adapter() Adapter {

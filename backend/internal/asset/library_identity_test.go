@@ -5,7 +5,79 @@ import (
 	"testing"
 
 	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/repository"
 )
+
+func TestLibraryWritesRejectForeignPrimaryVersions(t *testing.T) {
+	for _, operation := range []string{"upsert", "replace", "prepared"} {
+		t.Run(operation, func(t *testing.T) {
+			lib, db := newLibraryFixture(t)
+			if err := db.AutoMigrate(&model.AssetVersion{}); err != nil {
+				t.Fatal(err)
+			}
+			payload := func(id, title, version string) json.RawMessage {
+				t.Helper()
+				raw, err := json.Marshal(testLibraryAssetPayload("entity", map[string]any{"id": id, "title": title, "category": "character", "primaryVersionId": version}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return raw
+			}
+			if _, err := lib.UpsertUserAsset("owner", payload("character", "初始", "")); err != nil {
+				t.Fatal(err)
+			}
+			versions := []model.AssetVersion{
+				{ID: "own-version", AssetID: "character", Version: 1},
+				{ID: "other-version", AssetID: "other-character", Version: 1},
+				{ID: "orphan-version", AssetID: "absent-character", Version: 1},
+			}
+			if err := db.Create(&versions).Error; err != nil {
+				t.Fatal(err)
+			}
+			write := func(raw json.RawMessage) error {
+				switch operation {
+				case "replace":
+					_, err := lib.ReplaceUserAssets("owner", AssetsSyncRequest{Assets: []json.RawMessage{raw}})
+					return err
+				case "prepared":
+					item, err := AssetFromJSON("owner", raw)
+					if err != nil {
+						return err
+					}
+					return lib.repo.Transaction(func(tx *repository.Repository) error {
+						_, err := lib.WithRepository(tx).PersistPreparedAssets("owner", []model.Asset{item})
+						return err
+					})
+				default:
+					_, err := lib.UpsertUserAsset("owner", raw)
+					return err
+				}
+			}
+			if err := write(payload("character", "有效", " own-version ")); err != nil {
+				t.Fatal(err)
+			}
+			for _, raw := range []json.RawMessage{
+				payload("character", "错误", "other-version"),
+				payload("character", "错误", "missing-version"),
+				payload("absent-character", "错误", "orphan-version"),
+			} {
+				if err := write(raw); err == nil {
+					t.Fatalf("invalid primary version accepted: %s", raw)
+				}
+			}
+			var stored []model.Asset
+			if err := db.Where("user_id = ?", "owner").Find(&stored).Error; err != nil || len(stored) != 1 {
+				t.Fatalf("rejected write changed assets: %+v %v", stored, err)
+			}
+			var document struct {
+				PrimaryVersionID string `json:"primaryVersionId"`
+			}
+			if err := json.Unmarshal([]byte(stored[0].PayloadJSON), &document); err != nil || stored[0].Title != "有效" || stored[0].PrimaryVersionID != "own-version" || document.PrimaryVersionID != "own-version" {
+				t.Fatalf("stored asset changed: %+v %v", stored[0], err)
+			}
+		})
+	}
+}
 
 func TestLibraryWritesCanonicalDocumentIdentity(t *testing.T) {
 	for _, operation := range []string{"upsert", "replace"} {

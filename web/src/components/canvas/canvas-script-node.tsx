@@ -5,7 +5,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { CheckboxGroup } from "@/components/ui/base/checkbox";
 import type { MenuProps } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { ChevronDown, ChevronUp, Clapperboard, Copy, Expand, Film, Grid3X3, Image as ImageIcon, ListTree, Merge, MoreHorizontal, Plus, RefreshCw, Send, Square, Trash2, Upload, Video } from "lucide-react";
+import { ChevronDown, ChevronUp, Clapperboard, Copy, Expand, FileDown, Film, Grid3X3, Image as ImageIcon, ListTree, Merge, MoreHorizontal, Plus, RefreshCw, Send, Square, Trash2, Upload, Video } from "lucide-react";
 
 import { CanvasResourceMentionTextarea } from "@/components/canvas/canvas-resource-mention-textarea";
 import { StoryboardAssetsCell } from "@/components/canvas/storyboard-assets-cell";
@@ -13,6 +13,7 @@ import { ModelPicker } from "@/components/model-picker";
 import { buildGenerationConfig } from "@/lib/canvas/canvas-project-generation";
 import { extractScriptDocumentText, SCRIPT_DOCUMENT_ACCEPT } from "@/lib/canvas/script-document-import";
 import { resolveStoryboardVisibleColumns, storyboardContentColumn, STORYBOARD_CONTENT_COLUMNS, type StoryboardContentColumn } from "@/lib/canvas/canvas-storyboard-columns";
+import { downloadStoryboardMarkdown } from "@/lib/canvas/canvas-storyboard-export";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { pipelineStatusLabel, type CanvasStoryboardPipelineProgress, type StoryboardPipelineStage } from "@/lib/canvas/canvas-storyboard-progress";
 import { generationErrorMessage, isContentModerationError } from "@/lib/generation-error";
@@ -94,6 +95,7 @@ export function CanvasScriptNodeContent({
     onComposerHeightChange,
     onConnectStart,
     onScrollTopChange,
+    readOnly = false,
     workspaceMode = "professional",
 }: {
     node: CanvasNodeData;
@@ -124,6 +126,7 @@ export function CanvasScriptNodeContent({
     onComposerHeightChange: (height: number) => void;
     onConnectStart: (event: ReactPointerEvent, rowId: string, handleType: "source" | "target") => void;
     onScrollTopChange: (scrollTop: number) => void;
+    readOnly?: boolean;
     workspaceMode?: CanvasWorkspaceMode;
 }) {
     const theme = canvasThemes[useActiveTheme()];
@@ -173,14 +176,17 @@ export function CanvasScriptNodeContent({
     const [moreMenuOpen, setMoreMenuOpen] = useState(false);
     const { message } = App.useApp();
     const scriptFileInputRef = useRef<HTMLInputElement>(null);
+    const readOnlyRef = useRef(readOnly);
+    useLayoutEffect(() => { readOnlyRef.current = readOnly; }, [readOnly]);
     useEffect(() => {
         if (typeof node.metadata?.composerContent === "string") setPrompt(node.metadata.composerContent);
     }, [node.metadata?.composerContent]);
     const openScriptFilePicker = () => scriptFileInputRef.current?.click();
     const handleScriptFileChange = async (file?: File | null) => {
-        if (!file) return;
+        if (!file || readOnlyRef.current) return;
         try {
             const result = await extractScriptDocumentText(file);
+            if (readOnlyRef.current) return;
             setPrompt(result.content);
             onPromptChange(result.content);
             message?.success?.(`已导入剧本「${result.title}」`);
@@ -234,18 +240,19 @@ export function CanvasScriptNodeContent({
     ];
     const submitPrompt = () => {
         const value = prompt.trim();
-        if (value && node.metadata?.status !== "loading") onGenerateScript(value);
+        if (!readOnly && value && node.metadata?.status !== "loading") onGenerateScript(value);
     };
     useLayoutEffect(() => {
         composerHeightChangeRef.current = onComposerHeightChange;
     }, [onComposerHeightChange]);
     const resizePrompt = useCallback((contentHeight: number) => {
+        if (readOnly) return;
         const promptHeight = Math.min(STORYBOARD_PROMPT_MAX_HEIGHT, Math.max(STORYBOARD_PROMPT_MIN_HEIGHT, contentHeight));
         const composerHeight = promptHeight + 64;
         if (reportedComposerHeightRef.current === composerHeight) return;
         reportedComposerHeightRef.current = composerHeight;
         composerHeightChangeRef.current(composerHeight);
-    }, []);
+    }, [readOnly]);
 
     return (
         <div className="relative flex h-full w-full flex-col overflow-visible" style={{ color: theme.node.text }} onDoubleClick={(event) => event.stopPropagation()}>
@@ -266,8 +273,8 @@ export function CanvasScriptNodeContent({
                 <span className="text-[var(--fs-caption)] font-semibold tabular-nums" style={{ color: theme.node.muted }}>
                     {rows.length} 镜 · {totalDuration}s
                 </span>
-                <input ref={scriptFileInputRef} type="file" accept={SCRIPT_DOCUMENT_ACCEPT} className="hidden" onChange={(event) => { const file = event.target.files?.[0]; event.currentTarget.value = ""; void handleScriptFileChange(file); }} />
-                <Tooltip title="导入剧本 (.docx/.txt/.md)">
+                {!readOnly ? <input ref={scriptFileInputRef} type="file" accept={SCRIPT_DOCUMENT_ACCEPT} className="hidden" onChange={(event) => { const file = event.target.files?.[0]; event.currentTarget.value = ""; void handleScriptFileChange(file); }} /> : null}
+                {!readOnly ? <Tooltip title="导入剧本 (.docx/.txt/.md)">
                     <button
                         type="button"
                         className="grid size-7 place-items-center rounded outline-none transition hover:bg-black/5 focus-visible:ring-2 dark:hover:bg-white/10"
@@ -279,8 +286,8 @@ export function CanvasScriptNodeContent({
                     >
                         <Upload className="size-3.5" />
                     </button>
-                </Tooltip>
-                <Tooltip title="全屏编辑">
+                </Tooltip> : null}
+                {!readOnly ? <Tooltip title="全屏编辑">
                     <button
                         type="button"
                         className="grid size-7 place-items-center rounded outline-none transition hover:bg-black/5 focus-visible:ring-2 dark:hover:bg-white/10"
@@ -295,8 +302,8 @@ export function CanvasScriptNodeContent({
                     >
                         <Expand className="size-3.5" />
                     </button>
-                </Tooltip>
-                <Dropdown open={moreMenuOpen} onOpenChange={setMoreMenuOpen} menu={{ items: moreMenuItems, onClick: () => setMoreMenuOpen(false) }} trigger={["click"]} placement="bottomRight">
+                </Tooltip> : null}
+                {!readOnly ? <Dropdown open={moreMenuOpen} onOpenChange={setMoreMenuOpen} menu={{ items: moreMenuItems, onClick: () => setMoreMenuOpen(false) }} trigger={["click"]} placement="bottomRight">
                     <button
                         type="button"
                         className="grid size-7 place-items-center rounded outline-none transition hover:bg-black/5 focus-visible:ring-2 dark:hover:bg-white/10"
@@ -311,9 +318,9 @@ export function CanvasScriptNodeContent({
                     >
                         <MoreHorizontal className="size-3.5" />
                     </button>
-                </Dropdown>
+                </Dropdown> : null}
             </div>
-            {batch ? (
+            {batch && !readOnly ? (
                 <Modal title="批次详情" open={batchDetailsOpen} onCancel={() => setBatchDetailsOpen(false)} footer={null} width={560} centered destroyOnHidden>
                     <GenerationBatchDetails batch={batch} rows={rows} onRetryItem={(itemId) => onRetryBatchItem(batch.id, itemId)} />
                 </Modal>
@@ -359,7 +366,7 @@ export function CanvasScriptNodeContent({
                             <div className="flex flex-col items-center justify-center gap-0.5 border-r tabular-nums" style={{ color: theme.node.muted, borderColor: theme.node.stroke }}>
                                 <div className="flex items-center gap-0.5">
                                     <span className="text-sm">{row.shotNumber}</span>
-                                    <Dropdown
+                                    {!readOnly ? <Dropdown
                                         trigger={["click"]}
                                         menu={{ items: [{ key: "delete", label: "删除镜头", icon: <Trash2 className="size-3.5" />, danger: true, disabled: rows.length <= 1, onClick: () => onRemoveRow(row.id) }] }}
                                     >
@@ -373,7 +380,7 @@ export function CanvasScriptNodeContent({
                                         >
                                             <MoreHorizontal className="size-3" />
                                         </button>
-                                    </Dropdown>
+                                    </Dropdown> : null}
                                 </div>
                                 {batchItemByRowId.get(row.id) ? (
                                     <span className="max-w-14 truncate text-[var(--fs-micro)] leading-3" title={generationBatchItemLabel(batchItemByRowId.get(row.id)!)}>
@@ -381,14 +388,16 @@ export function CanvasScriptNodeContent({
                                     </span>
                                 ) : null}
                             </div>
-                            <CompactDurationInput value={row.durationSeconds} borderColor={theme.node.stroke} onChange={(durationSeconds) => onUpdateRow(row.id, { durationSeconds })} />
-                            <CompactInput value={row[contentColumn]} placeholder={contentColumn === "videoMotionPrompt" ? "描述视频运动、镜头和动作" : contentColumn === "imageGenerationPrompt" ? "描述首帧画面" : "描述这一镜发生的事"} onChange={(value) => onUpdateRow(row.id, { [contentColumn]: value })} borderColor={theme.node.stroke} />
-                            <CompactInput value={row.dialogue} placeholder="台词或旁白" onChange={(value) => onUpdateRow(row.id, { dialogue: value })} borderColor={theme.node.stroke} />
+                            <CompactDurationInput value={row.durationSeconds} readOnly={readOnly} borderColor={theme.node.stroke} onChange={(durationSeconds) => onUpdateRow(row.id, { durationSeconds })} />
+                            <CompactInput value={row[contentColumn]} readOnly={readOnly} placeholder={contentColumn === "videoMotionPrompt" ? "描述视频运动、镜头和动作" : contentColumn === "imageGenerationPrompt" ? "描述首帧画面" : "描述这一镜发生的事"} onChange={(value) => onUpdateRow(row.id, { [contentColumn]: value })} borderColor={theme.node.stroke} />
+                            <CompactInput value={row.dialogue} readOnly={readOnly} placeholder="台词或旁白" onChange={(value) => onUpdateRow(row.id, { dialogue: value })} borderColor={theme.node.stroke} />
                             <div className="flex h-full min-w-0 items-center px-3">
                                 <StoryboardAssetsCell bindings={row.assetBindings || []} nodes={nodes} />
                             </div>
                         </div>
                     ))
+                ) : readOnly ? (
+                    <div className="grid h-full min-h-36 w-full place-items-center" style={{ color: theme.node.muted }}>暂无分镜</div>
                 ) : (
                     <button
                         type="button"
@@ -419,7 +428,7 @@ export function CanvasScriptNodeContent({
                     </button>
                 )}
             </div>
-            <div className="flex h-9 shrink-0 items-center justify-center border-b" style={{ borderColor: theme.node.stroke, background: theme.node.panel }}>
+            {!readOnly ? <div className="flex h-9 shrink-0 items-center justify-center border-b" style={{ borderColor: theme.node.stroke, background: theme.node.panel }}>
                 <button
                     type="button"
                     className="inline-flex h-7 items-center gap-1 rounded px-2 text-xs font-medium outline-none transition hover:bg-black/5 focus-visible:ring-2 dark:hover:bg-white/10"
@@ -433,7 +442,7 @@ export function CanvasScriptNodeContent({
                     <Plus className="size-3.5" />
                     添加行
                 </button>
-            </div>
+            </div> : null}
             <div className="relative grid shrink-0 grid-rows-[minmax(0,1fr)_28px] gap-1.5 rounded-b-[17px] p-2.5" style={{ height: composerHeight, background: theme.node.panel }}>
                 <CanvasResourceMentionTextarea
                     rows={1}
@@ -443,9 +452,11 @@ export function CanvasScriptNodeContent({
                     className="thin-scrollbar h-full min-h-0 w-full touch-pan-y resize-none overflow-y-auto overflow-x-hidden overscroll-contain rounded-md border bg-transparent px-3 py-2 text-sm leading-5 outline-none transition placeholder:opacity-45 focus:ring-1"
                     style={{ borderColor: theme.node.stroke, color: theme.node.text, "--tw-ring-color": theme.node.muted } as CSSProperties}
                     value={prompt}
+                    readOnly={readOnly}
                     placeholder="输入剧本或剧情，以及总时长等要求，自动拆分为镜头"
-                    onContentSizeChange={resizePrompt}
+                    onContentSizeChange={readOnly ? undefined : resizePrompt}
                     onChange={(value) => {
+                        if (readOnly) return;
                         setPrompt(value);
                         onPromptChange(value);
                     }}
@@ -460,7 +471,7 @@ export function CanvasScriptNodeContent({
                     onWheel={(event) => event.stopPropagation()}
                 />
                 <div className="flex min-w-0 items-center justify-end gap-2" onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
-                    <Tooltip title="脚本生成需要文本理解与结构化输出能力，仅展示文本模型；视频/图片模型无法生成分镜表" placement="topLeft">
+                    {!readOnly ? <Tooltip title="脚本生成需要文本理解与结构化输出能力，仅展示文本模型；视频/图片模型无法生成分镜表" placement="topLeft">
                         <div className="mr-auto min-w-36 max-w-56 flex-1">
                             <ModelPicker
                                 className="!h-7 !w-full !min-w-0 !text-[var(--fs-tiny)] !font-normal [&_img]:!size-3 [&_.lucide]:!size-3"
@@ -474,7 +485,7 @@ export function CanvasScriptNodeContent({
                                 onMissingConfig={() => navigateToSettings({ continueCreation: true })}
                             />
                         </div>
-                    </Tooltip>
+                    </Tooltip> : <span className="mr-auto truncate text-[var(--fs-tiny)]" style={{ color: theme.node.muted }}>{node.metadata?.model || "未指定模型"}</span>}
                     {simpleMode ? (
                         <span className="text-[var(--fs-label)]" style={{ color: theme.node.muted }}>
                             自动拆分 · 时长自动
@@ -484,7 +495,7 @@ export function CanvasScriptNodeContent({
                             className="min-w-24"
                             size="small"
                             value={shotCount}
-                            disabled={node.metadata?.status === "loading"}
+                            disabled={readOnly || node.metadata?.status === "loading"}
                             options={[{ value: "auto", label: "自动拆分" }, ...Array.from({ length: 10 }, (_, index) => ({ value: String(index + 1) as StoryboardShotCount, label: `${index + 1} 镜` }))]}
                             popupMatchSelectWidth={false}
                             onChange={onShotCountChange}
@@ -495,7 +506,7 @@ export function CanvasScriptNodeContent({
                             className="min-w-24"
                             size="small"
                             value={shotDuration}
-                            disabled={node.metadata?.status === "loading"}
+                            disabled={readOnly || node.metadata?.status === "loading"}
                             options={[
                                 { value: "auto", label: "单镜时长自动" },
                                 { value: "5", label: "每镜 5 秒" },
@@ -510,16 +521,16 @@ export function CanvasScriptNodeContent({
                     <Button
                         shape="circle"
                         icon={<Send className="size-4" />}
-                        disabled={!prompt.trim() || node.metadata?.status === "loading"}
+                        disabled={readOnly || !prompt.trim() || node.metadata?.status === "loading"}
                         loading={node.metadata?.status === "loading"}
                         style={{ background: theme.toolbar.itemHover, borderColor: theme.node.stroke, color: theme.node.text }}
                         onMouseDown={(event) => event.stopPropagation()}
                         onClick={submitPrompt}
                     />
                 </div>
-                <RowHandle side="left" top={composerHeight / 2} scale={scale} tone="idle" theme={theme} title="连接文本节点作为项目设定" onPointerDown={(event) => onConnectStart(event, "context", "target")} />
+                {!readOnly ? <RowHandle side="left" top={composerHeight / 2} scale={scale} tone="idle" theme={theme} title="连接文本节点作为项目设定" onPointerDown={(event) => onConnectStart(event, "context", "target")} /> : null}
             </div>
-            {rows.map((row, index) => {
+            {!readOnly && rows.map((row, index) => {
                 const top = STORYBOARD_HEADER_HEIGHT + index * STORYBOARD_ROW_HEIGHT + STORYBOARD_ROW_HEIGHT / 2 - scrollTop;
                 if (top < STORYBOARD_HEADER_HEIGHT + 4 || top > STORYBOARD_HEADER_HEIGHT + tableHeight - 4) return null;
                 return (
@@ -711,6 +722,7 @@ export function CanvasScriptEditor({
         onUpdateRows(next.map((item, rowIndex) => ({ ...item, shotNumber: rowIndex + 1 })));
     };
     const removeRow = (rowId: string) => onUpdateRows(rows.filter((row) => row.id !== rowId).map((row, index) => ({ ...row, shotNumber: index + 1 })));
+    const exportMarkdown = () => downloadStoryboardMarkdown(node?.title || "分镜脚本", rows, new Map(nodes.map((item) => [item.id, item.title])));
 
     const columns: ColumnsType<StoryboardRow> = columnOptions
         .filter((option) => visibleColumns.includes(option.value))
@@ -774,6 +786,9 @@ export function CanvasScriptEditor({
                 <Input.Search className="w-72" allowClear placeholder="筛选画面、台词或提示词" value={query} onChange={(event) => setQuery(event.target.value)} />
                     <CheckboxGroup className="script-column-picker" options={columnOptions} value={visibleColumns} onChange={(values) => onVisibleColumnsChange(values)} />
                 <span className="min-w-0 flex-1" />
+                <Button icon={<FileDown className="size-4" />} disabled={!rows.length} onClick={exportMarkdown}>
+                    导出 MD
+                </Button>
                 <Button icon={<Plus className="size-4" />} onClick={() => onUpdateRows([...rows, editorRow(rows.length + 1)])}>
                     新增镜头
                 </Button>
@@ -807,12 +822,13 @@ export function CanvasScriptEditor({
     );
 }
 
-function CompactInput({ value, placeholder, borderColor, onChange }: { value: string; placeholder: string; borderColor: string; onChange: (value: string) => void }) {
+function CompactInput({ value, placeholder, borderColor, readOnly, onChange }: { value: string; placeholder: string; borderColor: string; readOnly?: boolean; onChange: (value: string) => void }) {
     return (
         <textarea
             className="thin-scrollbar h-full w-full resize-none overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words border-r bg-transparent px-4 py-2.5 text-xs leading-5 outline-none transition placeholder:opacity-35 focus:bg-black/[0.02] dark:focus:bg-white/[0.025]"
             style={{ borderColor }}
             value={value}
+            readOnly={readOnly}
             placeholder={placeholder}
             onChange={(event) => onChange(event.target.value)}
             onMouseDown={(event) => event.stopPropagation()}
@@ -821,7 +837,7 @@ function CompactInput({ value, placeholder, borderColor, onChange }: { value: st
     );
 }
 
-function CompactDurationInput({ value, borderColor, onChange }: { value: number; borderColor: string; onChange: (value: number) => void }) {
+function CompactDurationInput({ value, borderColor, readOnly, onChange }: { value: number; borderColor: string; readOnly?: boolean; onChange: (value: number) => void }) {
     return (
         <label className="flex h-full items-center justify-center gap-1 border-r text-xs tabular-nums text-foreground/60" style={{ borderColor }}>
             <input
@@ -829,6 +845,7 @@ function CompactDurationInput({ value, borderColor, onChange }: { value: number;
                 min={1}
                 max={60}
                 value={value}
+                readOnly={readOnly}
                 className="w-9 bg-transparent text-right outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]"
                 aria-label="镜头时长（秒）"
                 onChange={(event) => onChange(Math.max(1, Math.min(60, Number(event.target.value) || 1)))}

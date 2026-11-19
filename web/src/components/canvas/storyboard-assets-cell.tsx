@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 
 import { Image as ImageIcon, Music2, Play, UserRound } from "lucide-react";
 
+import { CanvasResourceImage, useTeamCanvasMediaUrl } from "@/components/cached-resource-image";
+import { isTeamCanvasContext } from "@/services/team-canvas-session";
 import { canvasNodeVideoPreviewUrl } from "@/lib/canvas/canvas-media-preview";
 import { isStoryboardPreviewAsset } from "@/lib/canvas/canvas-storyboard-materializer";
 import { resolveMediaUrl } from "@/services/file-storage";
@@ -65,7 +67,7 @@ function AssetThumbnail({ node }: { node: CanvasNodeData }) {
     if (node.type === CanvasNodeType.Video) {
         return videoPreview ? (
             <>
-                <img src={videoPreview} alt="" loading="lazy" decoding="async" draggable={false} className="size-full object-cover" />
+                <CanvasResourceImage src={videoPreview} storageKey={node.metadata?.videoPreview?.storageKey} alt="" loading="lazy" decoding="async" draggable={false} className="size-full object-cover" />
                 <span className="absolute inset-0 grid place-items-center bg-black/15"><Play className="size-3.5 fill-white text-white" /></span>
             </>
         ) : <Play className="size-4" />;
@@ -96,8 +98,12 @@ function useNodeMediaSource(node: CanvasNodeData | null) {
             ? node.metadata?.drawingPreviewUrl || node.metadata?.content || ""
             : node.metadata?.content || "" : "";
     const storageKey = node?.metadata?.storageKey;
+    const teamStorageKey = node?.type === CanvasNodeType.Drawing ? node.metadata?.drawingPreviewStorageKey : storageKey;
+    const teamContext = isTeamCanvasContext();
+    const teamSource = useTeamCanvasMediaUrl(teamStorageKey, fallback);
     const [source, setSource] = useState(fallback);
     useEffect(() => {
+        if (teamContext) return;
         let cancelled = false;
         setSource(fallback);
         if (storageKey) void resolveMediaUrl(storageKey, fallback).then((url) => {
@@ -106,6 +112,6 @@ function useNodeMediaSource(node: CanvasNodeData | null) {
             if (!cancelled) setSource(fallback);
         });
         return () => { cancelled = true; };
-    }, [fallback, storageKey]);
-    return source;
+    }, [fallback, storageKey, teamContext]);
+    return teamContext ? teamSource : source;
 }

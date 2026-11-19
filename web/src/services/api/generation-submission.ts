@@ -14,7 +14,7 @@ export function submissionAcceptanceUnknown(error: unknown): boolean {
 }
 
 /** Replay this frozen command only. Recovery after reload uses the read-only receipt API. */
-export async function submitGenerationCommand(input: CreateTaskInput, operationId: string, submit: (input: CreateTaskInput) => Promise<GenerationTask>, find?: () => Promise<GenerationTask | undefined>, isCurrent: () => boolean = () => true) {
+export async function submitGenerationCommand(input: CreateTaskInput, operationId: string, submit: (input: CreateTaskInput) => Promise<GenerationTask>, find?: () => Promise<GenerationTask | undefined>, isCurrent: () => boolean = () => true, allowReplay = true) {
     const frozen = structuredClone(input);
     try {
         return await submit(frozen);
@@ -26,7 +26,7 @@ export async function submitGenerationCommand(input: CreateTaskInput, operationI
         } catch {
             throw new GenerationSubmissionUnknownError(operationId, error);
         }
-        if (!isCurrent()) throw new GenerationSubmissionUnknownError(operationId, error);
+        if (!allowReplay || !isCurrent()) throw new GenerationSubmissionUnknownError(operationId, error);
         try {
             return await submit(frozen);
         } catch (replayError) {

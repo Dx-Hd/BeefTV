@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type ImgHTMLAttributes, type ReactNode } from "react";
 
-import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { ownedResourceIdFromMediaRef, resourceIdFromStorageKey, resourceStorageKey, safeResourcePreviewFallback } from "@/services/api/resources";
 import { cacheResourceObjectUrl } from "@/services/resource-blob-cache";
 import { resolveImageUrl } from "@/services/image-storage";
+import { resolveMediaUrl } from "@/services/file-storage";
+import { getTeamCanvasSession, isTeamCanvasContext, type TeamCanvasSession } from "@/services/team-canvas-session";
 
 type CachedResourceImageProps = Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> & {
     storageKey?: string;
@@ -10,19 +12,50 @@ type CachedResourceImageProps = Omit<ImgHTMLAttributes<HTMLImageElement>, "src">
     fallback?: ReactNode;
     loadingFallback?: ReactNode;
     eager?: boolean;
+    flattenShell?: boolean;
 };
+
+export function CanvasResourceImage({ storageKey, src = "", fallback, loadingFallback, eager, ...props }: Omit<CachedResourceImageProps, "flattenShell">) {
+    if (!isTeamCanvasContext()) return <img {...props} src={src} />;
+    return <CachedResourceImage {...props} src={src} storageKey={storageKey} fallback={fallback} loadingFallback={loadingFallback} eager={eager} flattenShell />;
+}
+
+export function useTeamCanvasMediaUrl(storageKey?: string, fallback = "") {
+    const teamContext = isTeamCanvasContext();
+    const session = getTeamCanvasSession();
+    const [resolved, setResolved] = useState<{ session: TeamCanvasSession; storageKey?: string; fallback: string; url: string }>();
+    useEffect(() => {
+        if (!teamContext || !session || (!storageKey && !fallback)) return;
+        let cancelled = false;
+        void resolveMediaUrl(storageKey, fallback).then((url) => {
+            if (!cancelled) setResolved({ session, storageKey, fallback, url });
+        }).catch(() => {
+            if (!cancelled) setResolved({ session, storageKey, fallback, url: "" });
+        });
+        return () => { cancelled = true; };
+    }, [fallback, session, storageKey, teamContext]);
+    if (!teamContext) return fallback;
+    return session && resolved?.session === session && resolved.storageKey === storageKey && resolved.fallback === fallback ? resolved.url : "";
+}
 
 /**
  * 资源图片优先读取按用户隔离的本地 Blob 缓存，避免刷新后再次从对象存储下载。
  * 任意本地图片 storageKey 都会自动从 LocalForage 恢复有效的 Object URL。
  */
-export function CachedResourceImage({ storageKey, src = "", fallback = null, loadingFallback = fallback, eager = false, onError, ...props }: CachedResourceImageProps) {
-    const remoteResource = Boolean(resourceIdFromStorageKey(storageKey));
-    const localImageResource = Boolean(storageKey && !remoteResource);
+export function CachedResourceImage({ storageKey, src = "", fallback = null, loadingFallback = fallback, eager = false, flattenShell = false, onError, ...props }: CachedResourceImageProps) {
+    const teamContext = isTeamCanvasContext();
+    const teamSession = getTeamCanvasSession();
+    const legacyId = teamContext && !storageKey ? ownedResourceIdFromMediaRef(undefined, src) : "";
+    const effectiveKey = storageKey || (legacyId ? resourceStorageKey(legacyId) : undefined);
+    const remoteResource = Boolean(resourceIdFromStorageKey(effectiveKey));
+    const localImageResource = Boolean(effectiveKey && !remoteResource);
     const storageBackedImage = remoteResource || localImageResource;
+    const safeSrc = safeResourcePreviewFallback(src);
     const targetRef = useRef<HTMLSpanElement>(null);
     const [nearViewport, setNearViewport] = useState(eager || !remoteResource);
-    const [cachedSrc, setCachedSrc] = useState(storageBackedImage ? "" : src);
+    const [cached, setCached] = useState(() => ({ src: storageBackedImage ? "" : safeSrc, session: teamSession }));
+    const cachedSrc = teamContext && cached.session !== teamSession ? "" : cached.src;
+    const setCachedSrc = (url: string) => setCached({ src: url, session: teamSession });
     const [cacheFailed, setCacheFailed] = useState(false);
 
     useEffect(() => {
@@ -71,7 +104,7 @@ export function CachedResourceImage({ storageKey, src = "", fallback = null, loa
         let cancelled = false;
         setCacheFailed(false);
 
-        if (remoteResource && storageKey) {
+        if (remoteResource && effectiveKey) {
             if (!nearViewport) {
                 setCachedSrc("");
                 return () => {
@@ -79,19 +112,20 @@ export function CachedResourceImage({ storageKey, src = "", fallback = null, loa
                 };
             }
             setCachedSrc("");
-            const resolve = cacheResourceObjectUrl(storageKey);
+            const resolve = cacheResourceObjectUrl(effectiveKey);
             void resolve
                 .then((url) => {
                     if (!cancelled) {
-                        setCachedSrc(url || src);
-                        setCacheFailed(!url && !src);
+                        const fallbackUrl = safeResourcePreviewFallback(src);
+                        setCachedSrc(url || fallbackUrl);
+                        setCacheFailed(!url && !fallbackUrl);
                     }
                 })
                 .catch(() => {
                     if (!cancelled) {
-                        // 缓存读取失败时仍允许原始地址加载，真正的解码失败再显示占位。
-                        setCacheFailed(!src);
-                        setCachedSrc(src);
+                        const fallbackUrl = safeResourcePreviewFallback(src);
+                        setCacheFailed(!fallbackUrl);
+                        setCachedSrc(fallbackUrl);
                     }
                 });
             return () => {
@@ -99,28 +133,28 @@ export function CachedResourceImage({ storageKey, src = "", fallback = null, loa
             };
         }
 
-        if (localImageResource && storageKey) {
-            void resolveImageUrl(storageKey, src)
+        if (localImageResource && effectiveKey) {
+            void resolveImageUrl(effectiveKey, safeSrc)
                 .then((url) => {
-                    if (!cancelled) setCachedSrc(url || src);
+                    if (!cancelled) setCachedSrc(url || safeResourcePreviewFallback(src));
                 })
                 .catch(() => {
-                    if (!cancelled) setCachedSrc(src);
+                    if (!cancelled) setCachedSrc(safeResourcePreviewFallback(src));
                 });
             return () => {
                 cancelled = true;
             };
         }
 
-        setCachedSrc(src);
+        setCachedSrc(safeSrc);
         return () => {
             cancelled = true;
         };
-    }, [localImageResource, nearViewport, remoteResource, src, storageKey]);
+    }, [effectiveKey, localImageResource, nearViewport, remoteResource, safeSrc, src, teamSession]);
 
     const handleImgError = (e: React.SyntheticEvent<HTMLImageElement, Event>) => {
-        if (localImageResource && storageKey && cachedSrc.startsWith("blob:")) {
-            void resolveImageUrl(storageKey)
+        if (localImageResource && effectiveKey && cachedSrc.startsWith("blob:")) {
+            void resolveImageUrl(effectiveKey)
                 .then((url) => {
                     if (url && url !== cachedSrc) {
                         setCachedSrc(url);
@@ -139,13 +173,14 @@ export function CachedResourceImage({ storageKey, src = "", fallback = null, loa
         onError?.(e);
     };
 
+    const displayedSrc = safeResourcePreviewFallback(cachedSrc);
     if (!storageBackedImage) {
-        if (cacheFailed && fallback) return <>{fallback}</>;
-        return <img {...props} src={cachedSrc} onError={handleImgError} />;
+        if ((cacheFailed && fallback) || (teamContext && !displayedSrc)) return <>{fallback}</>;
+        return <img {...props} src={displayedSrc} onError={handleImgError} />;
     }
     return (
-        <span ref={targetRef} className="cached-resource-image-shell">
-            {cachedSrc && !cacheFailed ? <img {...props} src={cachedSrc} onError={handleImgError} /> : cacheFailed ? fallback : loadingFallback}
+        <span ref={targetRef} className="cached-resource-image-shell" style={flattenShell && nearViewport ? { display: "contents" } : undefined}>
+            {displayedSrc && !cacheFailed ? <img {...props} src={displayedSrc} onError={handleImgError} /> : cacheFailed ? fallback : loadingFallback}
         </span>
     );
 }

@@ -3,7 +3,11 @@ import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent } from "rea
 import { Button, Image } from "antd";
 import { FileText, Image as ImageIcon, Music2, Pencil, Sparkles, Video, X } from "lucide-react";
 
+import { CanvasResourceImage } from "@/components/cached-resource-image";
 import { canvasThemes } from "@/lib/canvas-theme";
+import { safeResourcePreviewFallback } from "@/services/api/resources";
+import { isTeamCanvasContext } from "@/services/team-canvas-session";
+import { useResolvedCanvasResourceReferences } from "./use-resolved-canvas-resource-references";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { generationInputMentionLabel, type NodeGenerationInput } from "./canvas-node-generation";
@@ -62,14 +66,21 @@ export function CanvasConfigComposer({ value, inputs, skillReferences = [], gene
     const [imagePreview, setImagePreview] = useState<string | null>(null);
     const [presetOpen, setPresetOpen] = useState(false);
     const simpleMode = workspaceMode === "simple";
+    const teamContext = isTeamCanvasContext();
+    const previewReferences = useMemo<CanvasResourceReference[]>(() => teamContext ? inputs.flatMap((input) => {
+        if (input.type !== "image" && input.type !== "video") return [];
+        return [{ id: input.nodeId, nodeId: input.nodeId, kind: input.type, label: input.title, title: input.title, active: true, previewUrl: input.type === "image" ? input.image?.dataUrl : input.previewUrl, storageKey: input.type === "image" ? input.image?.storageKey : undefined }];
+    }) : [], [inputs, teamContext]);
+    const resolvedPreviews = useResolvedCanvasResourceReferences(previewReferences);
+    const previewById = useMemo(() => new Map(resolvedPreviews.map((reference) => [reference.nodeId, reference.previewUrl || ""])), [resolvedPreviews]);
     const tokens = useMemo(() => parseComposerTokens(value, inputs), [inputs, value]);
     const referenceById = useMemo(() => new Map(inputs.map((input) => [input.nodeId, input])), [inputs]);
     const videoFrameOptions = useMemo(
         () =>
             inputs
                 .filter((input) => input.type === "image" && input.image)
-                .map((input) => ({ nodeId: input.nodeId, label: resourceLabel(input, inputs), title: input.title, previewUrl: input.image?.dataUrl })),
-        [inputs],
+                .map((input) => ({ nodeId: input.nodeId, label: resourceLabel(input, inputs), title: input.title, previewUrl: teamContext ? previewById.get(input.nodeId) : input.image?.dataUrl })),
+        [inputs, previewById, teamContext],
     );
     const candidates = useMemo(() => {
         if (!mention) return [];
@@ -90,9 +101,9 @@ export function CanvasConfigComposer({ value, inputs, skillReferences = [], gene
                 return;
             }
             const input = referenceById.get(token.nodeId);
-            if (input) editor.append(createReferenceChip(input, inputs, theme, setImagePreview, token.token));
+            if (input) editor.append(createReferenceChip(input, inputs, theme, setImagePreview, token.token, teamContext ? previewById.get(input.nodeId) || "" : undefined));
         });
-    }, [inputs, referenceById, theme, tokens]);
+    }, [inputs, previewById, referenceById, teamContext, theme, tokens]);
 
     const syncFromEditor = () => {
         const editor = editorRef.current;
@@ -126,7 +137,7 @@ export function CanvasConfigComposer({ value, inputs, skillReferences = [], gene
         if (!editor) return;
         removeActiveMention();
         const space = document.createTextNode(" ");
-        const node = candidate.kind === "skill" ? document.createTextNode(`@${candidate.reference.label}`) : createReferenceChip(candidate.input, inputs, theme, setImagePreview);
+        const node = candidate.kind === "skill" ? document.createTextNode(`@${candidate.reference.label}`) : createReferenceChip(candidate.input, inputs, theme, setImagePreview, undefined, teamContext ? previewById.get(candidate.input.nodeId) || "" : undefined);
         const selection = window.getSelection();
         const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
         if (range) {
@@ -361,8 +372,8 @@ function ResourcePreview({ candidate }: { candidate: ComposerCandidate }) {
             </span>
         );
     }
-    if (input.type === "image" && input.image) return <img src={input.image.dataUrl} alt="" className="size-9 rounded-md object-cover" />;
-    if (input.type === "video" && input.previewUrl) return <img src={input.previewUrl} alt="" className="size-9 rounded-md bg-black object-cover" loading="lazy" decoding="async" />;
+    if (input.type === "image" && input.image) return <CanvasResourceImage src={input.image.dataUrl} storageKey={input.image.storageKey} alt="" className="size-9 rounded-md object-cover" />;
+    if (input.type === "video" && input.previewUrl) return <CanvasResourceImage src={input.previewUrl} alt="" className="size-9 rounded-md bg-black object-cover" loading="lazy" decoding="async" />;
     const Icon = input.type === "audio" ? Music2 : input.type === "video" ? Video : input.type === "image" ? ImageIcon : FileText;
     return (
         <span className="grid size-9 shrink-0 place-items-center rounded-md bg-black/10">
@@ -376,14 +387,14 @@ function candidateSearchText(candidate: ComposerCandidate, inputs: NodeGeneratio
     return `${resourceLabel(candidate.input, inputs)} ${candidate.input.title} ${candidate.input.text || ""}`;
 }
 
-function createReferenceChip(input: NodeGenerationInput, inputs: NodeGenerationInput[], theme: (typeof canvasThemes)[keyof typeof canvasThemes], onImagePreview: (url: string) => void, token = `@[node:${input.nodeId}]`) {
+function createReferenceChip(input: NodeGenerationInput, inputs: NodeGenerationInput[], theme: (typeof canvasThemes)[keyof typeof canvasThemes], onImagePreview: (url: string) => void, token = `@[node:${input.nodeId}]`, resolvedPreview?: string) {
     const wrapper = document.createElement("span");
     wrapper.contentEditable = "false";
     wrapper.dataset.referenceNodeId = input.nodeId;
     wrapper.dataset.referenceToken = token;
     wrapper.className = "mx-px inline-flex h-7 max-w-40 items-center justify-center overflow-hidden rounded-md border px-1 text-xs leading-none align-middle";
     Object.assign(wrapper.style, chipStyle(theme));
-    const previewUrl = input.type === "image" && input.image && input.sourceKind !== "drawing" ? input.image.dataUrl : input.type === "video" ? input.previewUrl : "";
+    const previewUrl = input.sourceKind === "drawing" ? "" : safeResourcePreviewFallback(resolvedPreview ?? (input.type === "image" && input.image ? input.image.dataUrl : input.type === "video" ? input.previewUrl : ""));
     if (previewUrl) {
         const image = document.createElement("img");
         image.src = previewUrl;

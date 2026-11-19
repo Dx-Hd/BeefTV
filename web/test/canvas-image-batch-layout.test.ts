@@ -92,11 +92,9 @@ test("reopening keeps the saved size and position of media nodes that already ha
     expect(reopened.map(n => [n.position, n.width, n.height])).toEqual([[{ x: 100, y: 200 }, 270, 480], [{ x: 500, y: 200 }, 300, 200]]);
 });
 
-test("reopening still gives empty media placeholders the minimum stage size", () => {
-    const empty: CanvasNodeData = { id: "video-empty", type: CanvasNodeType.Video, title: "视频", position: { x: 0, y: 0 }, width: 270, height: 480, metadata: {} };
-    const [reopened] = resetInterruptedGeneration([empty]);
-    expect(reopened!.width).toBeGreaterThanOrEqual(420);
-    expect(reopened!.height).toBeGreaterThanOrEqual(236);
+test("reopening keeps the saved geometry of an existing empty video node", () => {
+    const empty: CanvasNodeData = { id: "video-empty", type: CanvasNodeType.Video, title: "视频", position: { x: 40, y: 60 }, width: 270, height: 480, metadata: {} };
+    expect(resetInterruptedGeneration([empty])[0]).toBe(empty);
 });
 
 test("reopening keeps finished media that only stores a resource key", () => {
@@ -104,11 +102,10 @@ test("reopening keeps finished media that only stores a resource key", () => {
     expect(resetInterruptedGeneration([stored])[0]).toBe(stored);
 });
 
-test("reopening still sizes a node that is regenerating over its old result", () => {
-    const regenerating: CanvasNodeData = { id: "video-regen", type: CanvasNodeType.Video, title: "镜 2", position: { x: 0, y: 0 }, width: 270, height: 480, metadata: { content: "old.mp4", status: "loading" } };
+test("reopening preserves the layout of a video regenerating over its old result", () => {
+    const regenerating: CanvasNodeData = { id: "video-regen", type: CanvasNodeType.Video, title: "镜 2", position: { x: 40, y: 60 }, width: 270, height: 480, metadata: { content: "old.mp4", status: "loading" } };
     const [reopened] = resetInterruptedGeneration([regenerating]);
-    expect(reopened!.width).toBeGreaterThanOrEqual(420);
-    expect(reopened!.height).toBeGreaterThanOrEqual(236);
+    expect(reopened).toMatchObject({ width: 270, height: 480, position: { x: 40, y: 60 }, metadata: { content: "old.mp4", status: "loading" } });
 });
 
 test("reopening repairs a damaged zero-sized result instead of blowing it up", () => {

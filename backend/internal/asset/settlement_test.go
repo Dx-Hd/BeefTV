@@ -2,6 +2,7 @@ package asset
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"infinite-canvas/backend/internal/database"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/repository"
 
@@ -100,6 +102,11 @@ func reopenRepoQuotaDomain(t *testing.T, repo *repository.Repository, dataDir st
 	if err != nil {
 		t.Fatal(err)
 	}
+	reopenedDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopenedDB.Close() })
 	if err := db.AutoMigrate(&model.Resource{}, &model.UserDailyUploadUsage{}, &model.UserUploadReservation{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1011,5 +1018,87 @@ func TestMissingResourceOrphanReleasesOnce(t *testing.T) {
 	usage, err = repo.DailyUploadBytes("user-1", day)
 	if err != nil || usage != 0 {
 		t.Fatalf("second restart changed daily=%d err=%v", usage, err)
+	}
+}
+
+func TestCanvasImportReservationSurvivesOrphanRecovery(t *testing.T) {
+	svc, repo, dataDir := newRepoQuotaDomain(t)
+	if err := database.MigrateLocalSchema(repo.DB()); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := svc.PlanCanvasImport("team-1", []CanvasImportFile{{Kind: "image", MimeType: "image/png", Data: []byte("fixture")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := stage.Items()
+	stages, err := json.Marshal([]struct {
+		AttemptID string                  `json:"attemptId"`
+		Items     []CanvasImportStageItem `json:"items"`
+	}{{AttemptID: "attempt-1", Items: items}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := model.TeamCanvasImport{ID: "import-1", TeamID: "team-1", MemberID: "member-1", OperationID: "operation-1", ContentHash: "fixture", Status: "staging", ResultJSON: "{}", StagingJSON: string(stages)}
+	if err := repo.DB().Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Write(); err != nil {
+		t.Fatal(err)
+	}
+	normal := *NormalizedUploadKey([]string{"ordinary-orphan"})
+	day := plantReservation(t, repo, "team-1", normal, 5)
+	otherDay := plantReservation(t, repo, "team-2", items[0].Identity, 6)
+	restartDomain(t, repo, dataDir)
+	if held, err := repo.UploadReservation("team-1", items[0].Identity); err != nil || held == nil {
+		t.Fatalf("active import reservation lost: %#v, %v", held, err)
+	}
+	if held, err := repo.UploadReservation("team-1", normal); err != nil || held != nil {
+		t.Fatalf("ordinary orphan retained: %#v, %v", held, err)
+	}
+	if held, err := repo.UploadReservation("team-2", items[0].Identity); err != nil || held != nil {
+		t.Fatalf("another team's orphan retained: %#v, %v", held, err)
+	}
+	if usage, err := repo.DailyUploadBytes("team-1", day); err != nil || usage != int64(len("fixture")) {
+		t.Fatalf("import daily=%d err=%v", usage, err)
+	}
+	if usage, err := repo.DailyUploadBytes("team-2", otherDay); err != nil || usage != 0 {
+		t.Fatalf("other team daily=%d err=%v", usage, err)
+	}
+	if err := stage.Finish(false); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := repo.UploadReservation("team-1", items[0].Identity); err != nil || held != nil {
+		t.Fatalf("finished import reservation retained: %#v, %v", held, err)
+	}
+}
+
+func TestOrphanRecoveryPreservesReservationWhenImportEvidenceUnavailable(t *testing.T) {
+	for _, failure := range []string{"missing-table", "malformed-stage", "wrong-owner"} {
+		t.Run(failure, func(t *testing.T) {
+			_, repo, dataDir := newRepoQuotaDomain(t)
+			identity := *NormalizedUploadKey([]string{"uncertain-orphan"})
+			day := plantReservation(t, repo, "team-1", identity, 7)
+			if failure == "missing-table" {
+				if err := repo.DB().Migrator().DropTable(&model.TeamCanvasImport{}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				stage := "not-json"
+				if failure == "wrong-owner" {
+					stage = `[{"attemptId":"attempt-1","items":[{"identity":"other","resource":{"userId":"other-team"}}]}]`
+				}
+				row := model.TeamCanvasImport{ID: "import-1", TeamID: "team-1", MemberID: "member-1", OperationID: "operation-1", ContentHash: "fixture", Status: "staging", ResultJSON: "{}", StagingJSON: stage}
+				if err := repo.DB().Create(&row).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			restartDomain(t, repo, dataDir)
+			if held, err := repo.UploadReservation("team-1", identity); err != nil || held == nil {
+				t.Fatalf("uncertain reservation lost: %#v, %v", held, err)
+			}
+			if usage, err := repo.DailyUploadBytes("team-1", day); err != nil || usage != 7 {
+				t.Fatalf("uncertain daily=%d err=%v", usage, err)
+			}
+		})
 	}
 }

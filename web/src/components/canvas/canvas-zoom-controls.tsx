@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { Focus, Grid3X3, LayoutTemplate, Link2, Map } from "lucide-react";
+import { Focus, Grid3X3, LayoutTemplate, Link2, Map, Minus, Plus } from "lucide-react";
 
 import { FloatingDock, type FloatingDockEntry } from "@/components/ui/aceternity/floating-dock";
 import { aceternityMotion } from "@/lib/aceternity-motion";
@@ -38,7 +38,6 @@ export function CanvasZoomControls({ scale, onScaleChange, onFitContent, onAutoA
     const inputRef = useRef<HTMLInputElement>(null);
     const dockLabelRef = useRef<HTMLSpanElement>(null);
     const [precisionOpen, setPrecisionOpen] = useState(false);
-    const [desktopCompactDock, setDesktopCompactDock] = useState(() => typeof window !== "undefined" && window.innerWidth >= 1024);
     const [precisionAnchorX, setPrecisionAnchorX] = useState<number | null>(null);
 
     useEffect(() => updateScaleDisplay(scale), [scale]);
@@ -65,17 +64,7 @@ export function CanvasZoomControls({ scale, onScaleChange, onFitContent, onAutoA
         };
     }, [precisionOpen]);
 
-    useEffect(() => {
-        const updateDockMode = () => setDesktopCompactDock(window.innerWidth >= 1024);
-        window.addEventListener("resize", updateDockMode);
-        return () => window.removeEventListener("resize", updateDockMode);
-    }, []);
-
     useLayoutEffect(() => {
-        if (!desktopCompactDock) {
-            setPrecisionAnchorX(null);
-            return;
-        }
         const root = rootRef.current;
         const button = root?.querySelector<HTMLButtonElement>('button[aria-label="缩放画布"]');
         if (!root || !button) return;
@@ -94,7 +83,7 @@ export function CanvasZoomControls({ scale, onScaleChange, onFitContent, onAutoA
             observer.disconnect();
             window.removeEventListener("resize", updateAnchor);
         };
-    }, [desktopCompactDock]);
+    }, []);
 
     function updateScaleDisplay(nextScale: number) {
         liveScaleRef.current = nextScale;
@@ -130,12 +119,10 @@ export function CanvasZoomControls({ scale, onScaleChange, onFitContent, onAutoA
         setPrecisionOpen(false);
     }
 
+    // dx 左下缩放簇：− / % / + 为一组，视图动作（适配、排版、小地图）为一组，
+    // 画布开关（连线、吸附）单独一组，避免百分比按钮被挤到末尾找不到。
     const items: FloatingDockEntry[] = [
-        { id: "zoom-connections", label: showConnections ? "隐藏节点连线" : "显示节点连线", icon: <Link2 />, active: showConnections, onClick: onToggleConnections },
-        { id: "zoom-minimap", label: "切换小地图", icon: <Map />, active: isMiniMapOpen, onClick: onToggleMiniMap },
-        { id: "zoom-snap-grid", label: "网格吸附", icon: <Grid3X3 />, active: snapToGrid, onClick: () => onSnapToGridChange(!snapToGrid) },
-        { id: "zoom-fit", label: "适合屏幕", icon: <Focus />, onClick: onFitContent },
-        ...(onAutoArrange ? [{ id: "zoom-auto-arrange", label: "自动整理节点", icon: <LayoutTemplate />, onClick: onAutoArrange }] : []),
+        { id: "zoom-out", label: "缩小画布", icon: <Minus />, onClick: () => commitScale(liveScaleRef.current - ZOOM_STEP) },
         {
             id: "zoom-precision",
             label: "缩放画布",
@@ -146,6 +133,14 @@ export function CanvasZoomControls({ scale, onScaleChange, onFitContent, onAutoA
             active: precisionOpen,
             onClick: () => setPrecisionOpen((value) => !value),
         },
+        { id: "zoom-in", label: "放大画布", icon: <Plus />, onClick: () => commitScale(liveScaleRef.current + ZOOM_STEP) },
+        { kind: "separator", id: "sep-zoom-view" },
+        { id: "zoom-fit", label: "适合屏幕", icon: <Focus />, onClick: onFitContent },
+        ...(onAutoArrange ? [{ id: "zoom-auto-arrange", label: "自动整理节点", icon: <LayoutTemplate />, onClick: onAutoArrange }] : []),
+        { id: "zoom-minimap", label: "切换小地图", icon: <Map />, active: isMiniMapOpen, onClick: onToggleMiniMap },
+        { kind: "separator", id: "sep-zoom-toggles" },
+        { id: "zoom-connections", label: showConnections ? "隐藏节点连线" : "显示节点连线", icon: <Link2 />, active: showConnections, onClick: onToggleConnections },
+        { id: "zoom-snap-grid", label: "网格吸附", icon: <Grid3X3 />, active: snapToGrid, onClick: () => onSnapToGridChange(!snapToGrid) },
     ];
 
     return (
@@ -215,13 +210,9 @@ export function CanvasZoomControls({ scale, onScaleChange, onFitContent, onAutoA
 
             <FloatingDock
                 items={items}
-                className="canvas-floating-dock"
-                style={{
-                    ...canvasDockStyle(theme),
-                    ...(desktopCompactDock ? { background: "transparent", borderColor: "transparent", boxShadow: "none" } : {}),
-                }}
+                className="canvas-floating-dock canvas-zoom-cluster"
+                style={{ ...canvasDockStyle(theme), background: theme.toolbar.panel, borderColor: theme.toolbar.border }}
                 ariaLabel="画布视图控制"
-                embedded={desktopCompactDock}
             />
         </div>
     );

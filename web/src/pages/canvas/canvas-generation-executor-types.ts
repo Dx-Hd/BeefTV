@@ -39,6 +39,7 @@ export type CanvasGenerationExecution = CanvasGenerationExecutorDependencies & {
     taskContext?: { conversationId?: string; messageId?: string };
     retryContext?: { retryOf: string; attemptGroupId: string; clientOperationId: string };
     clientOperationId?: string;
+    videoOutputCount?: 1 | 2 | 4;
     onSubmissionPlan?: (manifest: import("@/services/api/assistant-continuation").AssistantSubmissionManifest) => Promise<void>;
     registerPendingNodeIds: (nodeIds: string[]) => void;
 };

@@ -1,4 +1,5 @@
 import { buildCanvasSpatialIndex, canvasNodeBounds, type CanvasSpatialBounds, type CanvasSpatialIndex } from "@/lib/canvas/canvas-spatial-index";
+import { createCollapsedFrameLookup } from "@/lib/canvas/canvas-frame";
 import type { CanvasNodeData, CanvasSelectionHitMode, CanvasSelectionStrategy } from "@/types/canvas";
 
 type SelectionModifiers = {
@@ -46,13 +47,14 @@ export function createCanvasSelectionSpatialIndexCache(): CanvasSelectionSpatial
         get(nodes) {
             if (source === nodes) return index;
             const nodeById = new Map(nodes.map((node) => [node.id, node]));
+            const collapsedParent = createCollapsedFrameLookup(nodeById);
             const hiddenBatchChildIds = new Set(nodes.flatMap((node) => {
                 const rootId = node.metadata?.batchRootId;
                 const root = rootId ? nodeById.get(rootId) : undefined;
                 return root && !root.metadata?.imageBatchExpanded ? [node.id] : [];
             }));
             index = buildCanvasSpatialIndex(nodes
-                .filter((node) => !hiddenBatchChildIds.has(node.id) && !(node.parentId && nodeById.get(node.parentId)?.metadata?.frame?.collapsed))
+                .filter((node) => !hiddenBatchChildIds.has(node.id) && !collapsedParent(node))
                 .map((node) => ({ id: node.id, bounds: canvasNodeBounds(node), value: node })));
             source = nodes;
             return index;

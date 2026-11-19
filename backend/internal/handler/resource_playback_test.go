@@ -25,10 +25,12 @@ func TestPlaybackMissingCopyDoesNotReturnStaleVariant304(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeHandlerTestDB(t, db)
 	if err := database.MigrateLocalSchema(db); err != nil {
 		t.Fatal(err)
 	}
 	svc := app.NewLocal(repository.New(db), dataDir)
+	t.Cleanup(func() { _ = svc.Close() })
 	owner, err := svc.LocalWorkspaceOwner()
 	if err != nil {
 		t.Fatal(err)

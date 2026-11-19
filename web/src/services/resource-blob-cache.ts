@@ -2,6 +2,7 @@ import { RESOURCE_BLOB_META_STORE_NAME, RESOURCE_BLOBS_STORE_NAME, localForageIn
 import { getActiveUserScope } from "@/lib/user-scope";
 import { getResourceBlob, resourceIdFromStorageKey } from "@/services/api/resources";
 import { createCanvasImagePreviewBlob } from "@/lib/canvas/canvas-image-preview-blob";
+import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 
 type ResourceCacheMeta = {
     key: string;
@@ -11,6 +12,8 @@ type ResourceCacheMeta = {
     size: number;
     mimeType: string;
     lastAccessedAt: number;
+    teamSession?: TeamCanvasSession;
+    teamGeneration?: number;
 };
 
 const blobStore = localForageInstance(RESOURCE_BLOBS_STORE_NAME);
@@ -26,6 +29,9 @@ const downloadQueue: Array<{ key?: string; run: () => void }> = [];
 let activeDownloads = 0;
 let persistQueue: Promise<void> = Promise.resolve();
 let imagePreviewQueue: Promise<unknown> = Promise.resolve();
+let cachedTeamSession: TeamCanvasSession | undefined;
+let teamCacheGeneration = 0;
+let teamCachePrefix = "";
 const MAX_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
 const FALLBACK_CACHE_BYTES = 512 * 1024 * 1024;
 const MIN_CACHE_BYTES = 64 * 1024 * 1024;
@@ -35,6 +41,44 @@ const BUDGET_REFRESH_MS = 5 * 60 * 1000;
 // The local HTTP/1 server shares the browser's connection pool with task APIs.
 // Leave connections available for submitting, cancelling and querying tasks.
 const MAX_CONCURRENT_DOWNLOADS = 4;
+
+export function clearTeamResourceCache(session?: TeamCanvasSession) {
+    if (!cachedTeamSession || (session && cachedTeamSession !== session)) return;
+    const prefix = teamCachePrefix;
+    for (const [key, url] of objectUrls) {
+        if (!key.startsWith(prefix)) continue;
+        URL.revokeObjectURL(url);
+        objectUrls.delete(key);
+    }
+    for (const key of sessionBlobs.keys()) if (key.startsWith(prefix)) sessionBlobs.delete(key);
+    for (const key of inFlight.keys()) if (key.startsWith(prefix)) inFlight.delete(key);
+    for (const key of scheduled) if (key.startsWith(prefix)) scheduled.delete(key);
+    cachedTeamSession = undefined;
+    teamCachePrefix = "";
+    teamCacheGeneration += 1;
+}
+
+function currentTeamCache() {
+    const session = getTeamCanvasSession();
+    if (cachedTeamSession !== session) {
+        clearTeamResourceCache();
+        if (session) {
+            cachedTeamSession = session;
+            teamCacheGeneration += 1;
+            teamCachePrefix = `team-session-${teamCacheGeneration}:${session.scope}:`;
+        }
+    }
+    return session;
+}
+
+function assertCurrentTarget(target: ResourceCacheMeta) {
+    if (!target.teamSession) {
+        if (isTeamCanvasContext()) throw new Error("团队素材会话尚未就绪");
+        return;
+    }
+    requireCurrentTeamCanvasSession(target.teamSession);
+    if (cachedTeamSession !== target.teamSession || target.teamGeneration !== teamCacheGeneration) throw new Error("团队素材会话已结束");
+}
 
 export async function getCachedResourceObjectUrl(storageKey: string) {
     const target = cacheTarget(storageKey, getActiveUserScope());
@@ -46,8 +90,9 @@ export async function cacheResourceImagePreviewObjectUrl(storageKey: string, max
     const originalTarget = cacheTarget(storageKey, getActiveUserScope());
     if (!originalTarget || ![128, 512, 1024, 2048].includes(maxSize)) return "";
     const version = `canvas-preview-v2-p3-${maxSize}`;
-    const target = { ...originalTarget, version, key: `${getActiveUserScope()}:${originalTarget.resourceId}:${version}` };
+    const target = { ...originalTarget, version, key: `${originalTarget.key.slice(0, -"file".length)}${version}` };
     if (reload) await cacheResourceObjectUrl(storageKey, true);
+    assertCurrentTarget(target);
     const cached = reload ? "" : await readCachedObjectUrl(target);
     if (cached) return cached;
     const requestKey = target.key;
@@ -55,10 +100,13 @@ export async function cacheResourceImagePreviewObjectUrl(storageKey: string, max
     if (pending) return pending;
     // Decode one original at a time, sharing work across duplicated nodes.
     const task = imagePreviewQueue.catch(() => undefined).then(async () => {
+        assertCurrentTarget(target);
         const original = await getCachedResourceBlob(storageKey);
+        assertCurrentTarget(target);
         if (!original) return "";
         sessionBlobs.set(originalTarget.key, original);
         const preview = await createCanvasImagePreviewBlob(original, maxSize);
+        assertCurrentTarget(target);
         if (preview === original) return objectUrl(originalTarget.key, original);
         sessionBlobs.set(target.key, preview);
         void enqueuePersist(target, preview);
@@ -68,6 +116,7 @@ export async function cacheResourceImagePreviewObjectUrl(storageKey: string, max
         if (reload && previous) URL.revokeObjectURL(previous);
         return url;
     }).catch((error) => {
+        assertCurrentTarget(target);
         console.warn("图片预览生成失败，保留原图显示", { resourceId: target.resourceId, error });
         return cacheResourceObjectUrl(storageKey);
     }).finally(() => inFlight.delete(requestKey));
@@ -78,13 +127,12 @@ export async function cacheResourceImagePreviewObjectUrl(storageKey: string, max
 
 /** 同步读取本会话内存中的 Blob URL，命中时节点首帧即可上屏，不必等 IndexedDB 异步读取。 */
 export function peekCachedResourceObjectUrl(storageKey: string, previewSize?: number) {
-    const resourceId = resourceIdFromStorageKey(storageKey);
-    if (!resourceId) return "";
-    const userScope = getActiveUserScope();
+    const target = cacheTarget(storageKey, getActiveUserScope());
+    if (!target) return "";
     if (previewSize && [128, 512, 1024, 2048].includes(previewSize)) {
-        return objectUrls.get(`${userScope}:${resourceId}:canvas-preview-v2-p3-${previewSize}`) || "";
+        return objectUrls.get(`${target.key.slice(0, -"file".length)}canvas-preview-v2-p3-${previewSize}`) || "";
     }
-    return objectUrls.get(`${userScope}:${resourceId}:file`) || "";
+    return objectUrls.get(target.key) || "";
 }
 
 export async function cacheResourceObjectUrl(storageKey: string, reload = false, priority = false) {
@@ -94,7 +142,9 @@ export async function cacheResourceObjectUrl(storageKey: string, reload = false,
     if (reload) {
         // Explicit image decode recovery must bypass both memory and IndexedDB.
         await inFlight.get(requestKey)?.catch(() => undefined);
+        assertCurrentTarget(target);
         const blob = await withDownloadSlot(() => downloadResourceBlob(storageKey, target), priority);
+        assertCurrentTarget(target);
         if (!blob) return "";
         const oldUrl = objectUrls.get(target.key);
         objectUrls.delete(target.key);
@@ -123,11 +173,13 @@ export async function cacheResourceObjectUrl(storageKey: string, reload = false,
  * 这样不会让 IndexedDB 缓存阻塞首帧，同时后续打开可直接复用本地 Object URL。
  */
 export function scheduleResourceBlobCache(storageKey: string, delayMs = 4_000) {
-    const requestKey = `${getActiveUserScope()}:${storageKey}`;
-    if (!resourceIdFromStorageKey(storageKey) || scheduled.has(requestKey)) return;
+    const target = cacheTarget(storageKey, getActiveUserScope());
+    if (!target || scheduled.has(target.key)) return;
+    const requestKey = target.key;
     scheduled.add(requestKey);
     const run = () => {
         void Promise.resolve().then(() => {
+            assertCurrentTarget(target);
             return cacheResourceObjectUrl(storageKey);
         })
             .catch((error) => {
@@ -178,12 +230,15 @@ export async function getCachedResourceBlob(storageKey: string) {
     const sessionBlob = sessionBlobs.get(target.key);
     if (sessionBlob) return sessionBlob;
     const cached = await readPersistedBlob(target);
+    assertCurrentTarget(target);
     if (cached) {
         touchCacheMetaSafely(target);
         return cached;
     }
     await cacheResourceObjectUrl(storageKey, false, true);
+    assertCurrentTarget(target);
     const result = sessionBlobs.get(target.key) || await readPersistedBlob(target);
+    assertCurrentTarget(target);
     return result;
 }
 
@@ -194,7 +249,9 @@ async function downloadAndCacheResource(storageKey: string, target: ResourceCach
 }
 
 async function downloadResourceBlob(storageKey: string, target: ResourceCacheMeta) {
+    assertCurrentTarget(target);
     const blob = await getResourceBlob(storageKey);
+    assertCurrentTarget(target);
     if (!blob) return null;
     sessionBlobs.set(target.key, blob);
     if (blob.size <= MAX_CACHE_BYTES) void enqueuePersist(target, blob);
@@ -202,6 +259,7 @@ async function downloadResourceBlob(storageKey: string, target: ResourceCacheMet
 }
 
 function enqueuePersist(target: ResourceCacheMeta, blob: Blob) {
+    if (target.teamSession) return Promise.resolve();
     const task = persistQueue.then(() => persistBlob(target, blob));
     // IndexedDB 缓存是读性能优化，不得反向判定服务端资源上传失败；但失败必须可观测，
     // 并把队列恢复为 fulfilled，避免一个坏条目永久阻断后续缓存写入。
@@ -257,18 +315,21 @@ async function persistBlob(target: ResourceCacheMeta, blob: Blob) {
 }
 
 async function readCachedObjectUrl(target: ResourceCacheMeta) {
+    assertCurrentTarget(target);
     const existing = objectUrls.get(target.key);
     if (existing) {
         touchCacheMetaSafely(target);
         return existing;
     }
     const blob = sessionBlobs.get(target.key) || await readPersistedBlob(target);
+    assertCurrentTarget(target);
     if (!blob) return "";
     touchCacheMetaSafely(target);
     return objectUrl(target.key, blob);
 }
 
 function readPersistedBlob(target: ResourceCacheMeta) {
+    if (target.teamSession) return Promise.resolve(null);
     // Restoring duplicate nodes must share the IndexedDB read too, before the
     // object URL exists. Large Blob replies otherwise cross WebKit IPC once
     // per node even though their bytes and storage key are identical.
@@ -284,6 +345,8 @@ function readPersistedBlob(target: ResourceCacheMeta) {
 }
 
 function cacheTarget(storageKey: string, userScope: string): ResourceCacheMeta | null {
+    const team = currentTeamCache();
+    if (!team && isTeamCanvasContext()) return null;
     const resourceId = resourceIdFromStorageKey(storageKey);
     if (!resourceId) return null;
     // 本地桌面工作区没有登录用户，guest 只是本地命名空间，不代表
@@ -292,10 +355,11 @@ function cacheTarget(storageKey: string, userScope: string): ResourceCacheMeta |
     // 缓存初始化不能先对每个资源读取一遍元数据，否则首屏会重新形成 N+1 请求。
     const version = "file";
     return {
-        key: `${userScope}:${resourceId}:${version}`,
+        key: team ? `${teamCachePrefix}${resourceId}:${version}` : `${userScope}:${resourceId}:${version}`,
         userScope,
         resourceId,
         version,
+        ...(team ? { teamSession: team, teamGeneration: teamCacheGeneration } : {}),
         size: 0,
         mimeType: "application/octet-stream",
         lastAccessedAt: Date.now(),
@@ -316,6 +380,7 @@ async function touchCacheMeta(target: ResourceCacheMeta) {
 
 
 function touchCacheMetaSafely(target: ResourceCacheMeta) {
+    if (target.teamSession) return;
     void touchCacheMeta(target).catch((error) => {
         // 访问时间只服务于缓存淘汰，不影响资源读取；失败可降级，但不能无痕吞掉。
         if (cacheMetaTouchWarnings.has(target.key)) return;
@@ -390,6 +455,7 @@ function objectUrl(key: string, blob: Blob) {
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("pagehide", (event) => {
         if (event.persisted) return;
+        clearTeamResourceCache();
         objectUrls.forEach((url) => URL.revokeObjectURL(url));
         objectUrls.clear();
         sessionBlobs.clear();

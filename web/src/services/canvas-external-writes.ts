@@ -1,4 +1,5 @@
-import { apiBaseURL, apiClient, http } from "@/services/api/request";
+import { apiBaseURL, apiClient, http, personalAccountHeadersFor } from "@/services/api/request";
+import { isTeamCanvasContext } from "@/services/team-canvas-session";
 
 export type CanvasNodeRef = {
     id: string;
@@ -80,11 +81,13 @@ export async function undoExternalCanvasWrite(canvasId: string, opId: string): P
  * Wails 桌面环境（wails: 协议或携带 X-Desktop-Token）使用流式 fetch，确保桌面版外部改动实时推送（消除 4 秒轮询延迟）。
  */
 export function subscribeCanvasEventsStream(projectId: string, onUpdate: () => void): () => void {
-    if (typeof window === "undefined" || !projectId) return () => {};
+    if (typeof window === "undefined" || !projectId || isTeamCanvasContext()) return () => {};
     const desktopToken = apiClient.defaults.headers.common["X-Desktop-Token"];
     const hasDesktopToken = typeof desktopToken === "string" && desktopToken.trim().length > 0;
 
-    if (window.location.protocol === "http:" && !hasDesktopToken && typeof EventSource !== "undefined") {
+    const streamUrl = `${apiBaseURL.replace(/\/+$/u, "")}/canvas-projects/${encodeURIComponent(projectId)}/events`;
+    const personalHeaders = personalAccountHeadersFor(streamUrl);
+    if (window.location.protocol === "http:" && !hasDesktopToken && !Object.keys(personalHeaders).length && typeof EventSource !== "undefined") {
         const source = new EventSource(`${apiBaseURL.replace(/\/+$/u, "")}/canvas-projects/${encodeURIComponent(projectId)}/events`, { withCredentials: true });
         source.addEventListener("canvas.updated", onUpdate);
         return () => {
@@ -104,7 +107,7 @@ export function subscribeCanvasEventsStream(projectId: string, onUpdate: () => v
         controller = new AbortController();
         const base = (apiBaseURL || "/api").replace(/\/+$/, "");
         const url = `${base}/canvas-projects/${encodeURIComponent(projectId)}/events`;
-        const headers: Record<string, string> = { Accept: "text/event-stream" };
+        const headers: Record<string, string> = { Accept: "text/event-stream", ...personalHeaders };
         if (hasDesktopToken) {
             headers["X-Desktop-Token"] = String(desktopToken);
         }

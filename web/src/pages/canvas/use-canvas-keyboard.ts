@@ -32,6 +32,8 @@ type UseCanvasKeyboardOptions = {
     deleteNodes: (ids: Set<string>) => void;
     deleteConnection: (connectionId: string) => void;
     deselectCanvas: () => void;
+    duplicateSelectedNodes: () => void;
+    createReferenceGroup: () => void;
     zoomCanvasIn: () => void;
     zoomCanvasOut: () => void;
     autoArrangeCanvasNodes: () => void;
@@ -100,6 +102,8 @@ export function useCanvasKeyboard({
     deleteNodes,
     deleteConnection,
     deselectCanvas,
+    duplicateSelectedNodes,
+    createReferenceGroup,
     zoomCanvasIn,
     zoomCanvasOut,
     autoArrangeCanvasNodes,
@@ -174,13 +178,19 @@ export function useCanvasKeyboard({
             // 画布控件上的普通快捷键交给控件自己；但复制/粘贴属于画布，不能因为
             // 焦点停在控件按钮上就被吞掉。
             if (!isClipboardShortcut && target?.closest("[data-canvas-no-zoom]")) return;
-            if (event.altKey && event.shiftKey && !isModifierShortcut && key === "f") {
+            // dx 的 Alt+L 是自动排版；批量连线改到 Alt+B，两个命令都保留。
+            if (event.altKey && !isModifierShortcut && (key === "l" || (event.shiftKey && key === "f"))) {
                 if (target?.closest(".ant-modal-wrap, .ant-dropdown, .ant-popover")) return;
                 event.preventDefault();
                 if (!event.repeat) autoArrangeCanvasNodes();
                 return;
             }
-            if (event.altKey && !isModifierShortcut && key === "l") {
+            if (isModifierShortcut && event.shiftKey && !event.altKey && key === "l") {
+                event.preventDefault();
+                if (!event.repeat) autoArrangeCanvasNodes();
+                return;
+            }
+            if (event.altKey && !isModifierShortcut && !event.shiftKey && key === "b") {
                 event.preventDefault();
                 if (!event.repeat && selectedNodeIdsRef.current.size > 1) beginBatchConnection();
                 return;
@@ -214,6 +224,16 @@ export function useCanvasKeyboard({
                 pageUi.getState().setSelectedConnectionId(null);
                 pageUi.getState().setContextMenu(null);
                 cancelSelectionBox();
+                return;
+            }
+            if (isModifierShortcut && !event.altKey && !event.shiftKey && key === "d") {
+                event.preventDefault();
+                if (!event.repeat) duplicateSelectedNodes();
+                return;
+            }
+            if (isModifierShortcut && !event.altKey && !event.shiftKey && key === "g") {
+                event.preventDefault();
+                if (!event.repeat) createReferenceGroup();
                 return;
             }
             if (isModifierShortcut && !event.altKey && key === "c") {
@@ -284,5 +304,5 @@ export function useCanvasKeyboard({
             window.removeEventListener("keydown", handleKeyDown, true);
             window.removeEventListener("paste", handlePaste, true);
         };
-    }, [pageUi, projectId, enabled, autoArrangeCanvasNodes, beginBatchConnection, cancelSelectionBox, copySelectedNodes, deleteConnection, deleteNodes, deselectCanvas, exitFocusMode, fitCanvasContent, fitCanvasSelection, focusMode, nodesRef, onOpenSearch, onToggleAssistant, pasteCopiedNodes, pasteSystemClipboard, redoCanvas, restoreCopiedNodesFromText, saveCanvasProject, selectedConnectionId, selectedNodeIdsRef, setAnnotationNodeId, setCropNodeId, setInfoNodeId, setMaskEditNodeId, setShortcutRequestNonce, shouldPreferCopiedNodes, toggleFocusMode, undoCanvas, zoomCanvasIn, zoomCanvasOut, zoomToActualSize]);
+    }, [pageUi, projectId, enabled, autoArrangeCanvasNodes, beginBatchConnection, cancelSelectionBox, copySelectedNodes, createReferenceGroup, deleteConnection, deleteNodes, deselectCanvas, duplicateSelectedNodes, exitFocusMode, fitCanvasContent, fitCanvasSelection, focusMode, nodesRef, onOpenSearch, onToggleAssistant, pasteCopiedNodes, pasteSystemClipboard, redoCanvas, restoreCopiedNodesFromText, saveCanvasProject, selectedConnectionId, selectedNodeIdsRef, setAnnotationNodeId, setCropNodeId, setInfoNodeId, setMaskEditNodeId, setShortcutRequestNonce, shouldPreferCopiedNodes, toggleFocusMode, undoCanvas, zoomCanvasIn, zoomCanvasOut, zoomToActualSize]);
 }

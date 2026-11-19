@@ -9,7 +9,10 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { appQueryClient } from "../../src/lib/query-client";
 import { CanvasResourceMentionTextarea } from "../../src/components/canvas/canvas-resource-mention-textarea";
 import { useAssetStore, type Asset } from "../../src/stores/use-asset-store";
-import type { CanvasResourceReference } from "../../src/lib/canvas/canvas-resource-references";
+import { buildAssetMentionReferences, buildCanvasResourceReferences, type CanvasResourceReference } from "../../src/lib/canvas/canvas-resource-references";
+import { replaceCanvasNodeReference } from "../../src/lib/canvas/canvas-reference-replace";
+import { writeCanvasNodePrompt } from "../../src/lib/canvas/canvas-node-prompt";
+import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "../../src/types/canvas";
 
 const pixelDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl9sAAAAASUVORK5CYII=";
 const audioDataUrl = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=";
@@ -119,6 +122,56 @@ const mockReferences: CanvasResourceReference[] = [
     },
 ];
 
+function initialVideoGraph() {
+    const image = (id: string, title: string): CanvasNodeData => ({ id, type: CanvasNodeType.Image, title, position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { content: pixelDataUrl } });
+    const nodes: CanvasNodeData[] = [
+        image("old", "旧参考图"), image("connected", "已连接图"), image("next", "新参考图"),
+        { id: "video", type: CanvasNodeType.Video, title: "视频", position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { composerContent: "@[node:old] @[node:old] @图片1 @图片2" } },
+        { id: "other-video", type: CanvasNodeType.Video, title: "另一视频", position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { composerContent: "@图片1" } },
+        { id: "config", type: CanvasNodeType.Config, title: "配置", position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { composerContent: "@图片1 @图片2" } },
+    ];
+    const connections: CanvasConnection[] = [
+        { id: "main", fromNodeId: "video", toNodeId: "config" },
+        { id: "other-main", fromNodeId: "other-video", toNodeId: "config" },
+        { id: "old-edge", fromNodeId: "old", toNodeId: "config" },
+        { id: "connected-edge", fromNodeId: "connected", toNodeId: "config" },
+    ];
+    return { nodes, connections };
+}
+
+function VideoReplacementHarness() {
+    const [graph, setGraph] = useState(initialVideoGraph);
+    const [numbered, setNumbered] = useState(true);
+    const prompt = graph.nodes.find((node) => node.id === "video")?.metadata?.composerContent || "";
+    const references = buildCanvasResourceReferences(graph.nodes, graph.connections, "video");
+    return <section>
+        <button type="button" id="reset-video-replacement" onClick={() => { setGraph(initialVideoGraph()); setNumbered(true); }}>重置视频替换</button>
+        <button type="button" id="disconnect-video-reference" onClick={() => setGraph((current) => ({
+            connections: current.connections.filter((edge) => edge.id !== "old-edge"),
+            nodes: current.nodes.map((node) => node.id === "video" ? writeCanvasNodePrompt(node, "@[node:old]和@[node:old]") : node),
+        }))}>断开旧引用</button>
+        <button type="button" id="toggle-numbered" onClick={() => setNumbered((current) => !current)}>切换编号</button>
+        <button type="button" id="update-video-preview" onClick={() => setGraph((current) => ({ ...current, nodes: current.nodes.map((node) => node.id === "old" ? { ...node, metadata: { ...node.metadata, content: "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%2F%3E" } } : node) }))}>更新预览</button>
+        <CanvasResourceMentionTextarea
+            aria-label="video-replacement-editor"
+            value={prompt}
+            references={references}
+            selectedAssetReferences={buildAssetMentionReferences(mockAssets)}
+            referenceIssues={!graph.connections.some((edge) => edge.id === "old-edge") && prompt.includes("@[node:old]") ? [{ token: "@[node:old]", title: "旧参考图", reason: "未连接到当前生成节点", nodeId: "old" }] : []}
+            includeAssetLibrary
+            numberedReferences={numbered}
+            onSelectReference={(reference) => reference}
+            onReplaceReference={(oldReference, source) => setGraph((current) => {
+                const result = replaceCanvasNodeReference(current.nodes, current.connections, "video", oldReference, source, () => "added-edge");
+                return { nodes: result.nodes, connections: result.connections };
+            })}
+            onChange={(next) => setGraph((current) => ({ ...current, nodes: current.nodes.map((node) => node.id === "video" ? writeCanvasNodePrompt(node, next) : node) }))}
+            style={{ width: "100%", minHeight: 80, color: "#fff" }}
+        />
+        <output id="video-graph">{JSON.stringify(graph)}</output>
+    </section>;
+}
+
 function TestApp() {
     const [expanded, setExpanded] = useState(false);
     const [modalLayer, setModalLayer] = useState(1200);
@@ -200,6 +253,8 @@ function TestApp() {
                     />
                 </div>
             </div>
+
+            <VideoReplacementHarness />
 
             {/* Auto Link Section */}
             <div style={{ marginTop: "24px" }}>

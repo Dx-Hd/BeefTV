@@ -2,12 +2,19 @@ package mediaattempt
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
+	"gorm.io/gorm"
+
 	"infinite-canvas/backend/internal/beeftv"
+	"infinite-canvas/backend/internal/generation"
+	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/repository"
 	localtask "infinite-canvas/backend/internal/task"
 )
 
@@ -26,6 +33,15 @@ var ErrManagedResubmitted = errors.New("已用原编号补交原请求，正在�
 //     收到过就返回原任务，没收到才第一次执行，所以不会产生第二次付费生成。
 //   - 后台恢复：只查询，不补交。
 func (s *Service) ResolveMissingManagedSubmission(ctx context.Context, task model.Task) (string, bool, error) {
+	if task.IsUpscale() {
+		charge, _, err := s.teamMediaCharge(ctx, task)
+		if err != nil {
+			return "", false, err
+		}
+		if charge != nil {
+			return "", false, nil
+		}
+	}
 	// 已下过的「无法取回」保持不变：复查仍查不到时不能把它清掉，否则节点会在锁住和解锁之间来回跳。
 	if task.RecoveryOutcome != nil && *task.RecoveryOutcome == localtask.RecoveryUnrecoverable {
 		return localtask.RecoveryUnrecoverable, false, nil
@@ -58,7 +74,90 @@ func (s *Service) ResolveMissingManagedSubmission(ctx context.Context, task mode
 	if err != nil || !managed {
 		return "", false, err
 	}
+	charge, checkCtx, err := s.teamMediaCharge(ctx, task)
+	if err != nil {
+		return "", false, err
+	}
+	if err := localtask.CheckTeamRecoveryCharge(ctx, task, charge); err != nil {
+		return "", false, err
+	}
+	if wire.TeamChargeFingerprint != "" && (charge == nil || wire.TeamChargeFingerprint != model.TeamGenerationChargeFingerprint(*charge)) {
+		return "", false, errTeamMediaAdmission
+	}
+	if charge != nil && charge.Kind == "image" {
+		workflow, err := generation.NewTeamPricingGuard(s.repo).TeamWorkflowImageStep(checkCtx, charge)
+		if err != nil {
+			return "", false, err
+		}
+		if workflow {
+			return "", false, generation.SubmissionUnknownError{Cause: errTeamMediaAdmission}
+		}
+	}
+	var notSent bool
+	if charge != nil {
+		if (charge.Status != "reserved" && charge.Status != "settled") || charge.Kind != query.Kind || wire.MediaType != query.Kind {
+			return "", false, errTeamMediaAdmission
+		}
+		deadline := time.Now().Add(5 * time.Minute)
+		if existing, ok := ctx.Deadline(); ok && existing.Before(deadline) {
+			deadline = existing
+		}
+		bounded, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		ctx = bounded
+		token := kernel.NewID()
+		memberID, sessionHash, ok := localtask.TeamRecoveryActor(ctx)
+		if !ok {
+			return "", false, generation.SubmissionUnknownError{Cause: errTeamMediaAdmission}
+		}
+		stored, err := s.repo.TaskForUser(task.UserID, task.ID)
+		if err != nil || stored == nil || !s.sameManagedTaskInput(*stored, task) {
+			return "", false, errTeamMediaAdmission
+		}
+		requiresInputHash := wire.TeamCharacterContext != nil && (charge.Kind == "audio" || (charge.Kind == "video" && strings.HasPrefix(charge.MediaReferenceSnapshot, "video-frames-v2:")))
+		if (requiresInputHash && wire.TeamTaskInputHash == "") || (wire.TeamTaskInputHash != "" && wire.TeamTaskInputHash != managedTaskInputHash(stored.InputJSON)) {
+			return "", false, errTeamMediaAdmission
+		}
+		if wire.TeamCharacterContext != nil && charge.Kind == "video" && strings.HasPrefix(charge.MediaReferenceSnapshot, "video-frames-v2:") {
+			plain, err := s.secrets.DecryptInputJSON(stored.InputJSON)
+			var input generation.Input
+			if err != nil || json.Unmarshal([]byte(plain), &input) != nil {
+				return "", false, errTeamMediaAdmission
+			}
+			plan, err := generation.TeamVideoFrameInputPlan(input)
+			if err != nil {
+				return "", false, errTeamMediaAdmission
+			}
+			if plan.FrameRoles != "" {
+				discovery, err := query.Client.Discover(ctx)
+				if err != nil {
+					return "", false, err
+				}
+				if err := generation.ValidateTeamCharacterVideoFrameCapability(input, discovery.Models[input.Config.Model]); err != nil {
+					return "", false, err
+				}
+			}
+		}
+		checks := []repository.TeamMediaSendCheck{
+			s.teamMediaSkillSendCheck(ctx, wire.TeamSkillContext),
+			s.teamMediaCharacterSendCheck(ctx, *stored, wire.TeamCharacterContext),
+			func(tx *gorm.DB, current model.TeamGenerationCharge) error {
+				return generation.ValidateTeamManualRecoverySendTx(tx, current, memberID, sessionHash)
+			},
+		}
+		previouslyUncertain, err := s.repo.ClaimTeamMediaSubmissionSend(row, task, query.Kind, 0, model.TeamGenerationChargeFingerprint(*charge), &stored.InputJSON, "", token, deadline.Add(time.Minute), false, checks...)
+		if err != nil {
+			return "", false, err
+		}
+		defer func() {
+			if err := s.repo.ReleaseTeamMediaSubmissionSend(row, token, notSent, previouslyUncertain); err != nil && s.log != nil {
+				_ = s.log(task.UserID, task.ID, "warn", "团队媒体发送标记释放失败，将等待超时", "")
+			}
+		}()
+	}
 	resubmitted, err := query.Client.Resubmit(ctx, wire.URL, wire.Header, wire.Body, query.Key, query.Kind)
+	var transportNotSent beeftv.MediaRequestNotSentError
+	notSent = errors.As(err, &transportNotSent)
 	switch {
 	case err == nil && resubmitted.Status == "failed":
 		return localtask.RecoveryNoResult, false, nil

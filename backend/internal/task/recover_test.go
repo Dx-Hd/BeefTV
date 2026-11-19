@@ -113,9 +113,9 @@ type noopRuntime struct {
 	draining bool
 }
 
-func (r noopRuntime) IsDraining() bool             { return r.draining }
-func (r noopRuntime) StopLocalWait(string)         {}
-func (r noopRuntime) Dispatch(fn func()) bool      { fn(); return true }
+func (r noopRuntime) IsDraining() bool        { return r.draining }
+func (r noopRuntime) StopLocalWait(string)    {}
+func (r noopRuntime) Dispatch(fn func()) bool { fn(); return true }
 
 type identityPresenter struct{}
 
@@ -222,5 +222,30 @@ func TestRecoverTaskRoutesOnlyFreeRecoveryAndNeverCreatesOrRetries(t *testing.T)
 	}
 	if store.retryRun != 0 || store.createRun != 0 {
 		t.Fatalf("RecoverTask must never call Retry (%d) or CreateWithLimit (%d)", store.retryRun, store.createRun)
+	}
+}
+
+func TestResumeSucceededDeliveryNeverReplaysGeneration(t *testing.T) {
+	tasks := map[string]*model.Task{
+		"ready":  {ID: "ready", UserID: "team", Type: "canvas_image", Status: model.TaskStatusSucceeded, RouteRun: 2},
+		"failed": {ID: "failed", UserID: "team", Type: "canvas_image", Status: model.TaskStatusFailed, RouteRun: 2},
+		"active": {ID: "active", UserID: "team", Type: "canvas_video", Status: model.TaskStatusRunning, RouteRun: 2},
+	}
+	store := &forbidMutationStore{tasks: tasks}
+	recovery := &spyRecoveryPort{tasks: tasks}
+	svc := NewService(store, Dependencies{Runtime: noopRuntime{}, Recovery: recovery, Present: identityPresenter{}})
+	if _, err := svc.ResumeSucceededDelivery(context.Background(), "team", "ready", 2); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range []struct {
+		user, id string
+		routeRun int
+	}{{"team", "failed", 2}, {"team", "active", 2}, {"team", "ready", 1}, {"other", "ready", 2}} {
+		if _, err := svc.ResumeSucceededDelivery(context.Background(), call.user, call.id, call.routeRun); err == nil {
+			t.Fatalf("accepted out-of-scope recovery: %+v", call)
+		}
+	}
+	if len(recovery.deliveryCalls) != 1 || len(recovery.imageCalls) != 0 || len(recovery.videoCalls) != 0 || len(recovery.resetBackoffCalls) != 0 || store.createRun != 0 || store.retryRun != 0 {
+		t.Fatalf("delivery attempted generation recovery: %+v store=%+v", recovery, store)
 	}
 }

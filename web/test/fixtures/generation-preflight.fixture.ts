@@ -19,8 +19,8 @@ const react = await import("react");
 const clientDiagnostics = await import("@/services/diagnostics/client-diagnostics");
 mock.module("@/lib/canvas/canvas-generation-config", () => ({ resolvedCanvasGenerationRequirements: (config: any, node: any, capability: string, input: any) => ({ capability, input, videoSeconds: config.videoSeconds, videoOperation: node?.metadata?.videoEditOperation }) }));
 mock.module("react", () => ({ ...react, default: react.default, useCallback: (fn: any) => fn, useRef: (value: any) => ({ current: value }) }));
-mock.module("antd", () => ({ App: { useApp: () => ({ modal: { confirm: (input: any) => { confirmations.push(input); return { destroy: () => input.afterClose() }; } }, message: {
-    error: (x: string) => errors.push(x), info() {}, warning() {},
+mock.module("antd", () => ({ App: { useApp: () => ({ modal: { confirm: (input: any) => { confirmations.push(input); return { destroy: () => input.afterClose() }; }, warning: ({ content }: any) => { errors.push(content); }, info: () => {} }, message: {
+    error: (x: string) => errors.push(x), info() {}, warning() {}, success() {},
     loading: ({ key }: any) => loading.add(key), destroy: (key: string) => loading.delete(key),
 } }) } }));
 // Keep the real trace helpers used by transitive task/operation imports.
@@ -39,7 +39,7 @@ mock.module("@/lib/canvas/canvas-style-execution", () => ({ resolveCanvasStyleEx
 mock.module("@/pages/canvas/canvas-generation-failure", () => ({ canvasImagePendingResultMessage: () => "", canvasGenerationFailureMetadata: () => ({}) }));
 mock.module("@/components/generation-reference-links", () => ({ createReferenceLinkResolver: () => undefined }));
 mock.module("@/pages/canvas/canvas-image-generation-executor", () => ({ executeImageGeneration: async () => {} }));
-mock.module("@/pages/canvas/canvas-media-generation-executors", () => ({ executeVideoGeneration: (input: any) => executeVideo(input), executeAudioGeneration: async () => {} }));
+mock.module("@/pages/canvas/canvas-media-generation-executors", () => ({ CanvasVideoPartialFailure: class extends Error {}, executeVideoGeneration: (input: any) => executeVideo(input), executeAudioGeneration: async () => {} }));
 mock.module("@/pages/canvas/canvas-text-generation-executor", () => ({ executeTextGeneration: async () => {} }));
 const { useCanvasGenerationExecutor } = await import("@/pages/canvas/use-canvas-generation-executor");
 const { useOperationProgress } = await import("@/stores/use-operation-progress");
@@ -202,6 +202,30 @@ assert.equal(nodesRef.current[0].metadata.generationPreflightError, "结果待�
 nodesRef.current = [{ id: "concat-video", type: "video", metadata: { status: "success", videoEditOperation: "concat" } }];
 await generate("concat-video", "video", "concat prompt");
 assert.equal(nodesRef.current[0].metadata.generationPreflightError, "合并成片节点不直接重新生成，请重新选择源视频合并");
+
+let teamExecutions = 0;
+mock.module("@/pages/canvas/team-canvas-generation-executor", () => ({ executeTeamCanvasGeneration: async (input: any) => {
+    teamExecutions++;
+    const accepted = await input.confirm({ pricing: { kind: "video", generateAudio: false } }, 2, 16);
+    return { submitted: accepted, recovered: false };
+} }));
+const { startTeamCanvasSession, endTeamCanvasSession } = await import("@/services/team-canvas-session");
+const team = startTeamCanvasSession({ session: "fixture", member: { id: "member", teamId: "team", role: "editor", active: true } } as any, "canvas");
+try {
+    const beforePersonal = dispatched;
+    const teamRequest = generate("video", "video", "team prompt");
+    while (teamExecutions === 0) await tick();
+    assert.equal(confirmations.at(-1).content, "本次生成 2 项，预计使用 16 积分。生成声音：关闭。");
+    confirmations.at(-1).onOk();
+    await teamRequest;
+    assert.equal(dispatched, beforePersonal, "team generation cannot enter the personal executor");
+    assert.equal(requests.size, 0);
+    await generate("video", "video", "team prompt", { waitForTaskCapacity: true });
+    assert.equal(teamExecutions, 1, "unsupported batch scheduler must not dispatch");
+    assert(errors.some((value) => typeof value === "string" && value.includes("暂不支持团队积分结算")));
+} finally {
+    endTeamCanvasSession(team);
+}
 
 console.log("PASS: source release during delivery, isolated result controller, newer request survives old completion");
 console.log("PASS: preflight lifecycle, duplicate lock, abort fencing, validation, closed dialog retry, private diagnostics");

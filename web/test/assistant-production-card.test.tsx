@@ -9,11 +9,11 @@ const proposal: AssistantGenerationProposal = {
     production:{targets:[
         {nodeId:"frame",title:"首帧",kind:"image",modelKey:"custom::image",prompt:"晨光洒进花店",parameters:{size:"9:16",count:"1"},referenceNodeIds:[]},
         {nodeId:"speech",title:"中文旁白",kind:"audio",modelKey:"custom::speech",prompt:"把春天带回家。",parameters:{audioVoice:"female-tianmei",audioSpeed:"1",audioFormat:"mp3"},referenceNodeIds:[]},
-    ],estimate:{amount:0,priced:0,unknown:2,text:"预计费用：暂无价格，按所选渠道实际计费"}},source:{canvasId:"canvas",canvasRevision:1,modelConfigRevision:1},
+    ],estimate:{amount:0,priced:0,unknown:2,text:"预计积分：暂无可用积分"}},source:{canvasId:"canvas",canvasRevision:1,modelConfigRevision:1},
 };
 test("confirmation shows the paid text, voice, aspect ratio and quantity",()=>{
     const text=assistantProposalText(proposal);
-    for(const expected of ["晨光洒进花店","把春天带回家。","female-tianmei","9:16","1 个","预计费用","重新计费"]) expect(text).toContain(expected);
+    for(const expected of ["晨光洒进花店","把春天带回家。","female-tianmei","9:16","1 个","预计积分","重新计费"]) expect(text).toContain(expected);
     const progress=assistantProposalProgress(proposal,[]);
     expect(progress.ready).toBe(false);
     expect(progress.text).toContain("0/2");
@@ -39,10 +39,10 @@ test("production confirmation shows the backend estimate for each shot and the t
         source: { canvasId: "canvas", canvasRevision: 1, modelConfigRevision: 1 },
     };
     const text = assistantProposalText(fullProposal);
-    expect(text).toContain("整片制作方案：1 张图片、1 段视频、1 段配音\n预计费用：已知部分约 ¥6.31，另有 1 项暂无价格");
-    expect(text).toContain("费用：约 ¥5.96（720p ¥0.9936/秒 × 6 秒，按 Token 折算）");
-    expect(text).toContain("费用：自带 Key 的渠道暂无价格，按该渠道实际计费");
-    const submitted = assistantProposalText(fullProposal, [], false);
+    expect(text).toContain("整片制作方案：1 张图片、1 段视频、1 段配音");
+    expect(text).not.toContain("¥");
+    expect(text).not.toContain("预计费用");
+    const submitted = assistantProposalText(fullProposal, false);
     expect(submitted).not.toContain("费用");
 });
 test("proposal card reflects started progress when Pi confirms and admits tasks on canvas nodes",()=>{
@@ -307,8 +307,8 @@ test("ordinary proposal with generation order targets renders collapsible order 
     );
     expect(html).toContain("<details class=\"canvas-assistant-proposal-details\"><summary>查看 1 项生成单明细</summary>");
     expect(html).toContain("雨夜霓虹街角，主角回头");
-    expect(html).toContain("预计费用：暂无价格，按所选渠道实际计费");
-    expect(html).toContain("费用：自带 Key 的渠道暂无价格，按该渠道实际计费");
+    expect(html).toContain("积分暂不可用");
+    expect(html).not.toContain("费用：自带 Key 的渠道暂无价格");
     const invalidated = renderToStaticMarkup(
         <CanvasAssistantTurnView
             turn={{ ...turn, proposalsInvalidated: true }}

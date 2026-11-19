@@ -22,9 +22,11 @@ describe("canvas node drag overlays", () => {
         expect(projectSource).toContain("dragOffset={dragPreview?.nodeIds.has(angleNode.id)");
         expect(projectSource).toContain("emotionNode?.metadata?.content && !isCanvasNodeMoving");
         expect(projectSource).toContain("selectedNodeBounds && !selectionBox && !isCanvasNodeMoving");
-        expect(projectSource).toContain(
-            "node={isCanvasNodeMoving || nodeImageSettingsOpen || annotationNodeId || maskEditNodeId || emotionNodeId || angleNodeId || (dialogNode && !isCanvasMediaResultNode(dialogNode)) || textEditorNodeId ? null : toolbarNode}",
-        );
+        const toolbarGuard = flatSource.match(/node=\{([^{}]+)\? null : toolbarNode\}/)?.[1].split(" || ").map((condition) => condition.trim());
+        expect(toolbarGuard).toEqual(expect.arrayContaining([
+            "readOnly", "isCanvasNodeMoving", "nodeImageSettingsOpen", "annotationNodeId", "maskEditNodeId",
+            "emotionNodeId", "angleNodeId", "(dialogNode && !isCanvasMediaResultNode(dialogNode))", "textEditorNodeId",
+        ]));
         expect(projectSource).toContain("onNodeDragEnd: handleNodeDragEnd");
         const nodeClickSource = readFileSync(resolve(import.meta.dir, "../src/pages/canvas/use-canvas-node-click.ts"), "utf8");
         expect(nodeClickSource).toContain("setDialogNodeId(node.id);");

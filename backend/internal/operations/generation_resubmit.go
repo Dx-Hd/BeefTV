@@ -1,6 +1,7 @@
 package operations
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 
@@ -48,7 +49,9 @@ func releaseGenerationNodes(domain Domain, tx *gorm.DB, userID, canvasID string,
 		return err
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&doc); err != nil {
 		return err
 	}
 	wanted := map[string]bool{}

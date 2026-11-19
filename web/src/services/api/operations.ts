@@ -1,5 +1,7 @@
 import { http } from "@/services/api/request";
 import { taskDiagnosticHeaders } from "@/services/diagnostics/client-diagnostics";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
+import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
 
 export type WorkspaceCallerKind = "manual" | "assistant" | "external";
 
@@ -34,6 +36,19 @@ export async function commitCanvasDocument(input: {
     expectedRevision: number;
     document: Record<string, unknown>;
 }) {
+    const team = getTeamCanvasSession();
+    if (team) {
+        if (input.document.id !== input.canvasId) throw new Error("团队画布标识不匹配");
+        const saved = await (await import("@/services/team-canvas-repository")).commitTeamCanvasProject(team, input.document as CanvasProject, input.expectedRevision);
+        const revision = saved.revision!;
+        return {
+            op: "canvas.document.commit",
+            opId: input.operationId,
+            replayed: false,
+            revision,
+            result: { canvasId: saved.id, revision, title: saved.title, updatedAt: (saved as Partial<CanvasProject>).updatedAt },
+        };
+    }
     return executeWorkspaceOperation<CanvasDocumentCommitResult>("canvas.document.commit", {
         opId: input.operationId,
         params: {
@@ -58,7 +73,7 @@ export type CanvasTaskBindReceipt = {
     content?: string;
     revision?: number;
     alreadyBound?: boolean;
-    bindingStatus?: "bound" | "deleted" | "replaced";
+    bindingStatus?: "bound" | "deleted" | "replaced" | "cleared";
     historical?: {
         taskId?: string;
         content?: string;

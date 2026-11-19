@@ -8,11 +8,84 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"infinite-canvas/backend/internal/workspace"
 )
+
+func TestServerRuntimeBrowserCanvasSave(t *testing.T) {
+	vite := os.Getenv("CANVAS_SAVE_BROWSER_VITE_URL")
+	if vite == "" {
+		t.Skip("set CANVAS_SAVE_BROWSER_VITE_URL to run the isolated canvas browser integration")
+	}
+	t.Setenv("BEEFTV_UI_BOOTSTRAP", "1")
+	t.Setenv("BEEFTV_ALLOWED_ORIGINS", vite)
+	dir := t.TempDir()
+	rt, err := Open(context.Background(), Config{Profile: ProfileServer, DataDir: dir, ListenAddr: "127.0.0.1:0", AutoMigrate: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+	h := &desktopHarness{rt: rt, dataDir: dir, t: t}
+	seed := h.call(requestOptions{method: http.MethodPut, path: "/canvas-projects/browser-save-fixture", origin: vite,
+		body: `{"project":{"id":"browser-save-fixture","title":"保存验收","revision":0,"nodes":[],"connections":[]}}`})
+	if seed.Code != http.StatusOK {
+		t.Fatalf("seed canvas: %d %s", seed.Code, seed.Body.String())
+	}
+	if err := rt.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "node", "--input-type=module", "-e", `
+import assert from "node:assert/strict";
+import { chromium } from "playwright";
+const browser = await chromium.launch({ headless: true });
+let page;
+try {
+    page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(20000);
+    await page.route(process.env.CANVAS_SAVE_FIXTURE_VITE + "/api/**", async route => {
+        const url = new URL(route.request().url());
+        const response = await route.fetch({ url: process.env.CANVAS_SAVE_FIXTURE_BACKEND + url.pathname.slice(4) + url.search });
+        await route.fulfill({ response });
+    });
+    await page.goto(process.env.CANVAS_SAVE_FIXTURE_VITE + "/canvas/browser-save-fixture", { waitUntil: "domcontentloaded" });
+    const guide = page.getByRole("dialog", { name: "完成第一次创作" });
+    await guide.waitFor();
+    await guide.getByRole("button", { name: /稍\s*后/ }).click();
+    await guide.waitFor({ state: "hidden" });
+    const saved = page.waitForResponse(response => new URL(response.url()).pathname === "/api/ops/canvas.document.commit" && response.request().method() === "POST" && response.request().postDataJSON().params.document.nodes.length === 1);
+    await page.getByRole("button", { name: "文本", exact: true }).click();
+    const response = await saved;
+    assert.equal(response.status(), 200);
+    const receipt = await response.json();
+    assert.equal(receipt.code, 0);
+    assert.equal(receipt.data.caller, "manual");
+    await page.getByRole("button", { name: "画布保存状态：已保存在本地", exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: /^编辑节点名称：/ }).count(), 1);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: /^编辑节点名称：/ }).waitFor();
+    assert.equal(await page.getByRole("button", { name: /^编辑节点名称：/ }).count(), 1);
+    await page.getByRole("button", { name: "画布保存状态：已保存在本地", exact: true }).waitFor();
+    console.log(JSON.stringify({ canvasSaved: true, caller: receipt.data.caller, nodeSurvivedReload: true }));
+} finally {
+    await page?.unrouteAll({ behavior: "ignoreErrors" });
+    await browser.close();
+}
+`)
+	cmd.Dir = filepath.Join("..", "..", "..", "web")
+	cmd.Env = append(os.Environ(), "CANVAS_SAVE_FIXTURE_VITE="+vite, "CANVAS_SAVE_FIXTURE_BACKEND="+rt.BaseURL())
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("canvas browser integration failed: %v\n%s", err, output.String())
+	}
+}
 
 // This catches lifecycle regressions where the embedded backend cannot bind a
 // loopback port, report readiness, or release its resources cleanly.
@@ -38,6 +111,9 @@ func TestRuntimeOpenStartClose(t *testing.T) {
 	}
 	if !runtime.Ready() {
 		t.Fatal("runtime must be ready after Start")
+	}
+	if runtime.teamHandler != nil || runtime.teamListener != nil {
+		t.Fatal("team listener must be disabled by default")
 	}
 	if runtime.BaseURL() == "" || runtime.LaunchToken() == "" {
 		t.Fatalf("desktop transport not initialized: baseURL=%q token=%q", runtime.BaseURL(), runtime.LaunchToken())

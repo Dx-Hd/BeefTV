@@ -2,15 +2,9 @@ import { expect, mock, test } from "bun:test";
 
 const calls: string[] = [];
 let releaseCache!: () => void;
-let applicationReady!: () => void;
 let markCacheStarted!: () => void;
 const cacheStarted = new Promise<void>((resolve) => { markCacheStarted = resolve; });
 const cacheReady = new Promise<void>((resolve) => { releaseCache = resolve; });
-const ready = new Promise<void>((resolve) => { applicationReady = resolve; });
-
-mock.module("@fontsource-variable/inter", () => ({}));
-mock.module("@fontsource-variable/jetbrains-mono", () => ({}));
-mock.module("@/services/diagnostics/browser-environment", () => ({ browserCapabilities: () => ({ secureRandom: true, structuredClone: true, indexedDB: true }) }));
 mock.module("@/services/desktop-runtime", () => ({ bootstrapDesktopRuntime: async () => { calls.push("runtime"); } }));
 mock.module("@/services/api/workspace", () => ({ getWorkspaceBootstrap: async () => { calls.push("workspace"); return { workspace: { id: "embedded-workspace" } }; } }));
 mock.module("@/stores/canvas/use-canvas-store", () => ({
@@ -18,15 +12,25 @@ mock.module("@/stores/canvas/use-canvas-store", () => ({
 }));
 mock.module("@/services/local-workspace-repository", () => ({ hydrateLocalCanvasProjectsFromBackend: async () => { calls.push("backend"); } }));
 mock.module("@/services/appearance-bootstrap", () => ({ bootstrapAppearance: async () => { calls.push("appearance"); } }));
-mock.module("../src/application", () => { calls.push("application"); applicationReady(); return {}; });
+mock.module("../src/application", () => { calls.push("application"); return {}; });
 
 test("startup finishes asynchronous browser cache hydration before backend projection and mounting", async () => {
-    await import("../src/main");
-    await cacheStarted;
-    expect(calls).toEqual(["runtime", "cache-start"]);
-    releaseCache();
-    await ready;
-    expect(calls).toEqual(["runtime", "cache-start", "cache-end", "backend", "appearance", "application"]);
+    const originalDocument = globalThis.document;
+    globalThis.document = { querySelector: () => null } as unknown as Document;
+    try {
+        const { startApplication } = await import("../src/bootstrap-workspace");
+        const startup = startApplication();
+        try {
+            await Promise.race([cacheStarted, startup.then(() => { throw new Error("Startup completed without hydrating the cache"); })]);
+            expect(calls).toEqual(["runtime", "cache-start"]);
+        } finally {
+            releaseCache();
+            await startup;
+        }
+        expect(calls).toEqual(["runtime", "cache-start", "cache-end", "backend", "appearance", "application"]);
+    } finally {
+        globalThis.document = originalDocument;
+    }
 });
 
 test("embedded startup defers backend projection until the workspace session selects its scope", async () => {

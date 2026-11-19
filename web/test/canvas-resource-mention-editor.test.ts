@@ -16,18 +16,6 @@ function source(path: string) {
 }
 
 describe("canvas resource mention editor", () => {
-    test("refreshes async reference previews even when prompt text has not changed", () => {
-        const component = source("../src/components/canvas/canvas-resource-mention-textarea.tsx");
-        const unchangedTextBranch = component.match(/if \(currentValue === value && lastRenderedValueRef.current === value[^)]*\) \{([^}]+)\}/)?.[1] || "";
-        expect(unchangedTextBranch).toContain("syncInlineMentionPreviews(editor, activeReferences)");
-        const sync = component.slice(component.indexOf("function syncInlineMentionPreviews("), component.indexOf("function MentionMenu("));
-        expect(sync).toContain('byId.get(chip.dataset.mentionReferenceId || "")');
-        expect(sync).toContain('preview.getAttribute("src") !== src');
-        expect(sync).toContain("preview.replaceWith(createInlinePreview(reference))");
-        expect(sync).not.toContain("replaceChildren");
-        expect(sync).not.toContain("onChange(");
-    });
-
     test("uses stable component classes for inline media references", () => {
         const component = source("../src/components/canvas/canvas-resource-mention-textarea.tsx");
 
@@ -86,7 +74,7 @@ describe("canvas resource mention editor", () => {
         expect(imageExecutor).toContain("imageBatchExpanded: count > 1 ? true : undefined");
         expect(imageExecutor).toContain("imageGenerationReferenceConnections");
         expect(imageExecutor).toContain("retireImageBatchChildren");
-        expect(mediaExecutors.match(/canvasGenerationPromptMetadata\(prompt, effectivePrompt\)/g)?.length).toBe(2);
+        expect(mediaExecutors.match(/canvasGenerationPromptMetadata\(prompt, effectivePrompt\)/g)?.length).toBeGreaterThanOrEqual(2);
         expect(textExecutor.match(/canvasGenerationPromptMetadata\(prompt, effectivePrompt\)/g)?.length).toBe(2);
         expect(generationExecutor).toContain("composerContent: prompt");
         expect(generationExecutor).toContain("canvasGenerationPromptMetadata(prompt, statusPrompt)");

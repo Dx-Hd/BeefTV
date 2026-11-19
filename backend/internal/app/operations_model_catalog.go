@@ -4,15 +4,26 @@ import (
 	"encoding/json"
 	"strings"
 
+	"infinite-canvas/backend/internal/beeftv"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/modelcatalog"
 	"infinite-canvas/backend/internal/providerpreset"
 )
 
+func (s *operationSession) AgentManagedAudioCapability(model string) (beeftv.MediaModelCapability, error) {
+	if !s.service.IsLocalMode() {
+		return beeftv.ManagedAudioCapability(nil, model)
+	}
+	return beeftv.ReadManagedAudioCapability(s.service.ReadLocalModelConfig, model)
+}
+
 // Desktop execution uses its provider snapshot, not hosted database channels.
 // The public sanitizer excludes execution addresses, headers and credentials.
 func (s *operationSession) AgentModelCatalog() (*modelcatalog.CatalogResponse, error) {
 	if !s.service.IsLocalMode() {
+		if s.tx != nil {
+			return modelcatalog.HostedCatalogInTransaction(s.repo)
+		}
 		return s.service.ModelCatalog(nil)
 	}
 	body, err := s.service.ReadLocalModelConfig()
@@ -71,7 +82,7 @@ func (s *operationSession) AgentModelCatalog() (*modelcatalog.CatalogResponse, e
 		if err != nil {
 			continue
 		}
-		public.VideoPricing, public.Pricing = item.PublicPrices()
+		public.VideoPricing, public.Pricing, public.VideoCapabilitiesVersion = item.PublicDetails()
 		index, exists := indexes[item.ChannelID]
 		if !exists {
 			index = len(channels)

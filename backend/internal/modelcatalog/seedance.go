@@ -240,6 +240,7 @@ func overlayOfficialSeedance2References(base VideoReferenceConfig, is25 bool) Vi
 		refs.MaxImages = 30
 		refs.MaxVideos = 10
 		refs.MaxAudios = 10
+		refs.TotalReferences = 50
 		refs.MaxVideoDuration = 30
 		refs.MaxAudioDuration = 30
 		refs.MaxAudioTotalDuration = 30
@@ -248,6 +249,7 @@ func overlayOfficialSeedance2References(base VideoReferenceConfig, is25 bool) Vi
 		refs.MaxImages = 9
 		refs.MaxVideos = 3
 		refs.MaxAudios = 3
+		refs.TotalReferences = 12
 		refs.MaxVideoDuration = 15
 		refs.MaxAudioDuration = 15
 		refs.MaxAudioTotalDuration = 15

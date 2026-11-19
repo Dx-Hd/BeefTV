@@ -29,6 +29,7 @@ func newTaskScopeRepoAt(t *testing.T, path string) (*Repository, *gorm.DB, strin
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeRepositoryTestDB(t, db)
 	if err := db.AutoMigrate(
 		&model.Task{},
 		&model.TaskTextDelta{},
@@ -68,6 +69,7 @@ func reopenTaskScopeRepo(t *testing.T, db *gorm.DB, path string) (*Repository, *
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeRepositoryTestDB(t, reopened)
 	return New(reopened), reopened
 }
 
@@ -228,7 +230,7 @@ func TestRetryTaskFailsClosedOnDeletedCanvas(t *testing.T) {
 	if loaded.ProjectID != canvas.ID {
 		t.Fatalf("deleted canvas stripped task scope: %#v", loaded)
 	}
-	if _, err := repo.RetryTask("user-1", loaded, 8); !errors.Is(err, ErrTaskScopeNotActive) {
+	if _, err := retryTaskForRepositoryTest(repo, "user-1", loaded, 8); !errors.Is(err, ErrTaskScopeNotActive) {
 		t.Fatalf("retry deleted canvas error = %v", err)
 	}
 	var still model.Task
@@ -247,7 +249,7 @@ func TestRetryTaskAdmitsOwnedCanvas(t *testing.T) {
 	if err := db.Create(failed).Error; err != nil {
 		t.Fatal(err)
 	}
-	retried, err := repo.RetryTask("user-1", failed, 8)
+	retried, err := retryTaskForRepositoryTest(repo, "user-1", failed, 8)
 	if err != nil || retried.Status != model.TaskStatusQueued {
 		t.Fatalf("retry = %#v err=%v", retried, err)
 	}
@@ -344,7 +346,7 @@ func TestRetryTaskAndDeleteCanvasDoNotRequeueDeletedScope(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, retryErr = repo.RetryTask("user-1", &prepared, 8)
+		_, retryErr = retryTaskForRepositoryTest(repo, "user-1", &prepared, 8)
 	}()
 	go func() {
 		defer wg.Done()
@@ -458,7 +460,7 @@ func TestRetryAfterCanvasDeleteSurvivesReopen(t *testing.T) {
 	if err != nil || len(listed) != 1 || listed[0].ID != admitted.ID {
 		t.Fatalf("historical list = %#v err=%v", listed, err)
 	}
-	if _, err := repo.RetryTask("user-1", loaded, 8); !errors.Is(err, ErrTaskScopeNotActive) {
+	if _, err := retryTaskForRepositoryTest(repo, "user-1", loaded, 8); !errors.Is(err, ErrTaskScopeNotActive) {
 		t.Fatalf("reopen retry error = %v", err)
 	}
 	if countTasks(t, db, admitted.ID) != 1 {
@@ -495,7 +497,7 @@ func TestRetryAfterProjectDeleteSurvivesReopen(t *testing.T) {
 	if err != nil || len(listed) != 1 || listed[0].ID != admitted.ID {
 		t.Fatalf("historical project list = %#v err=%v", listed, err)
 	}
-	if _, err := repo.RetryTask("user-1", loaded, 8); !errors.Is(err, ErrTaskScopeNotActive) {
+	if _, err := retryTaskForRepositoryTest(repo, "user-1", loaded, 8); !errors.Is(err, ErrTaskScopeNotActive) {
 		t.Fatalf("reopen project retry error = %v", err)
 	}
 	if countTasks(t, db, admitted.ID) != 1 {

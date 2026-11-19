@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { Check, ChevronDown, ChevronUp, Clapperboard, CloudUpload, Columns2, CopyPlus, Focus, FolderKanban, Gauge, History, Home, LayoutGrid, MoreHorizontal, Pencil, Plus, Redo2, Save, Search, Sparkles, Trash2, Undo2, Upload, Workflow, X } from "lucide-react";
 import { App, Button, Dropdown, Tooltip } from "antd";
 
+import { AppModal } from "@/components/ui/product/app-modal";
 import { BrandLogoFrame } from "@/components/brand/brand-logo";
 import { canvasDockStyle } from "@/lib/canvas/canvas-aceternity-style";
 import type { CanvasContextSummary } from "@/lib/canvas/canvas-context-summary";
@@ -34,7 +35,7 @@ type CanvasTopBarProps = {
     onCancelTitleEditing: () => void;
     canUndo: boolean;
     canRedo: boolean;
-    onCreateCanvas: () => void;
+    onCreateCanvas?: () => void;
     projectCanvases?: Array<{ id: string; title: string }>;
     currentCanvasId?: string;
     onSwitchCanvas?: (id: string) => void;
@@ -42,7 +43,12 @@ type CanvasTopBarProps = {
     onRenameCanvas?: (id: string, title: string) => void | Promise<void>;
     onDuplicateCanvas?: (id: string) => void | Promise<void>;
     onDeleteCanvas?: (id: string) => void | Promise<void>;
-    onDeleteProject: () => void;
+    onDeleteProject?: () => void;
+    onExportTeamCanvases?: (scope: "all" | "current") => void | Promise<void>;
+    onImportTeamCanvases?: (file: File) => void | Promise<void>;
+    repeatTeamImport?: boolean;
+    onConfirmRepeatTeamImport?: () => void;
+    onCancelRepeatTeamImport?: () => void;
     onSave: () => void | Promise<void>;
     onForceSave: () => void;
     onImportImage: () => void;
@@ -61,6 +67,7 @@ type CanvasTopBarProps = {
     readOnly?: boolean;
     onDuplicateProject?: () => void | Promise<void>;
     libtvReadonlyChrome?: boolean;
+    teamMode?: boolean;
 };
 
 export function CanvasTopBar({
@@ -91,6 +98,11 @@ export function CanvasTopBar({
     onDuplicateCanvas,
     onDeleteCanvas,
     onDeleteProject,
+    onExportTeamCanvases,
+    onImportTeamCanvases,
+    repeatTeamImport,
+    onConfirmRepeatTeamImport,
+    onCancelRepeatTeamImport,
     onSave,
     onForceSave,
     onImportImage,
@@ -107,6 +119,7 @@ export function CanvasTopBar({
     readOnly = false,
     onDuplicateProject,
     libtvReadonlyChrome = false,
+    teamMode = false,
 }: CanvasTopBarProps) {
     const { message } = App.useApp();
     const theme = canvasThemes[useCanvasThemeStore((state) => state.theme)];
@@ -115,6 +128,8 @@ export function CanvasTopBar({
     const currentCanvasLabel = projectCanvases[currentCanvasIndex]?.title || `画布 ${currentCanvasIndex + 1}`;
     const titleRef = useRef<HTMLDivElement>(null);
     const renameCanvasInputRef = useRef<HTMLInputElement>(null);
+    const teamImportInputRef = useRef<HTMLInputElement>(null);
+    const [teamImportOpen, setTeamImportOpen] = useState(false);
     const [renameCanvas, setRenameCanvas] = useState<{ id: string; title: string } | null>(null);
     const [canvasMenuOpen, setCanvasMenuOpen] = useState(false);
     const [canvasActionMenuId, setCanvasActionMenuId] = useState<string | null>(null);
@@ -203,19 +218,27 @@ export function CanvasTopBar({
                             overlayClassName="canvas-project-primary-menu"
                             menu={{
                                 items: [
-                                    { key: "home", label: <Link to="/">回到主页</Link> },
-                                    { key: "projects", label: <Link to="/canvas">全部项目</Link> },
+                                    ...(teamMode ? [{ key: "team", label: <Link to="/team">返回团队</Link> }] : [
+                                        { key: "home", label: <Link to="/">回到主页</Link> },
+                                        { key: "projects", label: <Link to="/canvas">全部项目</Link> },
+                                    ]),
                                     { type: "divider" },
-                                    { key: "new", label: <Link to="/canvas?mode=new">创建新项目</Link> },
-                                    ...(currentCanvasId ? [
+                                    ...(!readOnly && !teamMode ? [{ key: "new", label: <Link to="/canvas?mode=new">创建新项目</Link> }] : []),
+                                    ...(teamMode && !readOnly && onImportTeamCanvases ? [{ key: "import-team", label: "导入画布", onClick: () => setTeamImportOpen(true) }] : []),
+                                    ...(currentCanvasId ? teamMode ? [
+                                        ...(onExportTeamCanvases ? [
+                                            { key: "export-project", label: "导出全部画布", onClick: () => void onExportTeamCanvases("all") },
+                                            { key: "export-canvas", label: "导出当前画布", onClick: () => void onExportTeamCanvases("current") },
+                                        ] : []),
+                                    ] : [
                                         { key: "export-project", label: "导出全部画布", onClick: () => void runExport(currentCanvasId, false) },
                                         { key: "export-canvas", label: "导出当前画布", onClick: () => void runExport(currentCanvasId, true) },
                                     ] : []),
-                                    { key: "delete", danger: true, label: "删除当前画布", onClick: onDeleteProject },
+                                    ...(!readOnly && onDeleteProject ? [{ key: "delete", danger: true, label: "删除当前画布", onClick: onDeleteProject }] : []),
                                 ],
                             }}
                         >
-                            <button type="button" className="canvas-topbar-project-menu-button canvas-topbar-action inline-flex size-9 items-center justify-center gap-0.5 rounded-full" style={{ color: theme.node.text }} aria-label="打开画布菜单">
+                            <button type="button" className="canvas-topbar-project-menu-button canvas-topbar-action inline-flex size-9 min-w-11 items-center justify-center gap-0.5 rounded-full" style={{ color: theme.node.text }} aria-label="打开画布菜单">
                                 {libtvChrome ? (
                                     <span className="canvas-topbar-libtv-brand-mark" aria-hidden="true" />
                                 ) : (
@@ -243,10 +266,10 @@ export function CanvasTopBar({
                             />
                         ) : (
                             <div className="canvas-topbar-title-row flex min-w-0 items-center gap-0.5">
-                                <button type="button" className="min-w-0 flex-1 truncate text-left text-base font-semibold tracking-normal transition-opacity hover:opacity-75" onClick={onStartTitleEditing} title="点击修改画布名称">
+                                <button type="button" className="min-w-0 flex-1 truncate text-left text-base font-semibold tracking-normal transition-opacity hover:opacity-75" onClick={readOnly ? undefined : onStartTitleEditing} title={readOnly ? title : "点击修改画布名称"}>
                                     {title}
                                 </button>
-                                <CanvasTopBarTooltip label="重命名画布">
+                                {!readOnly ? <CanvasTopBarTooltip label="重命名画布">
                                     <button
                                         type="button"
                                         className="canvas-topbar-rename-button canvas-topbar-action grid size-7 shrink-0 place-items-center rounded-md opacity-60 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2"
@@ -256,7 +279,7 @@ export function CanvasTopBar({
                                     >
                                         <Pencil className="size-3.5" />
                                     </button>
-                                </CanvasTopBarTooltip>
+                                </CanvasTopBarTooltip> : null}
                             </div>
                         )}
                         {projectContext && !isTitleEditing ? (
@@ -289,9 +312,9 @@ export function CanvasTopBar({
                             >
                                 <div className="canvas-topbar-canvas-menu-header">
                                     <span className="canvas-topbar-canvas-menu-heading">画布</span>
-                                    <button type="button" className="canvas-topbar-canvas-menu-add" onClick={onCreateCanvas} aria-label="新建画布">
+                                    {!readOnly && onCreateCanvas ? <button type="button" className="canvas-topbar-canvas-menu-add" onClick={onCreateCanvas} aria-label="新建画布">
                                         <Plus className="size-6" />
-                                    </button>
+                                    </button> : null}
                                 </div>
                                 <div className="canvas-topbar-canvas-menu-list">
                                     {projectCanvases.map((canvas, index) => {
@@ -326,7 +349,7 @@ export function CanvasTopBar({
                                                 )}
                                                 <span className="canvas-topbar-canvas-menu-end">
                                                     {selected ? <Check className="canvas-topbar-canvas-menu-check size-5" aria-label="当前画布" /> : null}
-                                                    <Dropdown
+                                                    {!teamMode || selected || (!readOnly && onDuplicateCanvas) ? <Dropdown
                                                         trigger={["hover", "click"]}
                                                         placement="bottomLeft"
                                                         onOpenChange={(open) => {
@@ -335,18 +358,18 @@ export function CanvasTopBar({
                                                         }}
                                                         menu={{
                                                             items: [
-                                                                { key: "new-window", label: "在新窗口打开", onClick: () => onOpenCanvasInNewWindow?.(canvas.id) },
-                                                                { key: "rename", label: "重命名画布", onClick: () => { setCanvasMenuOpen(true); setRenameCanvas({ id: canvas.id, title: canvasLabel }); } },
-                                                                { key: "duplicate", label: "复制画布", onClick: () => void onDuplicateCanvas?.(canvas.id) },
-                                                                { key: "export", label: "导出画布", onClick: () => void runExport(canvas.id, true) },
-                                                                { key: "delete", danger: true, label: "删除画布", onClick: () => void onDeleteCanvas?.(canvas.id) },
+                                                                ...(onOpenCanvasInNewWindow ? [{ key: "new-window", label: "在新窗口打开", onClick: () => onOpenCanvasInNewWindow(canvas.id) }] : []),
+                                                                ...(!readOnly && onRenameCanvas ? [{ key: "rename", label: "重命名画布", onClick: () => { setCanvasMenuOpen(true); setRenameCanvas({ id: canvas.id, title: canvasLabel }); } }] : []),
+                                                                ...(!readOnly && onDuplicateCanvas ? [{ key: "duplicate", label: "复制画布", onClick: () => void onDuplicateCanvas(canvas.id) }] : []),
+                                                                ...(!teamMode ? [{ key: "export", label: "导出画布", onClick: () => void runExport(canvas.id, true) }] : selected && onExportTeamCanvases ? [{ key: "export", label: "导出画布", onClick: () => void onExportTeamCanvases("current") }] : []),
+                                                                ...(!readOnly && onDeleteCanvas ? [{ key: "delete", danger: true, label: "删除画布", onClick: () => void onDeleteCanvas(canvas.id) }] : []),
                                                             ],
                                                         }}
                                                     >
                                                         <button type="button" className="canvas-topbar-canvas-menu-more" aria-label={`画布操作：${canvasLabel}`} onClick={(event) => event.stopPropagation()}>
                                                             <MoreHorizontal className="size-5" />
                                                         </button>
-                                                    </Dropdown>
+                                                    </Dropdown> : null}
                                                 </span>
                                             </div>
                                         );
@@ -355,17 +378,17 @@ export function CanvasTopBar({
                             </div>
                         )}
                     >
-                        <button type="button" className="canvas-topbar-canvas-switch canvas-topbar-action inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-xs opacity-75 hover:opacity-100" style={{ color: theme.node.text }} aria-label="切换画布">
-                            <span>{currentCanvasLabel}</span>{canvasMenuOpen ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
+                        <button type="button" className="canvas-topbar-canvas-switch canvas-topbar-action inline-flex h-7 min-w-0 max-w-[120px] items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-sm opacity-75 hover:opacity-100" style={{ color: theme.node.text }} aria-label="切换画布" title={currentCanvasLabel}>
+                            <span className="min-w-0 truncate">{currentCanvasLabel}</span>{canvasMenuOpen ? <ChevronUp className="size-3.5 shrink-0" /> : <ChevronDown className="size-3.5 shrink-0" />}
                         </button>
                     </Dropdown>
-                    <span className="canvas-topbar-sync-status">{syncStatus}</span>
+                    <span className="canvas-topbar-sync-status shrink-0 [&_svg]:size-4">{syncStatus}</span>
                 </div>
                 </div>
 
                 {readOnly ? (
                     <div className="canvas-topbar-readonly-banner pointer-events-auto absolute right-6 flex items-center gap-3 rounded-lg px-2 text-xs" role="status">
-                        <span>只读模式，如需创建请点击</span>
+                        <span>{onDuplicateProject ? "只读模式，如需创建请点击" : "只读模式"}</span>
                         {onDuplicateProject ? (
                             <Button type="primary" size="small" icon={<CopyPlus className="size-3.5" />} onClick={() => void onDuplicateProject()} aria-label="复制项目">
                                 复制项目
@@ -375,6 +398,7 @@ export function CanvasTopBar({
                 ) : null}
 
                 <div className="canvas-topbar-cluster canvas-topbar-local-cluster pointer-events-auto hidden items-center gap-1 lg:flex" style={dockStyle}>
+                    {teamMode && readOnly ? <CanvasTopBarTooltip label="进入专注模式"><Button type="text" className="canvas-topbar-action !h-9 !w-9 !min-w-9 !rounded-xl !p-0" style={{ color: theme.node.text }} icon={<Focus className="size-4" />} onClick={onEnterFocusMode} aria-label="进入专注模式" /></CanvasTopBarTooltip> : null}
                     {onOpenWorkflows ? <Button type="text" className="canvas-topbar-action canvas-topbar-workflow-button !h-9 !rounded-xl !px-2.5" style={{ color: theme.node.text, background: workflowsOpen ? theme.toolbar.activeBg : undefined }} aria-pressed={workflowsOpen} icon={<Workflow className="size-4" />} onClick={onOpenWorkflows}>工作流</Button> : null}
                     {onToggleAssistant ? (
                         <CanvasTopBarTooltip label="Agent（Ctrl/Cmd + J）">
@@ -471,6 +495,20 @@ export function CanvasTopBar({
                     </CanvasTopBarTooltip>
                 </div>
             </div>
+            {teamMode && !readOnly && onImportTeamCanvases ? <>
+                <input ref={teamImportInputRef} type="file" accept=".zip,application/zip" hidden onChange={(event) => {
+                    const file = event.currentTarget.files?.[0];
+                    event.currentTarget.value = "";
+                    if (file) { setTeamImportOpen(false); void onImportTeamCanvases(file); }
+                }} />
+                <AppModal title="导入团队画布" open={teamImportOpen} okText="选择 ZIP 文件" cancelText="取消" onOk={() => teamImportInputRef.current?.click()} onCancel={() => setTeamImportOpen(false)}>
+                    <p>目前支持最多 8 个画布，包含文字、PNG/JPEG/WebP 图片、PCM 或浮点 WAV、MP3 音频、MP4/WebM 视频、单页绘图、分组背板及对应素材。</p>
+                    <p>暂不支持项目、文件夹、时间线、导演内容、助手会话和其他未列出的格式。ZIP 不超过 12 MB，解压后不超过 10 MB，单个媒体文件不超过 4 MB、媒体总量不超过 8 MB。</p>
+                </AppModal>
+                <AppModal title="这份备份已导入" open={Boolean(repeatTeamImport)} okText="再导入一份" cancelText="查看已有画布" onOk={onConfirmRepeatTeamImport} onCancel={onCancelRepeatTeamImport}>
+                    <p>原导入已完成。再次导入会创建新的画布和素材副本。</p>
+                </AppModal>
+            </> : null}
         </>
     );
 }

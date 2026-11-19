@@ -283,6 +283,8 @@
     --canvas-topbar-h: 48px;            /* 顶部栏高度 */
     --canvas-topbar-offset: 56px;       /* 顶栏下方浮层顶部偏移（topbar-h + 8px 间距）*/
     --canvas-dock-popover-offset: 50px; /* dock 弹出面板底部偏移 */
+    --canvas-rail-width: 44px;
+    --canvas-rail-popover-gap: 10px;
 
     /* --- 7. 动效（对应 #99 动效 token）--- */
     /* duration */
@@ -1033,7 +1035,7 @@
     --canvas-create-resource-height: var(--space-8);
 
     /* Node 组件：节点首先是内容容器，常态不使用卡片投影或发光。 */
-    --node-radius: var(--r-lg);           /* 12px */
+    --node-radius: 12px;                  /* 对齐 dx 节点卡片圆角 */
     --node-header-height: 24px;
     --node-title-fs: var(--fs-label);     /* 11px */
     --node-badge-fs: var(--fs-tiny);      /* 10px */
@@ -1900,7 +1902,7 @@
         pointer-events: none !important;
     }
 
-    [data-canvas-readonly="true"] .canvas-topbar-local-cluster {
+    [data-canvas-readonly="true"]:not([data-team-canvas="true"]) .canvas-topbar-local-cluster {
         display: none !important;
     }
 
@@ -1931,20 +1933,22 @@
     }
 
     /* 原版顶栏正常同步只显示轻量图标；保存失败或版本冲突时露出文字提示，方便用户按报错指引点击处理。 */
-    .canvas-topbar [aria-label^="画布保存状态"]:not(.ant-btn-dangerous) .canvas-sync-status-label,
+    .canvas-topbar .canvas-sync-status-button:not(.ant-btn-dangerous) .canvas-sync-status-label,
     .canvas-topbar .canvas-sync-external-notice .canvas-sync-status-label,
     .canvas-topbar [data-canvas-external-write-op] .canvas-sync-status-label { display: none; }
-    .canvas-topbar [aria-label^="画布保存状态"]:not(.ant-btn-dangerous) { width: 28px; min-width: 28px; padding-inline: 0; opacity: 0.72; }
-    .canvas-topbar [aria-label^="画布保存状态"].ant-btn-dangerous { width: auto; padding-inline: 8px; opacity: 1; }
+    .canvas-topbar .canvas-sync-status-button:not(.ant-btn-dangerous) { width: 32px; min-width: 32px; height: 36px !important; padding-inline: 0; opacity: 0.72; }
+    .canvas-topbar .canvas-sync-status-button.ant-btn-dangerous { width: auto; height: 36px !important; padding-inline: 8px; opacity: 1; }
 
     .canvas-topbar-project-cluster {
         width: max-content;
+        min-height: 38px;
         max-width: min(360px, calc(50vw - 88px));
     }
 
-    .canvas-topbar-brand-mark { display: grid; width: 24px; height: 24px; flex: 0 0 24px; place-items: center; overflow: hidden; border-radius: 6px; background: #f4f4f4; }
+    .canvas-topbar-project-cluster .canvas-topbar-action { height: 36px !important; min-height: 36px !important; }
+    .canvas-topbar-brand-mark { display: grid; width: 28px; height: 28px; flex: 0 0 28px; place-items: center; overflow: hidden; border-radius: 6px; background: #f4f4f4; }
     .canvas-topbar-brand-mark[data-logo-frame-enabled="false"] { background: #f4f4f4 !important; border-radius: 6px !important; }
-    .canvas-topbar-brand-mark-image { width: 18px; height: 18px; object-fit: contain; filter: invert(1); }
+    .canvas-topbar-brand-mark-image { width: 21px; height: 21px; object-fit: contain; filter: invert(1); }
     .canvas-topbar-brand-mark-fallback { color: #101010; font-size: 14px; font-weight: 700; line-height: 1; }
 
     /* LibTV's project menu is intentionally sparse: four text-only rows at
@@ -2017,7 +2021,6 @@
 
     @media (min-width: 1024px) {
         .canvas-topbar-cluster {
-            min-height: 32px;
             padding-block: 0;
         }
 
@@ -2042,15 +2045,14 @@
             padding: 0 !important;
         }
 
-        /* Match LibTV's wider menu slot and tighter canvas-switch slot. */
         .canvas-topbar-project-menu-button {
-            width: 52px !important;
-            min-width: 52px !important;
+            width: 56px !important;
+            min-width: 56px !important;
         }
 
     .canvas-topbar-canvas-switch {
-        width: 59px !important;
-        min-width: 59px !important;
+        width: auto !important;
+        min-width: 68px !important;
         justify-content: center;
         padding-inline: 4px !important;
     }
@@ -2185,13 +2187,13 @@
         pointer-events: none;
     }
 
-    .canvas-topbar-canvas-menu-row:hover .canvas-topbar-canvas-menu-more,
+    .canvas-topbar-canvas-menu-row:is(:hover, :focus-within) .canvas-topbar-canvas-menu-more,
     .canvas-topbar-canvas-menu-row.is-actions-open .canvas-topbar-canvas-menu-more {
         opacity: 1;
         pointer-events: auto;
     }
 
-    .canvas-topbar-canvas-menu-row:hover .canvas-topbar-canvas-menu-check,
+    .canvas-topbar-canvas-menu-row:is(:hover, :focus-within) .canvas-topbar-canvas-menu-check,
     .canvas-topbar-canvas-menu-row.is-actions-open .canvas-topbar-canvas-menu-check {
         opacity: 0;
         pointer-events: none;
@@ -2257,8 +2259,8 @@
     }
 
     .canvas-topbar-title-row > button {
-        font-size: 0.875rem;
-        line-height: 1.2;
+        font-size: 1rem;
+        line-height: 1.25;
     }
 
     .canvas-topbar-title-row {
@@ -7750,47 +7752,41 @@ html:not(.dark) .creation-studio-control:hover,
         z-index: calc(var(--z-canvas-overlay-active) + 20) !important;
     }
 
-    /* Compat mode follows the reference canvas' taller bottom docks: the
-       controls sit in a roughly 50px floating rail instead of the compact
-       local-first 40px rail. */
-    .canvas-libtv-compat-toolbar .libtv-main-dock {
-        height: 44px !important;
+    /* dx 左侧竖排建节点工具栏：容器只占竖排自身宽度，所有浮层从右缘弹出。
+       矮屏时竖排内部纵向滚动，滚动条沿用画布浮层的描边色而不是浏览器默认样式。 */
+    .canvas-create-rail .libtv-main-dock {
+        width: var(--canvas-rail-width);
+        max-height: calc(100dvh - var(--canvas-topbar-h) - 48px);
+        gap: 2px;
+        padding: 5px 4px;
+        border-radius: var(--r-lg);
+        scrollbar-width: thin;
+        scrollbar-color: var(--user-border-strong, rgba(242, 242, 242, 0.22)) transparent;
     }
 
-    .canvas-libtv-compat-toolbar {
-        bottom: 11px !important;
+    .canvas-create-rail .canvas-floating-dock::-webkit-scrollbar {
+        display: block;
+        width: 4px;
     }
 
-    .canvas-libtv-director-entry {
-        position: absolute;
-        bottom: 1px;
-        left: calc(50% + 155px);
-        display: inline-flex;
-        height: 48px;
-        width: 132px;
-        align-items: center;
-        gap: 8px;
-        border: 1px solid rgb(54 54 54);
-        border-radius: 24px;
-        padding: 0 12px;
-        background: rgb(38 38 38);
-        color: rgb(245 245 245);
-        font-size: 12px;
-        font-weight: 600;
-        white-space: nowrap;
-        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    .canvas-create-rail .canvas-floating-dock::-webkit-scrollbar-track {
+        background: transparent;
     }
 
-    .canvas-libtv-director-entry:hover { background: rgb(48 48 48); }
-
-    .canvas-libtv-director-orb {
-        display: inline-block;
-        width: 28px;
-        height: 28px;
-        flex: 0 0 auto;
+    .canvas-create-rail .canvas-floating-dock::-webkit-scrollbar-thumb {
         border-radius: 999px;
-        background: radial-gradient(circle at 35% 30%, var(--user-surface-hover), var(--user-surface-raised));
-        box-shadow: inset 0 0 0 1px var(--user-border-strong);
+        background: var(--user-border-strong, rgba(242, 242, 242, 0.22));
+    }
+
+    .canvas-create-rail .libtv-main-dock .aceternity-dock-separator {
+        width: 20px;
+        height: 1px;
+        margin: 3px 0;
+    }
+
+    .canvas-rail-panel {
+        left: calc(var(--canvas-rail-width) + var(--canvas-rail-popover-gap));
+        max-height: calc(100dvh - var(--canvas-topbar-h) - 48px);
     }
 
     .canvas-libtv-compat-zoom .canvas-floating-dock {
@@ -7828,20 +7824,21 @@ html:not(.dark) .creation-studio-control:hover,
     }
 
     /* LibTV 的画布浮层表面比工作区底色略亮，保持顶栏与主 Dock 的
-       视觉层级可见；只作用于画布浮层，不改变全局 workspace surface。 */
+       视觉层级可见；只作用于画布浮层，不改变全局 workspace surface。
+       竖排（dx 左侧工具栏）走画布主题令牌，不套用这套横排底色。 */
     .dark .canvas-topbar-cluster,
-    .dark .libtv-main-dock {
+    .dark .libtv-main-dock:not([data-orientation="vertical"]) {
         background: rgb(34 34 34) !important;
         border-color: rgb(54 54 54) !important;
     }
 
-    .dark .libtv-main-dock {
+    .dark .libtv-main-dock:not([data-orientation="vertical"]) {
         background: rgb(38 38 38) !important;
     }
 
     /* Bottom navigation follows the canvas theme while preserving equal
        44px targets and the neutral active treatment. */
-    .libtv-main-dock {
+    .libtv-main-dock:not([data-orientation="vertical"]) {
         height: 44px !important;
         gap: 2px !important;
         padding: 4px !important;
@@ -7852,13 +7849,13 @@ html:not(.dark) .creation-studio-control:hover,
         box-shadow: 0 14px 38px rgba(0, 0, 0, 0.34), inset 0 1px rgba(255, 255, 255, 0.04) !important;
     }
 
-    .libtv-main-dock .aceternity-dock-command {
+    .libtv-main-dock:not([data-orientation="vertical"]) .aceternity-dock-command {
         border-radius: 10px !important;
         color: var(--muted-foreground);
     }
 
-    .libtv-main-dock .aceternity-dock-command:hover:not(:disabled),
-    .libtv-main-dock .aceternity-dock-command.is-active {
+    .libtv-main-dock:not([data-orientation="vertical"]) .aceternity-dock-command:hover:not(:disabled),
+    .libtv-main-dock:not([data-orientation="vertical"]) .aceternity-dock-command.is-active {
         background: var(--surface-hover);
         color: var(--foreground);
     }
@@ -7877,60 +7874,63 @@ html:not(.dark) .creation-studio-control:hover,
         opacity: 1;
     }
 
-    .libtv-main-dock .aceternity-dock-separator {
+    .libtv-main-dock:not([data-orientation="vertical"]) .aceternity-dock-separator {
         height: 20px !important;
         margin-inline: 3px !important;
         background: rgb(75 75 75);
     }
 
     .canvas-mode-menu {
-        border-color: rgb(65 65 65);
-        background: rgb(38 38 38);
-        color: rgb(242 242 242);
         box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42), inset 0 1px rgba(255, 255, 255, 0.04);
     }
 
     .canvas-mode-menu-item {
-        color: rgb(235 235 235);
+        color: inherit;
         transition: background-color var(--motion-instant) ease-out;
     }
 
     .canvas-mode-menu-item:hover,
     .canvas-mode-menu-item[aria-checked="true"] {
-        background: rgb(73 73 73);
+        background: var(--mode-menu-hover);
     }
 
     .canvas-mode-menu-item kbd {
-        color: rgb(145 145 145);
+        color: var(--user-ink-muted, var(--muted-foreground));
         font-family: inherit;
     }
 
     .canvas-mode-menu-caret {
         position: absolute;
-        top: 100%;
-        left: 50%;
-        width: 16px;
-        height: 16px;
-        border-right: 1px solid rgb(65 65 65);
-        border-bottom: 1px solid rgb(65 65 65);
-        background: rgb(38 38 38);
-        transform: translate(-50%, -9px) rotate(45deg);
+        top: 50%;
+        left: 0;
+        width: 14px;
+        height: 14px;
+        border-bottom: 1px solid;
+        border-left: 1px solid;
+        border-color: inherit;
+        background: inherit;
+        transform: translate(-7px, -50%) rotate(45deg);
     }
 
     /* LibTV's lower-left controls float directly on the canvas. Keep the
        existing dock semantics and hit targets, but remove the card-like
-       container treatment that belongs to standalone panels. */
+       container treatment that belongs to standalone panels. dx 的缩放簇是
+       一枚可见胶囊，因此只让素材托盘沿用无边框处理。 */
     .canvas-libtv-overlay-toolbar {
         gap: 16px !important;
     }
 
-    .canvas-libtv-overlay-toolbar .canvas-floating-dock {
+    .canvas-libtv-overlay-toolbar .canvas-asset-tray-dock {
         border: 0 !important;
         border-radius: 0 !important;
         background: transparent !important;
         box-shadow: none !important;
         backdrop-filter: none !important;
         padding-inline: 0 !important;
+    }
+
+    .canvas-zoom-cluster {
+        border-radius: var(--r-lg);
     }
 
     .canvas-libtv-overlay-toolbar button[aria-label="缩放画布"] {
@@ -19157,7 +19157,7 @@ html:not(.dark) .creation-home .creation-user-message-copy-wrap { box-shadow: 0 
     --user-ink: #1b1b1f;
     --user-ink-muted: #65656c;
     --user-ink-soft: #85858d;
-    --user-accent: #57575b;
+    --user-accent: var(--primary, #57575b);
     background: var(--user-page-bg);
 }
 
@@ -19898,7 +19898,7 @@ html:not(.dark) .creation-home .creation-user-message-copy-wrap { box-shadow: 0 
     --user-ink: #1d1d21;
     --user-ink-muted: #686872;
     --user-ink-soft: #85858e;
-    --user-accent: #57575b;
+    --user-accent: var(--primary, #57575b);
     --user-accent-soft: #e8e8ea;
     --user-action-bg: var(--btn-solid-bg);
     --user-action-bg-hover: var(--btn-solid-hover-bg);
@@ -19930,7 +19930,7 @@ html:not(.dark) .creation-home .creation-user-message-copy-wrap { box-shadow: 0 
     --user-ink: #f3f3f5;
     --user-ink-muted: #b4b4bc;
     --user-ink-soft: #9797a1;
-    --user-accent: #c1c1c5;
+    --user-accent: var(--primary, #c1c1c5);
     --user-accent-soft: rgba(255, 255, 255, .11);
     --user-shadow-card: none;
     --user-shadow-hover: none;

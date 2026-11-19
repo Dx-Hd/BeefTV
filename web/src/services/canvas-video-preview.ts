@@ -1,7 +1,8 @@
-import { onStorageNamespaceChange } from "@/lib/user-scope";
+import { getActiveUserScope, onStorageNamespaceChange } from "@/lib/user-scope";
 import { captureVideoPoster } from "@/lib/video-poster";
 import { resourceIdFromStorageKey } from "@/services/api/resources";
 import { acquireCanvasVideoSource } from "@/services/canvas-video-source";
+import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 import type { CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
 
 type VideoPreview = NonNullable<CanvasNodeMetadata["videoPreview"]>;
@@ -17,7 +18,27 @@ export function canvasDerivedPreviewSourceKey(node: VideoPreviewSource) {
 type PreviewEntry = { refs: number; controller: AbortController; url?: string; promise: Promise<VideoPreview | null> };
 const previewRequests = new Map<string, PreviewEntry>();
 const posterBlobCache = new Map<string, CachedPoster>();
+const sessionIds = new WeakMap<TeamCanvasSession, number>();
+let nextSessionId = 0;
 const MAX_ACTIVE_PREVIEWS = 32;
+
+type PreviewContext = { session?: TeamCanvasSession; scope: string };
+
+function currentPreviewContext(): PreviewContext | null {
+    const session = getTeamCanvasSession();
+    if (!session && isTeamCanvasContext()) return null;
+    return { session, scope: getActiveUserScope() };
+}
+
+function previewCacheKey(node: VideoPreviewSource, context: PreviewContext) {
+    if (context.session && !sessionIds.has(context.session)) sessionIds.set(context.session, ++nextSessionId);
+    return JSON.stringify([context.session ? `team:${sessionIds.get(context.session)}` : `personal:${context.scope}`, canvasDerivedPreviewSourceKey(node)]);
+}
+
+function assertPreviewContext(context: PreviewContext) {
+    if (context.session) requireCurrentTeamCanvasSession(context.session);
+    else if (isTeamCanvasContext() || getActiveUserScope() !== context.scope) throw new Error("画布会话已切换");
+}
 onStorageNamespaceChange(() => posterBlobCache.clear());
 const MAX_CONCURRENT_PREVIEW_SOURCES = 2;
 let activePreviewSources = 0;
@@ -59,18 +80,26 @@ function disposeEntry(key: string, entry: PreviewEntry) {
 /** Display-only leases: never upload a poster or mutate the durable canvas. */
 export function acquireCanvasVideoPreview(node: VideoPreviewSource) {
     const sourceKey = node.metadata?.storageKey || node.metadata?.content || "";
-    const requestKey = canvasDerivedPreviewSourceKey(node);
-    let entry = previewRequests.get(requestKey);
-    if (!entry && sourceKey && previewRequests.size < MAX_ACTIVE_PREVIEWS) {
+    const context = currentPreviewContext();
+    const requestKey = context ? previewCacheKey(node, context) : "";
+    let entry = requestKey ? previewRequests.get(requestKey) : undefined;
+    if (!entry && sourceKey && context && previewRequests.size < MAX_ACTIVE_PREVIEWS) {
         const controller = new AbortController();
         const created: PreviewEntry = { refs: 0, controller, promise: Promise.resolve(null) };
         const forgetFailedRequest = () => {
             // Existing consumers still own their leases; never remove a newer retry.
             if (previewRequests.get(requestKey) === created) previewRequests.delete(requestKey);
         };
-        created.promise = generateCanvasVideoPreview(node, requestKey, controller.signal).then((preview) => {
+        created.promise = generateCanvasVideoPreview(node, requestKey, context, controller.signal).then((preview) => {
             if (!preview) { forgetFailedRequest(); return null; }
-            if (controller.signal.aborted) { URL.revokeObjectURL(preview.content); return null; }
+            try {
+                throwIfAborted(controller.signal);
+                assertPreviewContext(context);
+            } catch {
+                URL.revokeObjectURL(preview.content);
+                forgetFailedRequest();
+                return null;
+            }
             created.url = preview.content;
             return preview;
         }).catch(() => { forgetFailedRequest(); return null; });
@@ -95,22 +124,27 @@ export function canvasVideoPreviewNeedsHydration(node: VideoPreviewSource) {
 }
 
 export function hasCachedCanvasVideoPreview(node: VideoPreviewSource) {
-    const requestKey = canvasDerivedPreviewSourceKey(node);
+    const context = currentPreviewContext();
+    if (!context) return false;
+    const requestKey = previewCacheKey(node, context);
     return posterBlobCache.has(requestKey) || Boolean(previewRequests.get(requestKey)?.url);
 }
 
 export function getCachedCanvasVideoPreviewBlob(node: VideoPreviewSource) {
-    const requestKey = canvasDerivedPreviewSourceKey(node);
+    const context = currentPreviewContext();
+    if (!context) return null;
+    const requestKey = previewCacheKey(node, context);
     return posterBlobCache.get(requestKey)?.poster || null;
 }
 
-async function generateCanvasVideoPreview(node: VideoPreviewSource, requestKey: string, signal?: AbortSignal): Promise<VideoPreview | null> {
+async function generateCanvasVideoPreview(node: VideoPreviewSource, requestKey: string, context: PreviewContext, signal?: AbortSignal): Promise<VideoPreview | null> {
     const cached = posterBlobCache.get(requestKey);
     if (cached) {
         posterBlobCache.delete(requestKey);
         posterBlobCache.set(requestKey, cached);
         await Promise.resolve();
         throwIfAborted(signal);
+        assertPreviewContext(context);
         return { ...cached.meta, content: URL.createObjectURL(cached.poster) };
     }
     await waitForBrowserIdle(signal);
@@ -118,9 +152,11 @@ async function generateCanvasVideoPreview(node: VideoPreviewSource, requestKey: 
     let captured: Awaited<ReturnType<typeof captureVideoPoster>>;
     try {
         throwIfAborted(signal);
+        assertPreviewContext(context);
         const storageKey = node.metadata?.storageKey;
         const fallback = node.metadata?.content || "";
         const source = await acquireCanvasVideoSource(storageKey, fallback, signal);
+        try { assertPreviewContext(context); } catch (error) { source.release(); throw error; }
         if (!source.url) { source.release(); return null; }
         let firstError: unknown;
         try {
@@ -133,11 +169,13 @@ async function generateCanvasVideoPreview(node: VideoPreviewSource, requestKey: 
         }
         if (!captured.poster) {
             throwIfAborted(signal);
+            assertPreviewContext(context);
             if (!resourceIdFromStorageKey(storageKey)) {
                 if (firstError) throw firstError;
                 return null;
             }
             const compatibleSource = await acquireCanvasVideoSource(storageKey, fallback, signal, true);
+            try { assertPreviewContext(context); } catch (error) { compatibleSource.release(); throw error; }
             if (!compatibleSource.url) { compatibleSource.release(); return null; }
             try {
                 captured = await captureVideoPoster(compatibleSource.url, { signal, maxWidth: 400 });
@@ -149,6 +187,7 @@ async function generateCanvasVideoPreview(node: VideoPreviewSource, requestKey: 
         releaseSlot();
     }
     throwIfAborted(signal);
+    assertPreviewContext(context);
     if (!captured.poster) return null;
     const meta: Omit<VideoPreview, "content"> = {
         width: captured.width,

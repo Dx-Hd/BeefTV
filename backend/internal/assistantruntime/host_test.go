@@ -1,9 +1,14 @@
 package assistantruntime
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -192,6 +197,168 @@ func TestBundledNpmCommandUsesNpmShippedNextToNode(t *testing.T) {
 				t.Fatalf("unexpected bundled npm command: %#v", got)
 			}
 		})
+	}
+}
+
+func TestTeamBridgeRequiresPrivateTokenAndClosesWithHost(t *testing.T) {
+	host := New(Options{DataDir: t.TempDir()})
+	bridge := &TeamBridge{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })}
+	endpoint, token, err := host.EnsureTeamBridge(bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = host.StopContext(context.Background()) })
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	defer client.CloseIdleConnections()
+	for _, item := range []struct {
+		token string
+		want  int
+	}{{"", http.StatusForbidden}, {"incorrect", http.StatusForbidden}, {token, http.StatusNoContent}} {
+		req, err := http.NewRequest(http.MethodGet, endpoint+"/api/team/me", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.token != "" {
+			req.Header.Set("X-Beeftv-Team-Bridge", item.token)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != item.want {
+			t.Fatalf("bridge status = %d, want %d", resp.StatusCode, item.want)
+		}
+	}
+	if _, _, err := host.EnsureTeamBridge(&TeamBridge{Handler: bridge.Handler}); err == nil {
+		t.Fatal("another bridge replaced the existing handler")
+	}
+	if err := host.StopContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Get(endpoint); err == nil {
+		t.Fatal("bridge remained available after host shutdown")
+	}
+}
+
+func TestTeamHostStopRequiresIdleDrain(t *testing.T) {
+	var status atomic.Int32
+	status.Store(http.StatusConflict)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/host/prepare-team-idle-stop" ||
+			r.Header.Get(InstanceHeader) != "synthetic-nonce" || r.Header.Get("X-Beeftv-Agent-Token") != "synthetic-host-token" {
+			t.Error("unexpected idle-stop request")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer server.Close()
+	host := New(Options{DataDir: t.TempDir(), HostToken: func() string { return "synthetic-host-token" }})
+	host.TestingUseOwnedEndpoint(server.URL, "synthetic-nonce", "team-only:v1")
+	if _, err := host.EnsureTeam("http://127.0.0.1:18090/api"); err != nil {
+		t.Fatal(err)
+	}
+	if stopped, err := host.StopIfTeamIdle(); err != nil || stopped || host.Endpoint() != server.URL {
+		t.Fatalf("busy team host stopped: stopped=%v err=%v", stopped, err)
+	}
+	status.Store(http.StatusServiceUnavailable)
+	if stopped, err := host.StopIfTeamIdle(); err == nil || stopped || host.Endpoint() != server.URL {
+		t.Fatalf("unverified team host stopped: stopped=%v err=%v", stopped, err)
+	}
+	status.Store(http.StatusOK)
+	if stopped, err := host.StopIfTeamIdle(); err != nil || !stopped || host.Running() {
+		t.Fatalf("drained team host did not stop: stopped=%v err=%v", stopped, err)
+	}
+}
+
+func TestTeamHostStopSerializesNewAdmission(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/host/prepare-team-idle-stop" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		close(entered)
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	host := New(Options{DataDir: t.TempDir(), ReadyTimeout: 8 * time.Second,
+		HostToken: func() string { return "synthetic-host-token" },
+		Environ:   func() []string { return []string{fixtureEnv + "=http", "SystemRoot=C:\\Windows"} }})
+	t.Cleanup(func() { _ = host.StopContext(context.Background()) })
+	if err := host.WriteConfig(HostConfig{HostCommand: os.Args[0], HostArgs: []string{}}); err != nil {
+		t.Fatal(err)
+	}
+	host.TestingUseOwnedEndpoint(server.URL, "synthetic-nonce", "team-only:v1")
+	if _, err := host.EnsureTeam("http://127.0.0.1:18090/api"); err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() {
+		ok, err := host.StopIfTeamIdle()
+		if err == nil && !ok {
+			err = fmt.Errorf("drained stop was refused")
+		}
+		stopped <- err
+	}()
+	<-entered
+	admitted := make(chan error, 1)
+	go func() { _, err := host.EnsureTeam("http://127.0.0.1:18090/api"); admitted <- err }()
+	select {
+	case err := <-admitted:
+		close(release)
+		t.Fatalf("team admission escaped the stop lock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-admitted; err != nil || !host.Running() || host.PID() == 0 {
+		t.Fatalf("team admission did not start a new host: %v", err)
+	}
+}
+
+func TestTeamHostRestartRequiresIdleAcknowledgement(t *testing.T) {
+	var status atomic.Int32
+	status.Store(http.StatusConflict)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/host/prepare-idle-restart" ||
+			r.Header.Get(InstanceHeader) != "synthetic-nonce" || r.Header.Get("X-Beeftv-Agent-Token") != "synthetic-host-token" {
+			t.Error("unexpected idle-restart request")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer server.Close()
+	host := New(Options{
+		DataDir: t.TempDir(), HostToken: func() string { return "synthetic-host-token" },
+		Environ:      func() []string { return []string{fixtureEnv + "=http", "SystemRoot=C:\\Windows"} },
+		ReadyTimeout: 8 * time.Second,
+	})
+	t.Cleanup(func() { _ = host.Stop() })
+	if err := host.WriteConfig(HostConfig{HostCommand: os.Args[0], HostArgs: []string{}}); err != nil {
+		t.Fatal(err)
+	}
+	host.TestingUseOwnedEndpoint(server.URL, "synthetic-nonce", "team-only:v1")
+	if launched, err := host.EnsureTeam("http://127.0.0.1:18090/api"); err != nil || launched {
+		t.Fatalf("reuse team host: launched=%v err=%v", launched, err)
+	}
+	for _, force := range []bool{false, true} {
+		if launched, err := host.RestartIfIdle(fixtureProvider(), "http://127.0.0.1:18090/api", "", force); err != nil || launched || host.Endpoint() != server.URL {
+			t.Fatalf("busy host was replaced: launched=%v err=%v", launched, err)
+		}
+	}
+	status.Store(http.StatusServiceUnavailable)
+	if launched, err := host.RestartIfIdle(fixtureProvider(), "http://127.0.0.1:18090/api", "", true); err == nil || launched || host.Endpoint() != server.URL {
+		t.Fatalf("unverified host was replaced: launched=%v err=%v", launched, err)
+	}
+	status.Store(http.StatusOK)
+	if launched, err := host.RestartIfIdle(fixtureProvider(), "http://127.0.0.1:18090/api", "", true); err != nil || !launched || !host.Running() || host.PID() == 0 {
+		t.Fatalf("idle host did not restart: launched=%v err=%v", launched, err)
 	}
 }
 

@@ -1,4 +1,6 @@
 import { canvasMediaFileExtension } from "@/lib/canvas/canvas-media-download";
+import { resolveMediaUrl } from "@/services/file-storage";
+import { resolveImageUrl } from "@/services/image-storage";
 import { CanvasNodeType, type CanvasNodeData, type CanvasNodeTypeId } from "@/types/canvas";
 
 const BATCH_FILENAME_PART_LIMIT = 80;
@@ -22,7 +24,7 @@ export function collectDownloadableMediaNodes(
             (node) =>
                 selectedSet.has(node.id)
                 && isDownloadableMediaNodeType(node.type)
-                && Boolean(node.metadata?.content?.trim()),
+                && Boolean(node.metadata?.content?.trim() || node.metadata?.storageKey?.trim()),
         )
         .sort((a, b) => {
             const dy = a.position.y - b.position.y;
@@ -58,8 +60,23 @@ export async function batchDownloadCanvasMediaNodes(
 
     for (let index = 0; index < nodes.length; index += 1) {
         const node = nodes[index];
-        const content = node?.metadata?.content?.trim() || "";
-        if (!content || !isDownloadableMediaNodeType(node.type)) {
+        if (!node || !isDownloadableMediaNodeType(node.type)) {
+            failed += 1;
+            continue;
+        }
+        const fallback = node.metadata?.content?.trim() || "";
+        let content = fallback;
+        try {
+            if (node.metadata?.storageKey) {
+                content = node.type === CanvasNodeType.Image
+                    ? await resolveImageUrl(node.metadata.storageKey, fallback, { cacheMiss: true })
+                    : await resolveMediaUrl(node.metadata.storageKey, fallback);
+            }
+        } catch {
+            failed += 1;
+            continue;
+        }
+        if (!content) {
             failed += 1;
             continue;
         }
@@ -109,7 +126,7 @@ async function downloadSingleNodeMedia(
             triggerDownload(content, filename);
             return true;
         } catch {
-            // Fall through to anchor download when cross-origin fetch is blocked by CORS
+            if (/^(?:blob:|data:)/i.test(content)) return false;
         }
     }
 

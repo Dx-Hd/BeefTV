@@ -100,6 +100,9 @@ func mapTaskScopeError(err error) error {
 }
 
 func mapTaskResourceError(err error) error {
+	if errors.Is(err, repository.ErrTaskRetryGuardRequired) {
+		return kernel.BadAuthRequest("无法核对原任务状态，请重新核对后再生成")
+	}
 	if errors.Is(err, repository.ErrResourceNotReadyForAdmission) {
 		return kernel.BadAuthRequest(ResourceNotReadyMessage)
 	}

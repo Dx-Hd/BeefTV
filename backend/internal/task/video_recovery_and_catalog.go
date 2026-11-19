@@ -305,6 +305,9 @@ func RecoverFailedVideoOrUpscaleForUser(
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckTeamRecoveryTask(ctx, *task); err != nil {
+		return nil, err
+	}
 	if task.Status == model.TaskStatusSucceeded {
 		_ = deliver(*task)
 		return repo.TaskForUser(userID, taskID)

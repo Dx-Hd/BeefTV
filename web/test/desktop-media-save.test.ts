@@ -98,9 +98,11 @@ describe("native media save", () => {
         expect(readFileSync(resolve(import.meta.dir, "../src/lib/canvas/canvas-export.ts"), "utf8")).toContain("saveOwnedNativeArchiveFiles");
         expect(readFileSync(resolve(import.meta.dir, "../src/pages/assets/asset-transfer.ts"), "utf8")).toContain("saveOwnedOrBrowserBlob");
         const timeline = readFileSync(resolve(import.meta.dir, "../src/components/canvas/canvas-timeline-dialog.tsx"), "utf8");
-        expect(timeline).toContain("saveOwnedOrBrowserVideoBlob");
+        const timelineExport = readFileSync(resolve(import.meta.dir, "../src/lib/timeline/timeline-export.ts"), "utf8");
+        expect(timelineExport).toContain("if (!session) return saveOwnedOrBrowserVideoBlob(fileName, blob)");
         const handleExport = timeline.slice(timeline.indexOf("const handleExport ="), timeline.indexOf("const handleCreateAssembledNode ="));
-        expect(handleExport.indexOf("setFinalizingExport(true)")).toBeLessThan(handleExport.indexOf("await saveOwnedOrBrowserVideoBlob"));
+        expect(handleExport).toContain("await saveTimelineExportBlob");
+        expect(handleExport.indexOf("setFinalizingExport(true)")).toBeLessThan(handleExport.indexOf("await saveTimelineExportBlob"));
         expect(handleExport).toContain('if (saved === "saved") message.success');
         expect(timeline).toContain("disabled={finalizingExport}");
         const saveGo = readFileSync(resolve(import.meta.dir, "../../backend/internal/bootstrap/owned_media_save.go"), "utf8");

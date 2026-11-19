@@ -23,7 +23,7 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 
 ## 合同规则
 
-- 无登录、Cookie 会话或租户选择；后端从本地 workspace context 解析唯一 owner。
+- 本机所有者入口从本地 workspace context 解析唯一 owner；独立账号入口使用账号会话，并将个人请求转发至该账号的独立工作区。
 - 成功响应为 `{ "code": 0, "data": ... }`；错误响应保留结构化 `code/reason/msg`。
 - 写入接口限制 body 大小并校验资源归属；不信任前端提供的文件路径、模型能力或 provider 状态。
 - 外部模型密钥由本地 provider config 管理，不在 API 日志或任务列表中返回。
@@ -37,6 +37,8 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 `POST /ai/request-urls` 按 `baseUrl`、`apiFormat` 和文本接口格式列表 `protocols` 返回后端实际请求的地址：`catalog` 是读取模型目录的地址，`text` 以传入的接口格式为键，是文本任务的请求地址。接口格式留空时按渠道格式取默认值；插件或认不出的接口格式不返回地址。这个接口只计算地址，不向上游发请求；设置页展示的地址都来自这里。
 
 `POST /assistant/ui-session` 返回仅驻留内存、绑定当前 owner 的 `token` 与 `expiresAt`。界面在到期前 30 秒重新签发凭据，同一身份的并发请求共用签发结果；重置或切换身份后旧响应不能恢复旧凭据。签发仍要求原有本机同源与 owner/桌面引导校验。
+
+无桌面启动凭据的本机浏览器开发服务，只有显式设置 `BEEFTV_UI_BOOTSTRAP=1` 后，才允许当前工作区界面以 `caller=manual` 提交画布等统一操作。写请求必须携带同源或 `BEEFTV_ALLOWED_ORIGINS` 明确允许的 `Origin`；不携带 `Origin` 的读取还需同时具有 `Sec-Fetch-Site: same-origin` 和允许来源的 `Referer`。仅来自回环地址不代表受信任界面；已配置桌面凭据时仍严格使用桌面校验，开发引导不能绕过该校验或升级外部只读客户端。
 
 `POST /assistant/chat` 的响应头 `X-Beeftv-Turn-Admission` 区分 `rejected`（尚未调用业务轮次入口）、`unknown`（已经尝试开始轮次）与 `admitted`（已创建轮次）。仅明确的 `rejected` 或尚未发送消息的签发失败可按未接纳处理；缺少标记、网络错误或接纳后的断流仍需读取回执与画布确认。凭据续签和 403 失效处理都不会自动重放消息。
 
@@ -58,11 +60,11 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 
 共享操作 `model.catalog` 可传 `capabilities:["image","video","audio"]` 一次读取所需类型，与单个 `capability` 二选一。`canvas.script.prepare` 的 `script:{title,rows}` 可直接创建新分镜（省略 `image`/`video` 时仅建分镜脚本与行，提供 `image`/`video` 时一并创建配置好的媒体草稿；`image`/`video` 可传 `title` 模板指定草稿标题，用 `{n}` 代表镜号且必须包含 `{n}`，省略时默认「镜头 {n} · 首帧」/「镜头 {n} · 视频」），与已有 `nodeId/rowIds` 二选一，最多 8 行，整批一次保存。`canvas.generation.submit` 可省略 `kind`，在同一已确认计划内提交独立的混合素材批次；同批不能依赖尚未产出的素材。内置宿主也等待免费 `canvas.timeline.render` 的原任务与资源保存，查询失败返回原任务号和 pending，不重新渲染；停止仍中断等待。
 
-`model.catalog` 可用 `capability`（`text`、`image`、`video`、`audio`）只查询所需类型。桌面视频模型的 `videoPricing` 只投影已保存、通过格式校验的渠道目录报价，不包含连接地址或凭据；缺失表示价格未知。这不是实时计费保证，也不会自动执行预算上限。
+`model.catalog` 可用 `capability`（`text`、`image`、`video`、`audio`）只查询所需类型。用户侧模型目录不返回渠道价格或 API 成本。
 
-BeefTV 官方算力渠道刷新目录时，从同一连接地址的公开价格目录 `GET /api/enterprise/catalog` 读取各模型价格并随模型保存，不携带凭据；读不到时目录照常刷新，价格留空。估算只采用官方渠道保存的价格，其他渠道即使配置里写了价格也不采用。`model.catalog` 不返回这些价格明细，费用通过下面的估算获取。
+BeefTV 官方算力渠道刷新目录时，从同一连接地址的公开价格目录 `GET /api/enterprise/catalog` 读取各模型价格并随模型保存，不携带凭据；读不到时目录照常刷新，价格留空。这些渠道公布的参考价格仅供本地管理员查询，与管理员配置的 API 实际成本相互独立。
 
-只读操作 `generation.estimate` 接收 1 至 2000 个 `targets:[{ modelKey, kind, parameters?, referenceImages?, referenceVideos?, text? }]`，`kind` 为 `image`、`video` 或 `audio`，`parameters` 与生成节点参数同名（如 `size`、`quality`、`count`、`vquality`、`seconds`），配音传台词 `text`。返回 `items[{ amount, label, approx?, variable?, basis, text, reserve? }]` 与 `summary{ amount, priced, unknown, approx?, text }`：`label` 为服务端统一格式化的紧凑按钮价格标签，`variable=true` 表示按实际输出量结算且生成前无固定单价；`amount=null` 表示暂无价格，原因写在 `text`，不按 0 计入合计；`approx=true` 表示按 Token 或字数折算；`reserve` 是先扣、出账后结算的金额，同样不计入合计。`canvas.generation.propose` 的 `targets[].estimate`、`estimate` 与 `production.estimate` 用同一套计算。估算只读已保存的价格，不联网、不建任务、不扣费；内置助手的画布模式不提供这个操作，直接使用提案里的估算。
+只读操作 `generation.estimate` 接收 1 至 2000 个 `targets:[{ modelKey, kind, parameters?, referenceImages?, referenceVideos?, referenceAudios?, text? }]`，返回各项积分预估和汇总。当前支持管理员已配置的视频、图片和配音定价，分别要求明确的清晰度和时长、图片尺寸和质量、配音文字和音色等参数；未配置的项目返回 `amount=null` 并计入未知数量。`canvas.generation.propose` 与 `production.estimate` 使用同一套积分计算。预估不联网、不建任务，也不扣除积分。
 
 MiniMax speech 的 OpenAI 音频兼容目录通过 `audioOptions` 提供官方中文男女音色建议、默认音色及语速范围，仍允许用户的有效自定义音色 ID。当前路径未接入自由朗读指令，`instructionsSupported=false`；旁白 prompt 只放台词，不能用编造的音色名或指令承诺情绪效果。
 
@@ -71,6 +73,14 @@ MiniMax speech 的 OpenAI 音频兼容目录通过 `audioOptions` 提供官方�
 | 路由组 | 用途 |
 | --- | --- |
 | `/workspace/*` | 本地工作区启动、模型配置与 `POST /workspace/model-config/capability` 模型能力草稿规范化（含未保存自定义配置、Seedance 文档化时长/音频/像素下限收紧与 `thinking` 开关） |
+| `/settings/point-rates` | 本地管理员读写视频模型按清晰度设置的每秒积分与 API 成本，并可确认参考图视频使用相同价格；更新需要当前 revision，冲突返回 409 |
+| `/settings/catalog-price-reference` | 本地管理员查看渠道发布的参考报价；它可能不同于管理员配置的 API 实际成本，普通成员不可访问 |
+| `/settings/image-point-rates`、`/settings/audio-point-rates` | 本地管理员配置图片每张和配音每千 Unicode 码点的积分及 API 成本，按 revision 防止并发覆盖 |
+| `/settings/text-point-rates` | 本地管理员按模型配置每次文本调用的积分和输出 Token 上限；必须明确填写，按 revision 防止并发覆盖 |
+| `/points/estimate` | 根据渠道、模型及对应的视频或图片参数返回积分预估；未配置时返回未知，不包含 API 成本，不创建任务或扣减积分 |
+| `/team-entry` | 本地管理员查询成员入口启用、页面和传输状态；仅在实际绑定的回环地址可用于访问时返回入口地址 |
+| `/teams`、`/teams/:teamId/members`、`/teams/:teamId/invitations`、`/teams/:teamId/groups` | 受信任的本地管理员管理团队、成员、一次性邀请码和分组 |
+| 团队 `/api/team/*` | 账号注册和登录、团队加入、权限管理、积分账户、团队画布及媒体文件接口。启用团队监听后，同一套路由也挂载在主服务 `/api/team/*`，主界面账号入口与内嵌团队空间同源调用；账号会话 Cookie 不区分端口，两个入口共用同一会话。账号可进入独立个人工作台；后台成本定价仅向本机所有者开放。团队生成的参考素材和高级参数需要管理员明确配置对应积分规则 |
 | `/beeftv/connection*` | BeefTV 官方算力连接与账户余额：开始、状态（支持 `refresh=1` 同步实时余额，上游失败时返回结构化错误码而非旧摘要）、取消、断开、读取充值配置（`GET /beeftv/connection/topup/info`）、创建订单并在系统浏览器打开同源收银台入口（`POST /beeftv/connection/topup/checkout`，浏览器未能自动打开时保留 `tradeNo` 并返回 `opened=false` 与 `openError`）、查询支付结果并更新余额（`POST /beeftv/connection/topup/reconcile`，带 `settled` / `credited` 入账确认）；`POST /beeftv/connection/models` 使用已保存凭据刷新并持久化模型目录与报价，成功后移除当前账号目录中已不存在的模型（其他自定义渠道不受影响）；不接受客户端报价，页面收不到密钥 |
 | `/canvas-projects/*`, `/projects/*` | 画布、项目、章节、分镜与快照 |
 | `/resources/*` | 本地素材、分片上传和媒体读取 |
@@ -87,7 +97,55 @@ MiniMax speech 的 OpenAI 音频兼容目录通过 `audioOptions` 提供官方�
 | `/ops/clients*`, `/assistant/*` | 外部客户端登记、内置创作助手（同源代理）与宿主生命周期 |
 | `/health/*`, `/system/version` | 启动、就绪与版本诊断 |
 
+`GET /api/projects/:id/characters/:assetId` 默认读取角色当前主版本；可用 `versionId` 查询该角色的历史版本。服务端校验项目和素材归属，以及版本与素材的关联，已归档版本不可读取。画布中的固定版本引用按指定版本读取，当前版本引用读取当前主版本。
+
+`GET /api/team/models` 需要有效的团队成员令牌，查看成员也可读取；可选 `teamId` 必须与令牌所属团队一致。响应的 `data.models` 是数组，每项包含 `modelKey`（渠道与模型标识）、`displayName`、`capability`、`protocol`，以及适用时的 `capabilityConfig`、`audioOptions`。目录只包含启用且具有可用团队公开积分定价的图片、视频和音频模型；未配置时返回空数组。该接口不返回渠道地址、凭据、认证标头、API 成本或人民币价格，也不会访问上游。具体可用参数以报价接口为准。
+
+`GET /api/team/text-models` 返回已启用且由本地管理员明确配置每次积分和输出 Token 上限的文本模型。文本生成先调用 `POST /api/team/text-generation/quote`，确认积分后再以画布、模型和定价版本及稳定的 `operationId` 调用 `POST /api/team/text-generation/submit`；回执不明确时通过 `/api/team/text-generation/by-operation/:operationId` 核对原操作。团队成员可读取 `/api/team/text-generation/task/:taskId` 状态，任务创建者或团队管理员可取消或恢复原结果。每次生成只接受一个文本目标。可使用已连接的文本节点、团队文字素材和角色卡。角色设定由服务端按角色节点的当前或固定版本策略读取，关联项目的画布只能使用该项目已关联的团队角色。使用引用时，报价返回实际提示词和 `referenceFingerprint`，确认时必须带回该摘要。首次发送前再次核对引用内容和成员权限。发送状态不明确时，积分保持待核对，后续操作沿用原任务。
+
+团队媒体使用 `POST /api/team/resources` 上传、`GET /api/team/resources` 列表、`GET /api/team/resources/:resourceId` 查询详情和 `GET /api/team/resources/:resourceId/file` 读取文件，均需成员令牌；查看成员只读。上传遵守本地资源配额，必须提供 `X-Idempotency-Key`，同一文件的重试复用原键；文件按团队归属，读取支持单段 Range，响应不包含本机路径和对象存储信息。媒体读取需通过带认证头的请求，不能将令牌放入文件链接。团队素材列表和详情返回 `teamRevision`；编辑成员通过 `PATCH /api/team/assets/:assetId` 提交当前版本、名称及文字素材内容，版本变化时返回冲突，避免覆盖其他成员的修改。成员管理员可管理成员、分组与邀请，团队余额只能由工作区所有者增加；角色和启用状态可分别更新。分组可重命名或删除，删除只移除分组及成员关联，不删除成员、画布或素材。
+
+团队项目使用 `/api/team/projects` 创建和列出，编辑成员可按项目版本重命名；管理员可按项目版本删除，进行中的生成任务会阻止删除。删除会清理项目内的生产数据，关联画布及团队素材保留。`PUT /api/team/canvases/:canvasId/project` 使用画布版本关联、移动或移出团队项目；修改、项目版本更新和旧章节关联的清理由同一事务完成。编辑成员可将团队文字素材的名称和内容复制为画布节点，并独立编辑该节点；团队图片、视频及音频素材可加入画布并预览或播放。管理员可通过 `DELETE /api/team/canvases/:canvasId?revision=...` 删除当前版本的画布；有进行中或待结算的生成任务时拒绝删除，并保留团队素材和历史任务。查看成员只能读取，项目和画布均限制在本团队内。成员画布通过 `GET /api/team/canvases/:canvasId/revision` 定期检查已保存版本，版本变化时读取最新文档；不同位置的修改可自动合并，同一处发生冲突时保留本地内容并提示处理。此同步基于已保存版本，不是逐字实时协同。
+
+团队角色管理路径位于 `/api/team/projects/:projectId` 下。请求提供关联画布的 `canvasId`，读取和解除声音通过查询参数传递，其他写入通过 JSON 请求体传递。查看者可以读取项目角色和音色，编辑者与管理员可以写入。`GET /characters` 和 `GET /voice-profiles` 返回 `items`，`GET /characters/:assetId` 读取当前角色，传入 `versionId` 可读取该角色的固定历史版本。`POST /characters` 创建角色，`PATCH /characters/:assetId` 保存名称和定义。`PUT /characters/:assetId/representations` 替换团队角色的表现图，`PUT` 或 `DELETE /characters/:assetId/voice` 绑定或解除声音。写入已有角色须提供写入前的 `versionId`，版本已变化时返回 409。表现图只能使用本团队已就绪的图片，绑定声音只接受团队音色或团队已就绪的音频样本。上传的样本与新角色版本在同一绑定事务中建立关联，查看默认音色不会写入数据库。写入返回 `{asset, character}`。
+
+团队画布的历史版本通过 `GET /api/team/canvases/:canvasId/history` 列出，详情通过 `GET /api/team/canvases/:canvasId/history/:snapshotId` 读取；查看成员可读，编辑成员可用 `POST /api/team/canvases/:canvasId/history/:snapshotId/restore` 按当前画布版本恢复。恢复前会备份当前内容，且不得删除或替换仍在运行或积分待结算的生成节点。
+
+团队绘图通过 `GET /api/team/canvases/:canvasId/drawings/:drawingId` 读取，编辑成员使用 `PUT` 按绘图版本保存；查看成员只读，预览和渲染文件使用团队资源接口。为保护其他成员的绘图草稿，当前不删除已有团队绘图，包含绘图的画布也不能直接删除。
+
+编辑成员可通过 `POST /api/team/canvas-imports/:operationId` 提交原始 ZIP 归档，通过同一路径的 `GET` 核对导入状态；查看成员不能提交。操作编号按团队、成员及归档内容绑定，断线后须使用原编号和同一归档核对或重试；确认原操作已完成后，才可显式创建另一份导入。当前仅支持最多 8 个不含项目、文件夹、时间线、导演内容和助手会话的 v4 画布，以及文字、PNG/JPEG/WebP 图片、MP4/WebM 视频、PCM 整数或 IEEE 浮点 WAV、MP3 音频、单页绘图、嵌套分组背板和对应素材；其他 WAV 编码及不完整引用会被拒绝。视频最长 10 分钟，导入前会核验文件内容与媒体信息。MP3 导入检查 MPEG 音频帧与时长信息，并以文件核验出的时长保存资源。ZIP 不超过 12 MiB，解压后不超过 10 MiB，单个媒体文件不超过 4 MiB，资源总量不超过 8 MiB。导入在事务中发布画布和素材；进程异常退出后可能留下未自动清理的暂存记录。
+
+团队工作流模板通过 `/api/team/canvas-workflows` 列表和创建，`/api/team/canvas-workflows/:id` 查看、更新和删除，`/api/team/canvas-workflows/:id/editor` 读取编辑投影，`/api/team/canvas-workflows/validate` 校验图定义，`/api/team/canvas-workflow-operations` 读取支持的操作。查看成员只读，编辑成员和管理员可修改；更新需要 `expectedRevision`。模板只能引用本团队已保存素材，模型选择来自团队公开目录；暂不支持导入原任务配方。团队运行接口通过 `POST /api/team/canvas-workflows/:id/runs` 创建运行，通过 `/api/team/canvas-workflow-runs/:id` 读取、报价、确认、取消或恢复结果，并通过 `/next` 准备后续步骤。当前支持图片生成依赖图，一步可按连线顺序使用多个已完成的前序图片作为参考。单图片或多步骤图片依赖图可包含一个内容为空且未启用 `useDefault` 的文本输入，并连接其中一个图片步骤的提示词：提示词中存在该输入的节点占位符时，运行时替换所有占位符；否则整个提示词使用输入内容。确认时展示固定后的实际提示词；文本输入目前不支持其他动态引用。每一步都需要确认画布、模型和定价版本及积分，重复请求使用该步骤的原操作编号。运行创建时固定文本内容；输入内容或画布版本与运行快照不符时，不会为变更后的内容准备或报价后续步骤。已经受理的原任务仍可查询回执，结果绑定仍须通过画布槽位和连线校验。确认后的运行状态、任务、画布绑定和积分预留在同一事务中保存。若原操作的受理结果无法确认，应继续核对原操作；历史无回执记录不会自动重新购买。其他工作流操作暂不支持。
+
+成员画布支持拖动端口或点击端口建立连接、选择并移除连线、框选和多选，以及批量移动、复制、删除和撤销重做；保存后撤销仍使用最新画布版本。编辑成员可维护分镜镜头及其提示词与素材绑定，创建对应的图片或视频生成节点，也可编辑工作流定义并将输入、固定素材和已定价生成步骤展开为独立画布节点。只读成员不能修改文档；进行中任务保护和版本冲突仍由保存接口执行。
+
+编辑成员可在画布中刷新团队素材列表，获取其他成员新增的素材，本地画布草稿和已有选择不受影响。编辑成员也可重命名或移除已结束且积分已结算或退还的生成节点，团队素材及任务记录会保留。保存画布时，服务端会阻止删除或替换仍在运行或积分待结算的生成节点及其任务绑定。
+
+`GET /api/team/points/usage` 按成员统计已结算、待结算和已退还的生成积分。普通成员仅能读取自己的汇总，团队管理员可以读取本团队成员汇总；工作区所有者通过 `/api/teams/:teamId/points/usage` 查看。统计不包含 API 成本，且按当前记录的结算状态计算；超过浏览器安全整数范围时标记为下限。工作区所有者可通过 `PUT /api/teams/:teamId/members/:memberId/point-limit` 指定累计上限和当前修订版本，`limit: null` 取消上限；同一次预留会检查团队余额和成员上限，退还积分后相应额度重新可用。
+
+服务端模式通过 `CANVAS_TEAM_ADDR` 配置独立账号和成员监听地址，地址使用 IP 而非主机名。设置 `CANVAS_TEAM_WEB_DIR` 指向包含 `team.html`、`index.html` 和 `static` 目录的已构建前端，可从该入口访问账号、个人工作台及团队页面。未设置监听地址时入口不启动。启用团队监听后，主服务同时同源提供 `/api/team/*`，主界面左下角账号入口注册或登录后，经头像菜单「我的团队」进入内嵌团队空间（`/teams` 路由）并打开团队画布；账号写接口与操作层均校验 `Origin` 与 `Host` 含端口完全一致，开发代理转发 `/api`（含操作层、团队与个人接口）时须统一保留浏览器原始 `Host`（`changeOrigin:false`），否则同源界面会被误判为跨域而返回 403。本机回环地址可使用 HTTP；监听其他地址时必须同时设置 `CANVAS_TEAM_TLS_CERT_FILE` 和 `CANVAS_TEAM_TLS_KEY_FILE`，提供客户端信任的有效证书和对应私钥，且工作区管理员接口必须继续监听本机回环。证书名称需匹配实际访问的域名或 IP，不能将无认证的管理员接口暴露到网络。
+
+个人工作台使用 HttpOnly、SameSite=Strict 账号 Cookie，HTTPS 下启用 Secure；写请求必须同源。个人请求和团队账号写请求还绑定打开页面时的账号标识，账号在另一标签页切换后旧页面请求返回 409，避免写入新账号。图片及媒体地址中的账号标识用于绑定页面，不是登录凭证。个人渠道和后台生成使用公网 HTTPS 出站限制；插件脚本、助手宿主、官方账户充值、超分和管理员接口不在个人入口开放。个人可使用自己的模型渠道，但个人积分估算不会扣除团队积分，也没有自动建立个人积分余额。
+
+成员生成接口包括 `GET /api/team/point-rates`、`GET /api/team/image-point-rates`、`GET /api/team/audio-point-rates`、`POST /api/team/generation/quote`、`POST /api/team/generation/submit`、`GET /api/team/generation/:chargeId`、`GET /api/team/generation/task/:taskId`、`POST /api/team/generation/task/:taskId/cancel`、`POST /api/team/generation/task/:taskId/recover-delivery` 和 `POST /api/team/generation/task/:taskId/recover-original`。管理员的图片及视频定价设置返回 `referencePricingVersion: 1`，分别表示支持多参考图定价及视频参考素材组合定价；公开成员定价隐藏 API 成本。报价的 `referenceNodeIds` 给出实际参考顺序，确认框按该顺序展示。提交需要复用报价中的画布、模型配置和积分定价版本，并提供稳定操作编号；同一次确认的重试必须使用原编号及原参数。视频节点支持 `newapi-channel-2` 和托管媒体协议，时长为整数秒；托管协议支持普通文生、参考素材生成以及已连接图片的首帧、尾帧和中间帧；草稿、水印及其他未定价参数不开放。仅含首帧时，报价返回 `firstFrameNodeId`；使用其他关键帧、在关键帧生成时自定义参考顺序，或使用 `reference_to_video` 参考素材生成时，报价返回 `videoFramePlan`，列出实际发送顺序、素材、角色和中间帧时间。管理员可为关键帧角色组合、视频操作、素材数量及声音开关配置精确的 `referenceRates`；未配置对应组合时，视频消耗只与时长有关，按该模型清晰度的基础每秒积分与 API 成本计费，不再拒绝提交。同一图片用于多个角色时，每个发送角色分别计入图片数量。服务端在预留和发送前核对团队素材、角色、顺序、时间及原报价；分镜镜头还须匹配分镜行及其连线，原操作恢复使用已保存的参数；支持 16:9，9:16 仅在对应清晰度的 `allowPortrait` 明确启用后使用相同积分和 API 成本；不带参考素材的视频可在定价的 `allowGenerateAudio` 明确启用后生成声音，该开关表示管理员确认已启用画面比例的有声视频使用相同积分和 API 成本；有声视频同时使用参考素材时，可在视频 `referenceRates` 中按 `referenceImages`、`referenceVideos`、`referenceAudios` 与 `generateAudio` 配置独立的每秒积分和 API 成本；未配置的组合按基础每秒积分计费；图片节点支持 `openai-image` 和托管媒体协议的单张生成，使用明确配置过的尺寸和质量；托管图片不开放未计价的连续组图、图层拆分、提示词优化、水印和独立输出格式选项；单张参考图生图仅在图片定价的 `allowReferenceImage` 明确启用后使用相同积分和 API 成本；2 至 16 张参考图按 `referenceRates` 中准确的 `referenceImages` 数量匹配独立的每张输出积分和 API 成本，未配置的数量拒绝提交；图片 `advancedRates` 按 `referenceImages`、`hasMask` 和 `transparentBackground` 精确匹配蒙版、透明背景或二者组合的每张输出积分与 API 成本，未定价组合拒绝提交；配音节点支持 `openai-audio` 文本朗读及管理员明确配置的语速；托管媒体协议支持模型声明的 `synthesize` 操作和 MP3 格式，并可按管理员确认的语速、音高、音量及参考音频数量组合生成。基础价格只适用于语速 1、音高 0、音量 1 且无参考音频；其他组合须配置独立积分和成本，或明确确认使用基础定价。未配置组合、未声明的模型参数及自由配音指令拒绝提交，按 Unicode 码点数量计价。没有独立组合定价的无声音视频使用图片、视频及音频参考时，分别需要对应视频定价明确配置 `allowImageReferences`、`allowVideoReferences` 和 `allowAudioReferences`；这些开关表示管理员确认该参考类型使用相同积分及 API 成本，默认关闭。所有参考资源必须属于当前团队并已就绪。成员接口不返回 API 成本。发送前检查视频实际协议请求的模型、清晰度、画面比例、时长、声音及各类参考素材数量，图片实际请求的模型、尺寸、质量、张数及参考图内容，或配音实际请求的文字、音色、格式、语速、音高、音量及参考音频身份；未计价的参数会被拒绝。积分预留、任务创建和流水同事务提交，查询团队余额、生成状态及后台定期扫描时依据持久任务证据结算或退款；上游结果不明时继续保留预留。仅任务创建者或团队管理员可以取消任务，排队且未发送上游的任务会退还积分。工作区所有者可通过 `GET /api/teams/:teamId/generation-costs?offset=0` 分页查看按配置计算的成本快照和图片是否使用参考图，每页最多 100 条，待结算记录优先。上游账单确认后，可通过 `POST /api/teams/:teamId/generation-costs/:chargeId/resolution` 指定 `status`（`settled` 或 `refunded`）及非空 `note` 记录核对依据；仅本地工作区所有者可操作，成功后的相同请求可安全重试。后台扫描不主动获取上游账单。
+
+批量生成使用 `GET /api/team/generation/capabilities` 确认可用后，先通过 `POST /api/team/generation/batch/quote` 提交 `canvasId` 及各节点的 `nodeId` 和 `count`，读取每项报价、生成数量和总积分。每批最多生成 24 个独立结果；所选生成节点之间不能存在依赖连线。`POST /api/team/generation/batch/submit` 提交稳定的 `operationId`、画布版本及各项模型配置和定价版本；服务端在同一事务内创建必要的结果节点、任务和各自的积分预留。重复提交原操作返回相同记录，参数不一致或版本过期则拒绝。批次中每个任务单独结算、退款或保持待核对，不以其他任务成功代替其状态。带关键帧或使用 `reference_to_video` 的视频节点每项生成数量为 1，可在同一批次提交多个独立节点。
+
+分镜首帧图片节点可使用结构化提示词模板。报价返回 `effectivePrompt` 和 `promptFingerprint`；确认时应展示实际提示词，并在单次提交或批量提交的对应项目中原样携带 `promptFingerprint`。模板或团队提示词设置在确认前发生变化时，服务端拒绝旧报价；已提交的原操作仍按原编号及参数核对。分镜视频使用节点中原有的视频提示词。
+
+团队图片、视频和音频提示词可通过 `@[skill:技能ID]`、`@技能名称` 或 `/技能名称` 明确引用当前成员获授权的技能，每次最多四个。报价中的 `effectivePrompt` 是包含授权技能内容的实际提示词，`promptFingerprint` 同时绑定该内容、版本、相关文件和成员授权；确认时必须展示实际提示词并原样提交指纹。服务端在预留积分以及每次可能实际发送上游请求前重新检查，授权或内容变化会阻止发送。查询已有上游结果仍可进行；需要补交原请求时，只能使用原编号、原内容，并再次核对授权。技能文件中的脚本不会因此执行。
+
+团队图片和托管视频的参考模式可引用已连接的角色节点，使用 `@[node:节点ID]` 或 `@角色N` 选取；角色可跟随当前版本或固定到指定版本。服务端按保存的连线和模型能力分配普通素材、角色表现图及可用声音，并在 `effectivePrompt` 中返回按实际发送顺序计算的各类引用编号。普通视频使用默认顺序；显式 `reference_to_video` 可在视频节点的 `videoReferenceOrder` 中指定全部或部分已连接画布节点的唯一 ID，指定的节点按给定顺序前移，其余素材按普通图片、角色图片及补充图、视频、音频及角色声音的次序排列。`videoFramePlan.references` 给出包含角色补充素材的完整发送顺序，其角色均为 `reference`；角色补充图和声音使用派生 ID。`referenceNodeIds` 是其中真实画布节点的有序投影，`pricing` 中的参考数量包含角色展开后的实际素材。确认时展示实际提示词并原样提交 `promptFingerprint`；显式操作配置了与素材数量和声音选项精确匹配的 `reference_to_video` 费率时按该费率计费，否则按基础每秒积分计费。积分预留及每次可能发送上游前都会检查角色版本、授权、任务和素材内容。角色可与首帧、中间帧、尾帧组合：模型须在版本化能力的 `operationFrameRoles` 中声明对应操作的关键帧角色组合，同一图片可用于多个帧角色，每个发送角色分别计入图片数量；角色暂不与提示词模板、技能或蒙版组合。模型能力可声明 `references.totalReferences` 表示单次生成的参考素材合计上限（含图片、视频与音频），Seedance 2.0 系列默认 12、2.5 系列默认 50，超出上限的报价与发送会被拒绝，画布连线也会按该上限阻止继续添加。
+
+托管配音可连接一个已绑定声音的角色节点，暂不同时连接其他参考素材或文字节点，也不支持在朗读文字中使用角色、素材和技能引用。报价返回 `audioCharacter: { nodeId, usesSample }`、真实画布节点 `referenceNodeIds`、实际朗读文字 `effectivePrompt` 和 `promptFingerprint`；确认时原样提交指纹。实际音色从角色版本绑定读取，节点上的音色不会覆盖角色声音。普通音色使用已绑定的 `pricing.audioVoice`；上传声音以 `audioVoice: "auto"` 加一个参考音频发送，计入 `pricing.referenceAudios`，角色图片不会发送。报价不暴露样本 ID。两种方式均须有模型明确声明的版本化能力及音色、格式、参数和参考数量对应的精确费率，未计价的配音指令不支持。预留积分及发送前校验角色、声音、模型能力和素材内容。
+
+配音定价设置的 `advancedPricingVersion: 1` 表示支持高级参数组合，团队生成能力的 `advancedAudio: true` 表示成员端可使用该功能。图片定价设置的 `advancedPricingVersion: 1` 表示支持蒙版与透明背景组合，团队生成能力的 `advancedImage: true` 表示成员端可使用这些选项。图片节点通过 `metadata.imageMaskNodeId` 选择当前画布中的已保存 PNG 蒙版，源图片仍由普通连线指定，蒙版不计入 `referenceImages`；报价返回 `maskNodeId`、`pricing.hasMask` 与 `pricing.transparentBackground`，确认时展示实际选项。蒙版与第一张源图的尺寸必须一致；提交校验资源归属与就绪状态，发送前再核对实际文件内容、类型与尺寸。复制配置保留蒙版和透明背景，批量复制同时复制蒙版时重映射节点引用。
+
+团队生成状态接口返回积分记录、任务状态、进度和任务结果 `outcome`；失败时提供脱敏后的原因。`outcome` 区分生成中、结果取回中、结果就绪、待核对和失败，成员页面同时显示积分预留、结算或退还状态。结果尚待取回或核对时不能将其显示为已完成，也不提供复制配置重新生成的入口；请求中的敏感信息和实际 API 成本不会返回给成员。任务创建者或团队管理员可对已生成但交付中断的任务使用 `recover-delivery`，恢复原结果的保存；该接口不创建新任务、不重新提交生成，也不对失败或执行中的任务进行上游查询。对于仍需核对的失败任务，可主动调用 `recover-original` 查询原任务；图片对应 `image_recovery_pending` 或 `provider_result_pending`，视频对应 `provider_result_pending`，已绑定角色的托管配音对应 `team_character_audio_recovery_pending`。该接口使用团队会话，无需请求体。当托管服务尚未找到原请求时，恢复只使用原任务保存的请求和操作编号，不新增积分预留。发送前会再次核对任务代次、积分状态及成员会话；退款或授权失效后不会补发。新提交的团队托管视频还会在素材上传后重新核对确认参数，并将积分记录指纹绑定到原始请求；补交时若该绑定变化则拒绝发送，已有任务仍可按原编号查询。
+
 `POST /timeline/render-plan` 接收时间线快照、不透明源标识和输出选项，返回版本化语义计划。源标识是 nodeId 或 resource id，不是本地路径。请求不得携带 ffmpeg 参数。该接口不做生成、不写资源、不创建任务。
+
+团队画布使用成员认证的 `POST /team/timeline/render-plan` 生成相同的语义计划，管理员、编辑和查看成员均可使用；实际媒体通过团队资源接口读取，本地编码不创建付费任务。
 
 `POST /timeline/renders` 接收同一套时间线快照和输出选项（宽高、帧率、采样率、是否烧录字幕），创建本机 ffmpeg 成片任务。选项进入任务输入并在执行时编译进语义计划。
 
@@ -101,7 +159,7 @@ MiniMax speech 的 OpenAI 音频兼容目录通过 `audioOptions` 提供官方�
 
 同一工作区成功的 `canvas.project.export` 回执保留其工程包资源引用，后台不会将它当作无主资源清理。引用校验同时发生在清理快照与最终删除事务中；失败回执、其他工作区和不匹配的资源编号不保留文件。
 
-`POST /timeline/transcriptions` 接收待转写素材编号和可选语言，创建字幕转写任务。只接受当前用户已上传完成的音视频。省略 `model` 使用本地 whisper.cpp；指定 `model` 使用已连接 BeefTV 账号的云端转写模型，必须由当前目录声明 `audio.transcriptions`。云端请求在服务端提取单声道 16 kHz WAV 后提交，最多 25 MiB；凭据不写入任务，排队期间连接改变会拒绝执行。云端识别按模型计费，结果以带时间的字幕返回。
+`POST /timeline/transcriptions` 接收待转写素材编号和可选语言，创建字幕转写任务。只接受当前用户已上传完成的音视频。省略 `model` 使用本地 whisper.cpp；指定 `model` 使用已连接 BeefTV 账号的云端转写模型，必须由当前目录声明 `audio.transcriptions`。云端请求在服务端提取单声道 16 kHz WAV 后提交，最多 25 MiB；凭据不写入任务，排队期间连接改变会拒绝执行。云端识别按模型计费，结果以带时间的字幕返回。个人工作台的转写请求同样受公网 HTTPS 限制，不能访问本机或内网转写服务。
 
 `POST /depth-captures` 接收待处理视频素材编号，创建本机深度动作捕捉任务。只接受当前用户已上传完成的视频。可选 `nodeId` 指定结果节点，此时必须提供 `projectId`；任务保存目标节点并在完成后使用既有画布任务绑定操作回填。节点必须仍引用该任务，已删除或已改用其他任务的节点不会被恢复或覆盖。
 
@@ -135,9 +193,13 @@ BeefTV 官方算力视频模型的控件与校验使用 `/v1/models` 下发的 `
 
 这些字段由已持久化的任务、派发、提交与交付事实计算，不解析错误文案；读证据失败不会当成没有结果。`running` 任务在进程重启、租约过期后仍显示 `running`，不改成 `cancelled`。任务的 `status`、`stage`、`resultState`、`outputs` 与旧客户端消费字段继续返回。图片订阅使用现有任务读取轮询，不新增独立推送协议；文本 SSE 的事件格式不变。
 
+个人任务详情和按 `clientOperationId` 回读的详情还会提供只读 `retryInputHash`，它是绑定当前持久输入和路由代次的版本化 SHA-256 摘要，不包含原始输入；输入缺失或无效时省略。用 `POST /tasks` 的 `metadata.retryOf` 重建原任务时，可同时提交详情中的 `metadata.retryInputHash` 和 `metadata.retryOutcome`（只含 `phase`、`regenerate`、`reason`）。服务端在插入新任务的事务内重新读取原任务及发送证据，比较输入摘要与状态结论，仅允许失败且可重新生成的原任务；已有图片发送记录仍受原有保守校验。当前结论为 `confirm` 时必须同时提交与原任务一致的这两个字段，只有 `allowed` 可以兼容只传 `retryOf`。任何情况下，只提交 `retryOutcome` 而未提交 `retryInputHash` 都会被拒绝。同一 `clientOperationId` 的重复提交回读原任务回执。摘要证明的是当前已保存的输入；如果历史输入已被精简，它不能恢复或证明精简前的内容。
+
+含角色的重建请求还会核对原始角色版本、声音、提示词、模型线路及完整输入。当前历史参考素材缺少可验证的内容摘要，无法证明重建素材的字节与原任务一致，服务端会拒绝带参考素材或蒙版的角色重建；不含参考素材和蒙版且输入一致的角色请求可以通过此项核对。历史任务缺少角色版本字段时，带参考素材或蒙版的重建也会被拒绝，因为无法区分普通素材与角色素材。
+
 后台可以自动按原成功回执恢复失败图片，包括没有路由记录的历史任务，然后走原下载与画布绑定流程。提交未确认且拥有已声明幂等协议的冻结图片请求时，只使用原请求字节、端点、Header（含原凭据身份）和原 `Idempotency-Key` 重发，不用当前输入重建请求，不创建新路由或生成任务。原 route attempt 的渠道必须仍可用；停用、删除、换源或换 token 时停止自动 POST，不借同模型的其他渠道重发，投影为 `failed + confirm`。当前渠道配置只用于发送前核对，不替换原请求。没有可验证的恢复证据、回执不完整或过期时，投影明确表示无法取回；没有结果不代表没有计费。
 
-本阶段仅增加读投影与后台图片恢复：`outcome.regenerate` 不是新授权凭据，费用预览、用户同意、统一付费守门和新 `/recover` 接口尚未接入。原 `/retry` 的历史回执恢复与下载恢复行为不变，调用方不能把新增字段当成接口行为已拆分的证明。
+`POST /tasks/:id/retry` 对失败或取消的任务仅允许当前结论为 `failed` 且 `regenerate=allowed` 的安全重试。服务端在重新入队的写事务内重新核对发送、回执、结果和结算证据；可取回、需要确认、结算未知或证据读取失败时不会重新发送。普通重试保留原始持久输入和模型线路，预检后发生变化或当前选路会改变原请求时拒绝重试。同一任务的并发请求最多重新入队一次；原有成功回执恢复和已暂停下载的恢复仍只取回原结果。
 
 ### Topaz 图片与视频超分
 
@@ -190,7 +252,7 @@ BeefTV 官方算力视频模型的控件与校验使用 `/v1/models` 下发的 `
 
 若创建响应丢失，深度节点尚未保存 `taskId`，后台只在画布和目标节点匹配、节点 `taskClientOperationId` 与任务持久化的 `clientOperationId` 一致、节点仍为没有结果的深度视频节点时补上绑定。已有其他任务或素材的节点不会被覆盖。
 
-普通视频生成也使用这条恢复规则：创建响应丢失或任务编号尚未写入画布时，可以凭同一次提交的持久化操作编号恢复原视频，不新建生成任务。编号缺失、不匹配、节点已有其他任务或素材时仍拒绝覆盖。绑定回执的节点包含当前 `taskType`，客户端据此区分普通视频生成与本机深度处理，不能只凭节点过去的深度来源标记选择恢复流程。绑定还会把其他媒体节点已存引用回收到同一素材；这些非目标节点只在回执 `alsoChanged` 中列出实际改到的 `assetId`，没有连带改动时不出现该字段。
+普通视频生成也使用这条恢复规则：创建响应丢失或任务编号尚未写入画布时，可以凭同一次提交的持久化操作编号恢复原视频，不新建生成任务。编号缺失、不匹配、节点已有其他任务或素材时仍拒绝覆盖。绑定回执的节点包含当前 `taskType`，客户端据此区分普通视频生成与本机深度处理，不能只凭节点过去的深度来源标记选择恢复流程。绑定还会把其他媒体节点已存引用回收到同一素材；这些非目标节点只在回执 `alsoChanged` 中列出实际改到的 `assetId`，没有连带改动时不出现该字段。重复绑定的回执按当前画布投影 `bindingStatus`：节点已删除为 `deleted`，节点已换绑其他任务为 `replaced`，图片/视频/音频节点保留 `taskId` 但媒体字段已被清空为 `cleared`，媒体仍在（含手工修改内容）为 `bound`。`cleared` 与 `replaced` 都不把历史媒体写回当前节点，历史结果只保留在 `historical`；文本节点的内容不按媒体清空判断。
 
 这些任务在本机完成，提交时不用挑选模型。请求可以带 `clientOperationId`：同一确认重复提交会回到原来的任务；同一确认换成不同内容会被拒绝，不会再新建一条。
 

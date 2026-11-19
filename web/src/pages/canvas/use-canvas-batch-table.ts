@@ -7,7 +7,13 @@ import { batchInputColumns, batchPromptForRow, batchReferenceColumns, batchRefer
 import { createCanvasNode } from "@/lib/canvas/canvas-project-domain";
 import { buildGenerationConfig, resetGenerationTaskMetadata } from "@/lib/canvas/canvas-project-generation";
 import { batchTableCostTargets, estimateBatchCostSummaryText } from "@/lib/generation-cost-estimate";
+import { referencedAssetIdsInPrompt } from "@/lib/canvas/canvas-resource-references";
+import { isCanvasNodeGenerating } from "@/lib/canvas/canvas-node-task-state";
 import { navigateToSettings } from "@/lib/settings-navigation";
+import { teamGenerationStatusByTask, type TeamGenerationStatus } from "@/services/api/team-member";
+import { getTeamCanvasSession, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
+import { confirmCanvasGeneration, showTeamGenerationFeedback } from "./canvas-generation-preflight";
+import { teamBatchGenerationConfirmation } from "./team-canvas-generation-confirmation";
 import { modelDisplayName, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { CanvasNodeType, type CanvasBatchRow, type CanvasBatchTableData, type CanvasConnection, type CanvasGenerationBatchMode, type CanvasNodeData } from "@/types/canvas";
 import type { CanvasPageUiStoreHook } from "@/stores/canvas/use-canvas-page-ui-store";
@@ -53,6 +59,90 @@ function batchSubmissionSignature(table: CanvasBatchTableData, rows: CanvasBatch
             outputNodeId: row.outputNodeId || "",
         })),
     });
+}
+
+export async function prepareTeamBatchTableTargets(input: {
+    session: TeamCanvasSession;
+    nodeId: string;
+    requestedRowIds?: string[];
+    imageModel: string;
+    nodesRef: { current: CanvasNodeData[] };
+    connectionsRef: { current: CanvasConnection[] };
+    signal: AbortSignal;
+    queryStatus?: (session: string, taskId: string, signal?: AbortSignal) => Promise<TeamGenerationStatus>;
+}) {
+    const { session, nodeId, imageModel, nodesRef, connectionsRef, signal } = input;
+    requireCurrentTeamCanvasSession(session);
+    signal.throwIfAborted();
+    const before = JSON.stringify([nodesRef.current, connectionsRef.current]);
+    const source = nodesRef.current.find((node) => node.id === nodeId && node.type === CanvasNodeType.BatchTable);
+    const table = source?.metadata?.batchTable;
+    if (!source || !table || !["try_on", "creative"].includes(table.operation)) throw new Error("批量创作表内容无法确认");
+    const requested = input.requestedRowIds?.length ? new Set(input.requestedRowIds) : null;
+    if (requested && requested.size !== input.requestedRowIds?.length) throw new Error("批量任务行重复，请重新选择");
+    const rows = selectReadyBatchRows(source, table, nodesRef.current, requested).filter((row) => requested || !nodesRef.current.find((node) => node.id === row.outputNodeId)?.metadata?.storageKey);
+    if (!rows.length || (requested && rows.length !== requested.size)) throw new Error("没有可提交的任务，请检查参考图和提示词");
+    if (rows.length > 24 || new Set(rows.map((row) => row.id)).size !== rows.length) throw new Error("团队批量一次支持 1 至 24 个独立任务");
+    if (!Number.isSafeInteger(table.concurrency) || table.concurrency < 1 || rows.length > table.concurrency) throw new Error("任务数超过表格并发上限，请分批生成或调整并发数");
+    if (source.metadata?.generationBatches?.some((batch) => batch.mode === "batch_image" && batch.items.some((item) => ["waiting", "submitting", "queued", "running"].includes(item.status)))) throw new Error("表格中已有任务未完成，请先核对");
+    const outputIds = table.rows.map((row) => row.outputNodeId).filter((id): id is string => Boolean(id));
+    if (new Set(outputIds).size !== outputIds.length) throw new Error("多行共用了结果节点，请先核对");
+    const checked = new Set<string>();
+    const checkOutput = async (output: CanvasNodeData) => {
+        if (checked.has(output.id)) return;
+        checked.add(output.id);
+        const meta = output.metadata;
+        if (!meta?.taskId && (meta?.taskClientOperationId || meta?.generationSubmissionState || meta?.taskStatus || meta?.status === "loading")) throw new Error("表格中有任务状态尚未确认，请先核对");
+        if (!meta?.taskId) return;
+        const status = await (input.queryStatus || teamGenerationStatusByTask)(session.auth.session, meta.taskId, signal);
+        signal.throwIfAborted();
+        requireCurrentTeamCanvasSession(session);
+        const charge = status?.charge as (TeamGenerationStatus["charge"] & { teamId?: string; kind?: string }) | undefined;
+        if (!charge?.id || charge.teamId !== session.auth.member.teamId || !charge.memberId || charge.canvasId !== session.canvasId || charge.nodeId !== output.id || charge.taskId !== meta.taskId || charge.kind !== "image" || !["allowed", "confirm"].includes(status.outcome?.regenerate || "")) throw new Error("原任务或积分仍在核对，请勿重新生成");
+        const ready = status.taskStatus === "succeeded" && charge.status === "settled" && status.outcome?.phase === "ready" && Boolean(meta.content || meta.storageKey);
+        const refunded = ["failed", "cancelled"].includes(status.taskStatus) && charge.status === "refunded" && status.outcome?.phase === "failed";
+        if (!ready && !refunded) throw new Error("原任务或积分仍在核对，请勿重新生成");
+    };
+    for (const row of table.rows) {
+        if (!row.outputNodeId) continue;
+        const output = nodesRef.current.find((node) => node.id === row.outputNodeId && node.type === CanvasNodeType.Image);
+        if (!output) throw new Error("原结果节点无法确认，请先核对");
+        await checkOutput(output);
+    }
+    for (const row of rows) {
+        const ids = row.inputNodeIds.filter(Boolean);
+        if (new Set(ids).size !== ids.length || row.inputNodeIds.slice(0, ids.length).some((id) => !id)) throw new Error("参考图位置或顺序无法确认，请先整理");
+        if ([...batchPromptForRow(table, row).matchAll(/@参考图(\d+)/gu)].some((match) => Number(match[1]) < 1 || Number(match[1]) > ids.length)) throw new Error("提示词引用的参考图不存在");
+        if (ids.some((id) => {
+            const node = nodesRef.current.find((item) => item.id === id);
+            return !node || node.type !== CanvasNodeType.Image || !node.metadata?.storageKey?.startsWith("resource:") || isCanvasNodeGenerating(node);
+        })) throw new Error("参考图尚未保存为可用的团队素材，请先核对");
+    }
+    if (before !== JSON.stringify([nodesRef.current, connectionsRef.current])) throw new Error("表格或参考图已变化，请重新生成");
+    const nodes = [...nodesRef.current];
+    const connections = [...connectionsRef.current];
+    const outputs = new Map<string, string>();
+    const imageSpec = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
+    rows.forEach((row, index) => {
+        const prompt = batchPromptForRow(table, row).trim();
+        const existing = row.outputNodeId ? nodes.find((node) => node.id === row.outputNodeId) : undefined;
+        const meta = existing?.metadata as (CanvasNodeData["metadata"] & { teamGenerationPromptInput?: string; teamGenerationCompiledPrompt?: string }) | undefined;
+        const savedPrompt = meta?.teamGenerationCompiledPrompt === meta?.composerContent ? meta?.teamGenerationPromptInput : meta?.composerContent || meta?.prompt;
+        const assetIds = referencedAssetIdsInPrompt(prompt);
+        const incoming = existing ? connections.filter((edge) => edge.toNodeId === existing.id) : [];
+        const rowEdges = incoming.filter((edge) => row.inputNodeIds.includes(edge.fromNodeId)).map((edge) => edge.fromNodeId);
+        const reusable = existing && !meta?.taskId && !meta?.taskClientOperationId && !meta?.content && !meta?.storageKey && !meta?.generationSubmissionState && !meta?.taskStatus && meta?.status === "idle" && meta.batchSourceNodeId === nodeId && meta.batchRowId === row.id && meta.batchOperation === table.operation && meta.model === imageModel && savedPrompt === prompt && JSON.stringify(meta.batchInputNodeIds) === JSON.stringify(row.inputNodeIds) && JSON.stringify(rowEdges) === JSON.stringify(row.inputNodeIds.filter(Boolean)) && incoming.filter((edge) => edge.fromNodeId === nodeId && edge.relation === "batch-output" && edge.storyboardRowId === row.id).length === 1 && incoming.every((edge) => edge.fromNodeId === nodeId || row.inputNodeIds.includes(edge.fromNodeId) || assetIds.includes((nodes.find((node) => node.id === edge.fromNodeId)?.metadata as { teamGenerationAssetId?: string } | undefined)?.teamGenerationAssetId || ""));
+        if (reusable) { outputs.set(row.id, existing.id); return; }
+        const output = createCanvasNode(CanvasNodeType.Image, { x: source.position.x + source.width + 120 + imageSpec.width / 2, y: source.position.y + index * (imageSpec.height + 32) + imageSpec.height / 2 }, { prompt, composerContent: prompt, model: imageModel, generationMode: "image", generationType: "edit", workflowKind: "final", workflowTitle: `${table.operation === "try_on" ? "换装" : "创意"}任务 ${index + 1}`, status: "idle", batchSourceNodeId: nodeId, batchRowId: row.id, batchOperation: table.operation, batchInputNodeIds: row.inputNodeIds });
+        output.title = `${table.operation === "try_on" ? "换装" : "创意"} · ${index + 1}`;
+        nodes.push(output);
+        row.inputNodeIds.filter(Boolean).forEach((id) => connections.push({ id: nanoid(), fromNodeId: id, toNodeId: output.id }));
+        connections.push({ id: nanoid(), fromNodeId: nodeId, toNodeId: output.id, relation: "batch-output", storyboardRowId: row.id });
+        outputs.set(row.id, output.id);
+    });
+    const sourceIndex = nodes.findIndex((node) => node.id === nodeId);
+    nodes[sourceIndex] = { ...source, metadata: { ...source.metadata, batchTable: { ...table, rows: table.rows.map((row) => outputs.has(row.id) ? { ...row, outputNodeId: outputs.get(row.id) } : row) } } };
+    return { nodes, connections, targetIds: rows.map((row) => outputs.get(row.id)!) };
 }
 
 export function useCanvasBatchTable({pageUi,  projectId, nodesRef, connectionsRef, setNodes, setConnections, enqueueGenerationBatch }: Options) {
@@ -159,6 +249,35 @@ export function useCanvasBatchTable({pageUi,  projectId, nodesRef, connectionsRe
 
     const generateRows = useCallback(async (nodeId: string, requestedRowIds?: string[]) => {
         if (confirmingRef.current) return;
+        const team = getTeamCanvasSession();
+        if (team) {
+            const signal = batchLifetime.current.signal;
+            confirmingRef.current = true;
+            let targets: string[] = [];
+            try {
+                if (team.canvasId !== projectId) throw new Error("当前团队画布已切换，请重新打开");
+                const { executeTeamStoryboardBatch } = await import("./team-canvas-generation-executor");
+                const result = await executeTeamStoryboardBatch({
+                    session: team, mode: "image", config: effectiveConfig, nodesRef, connectionsRef, setNodes, setConnections, signal,
+                    prepareTargets: async () => {
+                        const imageModel = buildGenerationConfig(effectiveConfig, undefined, "image").model;
+                        if (!isAiConfigReady(effectiveConfig, imageModel)) throw new Error("当前没有可用的团队图片模型");
+                        const prepared = await prepareTeamBatchTableTargets({ session: team, nodeId, requestedRowIds, imageModel, nodesRef, connectionsRef, signal });
+                        nodesRef.current = prepared.nodes; connectionsRef.current = prepared.connections;
+                        setNodes(prepared.nodes); setConnections(prepared.connections);
+                        targets = prepared.targetIds;
+                        return targets;
+                    },
+                    confirm: (quote) => confirmCanvasGeneration((callbacks) => modal.confirm({ title: "确认团队批量生成", content: teamBatchGenerationConfirmation(quote), okText: "确认生成", cancelText: "取消", centered: true, ...callbacks }), signal),
+                });
+                requireCurrentTeamCanvasSession(team);
+                if (result.recovered) modal.info({ title: "已核对原生成操作", content: "已恢复上次团队生成，请查看画布任务状态；本次没有重新生成。", okText: "知道了", centered: true });
+                else if (result.submitted) { pageUi.getState().setSelectedNodeIds(new Set(targets)); message.success("批量任务已提交"); }
+            } catch (error) {
+                if (!signal.aborted) showTeamGenerationFeedback(modal, team, error, "团队批量生成未完成", "团队批量生成提示");
+            } finally { confirmingRef.current = false; }
+            return;
+        }
         const sourceNode = nodesRef.current.find((item) => item.id === nodeId);
         const table = sourceNode?.metadata?.batchTable;
         if (!sourceNode || !table) return;
@@ -200,7 +319,7 @@ export function useCanvasBatchTable({pageUi,  projectId, nodesRef, connectionsRe
                 };
                 const dialog = modal.confirm({
                     title: `确认提交 ${afterEstimateRows.length} 个批量图片任务`,
-                    content: [`模型：${modelDisplayName(effectiveConfig, afterEstimateModel)}；并发上限：${afterEstimateTable.concurrency}`, cost, "这些任务可能消耗积分或产生外部模型费用"].filter(Boolean).join("。") + "。",
+                    content: [`模型：${modelDisplayName(effectiveConfig, afterEstimateModel)}；并发上限：${afterEstimateTable.concurrency}`, cost].filter(Boolean).join("。") + "。",
                     okText: "确认生成",
                     cancelText: "取消",
                     centered: true,

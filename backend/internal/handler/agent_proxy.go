@@ -128,8 +128,17 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 					ok(c, gin.H{"available": false, "reason": "host_busy", "model": gin.H{"id": health.Model}})
 					return
 				}
-				if err := host.Restart(provider, hostOpsURL(c), launchToken(c)); err != nil {
+				restarted, err := host.RestartIfIdle(provider, hostOpsURL(c), launchToken(c), false)
+				if err != nil {
 					unavailable(c, "host_start_failed")
+					return
+				}
+				if !restarted {
+					if host.State().Fingerprint == provider.Fingerprint() {
+						ok(c, gin.H{"available": true, "model": modelInfo})
+					} else {
+						ok(c, gin.H{"available": false, "reason": "host_busy", "model": modelInfo})
+					}
 					return
 				}
 				ok(c, gin.H{"available": false, "reason": "host_starting", "model": modelInfo})
@@ -148,16 +157,11 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 			ok(c, gin.H{"available": false, "reason": "host_unreachable", "model": modelInfo})
 			return
 		}
-		launched, err := host.Ensure(provider, hostOpsURL(c), launchToken(c), true)
-		if err != nil {
+		if err := host.Launch(provider, hostOpsURL(c), launchToken(c)); err != nil {
 			ok(c, gin.H{"available": false, "reason": "host_start_failed", "model": modelInfo})
 			return
 		}
-		if launched || (state.Running && time.Since(state.LaunchedAt) < hostStartGrace) {
-			ok(c, gin.H{"available": false, "reason": "host_starting", "model": modelInfo})
-			return
-		}
-		ok(c, gin.H{"available": false, "reason": "host_unreachable", "model": modelInfo})
+		ok(c, gin.H{"available": false, "reason": "host_starting", "model": modelInfo})
 	}
 	guardedStatus := func(c *gin.Context) {
 		// 状态查询不含任何凭据，只做本机同源校验：面板需要它在未签发会话时也能显示"未就绪"。
@@ -183,8 +187,13 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 				"msg": "助手模型或凭据还没准备好"})
 			return
 		}
-		if err := host.Restart(provider, hostOpsURL(c), launchToken(c)); err != nil {
+		restarted, err := host.RestartIfIdle(provider, hostOpsURL(c), launchToken(c), true)
+		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"code": http.StatusServiceUnavailable, "reason": "host_start_failed", "msg": err.Error()})
+			return
+		}
+		if !restarted {
+			c.JSON(http.StatusConflict, gin.H{"code": http.StatusConflict, "reason": "host_busy", "msg": "助手仍在处理任务，请稍后重试"})
 			return
 		}
 		ok(c, gin.H{"restarted": true})

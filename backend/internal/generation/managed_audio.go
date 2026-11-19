@@ -23,6 +23,15 @@ func runManagedAudioTask(ctx context.Context, client *beeftv.MediaClient, input 
 	if sent {
 		return executeManagedMedia(ctx, client, request, nil)
 	}
+	if runtime.TeamPricing != nil {
+		if err := runtime.TeamPricing.protectManagedRequest(ctx, client); err != nil {
+			var unknown SubmissionUnknownError
+			if errors.As(err, &unknown) {
+				return nil, err
+			}
+			return nil, RequestPreparationError{Cause: err}
+		}
+	}
 	discovery, err := client.Discover(ctx)
 	if err != nil {
 		return nil, RequestPreparationError{Cause: err}
@@ -31,6 +40,13 @@ func runManagedAudioTask(ctx context.Context, client *beeftv.MediaClient, input 
 	capability, ok := model.Capabilities["audio"]
 	if !ok || model.Version == "" {
 		return nil, RequestPreparationError{Cause: errors.New("当前模型暂不支持此音频生成方式")}
+	}
+	if input.TeamCharacterContext != nil {
+		audio := input.TeamCharacterContext.Audio
+		hash, hashErr := beeftv.ManagedAudioCapabilityHash(model)
+		if audio == nil || hashErr != nil || hash != audio.CapabilityHash {
+			return nil, RequestPreparationError{Cause: errTeamPricingMismatch}
+		}
 	}
 	var localLimit int64
 	if runtime.Limits != nil {
@@ -96,7 +112,9 @@ func runManagedAudioTask(ctx context.Context, client *beeftv.MediaClient, input 
 			if err != nil {
 				return nil, RequestPreparationError{Cause: errors.New("语速无效")}
 			}
-			request.Options["speed"] = speed
+			if speed != 1 || slices.Contains(capability.Options, "speed") {
+				request.Options["speed"] = speed
+			}
 		}
 		if input.Config.AudioPitch != "" && slices.Contains(capability.Options, "pitch") {
 			pitch, err := strconv.ParseFloat(input.Config.AudioPitch, 64)
@@ -124,6 +142,14 @@ func runManagedAudioTask(ctx context.Context, client *beeftv.MediaClient, input 
 		}
 	default:
 		return nil, RequestPreparationError{Cause: errors.New("请选择当前音频模型支持的操作")}
+	}
+	if runtime.TeamPricing != nil {
+		if err := runtime.TeamPricing.checkManagedAudio(ctx, input.Config, request, refs); err != nil {
+			return nil, RequestPreparationError{Cause: err}
+		}
+	}
+	if err := protectTeamCharacterUploads(ctx, client, input, refs); err != nil {
+		return nil, RequestPreparationError{Cause: err}
 	}
 	return executeManagedMedia(ctx, client, request, refs)
 }

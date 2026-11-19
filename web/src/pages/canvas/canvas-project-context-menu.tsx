@@ -39,6 +39,7 @@ type CanvasProjectContextMenuProps = {
     onDeleteNode: (nodeId: string) => void;
     onDeleteConnection: (connectionId: string) => void;
     onSaveAsset: (node: CanvasNodeData) => void;
+    onDownload: (node: CanvasNodeData) => void;
     onViewMedia: (node: CanvasNodeData) => void;
     onEditText: (node: CanvasNodeData) => void;
     onOpenDrawing: (node: CanvasNodeData) => void;
@@ -56,6 +57,21 @@ type CanvasProjectContextMenuProps = {
     onBatchDownloadSelection?: () => void;
 };
 
+export async function downloadSelectedCanvasMedia(nodes: CanvasNodeData[], message: { warning: (text: string) => unknown; success: (text: string) => unknown }) {
+    if (!nodes.length) {
+        message.warning("所选节点中没有可下载的媒体素材");
+        return;
+    }
+    try {
+        const { downloaded, failed } = await batchDownloadCanvasMediaNodes(nodes);
+        if (failed === 0) message.success(`已批量下载 ${downloaded} 个素材`);
+        else if (downloaded > 0) message.warning(`已下载 ${downloaded} 个素材，${failed} 个下载失败`);
+        else message.warning("素材下载失败，请稍后重试");
+    } catch {
+        message.warning("素材下载失败，请稍后重试");
+    }
+}
+
 export function CanvasProjectContextMenu({ menu, node, screenToCanvas, ...props }: CanvasProjectContextMenuProps) {
     const { message } = App.useApp();
     const downloadableNodes = useMemo(
@@ -64,21 +80,7 @@ export function CanvasProjectContextMenu({ menu, node, screenToCanvas, ...props 
     );
     if (!menu) return null;
     const downloadableSelectionCount = props.downloadableSelectionCount ?? downloadableNodes.length;
-    const handleBatchDownloadSelection = props.onBatchDownloadSelection ?? (() => {
-        if (!downloadableNodes.length) {
-            message.warning("所选节点中没有可下载的媒体素材");
-            return;
-        }
-        void batchDownloadCanvasMediaNodes(downloadableNodes).then(({ downloaded, failed }) => {
-            if (failed === 0) {
-                message.success(`已批量下载 ${downloaded} 个素材`);
-            } else if (downloaded > 0) {
-                message.warning(`已下载 ${downloaded} 个素材，${failed} 个下载失败`);
-            } else {
-                message.warning("素材下载失败，请稍后重试");
-            }
-        });
-    });
+    const handleBatchDownloadSelection = props.onBatchDownloadSelection ?? (() => { void downloadSelectedCanvasMedia(downloadableNodes, message); });
     const menuPosition = () => menu.type === "canvas" ? menu.position : screenToCanvas(menu.x, menu.y);
     return (
         <CanvasNodeContextMenu
@@ -122,6 +124,9 @@ export function CanvasProjectContextMenu({ menu, node, screenToCanvas, ...props 
             }}
             onSaveAsset={() => {
                 if (node) props.onSaveAsset(node);
+            }}
+            onDownload={() => {
+                if (node) props.onDownload(node);
             }}
             onViewMedia={() => {
                 if (node) props.onViewMedia(node);

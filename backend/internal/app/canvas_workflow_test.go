@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 	cw "infinite-canvas/backend/internal/canvasworkflow"
 	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/taskruntime"
 )
 
 func workflowFixture(t *testing.T) (*Service, *gorm.DB, cw.Definition) {
@@ -299,7 +300,7 @@ func TestCanvasWorkflowResolvesCurrentConnectionAndRejectsRemovedModel(t *testin
 }
 
 func TestCanvasWorkflowRetryRefreshesOnlyUnacceptedCredentials(t *testing.T) {
-	for _, scenario := range []string{"new key", "unchanged key", "deleted channel", "disabled channel", "accepted receipt"} {
+	for _, scenario := range []string{"new key", "unchanged key", "deleted channel", "disabled channel", "unknown submission", "accepted receipt"} {
 		t.Run(scenario, func(t *testing.T) {
 			svc, db, _ := workflowFixture(t)
 			svc.mode = serviceModeLocal
@@ -322,7 +323,10 @@ func TestCanvasWorkflowRetryRefreshesOnlyUnacceptedCredentials(t *testing.T) {
 			}
 			encoded, _ := json.Marshal(input)
 			operation := "stable-task-operation"
-			task := model.Task{ID: "failed-generation", UserID: "owner", Type: "canvas_text", Status: model.TaskStatusFailed, Prompt: "keep original prompt", Model: "text-model", InputJSON: string(encoded), Error: "HTTP 401 unauthorized", ClientOperationID: &operation}
+			task := model.Task{ID: "failed-generation", UserID: "owner", Type: "canvas_text", Status: model.TaskStatusFailed, Stage: taskruntime.StageRequestNotSent, Prompt: "keep original prompt", Model: "text-model", InputJSON: string(encoded), Error: "HTTP 401 unauthorized", ClientOperationID: &operation}
+			if scenario == "unknown submission" {
+				task.Stage = "任务失败"
+			}
 			if scenario == "accepted receipt" {
 				task.ProviderRequestID = "accepted-provider-job"
 				task.Stage = "submission_unknown"
@@ -364,7 +368,7 @@ func TestCanvasWorkflowRetryRefreshesOnlyUnacceptedCredentials(t *testing.T) {
 			}
 			if scenario != "new key" {
 				if e == nil || stored.Status != model.TaskStatusFailed || stored.InputJSON != task.InputJSON {
-					t.Fatalf("removed/disabled connection revived: error=%v task=%+v", e, stored)
+					t.Fatalf("unexpected workflow retry: error=%v status=%s", e, stored.Status)
 				}
 				return
 			}

@@ -43,6 +43,12 @@ test("unavailable receipt preserves uncertainty and does not resend", async () =
     expect(posts).toBe(1);
 });
 
+test("video submission keeps an absent receipt unknown without automatically posting again", async () => {
+    let posts = 0, reads = 0;
+    await expect(submitGenerationCommand({ prompt: "video" }, "canvas:video", async () => { posts++; throw new ApiError("timeout", { status: 408 }); }, async () => { reads++; return undefined; }, () => true, false)).rejects.toMatchObject({ operationId: "canvas:video" });
+    expect([posts, reads]).toEqual([1, 1]);
+});
+
 test("abandoned scope never replays, but can still discover the original receipt", async () => {
     let posts = 0;
     await expect(submitGenerationCommand({ prompt: "test" }, "canvas:op", async () => { posts++; throw new ApiError("network"); }, async () => undefined, () => false)).rejects.toBeInstanceOf(GenerationSubmissionUnknownError);

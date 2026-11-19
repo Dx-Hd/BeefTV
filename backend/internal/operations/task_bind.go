@@ -153,9 +153,24 @@ func projectCanvasTaskBindOutcome(ctx *Context, canvasID, nodeID string, stored 
 		projected["bindingStatus"] = "replaced"
 		return projected, nil
 	}
+	if boundMediaCleared(stored, node) {
+		projected["bindingStatus"] = "cleared"
+		return projected, nil
+	}
 	projected["bindingStatus"] = "bound"
 	copyCurrentGenerationFields(projected, node)
 	return projected, nil
+}
+
+// A later canvas save may keep taskId while the user clears the media fields.
+// NodeHasMedia only recognizes media payloads, so plain text nodes stay bound.
+func boundMediaCleared(stored map[string]any, node map[string]any) bool {
+	switch stored["mediaType"] {
+	case "image", "video", "audio":
+	default:
+		return false
+	}
+	return !canvas.NodeHasMedia(node)
 }
 
 func historicalBindReceipt(stored map[string]any) map[string]any {
