@@ -438,10 +438,16 @@ try {
     const advanced = await open("editor", "多关键帧视频画布");
     await advanced.frame.locator('[data-node-id="advanced-video"]').click();
     await advanced.frame.getByRole("textbox", { name: "视频提示词" }).waitFor();
+    const advancedQuote = advanced.page.waitForResponse(response => new URL(response.url()).pathname === "/api/team/generation/quote" && response.request().method() === "POST", { timeout: 60_000 });
+    void advancedQuote.catch(() => {});
     await advanced.frame.getByRole("button", { name: "生成", exact: true }).click();
+    const quoteResponse = await advancedQuote;
+    const quoteBody = await quoteResponse.json();
     const advancedConfirmation = advanced.frame.getByRole("dialog").filter({ hasText: "确认团队积分生成" });
     const advancedPoints = expectedPoints === 30 ? 36 : 24;
-    await advancedConfirmation.getByText(new RegExp(`预计使用 ${advancedPoints} 积分`)).waitFor();
+    assert.ok(quoteResponse.ok() && quoteBody.code === 0, `多关键帧报价失败 ${quoteResponse.status()}: ${quoteBody.msg}`);
+    assert.equal(quoteBody.data.pricing.points, advancedPoints);
+    await advancedConfirmation.getByText(new RegExp(`预计使用 ${advancedPoints} 积分`)).waitFor({ timeout: 60_000 });
     await advancedConfirmation.getByText("首帧：共用画面", { exact: false }).waitFor();
     await advancedConfirmation.getByText("尾帧：共用画面", { exact: false }).waitFor();
     await advancedConfirmation.getByText("中间帧：共用画面（1.5 秒）", { exact: false }).waitFor();
