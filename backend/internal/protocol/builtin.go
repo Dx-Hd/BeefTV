@@ -216,13 +216,11 @@ func openAIVideoParams() []Parameter {
 func newAPIVideosAdapter() Adapter {
 	info := metadata("newapi-channel-2", "NewAPI Video Generations", "NewAPI", CapabilityVideo, "POST /v1/video/generations", "GET /v1/video/generations/{task_id}", "application/json")
 	info.LegacyAliases = []string{"newapi-video-generations"}
+	info.RequiresPublicMediaURLs = true
 	info.Parameters = videoParams()
 	adapter := videoAdapter(info, func(r GenerationRequest) (RequestSpec, error) {
-		body := map[string]any{"model": r.Model, "prompt": r.Prompt, "seconds": strconv.Itoa(defaultInt(r.Duration, 6)), "aspect_ratio": defaultValue(r.AspectRatio, "16:9")}
+		body := map[string]any{"model": r.Model, "prompt": r.Prompt, "seconds": strconv.Itoa(defaultInt(r.Duration, 6)), "aspect_ratio": defaultValue(r.AspectRatio, "16:9"), "generate_audio": r.GenerateAudio}
 		copyIf(body, "resolution", r.Resolution)
-		if r.GenerateAudio {
-			body["generate_audio"] = true
-		}
 		if len(r.Images) > 0 {
 			body["image_urls"] = mediaValues(r.Images)
 		}

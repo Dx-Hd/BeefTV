@@ -31,8 +31,10 @@ describe("空视频节点比例", () => {
         expect(node.width / node.height).toBeCloseTo(9 / 16);
         expect(node.width).toBeGreaterThanOrEqual(420);
         expectCenter(node);
+        expect(node.width).toBeCloseTo(420, 6);
+        expect(node.height).toBeCloseTo((420 * 16) / 9, 6);
         const landscape = applyNodeConfigPatch(node, { size: "16:9" });
-        expect(landscape.width / landscape.height).toBeCloseTo(16 / 9);
+        expect([landscape.width, landscape.height]).toEqual([720, 405]);
         expectCenter(landscape);
         expect(ensureMediaNodeMinimumSize(node)).toEqual(node);
     });
@@ -55,11 +57,20 @@ describe("空视频节点比例", () => {
         expect(resetInterruptedGeneration([saved])[0]).toBe(saved);
     });
 
-    test("保留手动尺寸、无法辨别的旧尺寸及已有素材", () => {
+    test("重新选择比例覆盖旧手动尺寸并保持中心点", () => {
+        const saved = { ...createCanvasNode(CanvasNodeType.Video, center), width: 300, height: 200, position: { x: center.x - 150, y: center.y - 100 }, metadata: { size: "16:9", manualSize: true } } as CanvasNodeData;
+        const changed = applyNodeConfigPatch(saved, { size: "9:16" });
+        expect(changed.width).toBeCloseTo(420, 6);
+        expect(changed.height).toBeCloseTo((420 * 16) / 9, 6);
+        expect(changed.metadata?.manualSize).toBe(false);
+        expectCenter(changed);
+        expect(applyNodeConfigPatch(changed, { size: "16:9" })).toMatchObject({ width: 720, height: 405 });
+        expect(ensureMediaNodeMinimumSize(changed)).toBe(changed);
+    });
+
+    test("保留已有素材及锁定、工作流节点，自动适配不覆盖无法辨别的旧尺寸", () => {
         const node = createCanvasNode(CanvasNodeType.Video, center);
         const variants = [
-            { ...node, width: 300, height: 200, metadata: { ...node.metadata, size: "16:9", manualSize: true } },
-            { ...node, width: 350, height: 210, metadata: { ...node.metadata, size: "16:9" } },
             ...["content", "storageKey", "previewContent", "fileUpload"].map((key) => ({ ...node, metadata: { ...node.metadata, [key]: key === "fileUpload" ? {} : "resource" } })),
             { ...node, metadata: { ...node.metadata, locked: true } },
             { ...node, metadata: { ...node.metadata, workflowSlot: true } },
@@ -70,6 +81,10 @@ describe("空视频节点比例", () => {
             const restored = ensureMediaNodeMinimumSize(changed);
             expect([restored.width, restored.height, restored.position]).toEqual([saved.width, saved.height, saved.position]);
         }
+        const historical = { ...node, width: 350, height: 210 };
+        expect(resizeEmptyVideoNode(historical, "9:16")).toBe(historical);
+        const historicalWithSize = { ...node, width: 350, height: 210, metadata: { ...node.metadata, size: "16:9" } };
+        expect(resizeEmptyVideoNode(historicalWithSize, "9:16")).toBe(historicalWithSize);
     });
 });
 

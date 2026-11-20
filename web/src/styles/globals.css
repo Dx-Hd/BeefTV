@@ -1055,11 +1055,11 @@
     --canvas-mention-menu-max-height: 320px;
     --canvas-mention-search-height: 38px;
     --canvas-mention-item-height: 38px;
-    --canvas-mention-chip-height: 22px;
-    --canvas-mention-chip-preview-size: 18px;
-    --canvas-mention-chip-gap: 0.12em;
-    --canvas-mention-chip-padding-inline: 0.16em;
-    --canvas-mention-chip-offset-y: 0.14em;
+    --canvas-mention-chip-height: 1.36em;
+    --canvas-mention-chip-preview-size: 1em;
+    --canvas-mention-chip-gap: 0.22em;
+    --canvas-mention-chip-padding-inline: 0.26em;
+    --canvas-mention-chip-offset-y: 0em;
     --canvas-reference-chip-size: 44px;
 
     /* Modal 组件（对话框，对应 #98 面板层级）*/
@@ -10276,7 +10276,7 @@ html:not(.dark) .creation-studio-control:hover,
         flex: 0 0 var(--canvas-reference-chip-size, 44px);
         overflow: hidden;
         border: 0;
-        border-radius: 0;
+        border-radius: var(--canvas-reference-preview-radius, 0);
         background: transparent;
         padding: 0;
         cursor: zoom-in;
@@ -10386,7 +10386,7 @@ html:not(.dark) .creation-studio-control:hover,
     }
 
     .canvas-node-composer-reference-tools-trigger.is-compact {
-        width: 28px !important;
+        width: var(--canvas-composer-compact-trigger-size, 28px) !important;
         padding-inline: 0 !important;
     }
 
@@ -10581,7 +10581,7 @@ html:not(.dark) .creation-studio-control:hover,
         max-height: var(--canvas-mention-chip-preview-size);
         flex: 0 0 var(--canvas-mention-chip-preview-size);
         overflow: hidden;
-        border-radius: var(--r-xs);
+        border-radius: 3px;
         object-fit: cover;
     }
 

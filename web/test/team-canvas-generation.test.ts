@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ApiError } from "../src/services/api/request";
-import { createTeamCanvasGenerationCoordinator, teamCanvasIntentKey, teamTextCanvasIntentKey, type TeamCanvasGenerationIntent, type TeamCanvasGenerationPorts } from "../src/services/team-canvas-generation";
+import { createTeamCanvasGenerationCoordinator, TeamGenerationQuoteError, teamCanvasIntentKey, teamTextCanvasIntentKey, type TeamCanvasGenerationIntent, type TeamCanvasGenerationPorts } from "../src/services/team-canvas-generation";
 import { teamUpscaleIntentKey } from "../src/services/team-canvas-upscale";
 import type { TeamCanvas, TeamGenerationCharge, TeamGenerationQuote, TeamGenerationRequest, TeamGenerationBatchRequest } from "../src/services/api/team-member";
 import { isTeamOriginalMediaRecovery } from "../src/services/api/team-member";
@@ -324,6 +324,18 @@ describe("team generation intent", () => {
         expect(f.calls.some((call) => call.startsWith("submit:"))).toBe(false);
     });
 
+    test("a server quote rejection explains the unsupported references without a receipt", async () => {
+        const f = fixture();
+        const rejection = new ApiError("所选视频接口无法发送当前参考素材组合，请选择支持这些素材的模型或接口格式", { status: 400, reason: "team_video_references_unsupported" });
+        f.ports.quote = async () => { throw rejection; };
+        const error = await f.coordinator.generate(session, input(f)).catch(error => error);
+        expect(error).toBeInstanceOf(TeamGenerationQuoteError);
+        expect(error.message).toBe("所选视频接口无法发送当前参考素材组合，请选择支持这些素材的模型或接口格式。本次尚未提交生成。");
+        expect(error.cause).toBe(rejection);
+        expect(f.memory.size).toBe(0);
+        expect(f.calls.some(call => call.startsWith("submit:"))).toBe(false);
+    });
+
     test("a change while writing a fresh intent stops before submission", async () => {
         const f = fixture();
         let changed = false;
@@ -409,6 +421,15 @@ describe("team generation intent", () => {
         expect(f.calls.filter((call) => call === "id")).toHaveLength(1);
         expect(f.receipts.size).toBe(1);
     });
+});
+
+test("team task details retain sanitized failure evidence without projecting it into canvas polling", () => {
+    const charge = { id: "charge", memberId: "member", canvasId: "canvas", nodeId: "node", taskId: "task", status: "reserved" as const, points: 8 };
+    const failureDiagnostics = { source: "upstream_http" as const, httpStatus: 400, param: "aspect_ratio", requestId: "fixture-request-123" };
+    const result = { charge, taskStatus: "failed", progress: 100, errorCode: "invalid_params", failureDiagnostics };
+    const details = projectTeamGenerationStatus(session, "task", result, true);
+    expect(details).toMatchObject({ teamChargeStatus: "reserved", errorCode: "invalid_params", failureDiagnostics });
+    expect(projectTeamGenerationStatus(session, "task", result).failureDiagnostics).toBeUndefined();
 });
 
 test("team status projection never treats a missing outcome as a ready result", () => {
@@ -725,6 +746,60 @@ test("team video preparation uses and confirms versioned fixed audio defaults", 
         }
     } finally {
         endTeamCanvasSession(team);
+        apiClient.defaults.adapter = previousAdapter;
+    }
+});
+
+test("团队视频生成未显式修改节点参数时，沿用界面显示的默认清晰度和比例而非回退到首条定价", async () => {
+    const previousAdapter = apiClient.defaults.adapter;
+    const capabilityConfig = defaultVideoCapabilityConfig("newapi-channel-2", "fixture-video");
+    capabilityConfig.ratios = ["16:9", "9:16"];
+    capabilityConfig.defaultRatio = "9:16";
+    capabilityConfig.resolutions = ["480p", "720p"];
+    capabilityConfig.defaultResolution = "720p";
+
+    let allowPortrait720 = true;
+    apiClient.defaults.adapter = async (request) => {
+        const path = request.url || "";
+        const data = path === "/team/models"
+            ? { models: [{ modelKey: "custom::fixture-video", displayName: "Fixture Video", capability: "video", protocol: "newapi-channel-2", capabilityConfig }] }
+            : path === "/team/point-rates"
+                ? [
+                    { modelKey: "custom::fixture-video", resolution: "480p", pointsPerSecond: 13, allowPortrait: true, allowGenerateAudio: true },
+                    { modelKey: "custom::fixture-video", resolution: "720p", pointsPerSecond: 27, allowPortrait: allowPortrait720, allowGenerateAudio: true },
+                ]
+                : path === "/team/image-point-rates" || path === "/team/audio-point-rates"
+                    ? []
+                    : undefined;
+        if (!data) throw new Error(`Unexpected route ${path}`);
+        return { config: request, data: { code: 0, data }, headers: {}, status: 200, statusText: "OK" };
+    };
+
+    const runCase = async (portraitAllowed: boolean) => {
+        allowPortrait720 = portraitAllowed;
+        const team = startTeamCanvasSession(session.auth, "canvas");
+        try {
+            await loadTeamCanvasCatalog(team);
+            const config = { ...teamCanvasModelConfig(teamCanvasCatalog(team)), size: "9:16", vquality: "720p", videoSeconds: "10" };
+            const source = createCanvasNode(CanvasNodeType.Video, { x: 0, y: 0 }, { model: "custom::fixture-video", seconds: "10" });
+            delete source.metadata?.vquality;
+            delete source.metadata?.size;
+            const prepared = prepareTeamGenerationNode({ session: team, source, mode: "video", prompt: "fixture prompt", config, nodes: [source], connections: [], previousMayRetry: false });
+            return prepared.nodes.find((node) => node.id === prepared.nodeId)!;
+        } finally {
+            endTeamCanvasSession(team);
+        }
+    };
+
+    try {
+        const portraitNode = await runCase(true);
+        expect(portraitNode.metadata?.vquality).toBe("720p");
+        expect(portraitNode.metadata?.size).toBe("9:16");
+
+        const landscapeFallbackNode = await runCase(false);
+        expect(landscapeFallbackNode.metadata?.vquality).toBe("720p");
+        expect(landscapeFallbackNode.metadata?.size).toBe("16:9");
+    } finally {
         apiClient.defaults.adapter = previousAdapter;
     }
 });

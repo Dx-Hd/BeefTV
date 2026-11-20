@@ -3,20 +3,31 @@ package team
 import (
 	"sort"
 
+	"infinite-canvas/backend/internal/beeftv"
+	"infinite-canvas/backend/internal/generation"
+	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/modelcatalog"
+	"infinite-canvas/backend/internal/operations"
 	"infinite-canvas/backend/internal/points"
 )
 
 // A priced reference tuple is useful only if at least one advertised operation
 // accepts it. The media bytes are checked when a real task is submitted.
 func catalogVideoReferenceCountsSupported(item CatalogModel, target points.Target) bool {
-	if item.VideoCapabilitiesVersion == nil || item.CapabilityConfig == nil || item.CapabilityConfig.Video == nil {
-		return target.Parameters["videoFrameRoles"] == "" && target.Parameters["videoFrameOperation"] == ""
-	}
-	if target.ReferenceImages < 0 || target.ReferenceImages > 16 || target.ReferenceVideos < 0 || target.ReferenceVideos > 16 || target.ReferenceAudios < 0 || target.ReferenceAudios > 16 {
+	if !points.ValidVideoReferenceCounts(target.ReferenceImages, target.ReferenceVideos, target.ReferenceAudios) {
 		return false
 	}
+	channelID, _ := modelcatalog.SplitModelKey(item.ModelKey)
+	if item.Protocol == model.ChannelInterfaceNewAPIVideo && channelID != beeftv.ChannelID {
+		return target.Parameters["videoFrameRoles"] == "" && target.Parameters["videoFrameOperation"] == "" && target.ReferenceImages <= 1 && target.ReferenceVideos == 0 && target.ReferenceAudios == 0
+	}
+	if (item.VideoCapabilitiesVersion == nil && item.Protocol != model.ChannelInterfaceNewAPIChannel2) || item.CapabilityConfig == nil || item.CapabilityConfig.Video == nil {
+		return target.Parameters["videoFrameRoles"] == "" && target.Parameters["videoFrameOperation"] == ""
+	}
 	profile := item.CapabilityConfig.Video
+	if len(profile.Operations) == 0 && item.VideoCapabilitiesVersion == nil {
+		return target.ReferenceImages+target.ReferenceVideos+target.ReferenceAudios == 0 && target.Parameters["videoFrameRoles"] == "" && target.Parameters["videoFrameOperation"] == ""
+	}
 	input := modelcatalog.TaskInput{
 		DeferReferenceMetadata: true,
 		Config:                 modelcatalog.TaskConfig{VideoCapabilitiesVersion: item.VideoCapabilitiesVersion, CapabilityConfig: item.CapabilityConfig},
@@ -34,6 +45,39 @@ func catalogVideoReferenceCountsSupported(item CatalogModel, target points.Targe
 		}
 	}
 	return false
+}
+
+func validateDirectVideoQuoteReferences(domain operations.Domain, target points.Target) error {
+	channelID, modelID := modelcatalog.SplitModelKey(target.ModelKey)
+	if channelID == beeftv.ChannelID || target.ReferenceImages+target.ReferenceVideos+target.ReferenceAudios == 0 {
+		return nil
+	}
+	reader, ok := domain.(operations.ModelCatalogReader)
+	if !ok {
+		return ErrGenerationMode
+	}
+	catalog, err := reader.AgentModelCatalog()
+	if err != nil {
+		return err
+	}
+	if catalog == nil || catalog.Source != modelcatalog.CatalogSourceSystem {
+		return ErrGenerationMode
+	}
+	for _, channel := range catalog.Channels {
+		if channel.ID != channelID {
+			continue
+		}
+		for _, model := range channel.Models {
+			if model.ModelKey != modelID || model.Capability != "video" || !model.Available || !generation.TeamDirectProtocolSupported("video", model.Protocol) {
+				continue
+			}
+			if item, ok := projectCatalogModel(target.ModelKey, model); ok && catalogVideoReferenceCountsSupported(item, target) {
+				return nil
+			}
+			return operations.InvalidArg("team_video_references_unsupported", "所选视频接口无法发送当前参考素材组合，请选择支持这些素材的模型或接口格式")
+		}
+	}
+	return ErrGenerationMode
 }
 
 // Flat rates can require images even without a separate reference-price row.

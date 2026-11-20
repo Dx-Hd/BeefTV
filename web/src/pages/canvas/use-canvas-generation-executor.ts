@@ -39,10 +39,10 @@ import { canvasNodeHasPendingOutcomeResult, isNodeRegenerateBlocked, isNodeRegen
 import { createReferenceLinkResolver } from "@/components/generation-reference-links";
 import { emitPluginEvent } from "@/lib/plugins/plugin-events";
 import { runGenerationBeforeSubmitHooks } from "@/lib/plugins/slot-registry";
-import { confirmCanvasGeneration, showTeamGenerationFeedback, waitForCanvasPreparation } from "./canvas-generation-preflight";
+import { confirmCanvasGeneration, showTeamGenerationFeedback, teamGenerationFailureMessage, waitForCanvasPreparation } from "./canvas-generation-preflight";
 import { startOperation } from "@/stores/use-operation-progress";
 import { getTeamCanvasSession } from "@/services/team-canvas-session";
-import { TeamGenerationQuoteError, TeamGenerationUncertainError } from "@/services/team-canvas-generation";
+import { TeamGenerationUncertainError } from "@/services/team-canvas-generation";
 import { teamVideoFrameSummary } from "./team-canvas-video-frames";
 import type { CanvasPageUiStoreHook } from "@/stores/canvas/use-canvas-page-ui-store";
 
@@ -148,7 +148,7 @@ export function useCanvasGenerationExecutor({
                     };
                     const reportError = (error: unknown) => {
                         if (controller.signal.aborted || isGenerationCanceled(error)) return;
-                        const errText = error instanceof TeamGenerationUncertainError || error instanceof TeamGenerationQuoteError ? error.message : generationErrorMessage(error);
+                        const errText = stage === "team" ? teamGenerationFailureMessage(error) : generationErrorMessage(error);
                         diagnostic(error instanceof Error && error.name === "CanvasPreparationTimeoutError" ? "generation_preflight_timeout" : "generation_preflight_failed", "error", errText);
                         if (stage === "team") {
                             showTeamGenerationFeedback(modal, getTeamCanvasSession(), error instanceof TeamGenerationUncertainError ? error : new Error(errText), errText);

@@ -1,4 +1,5 @@
 import { probeMediaMetadata } from "@/lib/media-metadata";
+import type { GenerationFailureDiagnostics } from "@/lib/generation-error";
 import type { TaskOutcome } from "@/lib/task-outcome";
 import { http } from "@/services/api/request";
 import type { TeamGroup, TeamGroupLink, TeamInvitation, TeamMember, TeamPoints, TeamPointUsage, TeamRole } from "@/services/api/team";
@@ -19,7 +20,7 @@ export type TeamVideoFramePlan = { operation: "image_to_video" | "reference_to_v
 export type TeamGenerationQuote = { canvasId: string; nodeId: string; referenceNodeIds?: string[]; maskNodeId?: string; firstFrameNodeId?: string; videoFramePlan?: TeamVideoFramePlan; audioCharacter?: { nodeId: string; usesSample: boolean }; emotionSourceSha256?: string; promptFingerprint?: string; effectivePrompt?: string; canvasRevision: number; configRevision: number; pricing: { rateRevision: number; modelKey: string; kind: "image" | "video" | "audio"; size?: string; quality?: string; hasMask?: boolean; transparentBackground?: boolean; referenceImages?: number; referenceVideos?: number; audioVoice?: string; audioFormat?: string; audioSpeed?: string; audioPitch?: string; audioVolume?: string; referenceAudios?: number; textCharacters?: number; resolution: string; aspectRatio?: string; generateAudio?: boolean; durationMs: number; points: number; pointsPerSecond: number } };
 export type TeamGenerationRequest = { operationId: string; canvasId: string; nodeId: string; canvasRevision: number; configRevision: number; rateRevision: number; emotionSourceSha256?: string; promptFingerprint?: string };
 export type TeamGenerationCharge = { id: string; teamId?: string; memberId: string; canvasId: string; nodeId: string; taskId: string; kind?: string; status: "reserved" | "settled" | "refunded"; points: number; aspectRatio?: string };
-export type TeamGenerationStatus = { charge: TeamGenerationCharge; taskStatus: string; progress: number; outcome?: TaskOutcome; error?: string };
+export type TeamGenerationStatus = { charge: TeamGenerationCharge; taskStatus: string; progress: number; outcome?: TaskOutcome; error?: string; errorCode?: string; failureDiagnostics?: GenerationFailureDiagnostics };
 export function isTeamOriginalMediaRecovery(status: TeamGenerationStatus) {
     if (status.taskStatus !== "failed" || status.outcome?.phase !== "retrievable") return false;
     return status.charge.kind === "video" && status.outcome.reason === "provider_result_pending"

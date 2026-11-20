@@ -85,23 +85,45 @@ export function nodeSizeFromRatio(size: string, baseWidth: number, baseHeight: n
         height = 2;
     }
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
-    const ratio = width / Math.max(1, height);
+    const ratio = width / height;
     if (ratio < 0.25 || ratio > 4) return { width: baseWidth, height: baseHeight };
-    const candidateSize = ratio >= baseWidth / baseHeight ? { width: baseWidth, height: baseWidth / ratio } : { width: baseHeight * ratio, height: baseHeight };
-    return fitNodeSize(candidateSize.width, candidateSize.height, baseWidth, baseHeight);
+    const scale = Math.min(baseWidth / width, baseHeight / height);
+    // 统一缩放保住精确比例，同时沿用媒体节点的最小可读尺寸（图片批量间距依赖它）。
+    return fitNodeSize(width * scale, height * scale, baseWidth, baseHeight);
 }
 
-export function resizeEmptyVideoNode(node: CanvasNodeData, ratio: string | undefined): CanvasNodeData {
-    if (node.type !== CanvasNodeType.Video || hasMediaResource(node) || node.metadata?.manualSize || node.metadata?.freeResize || node.metadata?.locked || node.metadata?.workflowSlot) return node;
+export function videoStageSizeFromRatio(size: string | undefined) {
     const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
-    const target = ratio ? nodeSizeFromRatio(ratio, spec.width, spec.height) : null;
+    const target = size ? nodeSizeFromRatio(size, spec.width, spec.height) : null;
+    if (!target) return null;
+    const widthScale = MEDIA_NODE_MIN_SIZE.width / target.width;
+    const heightScale = MEDIA_NODE_MIN_SIZE.height / target.height;
+    if (widthScale <= 1 && heightScale <= 1) return target;
+    // 空视频占位要同时满足精确比例和最小可读尺寸；把驱动边钉在最小值上，避免浮点误差跌破 420px。
+    return widthScale >= heightScale
+        ? { width: MEDIA_NODE_MIN_SIZE.width, height: target.height * widthScale }
+        : { width: target.width * heightScale, height: MEDIA_NODE_MIN_SIZE.height };
+}
+
+export function resizeEmptyVideoNode(node: CanvasNodeData, ratio: string | undefined, explicitSelection = false): CanvasNodeData {
+    if (node.type !== CanvasNodeType.Video || hasMediaResource(node) || node.metadata?.locked || node.metadata?.workflowSlot) return node;
+    const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
+    const target = videoStageSizeFromRatio(ratio);
     if (!target) return node;
-    const previous = node.metadata?.size ? nodeSizeFromRatio(node.metadata.size, spec.width, spec.height) : null;
-    const canonical = nodeSizeFromRatio(`${node.width}:${node.height}`, spec.width, spec.height);
-    // Unmarked historical sizes may have been manually adjusted; only replace known automatic sizes.
-    const matches = (size: { width: number; height: number }) => Math.abs(node.width - size.width) < 0.01 && Math.abs(node.height - size.height) < 0.01;
-    if (!matches(spec) && !(previous && matches(previous)) && !(canonical && matches(canonical))) return node;
-    return { ...node, ...target, position: { x: node.position.x + (node.width - target.width) / 2, y: node.position.y + (node.height - target.height) / 2 } };
+    if (!explicitSelection) {
+        if (node.metadata?.manualSize || node.metadata?.freeResize) return node;
+        const previous = videoStageSizeFromRatio(node.metadata?.size);
+        const canonical = videoStageSizeFromRatio(`${node.width}:${node.height}`);
+        // Unmarked historical sizes may have been manually adjusted; only replace known automatic sizes.
+        const matches = (size: { width: number; height: number }) => Math.abs(node.width - size.width) < 0.01 && Math.abs(node.height - size.height) < 0.01;
+        if (!matches(spec) && !(previous && matches(previous)) && !(canonical && matches(canonical))) return node;
+    }
+    return {
+        ...node,
+        ...target,
+        position: { x: node.position.x + (node.width - target.width) / 2, y: node.position.y + (node.height - target.height) / 2 },
+        metadata: { ...node.metadata, manualSize: false },
+    };
 }
 
 export function ensureMediaNodeMinimumSize(node: CanvasNodeData) {

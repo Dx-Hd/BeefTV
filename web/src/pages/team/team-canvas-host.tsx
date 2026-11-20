@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 
+import { isSettingsPath, openWorkspaceSettings } from "@/lib/settings-navigation";
 import type { TeamSession } from "@/services/api/team-member";
 
 export function TeamCanvasHost({ auth, id, onClose, onExpired, onSwitch }: { auth: TeamSession; id: string; onClose: () => void; onExpired: () => void; onSwitch: (id: string) => void }) {
@@ -12,6 +13,7 @@ export function TeamCanvasHost({ auth, id, onClose, onExpired, onSwitch }: { aut
                 frame.current?.contentWindow?.postMessage({ type: "dxtv-team-canvas-open", auth, canvasId: id }, window.location.origin);
             } else if (event.data?.type === "dxtv-team-canvas-close") {
                 onClose();
+                if (isSettingsPath(event.data.settings)) openWorkspaceSettings(event.data.settings);
             } else if (event.data?.type === "dxtv-team-canvas-expired") {
                 onExpired();
             } else if (event.data?.type === "dxtv-team-canvas-switch" && typeof event.data.canvasId === "string" && event.data.canvasId) {

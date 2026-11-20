@@ -234,7 +234,25 @@ func projectCatalogModel(key string, item modelcatalog.PublicChannelModel) (Cata
 		}
 		result.CapabilityConfig = config
 	}
-	channelID, _ := modelcatalog.SplitModelKey(key)
+	channelID, modelID := modelcatalog.SplitModelKey(key)
+	if item.Capability == "video" && channelID != beeftv.ChannelID && item.Protocol == model.ChannelInterfaceNewAPIVideo {
+		if result.CapabilityConfig == nil || result.CapabilityConfig.Video == nil {
+			result.CapabilityConfig = modelcatalog.DefaultModelCapabilityConfigForModel(string(item.Protocol), modelID)
+		}
+		video := result.CapabilityConfig.Video
+		video.References.MaxImages = min(video.References.MaxImages, 1)
+		video.References.MaxVideos, video.References.MaxAudios = 0, 0
+		video.References.TotalReferences = 1
+		video.Operations = []string{"text_to_video"}
+		if video.References.MaxImages > 0 {
+			video.Operations = append(video.Operations, "image_to_video")
+		}
+		video.DefaultOperation = "text_to_video"
+		video.OperationReferences = nil
+		video.OperationFrameRoles = nil
+		video.Draft.Supported = false
+		video.ReturnLastFrame.Supported = false
+	}
 	if item.Capability == "video" && channelID == beeftv.ChannelID && item.VideoCapabilitiesVersion != nil && strings.TrimSpace(*item.VideoCapabilitiesVersion) != "" {
 		raw, err := json.Marshal(item.CapabilityConfig["video"])
 		if err != nil {

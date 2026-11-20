@@ -285,3 +285,122 @@ func TestVideoJSONPreservesFiveReferencesAndTaskLifecycle(t *testing.T) {
 		})
 	}
 }
+
+type publicHTTPSStorageStub struct {
+	uploads int
+}
+
+func (p *publicHTTPSStorageStub) Enabled() (bool, error) { return true, nil }
+func (p *publicHTTPSStorageStub) Upload(_ context.Context, _, resourceID string) (string, error) {
+	p.uploads++
+	return "https://cdn.example/beeftv/references/" + resourceID, nil
+}
+
+func TestNewAPIChannel2PublicHTTPSReferencesAndInlineRejection(t *testing.T) {
+	t.Setenv("CANVAS_ALLOWED_PRIVATE_UPSTREAM_HOSTS", "127.0.0.1")
+	videoPayload := unifiedVideoPayload(t)
+	for _, inlineOverride := range []bool{true, false} {
+		t.Run(map[bool]string{true: "inline rejected with invalid_media_url", false: "reference storage public https succeeds"}[inlineOverride], func(t *testing.T) {
+			creates, polls, downloads := 0, 0, 0
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/video/generations":
+					creates++
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if body["seconds"] != "10" || body["aspect_ratio"] != "9:16" || body["resolution"] != "720p" || body["generate_audio"] != true {
+						t.Errorf("unexpected video params: %#v", body)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					images, _ := body["image_urls"].([]any)
+					audios, _ := body["audio_urls"].([]any)
+					for _, raw := range append(images, audios...) {
+						link, _ := raw.(string)
+						if !strings.HasPrefix(link, "https://") {
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusBadRequest)
+							_, _ = w.Write([]byte(`{"code":"invalid_media_url","message":"reference image must be a valid public HTTPS URL or asset:// URI","data":null}`))
+							return
+						}
+					}
+					_, _ = w.Write([]byte(`{"id":"https-task","status":"pending"}`))
+				case "/v1/video/generations/https-task":
+					polls++
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+						"status": "SUCCESS",
+						"data":   map[string]any{"metadata": map[string]any{"url": server.URL + "/result.mp4"}},
+					}})
+				case "/result.mp4":
+					downloads++
+					w.Header().Set("Content-Type", "video/mp4")
+					_, _ = w.Write(videoPayload)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			adapter := unifiedVideoAdapter(t, "newapi-video-generations-v1")
+			registry, err := protocol.NewRegistry(adapter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var events []string
+			storage := &publicHTTPSStorageStub{}
+			ctx := WithProtocolRegistry(WithRuntime(context.Background(), Runtime{
+				Resources:        stageResources{events: &events},
+				ReferenceStorage: storage,
+			}), registry)
+
+			input := Input{
+				Mode:   "video",
+				Prompt: "参考 @图片1 和 @音频1",
+				Config: Config{
+					BaseURL:            server.URL,
+					APIKey:             "synthetic-key",
+					InterfaceType:      "newapi-channel-2",
+					Model:              "seedance-2.0-gz",
+					VideoSeconds:       "10",
+					Size:               "9:16",
+					VQuality:           "720p",
+					VideoGenerateAudio: "true",
+				},
+				ReferenceImages: []Media{{StorageKey: "resource:img-1", MimeType: "image/png"}},
+				ReferenceAudios: []Media{{StorageKey: "resource:aud-1", MimeType: "audio/wav"}},
+			}
+			if inlineOverride {
+				input.Config.ReferenceMediaTransport = map[string]string{"image": "inline", "audio": "inline"}
+			}
+			if err := ValidateMediaTransport(ctx, input); err != nil {
+				t.Fatalf("preflight failed: %v", err)
+			}
+			if err := HydrateMedia(ctx, "owner", &input, MediaHydrationPolicyFor(ctx, input)); err != nil {
+				t.Fatalf("hydrate failed: %v", err)
+			}
+			policy := DefaultVideoPollPolicy()
+			policy.Sleep = func(context.Context, time.Duration) error { return nil }
+			result, err := RunVideoTaskWithPolicy(ctx, input, policy)
+			if creates != 1 {
+				t.Fatalf("creates = %d, want 1", creates)
+			}
+			if inlineOverride {
+				if err == nil || polls != 0 || downloads != 0 || storage.uploads != 0 {
+					t.Fatalf("expected invalid_media_url failure without reference storage upload: err=%v polls=%d downloads=%d uploads=%d", err, polls, downloads, storage.uploads)
+				}
+				classified := ClassifyTaskFailure(err)
+				if classified.Category != CategoryInvalidParams || !strings.Contains(classified.Reason, "HTTPS") {
+					t.Fatalf("unexpected classification: %#v", classified)
+				}
+				return
+			}
+			if err != nil || polls != 1 || downloads != 1 || storage.uploads != 2 || result["video"] == nil {
+				t.Fatalf("expected public HTTPS reference success: err=%v polls=%d downloads=%d uploads=%d", err, polls, downloads, storage.uploads)
+			}
+		})
+	}
+}

@@ -1,11 +1,23 @@
 import type { App } from "antd";
-import { TeamGenerationUncertainError, teamCanvasGeneration } from "@/services/team-canvas-generation";
+import { generationErrorMessage } from "@/lib/generation-error";
+import { debugIdLine, joinSentences, sanitizeProviderText } from "@/lib/generation-error-classifiers";
+import { ApiError } from "@/services/api/request";
+import { TeamGenerationQuoteError, TeamGenerationUncertainError, teamCanvasGeneration } from "@/services/team-canvas-generation";
 import { requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 import { assertCanvasSaveOwner, captureCanvasSaveOwner } from "@/services/canvas-backend-save-owner";
 import type { TeamGenerationCharge } from "@/services/api/team-member";
 
 type CanvasModal = ReturnType<typeof App.useApp>["modal"];
 type RecoverySync = (session: TeamCanvasSession, charges: TeamGenerationCharge[], assertCurrent: () => void) => Promise<void>;
+
+export function teamGenerationFailureMessage(error: unknown) {
+    if (error instanceof TeamGenerationQuoteError || error instanceof TeamGenerationUncertainError) return error.message;
+    if (error instanceof ApiError && (error.status === 400 || (error.status === 409 && error.reason === "team_generation_changed"))) {
+        const message = sanitizeProviderText(error.message);
+        if (message) return joinSentences(message, debugIdLine(undefined, error.requestId));
+    }
+    return generationErrorMessage(error);
+}
 
 export function showTeamGenerationFeedback(modal: CanvasModal, session: TeamCanvasSession | undefined, error: unknown, fallback: string, title = "团队生成提示", recoverySync?: RecoverySync) {
     const content = error instanceof Error ? error.message : fallback;

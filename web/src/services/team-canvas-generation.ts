@@ -140,7 +140,11 @@ export class TeamGenerationUncertainError extends Error {
 }
 
 export class TeamGenerationQuoteError extends Error {
-    constructor(cause: unknown, message = "团队积分报价失败，本次尚未提交生成，请稍后重试。") { super(message, { cause }); this.name = "TeamGenerationQuoteError"; }
+    constructor(cause: unknown, message = "团队积分报价失败，本次尚未提交生成，请稍后重试。") {
+        const reason = cause instanceof ApiError ? cause.message.trim() : "";
+        super(reason ? `${reason}。本次尚未提交生成。` : message, { cause });
+        this.name = "TeamGenerationQuoteError";
+    }
 }
 
 async function requestTeamQuote<T>(request: () => Promise<T>) {

@@ -6,7 +6,7 @@ import { canvasGenerationFailureMetadata } from "./canvas-generation-failure";
 
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
 import { canGenerateMediaInPlace } from "@/lib/canvas/canvas-generation-layout";
-import { nodeSizeFromRatio } from "@/lib/canvas/canvas-node-size";
+import { videoStageSizeFromRatio } from "@/lib/canvas/canvas-node-size";
 import { nextCanvasVersionLabel } from "@/lib/canvas/canvas-layout";
 import { buildAudioGenerationMetadata, buildVideoGenerationMetadata, clearInPlaceMediaOutputMetadata, generationReferenceUrls, resetGenerationTaskMetadata, runCanvasGenerationTaskToConsumer } from "@/lib/canvas/canvas-project-generation";
 import { canvasGenerationPromptMetadata } from "@/lib/canvas/canvas-generation-submission";
@@ -59,7 +59,7 @@ async function executeSingleVideoGeneration({
     clientOperationId,
     onSubmissionPlan,
 }: CanvasGenerationExecution) {
-    const spec = nodeSizeFromRatio(generationConfig.size, NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
+    const spec = videoStageSizeFromRatio(generationConfig.size) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
     const reuseSourceNode = canGenerateMediaInPlace(sourceNode, CanvasNodeType.Video);
     const isExistingVideoNode = sourceNode?.type === CanvasNodeType.Video && Boolean(sourceNode.metadata?.content) && !reuseSourceNode;
     const videoId = reuseSourceNode ? nodeId : nanoid();
@@ -190,7 +190,7 @@ async function executeMultipleVideos(execution: CanvasGenerationExecution, count
         prompt, effectivePrompt, setNodes, setConnections, registerPendingNodeIds, startGenerationRequest,
         finishGenerationRequest, bindGenerationTask, applyGenerationTaskResult, resolveReferenceLinks,
         styleMetadata, skillMetadata, taskContext, showError } = execution;
-    const spec = nodeSizeFromRatio(generationConfig.size, NODE_DEFAULT_SIZE[CanvasNodeType.Video].width, NODE_DEFAULT_SIZE[CanvasNodeType.Video].height) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
+    const spec = videoStageSizeFromRatio(generationConfig.size) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
     const reuseSource = canGenerateMediaInPlace(sourceNode, CanvasNodeType.Video);
     const existingVideo = sourceNode?.type === CanvasNodeType.Video && Boolean(sourceNode.metadata?.content) && !reuseSource;
     const rootId = existingVideo && sourceNode ? sourceNode.metadata?.versionOfNodeId || sourceNode.id : undefined;

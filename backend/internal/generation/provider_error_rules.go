@@ -250,6 +250,18 @@ func specializeMediaConstraints(failure *Failure, fields extractedFields) {
 		failure.Action = "请稍后重试，或重新上传参考素材后再试"
 		return
 	}
+	if strings.EqualFold(fields.Code, "invalid_media_url") || strings.Contains(strings.ToLower(message), "must be a valid public https url") {
+		failure.Category = CategoryInvalidParams
+		failure.Reason = "当前渠道要求可公开访问的 HTTPS 参考素材链接，不接受内嵌或无效地址"
+		failure.Action = "请将参考素材传输方式设为自动或对象存储并启用参考素材对象存储，或改用可公开访问的 HTTPS 链接后重试"
+		return
+	}
+	if strings.EqualFold(fields.Code, "invalid_resolution") || strings.Contains(strings.ToLower(message), "resolution is not supported") {
+		failure.Category = CategoryInvalidParams
+		failure.Reason = "当前模型不支持所选清晰度（分辨率）"
+		failure.Action = "请切换为模型支持的清晰度（例如 720P）后重试"
+		return
+	}
 	if strings.EqualFold(fields.Code, "invalid_upscale_source") {
 		lower := strings.ToLower(message)
 		if strings.Contains(lower, "video") {

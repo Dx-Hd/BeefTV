@@ -279,6 +279,50 @@ func TestTeamPricingGuardRejectsChangedWireRequest(t *testing.T) {
 	if err := guard.CheckSpec(ctx, config, &protocol.RequestSpec{Method: "POST", Path: "/v1/video/generations", ContentType: "application/json", Body: portrait}); err != nil {
 		t.Fatalf("priced sound and reference combination was blocked: %v", err)
 	}
+	openAI := config
+	openAI.InterfaceType = "newapi"
+	formFields := map[string]string{"model": "video", "prompt": "scene", "seconds": "15", "size": "9:16", "aspect_ratio": "9:16", "resolution_name": "720p", "generate_audio": "true"}
+	for _, tc := range []struct {
+		name, extraField string
+		files            int
+	}{
+		{name: "matches quote", files: 1},
+		{name: "missing image"},
+		{name: "extra image", files: 2},
+		{name: "duplicate seconds", extraField: "seconds", files: 1},
+		{name: "unpriced variant", extraField: "variants", files: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var wire bytes.Buffer
+			form := multipart.NewWriter(&wire)
+			for name, value := range formFields {
+				if err := form.WriteField(name, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.extraField != "" {
+				if err := form.WriteField(tc.extraField, "2"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range tc.files {
+				part, err := form.CreateFormFile("input_reference", "reference.png")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.WriteString(part, "synthetic-reference"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := form.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, err := guard.VerifyDirectMedia(ctx, Input{Mode: "video", Config: openAI}, "video", "channel", server.URL+"/v1/videos", form.FormDataContentType(), wire.Bytes())
+			if (err == nil) != (tc.name == "matches quote") {
+				t.Fatalf("unexpected multipart validation result: %v", err)
+			}
+		})
+	}
 	portrait["image_urls"] = []string{}
 	if err := guard.CheckSpec(ctx, config, &protocol.RequestSpec{Method: "POST", Path: "/v1/video/generations", ContentType: "application/json", Body: portrait}); err == nil {
 		t.Fatal("changed reference quantity was sent")

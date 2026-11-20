@@ -33,7 +33,7 @@ func (s *Service) SendTeamDirectMedia(req *http.Request) (bool, []byte, string, 
 		kind = "image"
 	case task.Type == "canvas_audio" && strings.HasSuffix(req.URL.Path, "/audio/speech"):
 		kind = "audio"
-	case task.Type == "canvas_video" && strings.HasSuffix(req.URL.Path, "/video/generations"):
+	case task.Type == "canvas_video" && generation.IsTeamDirectVideoPath(req.URL.Path):
 		kind = "video"
 	default:
 		return false, nil, "", nil
@@ -137,8 +137,53 @@ func (s *Service) SendTeamDirectMedia(req *http.Request) (bool, []byte, string, 
 		return true, data, mime, nil
 	}
 	var notSent generation.RequestNotSentError
-	release(errors.As(sendErr, &notSent))
+	isNotSent := errors.As(sendErr, &notSent)
+	release(isNotSent)
+	if !isNotSent && !previouslyUncertain && current.ProviderRequestID == "" && current.ImageJobID == "" && task.ProviderRequestID == "" && task.ImageJobID == "" && isTeamDirectUnbilledRejection(sendErr) {
+		refunded := "refunded"
+		_ = s.repo.UpdateTaskBeefImageSettlement(task.ID, &refunded, nil)
+	}
 	return true, nil, "", sendErr
+}
+
+// isTeamDirectUnbilledRejection 仅识别同步 4xx 且未生成上游任务编号的明确拒单，
+// 让对账器无需改写单发围栏即可安全退还团队预留积分。
+func isTeamDirectUnbilledRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr generation.HTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	switch httpErr.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden,
+		http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+	default:
+		return false
+	}
+	failure := generation.ClassifyError(err)
+	if failure.Uncertain || failure.TaskID != "" {
+		return false
+	}
+	switch failure.Category {
+	case generation.CategoryInvalidParams,
+		generation.CategoryAuth,
+		generation.CategoryPermission,
+		generation.CategoryQuotaUser,
+		generation.CategoryQuotaUpstream,
+		generation.CategoryQuotaUnknown,
+		generation.CategoryQuotaLimit,
+		generation.CategoryModelMissing,
+		generation.CategoryContextTooLong,
+		generation.CategoryInputTooLarge,
+		generation.CategoryInputInaccessible,
+		generation.CategoryModerationInput,
+		generation.CategoryModerationReference:
+		return true
+	default:
+		return false
+	}
 }
 
 func prepareTeamSingleSendBody(req *http.Request, body []byte) {

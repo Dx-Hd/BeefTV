@@ -418,3 +418,115 @@ func TestTeamDirectVideoReceiptAllowsOriginalReadAfterRefund(t *testing.T) {
 		t.Fatalf("original task query: result=%+v posts=%d gets=%d err=%v", result, posts.Load(), gets.Load(), err)
 	}
 }
+
+func TestTeamDirectMediaUnbilled4xxAutoRefundsWithoutReplay(t *testing.T) {
+	cases := []struct {
+		name         string
+		prior        string
+		status       int
+		body         string
+		wantPosts    int32
+		wantBilling  string
+		wantCharge   string
+		wantBalance  int64
+		wantRetryErr bool
+	}{
+		{
+			name:        "http400_invalid_resolution",
+			prior:       "none",
+			status:      http.StatusBadRequest,
+			body:        `{"code":"fail_to_fetch_task","data":null,"message":"{\"code\":\"invalid_resolution\",\"message\":\"resolution is not supported by the configured model\",\"data\":null}"}`,
+			wantPosts:   1,
+			wantBilling: "refunded",
+			wantCharge:  "refunded",
+			wantBalance: 8,
+		},
+		{
+			name:        "http403_insufficient_user_quota",
+			prior:       "none",
+			status:      http.StatusForbidden,
+			body:        `{"code":"fail_to_fetch_task","data":null,"message":"{\"code\":\"insufficient_user_quota\",\"message\":\"预扣费额度失败, 用户剩余额度: ＄6.340000, 需要预扣费额度: ＄6.900000\",\"data\":null}"}`,
+			wantPosts:   1,
+			wantBilling: "refunded",
+			wantCharge:  "refunded",
+			wantBalance: 8,
+		},
+		{
+			name:        "http503_service_unavailable",
+			prior:       "none",
+			status:      http.StatusServiceUnavailable,
+			body:        `{"error":{"code":"unavailable","message":"temporary upstream failure"}}`,
+			wantPosts:   1,
+			wantBilling: "",
+			wantCharge:  "reserved",
+			wantBalance: 0,
+		},
+		{
+			name:        "prior_unknown_never_sends_or_refunds",
+			prior:       "unknown",
+			status:      http.StatusBadRequest,
+			body:        `{"code":"fail_to_fetch_task","data":null,"message":"{\"code\":\"invalid_resolution\",\"message\":\"resolution is not supported by the configured model\",\"data\":null}"}`,
+			wantPosts:   0,
+			wantBilling: "",
+			wantCharge:  "reserved",
+			wantBalance: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDirectMediaFenceFixture(t, "video", tc.prior)
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == f.path {
+					posts.Add(1)
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(server.Close)
+
+			_, _, sendErr := generation.DoBinary(f.request(t, server.URL))
+			if sendErr == nil {
+				t.Fatal("expected HTTP/fence error")
+			}
+			// Second attempt must still be blocked by the single-send fence even for auto-refunded 4xx.
+			_, _, secondErr := generation.DoBinary(f.request(t, server.URL))
+			if secondErr == nil {
+				t.Fatal("second attempt must be fenced")
+			}
+			if posts.Load() != tc.wantPosts {
+				t.Fatalf("posts = %d, want %d", posts.Load(), tc.wantPosts)
+			}
+			row, err := f.service.repo.ImageSubmission(f.attempt.ID, f.task.ID, f.task.UserID)
+			if err != nil || row.TeamSendState != model.TeamSendUncertain {
+				t.Fatalf("row = %+v (err=%v), want team_send_state=%s", row, err, model.TeamSendUncertain)
+			}
+			_ = f.service.terminalCoordinator().HandleExecutionFailure(&f.task, sendErr, false, false)
+			var taskAfter model.Task
+			if err := f.db.First(&taskAfter, "id = ?", f.task.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if taskAfter.ProviderBillingState() != tc.wantBilling {
+				t.Fatalf("ProviderBillingState = %q, want %q", taskAfter.ProviderBillingState(), tc.wantBilling)
+			}
+			if _, err := f.team.ReconcileBatch(context.Background(), ""); err != nil {
+				t.Fatal(err)
+			}
+			var charge model.TeamGenerationCharge
+			var account model.TeamPointAccount
+			if err := f.db.First(&charge, "id = ?", f.charge.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.First(&account, "team_id = ?", f.task.UserID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if charge.Status != tc.wantCharge || account.Balance != tc.wantBalance {
+				t.Fatalf("charge.Status=%s account.Balance=%d, want charge=%s balance=%d", charge.Status, account.Balance, tc.wantCharge, tc.wantBalance)
+			}
+		})
+	}
+}

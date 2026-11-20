@@ -17,6 +17,7 @@ type LocalChannelModel struct {
 	Capability               string
 	Protocol                 string
 	CapabilityConfig         any
+	ReferenceMediaTransport  map[string]string
 	ImageCapabilitiesVersion *string
 	VideoCapabilitiesVersion *string
 	VideoPricing             json.RawMessage
@@ -39,6 +40,7 @@ func ParseLocalChannelModels(body []byte) []LocalChannelModel {
 				Capability               string          `json:"capability"`
 				Protocol                 string          `json:"protocol"`
 				CapabilityConfig         json.RawMessage `json:"capabilityConfig"`
+				ReferenceMediaTransport  json.RawMessage `json:"referenceMediaTransport"`
 				ImageCapabilitiesVersion *string         `json:"imageCapabilitiesVersion"`
 				VideoCapabilitiesVersion *string         `json:"videoCapabilitiesVersion"`
 				VideoPricing             json.RawMessage `json:"videoPricing"`
@@ -65,6 +67,12 @@ func ParseLocalChannelModels(body []byte) []LocalChannelModel {
 				Pricing:                  profile.Pricing,
 				VideoCapabilitiesVersion: profile.VideoCapabilitiesVersion,
 				ImageCapabilitiesVersion: profile.ImageCapabilitiesVersion,
+			}
+			if len(profile.ReferenceMediaTransport) > 0 {
+				var transport map[string]string
+				if json.Unmarshal(profile.ReferenceMediaTransport, &transport) == nil {
+					item.ReferenceMediaTransport = transport
+				}
 			}
 			if len(profile.CapabilityConfig) > 0 {
 				var value any

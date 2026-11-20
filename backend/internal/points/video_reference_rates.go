@@ -7,6 +7,8 @@ import (
 	"infinite-canvas/backend/internal/model"
 )
 
+const MaxVideoReferences = 50
+
 type VideoReferenceRate struct {
 	FrameRoles      string `json:"frameRoles,omitempty"`
 	Operation       string `json:"operation,omitempty"`
@@ -44,8 +46,8 @@ func validateVideoReferenceRates(items []VideoReferenceRate) error {
 	}
 	seen := make(map[string]bool, len(items))
 	for _, item := range items {
-		if item.ReferenceImages < 0 || item.ReferenceImages > 16 || item.ReferenceVideos < 0 || item.ReferenceVideos > 16 || item.ReferenceAudios < 0 || item.ReferenceAudios > 16 || item.ReferenceImages+item.ReferenceVideos+item.ReferenceAudios == 0 {
-			return fmt.Errorf("%w：请填写参考图片、视频和音频的确切数量，每类为 0 至 16 且至少有一份素材", ErrInvalid)
+		if !ValidVideoReferenceCounts(item.ReferenceImages, item.ReferenceVideos, item.ReferenceAudios) || item.ReferenceImages+item.ReferenceVideos+item.ReferenceAudios == 0 {
+			return fmt.Errorf("%w：参考图片、视频和音频合计需为 1 至 %d 份", ErrInvalid, MaxVideoReferences)
 		}
 		if !validVideoFrameRate(item.FrameRoles, item.Operation, item.ReferenceImages) {
 			return fmt.Errorf("%w：关键帧组合、视频操作或图片数量无效", ErrInvalid)
@@ -62,8 +64,12 @@ func validateVideoReferenceRates(items []VideoReferenceRate) error {
 	return nil
 }
 
+func ValidVideoReferenceCounts(images, videos, audios int) bool {
+	return images >= 0 && videos >= 0 && audios >= 0 && images <= MaxVideoReferences && videos <= MaxVideoReferences && audios <= MaxVideoReferences && images+videos+audios <= MaxVideoReferences
+}
+
 func videoRateForReferences(rate Rate, target Target) (Rate, error) {
-	if target.ReferenceImages < 0 || target.ReferenceImages > 16 || target.ReferenceVideos < 0 || target.ReferenceVideos > 16 || target.ReferenceAudios < 0 || target.ReferenceAudios > 16 {
+	if !ValidVideoReferenceCounts(target.ReferenceImages, target.ReferenceVideos, target.ReferenceAudios) {
 		return Rate{}, ErrInvalid
 	}
 	frameRoles, operation := target.Parameters["videoFrameRoles"], target.Parameters["videoFrameOperation"]

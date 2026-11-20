@@ -1,7 +1,15 @@
 import { expect, test } from "bun:test";
-import { confirmCanvasGeneration, waitForCanvasPreparation } from "@/pages/canvas/canvas-generation-preflight";
+import { confirmCanvasGeneration, teamGenerationFailureMessage, waitForCanvasPreparation } from "@/pages/canvas/canvas-generation-preflight";
+import { ApiError } from "@/services/api/request";
 import { runCanvasGenerationSubmissionOnce } from "@/lib/canvas/canvas-generation-submission";
 import { getClientDiagnosticEvents, recordDiagnosticEvent, setDiagnosticUserScope } from "@/services/diagnostics/client-diagnostics";
+
+test("team submission preserves the backend parameter error and safe request ID", () => {
+    const error = new ApiError("当前生成参数暂不支持团队积分结算。", { status: 400, requestId: "req-synthetic-400" });
+    expect(teamGenerationFailureMessage(error)).toBe("当前生成参数暂不支持团队积分结算。排查编号：请求 req-synthetic-400。");
+    const sensitive = new ApiError("任务参数格式无效。 Authorization: Bearer synthetic-secret", { status: 400, requestId: "sk-private-id" });
+    expect(teamGenerationFailureMessage(sensitive)).toBe("任务参数格式无效");
+});
 
 test("preparation timeout releases the lock and late reads cannot submit", async () => {
     let resolveRead!: (value: string) => void;

@@ -89,11 +89,13 @@ type GenerationRequest struct {
 }
 
 type GenerationStatus struct {
-	Charge   model.TeamGenerationCharge `json:"charge"`
-	Task     model.TaskStatus           `json:"taskStatus"`
-	Progress int                        `json:"progress"`
-	Outcome  *model.TaskOutcome         `json:"outcome,omitempty"`
-	Error    string                     `json:"error,omitempty"`
+	Charge             model.TeamGenerationCharge    `json:"charge"`
+	Task               model.TaskStatus              `json:"taskStatus"`
+	Progress           int                           `json:"progress"`
+	Outcome            *model.TaskOutcome            `json:"outcome,omitempty"`
+	Error              string                        `json:"error,omitempty"`
+	ErrorCode          string                        `json:"errorCode,omitempty"`
+	FailureDiagnostics *model.TaskFailureDiagnostics `json:"failureDiagnostics,omitempty"`
 }
 
 func (g *Generation) Status(token, chargeID string) (GenerationStatus, error) {
@@ -106,6 +108,7 @@ func (g *Generation) StatusByTask(token, taskID string) (GenerationStatus, error
 
 func (g *Generation) status(token, field, id string) (GenerationStatus, error) {
 	var result GenerationStatus
+	var canReadDiagnostics bool
 	err := g.db.Transaction(func(tx *gorm.DB) error {
 		member, err := authenticate(tx, token)
 		if err != nil {
@@ -129,6 +132,7 @@ func (g *Generation) status(token, field, id string) (GenerationStatus, error) {
 		if result.Charge.Kind == "transcription" || ArtCritiqueGenericResolutionBlocked(result.Charge) {
 			return ErrForbidden
 		}
+		canReadDiagnostics = member.Role == RoleAdmin || member.ID == result.Charge.MemberID
 		if result.Charge.Status == "reserved" {
 			if err := reconcileCharge(tx, result.Charge); err != nil {
 				return err
@@ -160,6 +164,13 @@ func (g *Generation) status(token, field, id string) (GenerationStatus, error) {
 	}
 	if task.Status == model.TaskStatusFailed {
 		result.Error = localtask.SafePersistedFailureMessage(task.Error, task.Stage)
+		if canReadDiagnostics && task.RouteRun == result.Charge.RouteRun {
+			_, result.ErrorCode = localtask.PersistedFailureView(task.Error, task.Stage, task.ErrorCode)
+			result.FailureDiagnostics = generation.SanitizeTaskDiagnostics(task.FailureDiagnostics)
+			if result.FailureDiagnostics != nil {
+				result.FailureDiagnostics.Input = nil
+			}
+		}
 	}
 	return result, nil
 }
@@ -425,6 +436,11 @@ func (g *Generation) inspectWithEmotion(tx *gorm.DB, member model.TeamMember, ca
 		framePlan = &plan
 	}
 	priceTarget.ReferenceImages, priceTarget.ReferenceVideos, priceTarget.ReferenceAudios = counts[0], counts[1], counts[2]
+	if target.Kind == "video" {
+		if err := validateDirectVideoQuoteReferences(domain, priceTarget); err != nil {
+			return GenerationQuote{}, operations.GenerationTarget{}, err
+		}
+	}
 	if advancedFrames {
 		if err := validateManagedVideoFrameQuote(domain, priceTarget); err != nil {
 			return GenerationQuote{}, operations.GenerationTarget{}, err
@@ -695,6 +711,9 @@ func (g *Generation) submit(token string, request GenerationRequest, accept gene
 		switch target.Kind {
 		case "video":
 			if (admitted.Config.GenerateAudio != "false" && admitted.Config.GenerateAudio != "true") || (managedMedia && admitted.Prompt != target.Prompt) {
+				return ErrGenerationMode
+			}
+			if !managedMedia && admitted.Config.InterfaceType == string(model.ChannelInterfaceNewAPIVideo) && (len(admitted.Images) > 1 || len(admitted.Videos) > 0 || len(admitted.Audios) > 0) {
 				return ErrGenerationMode
 			}
 			if managedMedia {

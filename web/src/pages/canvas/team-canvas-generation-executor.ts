@@ -3,11 +3,12 @@ import { canonicalize } from "json-canonicalize";
 
 import { createClientId } from "@/lib/client-id";
 import { buildNodeGenerationContext, compileNodeGenerationReferences } from "@/components/canvas/canvas-node-generation";
-import { canvasGenerationMentionMatches, getMentionResourceNodes, hasCanvasMentionBoundary, referencedAssetIdsInPrompt } from "@/lib/canvas/canvas-resource-references";
+import { canvasGenerationMentionMatches, getMentionResourceNodes, hasCanvasMentionBoundary, referencedAssetIdsInPrompt, reorderCanvasResourceConnections } from "@/lib/canvas/canvas-resource-references";
 import { buildVideoGenerationMetadata } from "@/lib/canvas/canvas-project-generation";
 import { createCanvasNode } from "@/lib/canvas/canvas-project-domain";
 import { findAvailableGenerationGroupPosition } from "@/lib/canvas/canvas-generation-layout";
-import { parseVideoBoolean } from "@/lib/video-generation-options";
+import { isVideoResolutionMatch, parseVideoBoolean } from "@/lib/video-generation-options";
+import { modelCapabilityConfigFor, resolveVideoRatioValue, resolveVideoResolutionValue } from "@/lib/model-capabilities";
 import { buildTextRewritePrompt } from "@/lib/prompts";
 import { PromptTemplateOperation } from "@/lib/prompts/operations";
 import { acquireTeamDrawingExportGuard, type TeamDrawingExportGuard } from "@/lib/canvas/canvas-drawing-guard";
@@ -205,6 +206,25 @@ export function prepareTeamGenerationNode(input: {
         const hasCharacters = prepared.references.image.some((id) => nodes.find((node) => node.id === id)?.metadata?.workflowKind === "character");
         const model = teamCanvasModel(session, prepared.modelKey);
         const videoProfile = model?.capabilityConfig?.video;
+        if (model?.protocol === "newapi-channel-2" && operation === "reference_to_video" && !frameIds.length && meta.videoMiddleFrameTime == null && !hasCharacters && !storyboard && videoProfile?.operations.includes(operation)) {
+            const order = remapTeamVideoReferenceOrder(meta.videoReferenceOrder, prepared.references, prepared.nodes) || [];
+            const referenceOrder = [...new Set([...order, ...prepared.references.image, ...prepared.references.video, ...prepared.references.audio])];
+            const nextConnections = reorderCanvasResourceConnections(prepared.nodeId, referenceOrder, prepared.nodes, prepared.connections);
+            const references = {
+                image: referenceOrder.filter((id) => prepared.references.image.includes(id)),
+                video: referenceOrder.filter((id) => prepared.references.video.includes(id)),
+                audio: referenceOrder.filter((id) => prepared.references.audio.includes(id)),
+            };
+            const nextNodes = prepared.nodes.map((node) => {
+                if (node.id === prepared.nodeId) {
+                    const metadata: TeamPromptMetadata = { ...node.metadata };
+                    const compiled = remapTeamVideoPromptReferences(metadata.composerContent || metadata.prompt || "", prepared.references, { videoReferenceOrder: order });
+                    return { ...node, metadata: { ...metadata, prompt: compiled, composerContent: compiled, teamGenerationCompiledPrompt: compiled } };
+                }
+                return node.id === source.id ? source : node;
+            });
+            return { ...prepared, nodes: nextNodes, connections: nextConnections, references };
+        }
         if (!prepared.modelKey.startsWith("beeftv::") || !videoProfile?.operations.includes(operation)) throw new Error("当前团队模型暂不支持所选视频操作");
         if (hasCharacters && (!model?.videoCapabilitiesVersion?.trim() || (frameIds.length && !videoProfile.operationFrameRoles?.[operation]?.includes(teamVideoFrameRoles(meta))))) throw new Error("当前团队模型未声明所选角色和关键帧组合");
         if (storyboard) {
@@ -331,9 +351,15 @@ export function prepareTeamGenerationNode(input: {
             settings.promptTemplateOperation = meta.promptTemplateOperation;
             settings.promptTemplateVariables = meta.promptTemplateVariables;
         }
-        settings.size = meta.size || "16:9";
+        const modelVideoRates = catalog.videoRates.filter((rate) => rate.modelKey === key);
+        const videoProfile = model.capabilityConfig?.video || modelCapabilityConfigFor(config, key).video;
+        const displayResolution = videoProfile ? resolveVideoResolutionValue(videoProfile, config.vquality) : (config.vquality || "");
+        const matchedVideoRate = modelVideoRates.find((rate) => isVideoResolutionMatch(rate.resolution, displayResolution));
+        settings.vquality = meta.vquality || matchedVideoRate?.resolution || videoRate!.resolution;
+        const effectiveVideoRate = modelVideoRates.find((rate) => isVideoResolutionMatch(rate.resolution, settings.vquality || "")) || matchedVideoRate || videoRate;
+        const displayRatio = videoProfile ? resolveVideoRatioValue(videoProfile, config.size) : (config.size || "");
+        settings.size = meta.size || (displayRatio === "9:16" && effectiveVideoRate?.allowPortrait ? "9:16" : "16:9");
         settings.seconds = meta.seconds || config.videoSeconds || "6";
-        settings.vquality = meta.vquality || videoRate!.resolution;
         if (parseVideoBoolean(meta.watermark ?? config.videoWatermark) || parseVideoBoolean(meta.draft ?? config.videoDraft) || parseVideoBoolean(meta.returnLastFrame ?? config.videoReturnLastFrame)) throw new Error("当前视频高级选项暂不支持团队积分生成");
         settings.generateAudio = String(teamFixedVideoAudio(model) ?? parseVideoBoolean(meta.generateAudio ?? config.videoGenerateAudio));
     } else {

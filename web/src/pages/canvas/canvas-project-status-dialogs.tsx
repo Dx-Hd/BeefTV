@@ -3,6 +3,8 @@ import { XCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { CanvasImagePreview } from "@/components/canvas/canvas-image-preview";
+import { GenerationFailureNotice } from "@/components/generation/generation-failure-notice";
+import { explainGenerationError } from "@/lib/generation-error";
 import { TaskDetailItem } from "./canvas-project-feedback";
 import { generationTaskShowsProgress, generationTaskStageLabel } from "@/lib/generation-task-display";
 import { canRecoverTaskOutcome, readTaskOutcome } from "@/lib/task-outcome";
@@ -35,6 +37,10 @@ type CanvasProjectStatusDialogsProps = {
 export function CanvasProjectStatusDialogs({ theme, task, taskLogs, taskLoading, taskError, previewNode, clearConfirmOpen, onCloseTask, onCancelTask, onRetrieveTask, retrievingTaskId, onClosePreview, onCancelClear, onConfirmClear }: CanvasProjectStatusDialogsProps) {
     const config = useEffectiveConfig();
     const previewSource = useResolvedPreviewSource(previewNode);
+    const teamFailure = task?.failureDiagnostics && task.teamChargeStatus && task.status === "failed" ? {
+        taskId: task.id, model: task.model, canvasId: task.projectId, nodeId: task.clientContext?.nodeId,
+        errorSummary: task.error, failureDiagnostics: task.failureDiagnostics,
+    } : undefined;
     return (
         <>
             <Modal title="任务详情" open={Boolean(task)} footer={null} width="min(920px, calc(100vw - 32px))" onCancel={onCloseTask}>
@@ -46,6 +52,7 @@ export function CanvasProjectStatusDialogs({ theme, task, taskLogs, taskLoading,
                             {generationTaskShowsProgress(task) ? <TaskDetailItem label="进度" value={`${task.progress ?? 0}%`} /> : null}
                             <TaskDetailItem label="模型" value={task.model ? modelDisplayName(config, task.model) : "默认模型"} />
                             <TaskDetailItem label="任务 ID" value={task.id} />
+                            {task.teamChargeStatus ? <TaskDetailItem label="团队积分" value={{ reserved: "已预留，待核对", settled: "已结算", refunded: "已退还" }[task.teamChargeStatus]} /> : null}
                             <TaskDetailItem label="创建时间" value={formatTaskTime(task.createdAt)} />
                             <TaskDetailItem label="开始时间" value={formatTaskTime(task.startedAt)} />
                             <TaskDetailItem label="完成时间" value={formatTaskTime(task.completedAt)} />
@@ -60,7 +67,10 @@ export function CanvasProjectStatusDialogs({ theme, task, taskLogs, taskLoading,
                             </div>
                         </div>
                         <TaskGenerationParameters inputJson={task.inputJson} theme={theme} />
-                        {task.error ? <p role="status" className="whitespace-pre-wrap break-words">{task.error}</p> : null}
+                        {teamFailure ? <GenerationFailureNotice
+                            context={teamFailure}
+                            explanation={explainGenerationError({ code: task.errorCode, message: task.error }, teamFailure)}
+                        /> : task.error ? <p role="status" className="whitespace-pre-wrap break-words">{task.error}</p> : null}
                         {onRetrieveTask && canRecoverTaskOutcome(readTaskOutcome(task)) ? (
                             <div className="flex flex-wrap items-center justify-between gap-3">
                                 <p>查询原任务并取回生成结果，不会重新生成。</p>

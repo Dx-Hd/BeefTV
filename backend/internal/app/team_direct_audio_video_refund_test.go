@@ -23,19 +23,28 @@ func TestTeamDirectAudioVideoCancelledRequestFencesRefund(t *testing.T) {
 	}
 	t.Setenv("CANVAS_OFFICIAL_PLUGIN_DIR", pluginDir)
 	t.Setenv("CANVAS_ALLOW_PRIVATE_UPSTREAMS", "true")
-	for _, kind := range []string{"audio", "video"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, tc := range []struct{ kind, protocol, path, modelName string }{
+		{"audio", "openai-audio", "/v1/audio/speech", "model"},
+		{"video", "newapi-channel-2", "/v1/video/generations", "model"},
+		{"video", "newapi", "/v1/videos", "seedance-2.0-gz"},
+		{"video", "newapi", "/v1/videos", "seedance-2.5-gz"},
+	} {
+		t.Run(tc.protocol+"/"+tc.modelName, func(t *testing.T) {
+			kind, protocol, modelName := tc.kind, tc.protocol, tc.modelName
+			modelKey := "fixture::" + modelName
 			entered, disconnected, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
-			path := "/v1/audio/speech"
-			if kind == "video" {
-				path = "/v1/video/generations"
-			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPost || r.URL.Path != path {
+				if r.Method != http.MethodPost || r.URL.Path != tc.path {
 					http.NotFound(w, r)
 					return
 				}
-				_, _ = io.Copy(io.Discard, r.Body)
+				if protocol == "newapi" {
+					if err := r.ParseMultipartForm(1 << 20); err != nil || r.FormValue("model") != modelName || r.FormValue("seconds") != "15" || r.FormValue("resolution_name") != "720p" || r.FormValue("aspect_ratio") != "16:9" || r.FormValue("generate_audio") != "false" {
+						t.Error("unexpected NewAPI video request")
+					}
+				} else {
+					_, _ = io.Copy(io.Discard, r.Body)
+				}
 				close(entered)
 				go func() { <-r.Context().Done(); close(disconnected) }()
 				<-release
@@ -74,24 +83,20 @@ func TestTeamDirectAudioVideoCancelledRequestFencesRefund(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			protocol := "openai-audio"
-			if kind == "video" {
-				protocol = "newapi-channel-2"
-			}
-			config, _ := json.Marshal(map[string]any{kind + "Model": "fixture::model", "channels": []any{map[string]any{"id": "fixture", "enabled": true, "baseUrl": server.URL + "/v1", "apiKey": "fixture", "models": []string{"model"}, "modelProfiles": []any{map[string]any{"model": "model", "capability": kind, "protocol": protocol}}}}})
+			config, _ := json.Marshal(map[string]any{kind + "Model": modelKey, "channels": []any{map[string]any{"id": "fixture", "enabled": true, "baseUrl": server.URL + "/v1", "apiKey": "fixture", "models": []string{modelName}, "modelProfiles": []any{map[string]any{"model": modelName, "capability": kind, "protocol": protocol}}}}})
 			if err := svc.SaveLocalModelConfig(config); err != nil {
 				t.Fatal(err)
 			}
-			meta := map[string]any{"model": "fixture::model", "prompt": "fixture"}
+			meta := map[string]any{"model": modelKey, "prompt": "fixture"}
 			pricing := points.New(db)
 			if kind == "audio" {
 				meta["audioVoice"], meta["audioFormat"] = "alloy", "wav"
-				if _, err := pricing.SaveAudioRates(0, []points.AudioRate{{ModelKey: "fixture::model", Voice: "alloy", Format: "wav", PointsPerThousand: 1000, APICostMicrosPerThousand: 200000}}, "owner"); err != nil {
+				if _, err := pricing.SaveAudioRates(0, []points.AudioRate{{ModelKey: modelKey, Voice: "alloy", Format: "wav", PointsPerThousand: 1000, APICostMicrosPerThousand: 200000}}, "owner"); err != nil {
 					t.Fatal(err)
 				}
 			} else {
 				meta["size"], meta["seconds"], meta["vquality"], meta["generateAudio"] = "16:9", "15", "720p", false
-				if _, err := pricing.Save(0, []points.Rate{{ModelKey: "fixture::model", Resolution: "720p", PointsPerSecond: 2, APICostMicros: 550000}}, "owner"); err != nil {
+				if _, err := pricing.Save(0, []points.Rate{{ModelKey: modelKey, Resolution: "720p", PointsPerSecond: 2, APICostMicros: 550000}}, "owner"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -104,6 +109,16 @@ func TestTeamDirectAudioVideoCancelledRequestFencesRefund(t *testing.T) {
 				t.Fatal(err)
 			}
 			generation := team.NewGeneration(db, svc, svc.TaskService())
+			if protocol == "newapi" {
+				catalog, err := generation.ModelCatalog(token, group.ID)
+				if err != nil || len(catalog.Models) != 1 || catalog.Models[0].ModelKey != modelKey || string(catalog.Models[0].Protocol) != protocol {
+					t.Fatalf("NewAPI model missing from team catalog: %v", err)
+				}
+				refs := catalog.Models[0].CapabilityConfig.Video.References
+				if refs.MaxImages != 1 || refs.MaxVideos != 0 || refs.MaxAudios != 0 {
+					t.Fatalf("catalog advertises references unsupported by the saved adapter: %+v", refs)
+				}
+			}
 			quote, err := generation.Quote(token, "canvas", "node")
 			if err != nil {
 				t.Fatalf("quote: %v", err)

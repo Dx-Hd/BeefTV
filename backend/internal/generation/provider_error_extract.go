@@ -48,6 +48,7 @@ var providerCodeCategories = map[string]FailureCategory{
 	"modelnotopen":                       CategoryPermission,
 	"operationdenied.servicenotopen":     CategoryPermission,
 	"invalid_api_key":                    CategoryAuth,
+	"authentication_required":            CategoryAuth,
 	"invalid_authentication":             CategoryAuth,
 	"authentication_error":               CategoryAuth,
 	"unauthenticated":                    CategoryAuth,
@@ -81,6 +82,8 @@ var providerCodeCategories = map[string]FailureCategory{
 	"invalid_reference_audio":            CategoryInvalidParams,
 	"invalid_reference_video":            CategoryInvalidParams,
 	"invalid_reference_url":              CategoryInputInaccessible,
+	"invalid_media_url":                  CategoryInvalidParams,
+	"invalid_resolution":                 CategoryInvalidParams,
 	"invalid_media_format":               CategoryInvalidParams,
 	"media_submission_rejected":          CategoryInvalidParams,
 	"video_reference_upload_invalid":     CategoryInvalidParams,
@@ -327,14 +330,17 @@ func walkProviderFields(payload map[string]any, depth int) extractedFields {
 			}
 		}
 	}
-	if genericProviderCode(fields.Code) && (!outerKnown || outerCategory == CategoryInvalidParams || outerCategory == CategoryUnknown) && strings.HasPrefix(strings.TrimSpace(fields.Message), "{") {
-		var nested map[string]any
-		if json.Unmarshal([]byte(fields.Message), &nested) == nil {
-			child := walkProviderFields(nested, depth+1)
-			if child.Code != "" || child.Message != "" {
-				child.RequestID = firstNonEmpty(fields.RequestID, child.RequestID)
-				child.TaskID = firstNonEmpty(fields.TaskID, child.TaskID)
-				fields = mergeExtracted(child, fields)
+	trimmedMsg := strings.TrimSpace(fields.Message)
+	if genericProviderCode(fields.Code) && (!outerKnown || outerCategory == CategoryInvalidParams || outerCategory == CategoryUnknown) {
+		if idx := strings.Index(trimmedMsg, "{"); idx >= 0 {
+			var nested map[string]any
+			if json.Unmarshal([]byte(trimmedMsg[idx:]), &nested) == nil {
+				child := walkProviderFields(nested, depth+1)
+				if child.Code != "" || child.Message != "" {
+					child.RequestID = firstNonEmpty(fields.RequestID, child.RequestID)
+					child.TaskID = firstNonEmpty(fields.TaskID, child.TaskID)
+					fields = mergeExtracted(child, fields)
+				}
 			}
 		}
 	}
@@ -440,7 +446,7 @@ func categoryFromProviderCode(values ...string) (FailureCategory, bool) {
 
 func genericProviderCode(code string) bool {
 	switch normalizeCode(code) {
-	case "", "unknown", "failed", "badrequest", "api_error", "upstream_error", "upstream_rejected", "invalid_request", "invalid_request_error", "invalid_parameter", "invalidparameter", "invalid_argument":
+	case "", "unknown", "failed", "badrequest", "api_error", "upstream_error", "upstream_rejected", "fail_to_fetch_task", "invalid_request", "invalid_request_error", "invalid_parameter", "invalidparameter", "invalid_argument":
 		return true
 	}
 	return regexp.MustCompile(`^\d{3}$`).MatchString(code)

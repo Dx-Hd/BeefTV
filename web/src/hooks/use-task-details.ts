@@ -24,7 +24,7 @@ export function useTaskDetails(taskId: string | undefined, scope: string) {
         enabled: Boolean(taskId) && !taskId!.startsWith("local:"),
         queryFn: async ({ signal }) => {
             const [task, logs] = await Promise.all([
-                queryGenerationTask(taskId!, { signal }),
+                queryGenerationTask(taskId!, { signal, includeFailureDiagnostics: true }),
                 listTaskLogs(taskId!, { signal }),
             ]);
             return { task, logs };

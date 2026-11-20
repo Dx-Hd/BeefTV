@@ -18,7 +18,7 @@ import { CanvasNodeType } from "../src/types/canvas";
 const auth = { session: "fixture", member: { id: "member", teamId: "team", active: true, role: "editor" } } as any;
 const revision = (value: string) => value.repeat(64);
 
-async function withTeam<T>(work: (fixture: any) => Promise<T>) {
+async function withTeam<T>(work: (fixture: any) => Promise<T>, videoProtocol = "openai") {
     const previous = apiClient.defaults.adapter;
     const paths: string[] = [];
     const documents = new Map<string, any>([
@@ -45,7 +45,7 @@ async function withTeam<T>(work: (fixture: any) => Promise<T>) {
         let data: any;
         if (path === "/team/models") data = { models: [
             { modelKey: "fixture::image", displayName: "Image", capability: "image", protocol: "openai" },
-            { modelKey: "fixture::video", displayName: "Video", capability: "video", protocol: "openai", capabilityConfig: capability },
+            { modelKey: "fixture::video", displayName: "Video", capability: "video", protocol: videoProtocol, capabilityConfig: capability },
             { modelKey: "fixture::audio", displayName: "Audio", capability: "audio", protocol: "openai" },
         ] };
         else if (path === "/team/image-point-rates") data = [{ modelKey: "fixture::image", size: "1024x1024", quality: "standard", pointsPerImage: 8, allowReferenceImage: true }];
@@ -77,6 +77,20 @@ function quoted(prepared: ReturnType<typeof prepareTeamGenerationNode>, mode: "i
         referenceNodeIds: [...prepared.references.image, ...prepared.references.video, ...prepared.references.audio],
         pricing: { rateRevision: 5, modelKey: prepared.modelKey, kind: mode, resolution: "720p", durationMs: 0, points: 8, pointsPerSecond: 0, ...(mode === "video" ? { generateAudio: false } : {}), ...(mode === "audio" ? { textCharacters: Array.from(text).length } : { referenceImages: prepared.references.image.length }) } } as const;
 }
+
+test("direct video keeps both reference images, their order, and connected audio", async () => withTeam(async ({ team, config }) => {
+    const first = createCanvasNode(CanvasNodeType.Image, { x: 0, y: 0 }, { status: "success", storageKey: "resource:first" });
+    const second = createCanvasNode(CanvasNodeType.Image, { x: 0, y: 250 }, { status: "success", storageKey: "resource:second" });
+    const sound = createCanvasNode(CanvasNodeType.Audio, { x: 0, y: 500 }, { status: "success", content: "/api/team/resources/sound/file", storageKey: "resource:sound", mimeType: "audio/wav" });
+    const source = createCanvasNode(CanvasNodeType.Video, { x: 500, y: 0 }, { model: "fixture::video", videoEditOperation: "reference_to_video", videoReferenceOrder: [second.id, first.id, sound.id] });
+    const connections = [first, second, sound].map((node) => ({ id: `edge-${node.id}`, fromNodeId: node.id, toNodeId: source.id }));
+    const prepared = prepareTeamGenerationNode({ session: team, source, mode: "video", prompt: "以 @图片1 为主，配合 @图片2 和 @音频1", config, nodes: [first, second, sound, source], connections, previousMayRetry: false });
+    const target = generatedNode(prepared);
+    expect(prepared.references).toEqual({ image: [second.id, first.id], video: [], audio: [sound.id] });
+    expect(prepared.connections.filter((edge) => edge.toNodeId === target.id).map((edge) => edge.fromNodeId)).toEqual([second.id, first.id, sound.id]);
+    expect(target.metadata?.composerContent).toBe("以 @图片2 为主，配合 @图片1 和 @音频1");
+    expect(target.metadata?.videoEditOperation).toBeUndefined();
+}, "newapi-channel-2"));
 
 test("regenerating an emotion edit retains its composite and bound references", async () => withTeam(async ({ team, config }) => {
     const source = createCanvasNode(CanvasNodeType.Image, { x: 0, y: 0 }, { status: "success", storageKey: "resource:source" });

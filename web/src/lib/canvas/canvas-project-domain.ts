@@ -190,8 +190,8 @@ const NODE_MODEL_GENERATION_PARAMS: ReadonlyArray<keyof CanvasNodeMetadata> = [
 export function applyNodeConfigPatch(node: CanvasNodeData, patch: Partial<CanvasNodeMetadata>) {
     const safePatch = patch || {};
     const nextPatch = resetGenerationParamsOnModelSwitch(node, safePatch);
-    const resized = node.type === CanvasNodeType.Video && typeof safePatch.size === "string" ? resizeEmptyVideoNode(node, safePatch.size) : node;
-    const next = { ...resized, metadata: { ...node.metadata, ...nextPatch } };
+    const resized = node.type === CanvasNodeType.Video && typeof safePatch.size === "string" ? resizeEmptyVideoNode(node, safePatch.size, true) : node;
+    const next = { ...resized, metadata: { ...resized.metadata, ...nextPatch } };
     const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
     const size = node.type === CanvasNodeType.Image && typeof safePatch.size === "string" && !node.metadata?.content ? nodeSizeFromRatio(safePatch.size, spec.width, spec.height) : null;
     return size ? { ...next, ...size, position: { x: node.position.x + node.width / 2 - size.width / 2, y: node.position.y + node.height / 2 - size.height / 2 } } : next;

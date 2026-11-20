@@ -250,13 +250,15 @@ async function collectGenerationTaskPages<T>(readPage: (request: GenerationTaskP
     return items.slice(0, limit);
 }
 
-export function projectTeamGenerationStatus(session: TeamCanvasSession, id: string, result: TeamGenerationStatus): GenerationTask {
+export function projectTeamGenerationStatus(session: TeamCanvasSession, id: string, result: TeamGenerationStatus, includeFailureDiagnostics = false): GenerationTask {
     if (!result?.charge || result.charge.canvasId !== session.canvasId || result.charge.taskId !== id || !result.charge.nodeId) throw new Error("团队任务不属于当前画布");
     const status: TaskStatus = ["queued", "running", "succeeded", "failed", "cancelled"].includes(result.taskStatus) ? result.taskStatus as TaskStatus : "running";
     return {
         id, projectId: session.canvasId, type: "canvas_team_media", status, progress: result.progress,
         outcome: result.outcome || { phase: "retrievable", regenerate: "blocked", reason: "team_status_unknown" },
-        error: result.error, prompt: "", attempts: 1, createdAt: "1970-01-01T00:00:00.000Z", updatedAt: "1970-01-01T00:00:00.000Z",
+        error: result.error,
+        ...(includeFailureDiagnostics ? { errorCode: result.errorCode, failureDiagnostics: result.failureDiagnostics, teamChargeStatus: result.charge.status } : {}),
+        prompt: "", attempts: 1, createdAt: "1970-01-01T00:00:00.000Z", updatedAt: "1970-01-01T00:00:00.000Z",
         clientContext: { nodeId: result.charge.nodeId },
     };
 }
@@ -296,7 +298,7 @@ function projectTeamTextStatus(session: TeamCanvasSession, id: string, result: T
     return { id, projectId: session.canvasId, type: "canvas_team_text", status, progress: result.progress, outcome, teamChargeStatus: charge.status, error: result.error, prompt: "", attempts: 1, createdAt: "1970-01-01T00:00:00.000Z", updatedAt: "1970-01-01T00:00:00.000Z", clientContext: { nodeId: charge.nodeId } };
 }
 
-async function queryTeamTask(session: TeamCanvasSession, id: string, signal?: AbortSignal, mutate = false) {
+async function queryTeamTask(session: TeamCanvasSession, id: string, signal?: AbortSignal, options?: { mutate?: boolean; includeFailureDiagnostics?: boolean }) {
     const node = teamTaskNode(session, id);
     let result = node.type === CanvasNodeType.Text
         ? await http.get<TeamGenerationStatus>(`/team/text-generation/task/${encodeURIComponent(id)}`, { headers: { Authorization: `Bearer ${session.auth.session}` }, signal })
@@ -306,13 +308,13 @@ async function queryTeamTask(session: TeamCanvasSession, id: string, signal?: Ab
         validateTeamUpscaleStatus(session, id, result);
         result = validateTeamUpscaleStatus(session, id, await teamUpscaleStatus(session.auth.session, id, signal));
     }
-    if (node.type === CanvasNodeType.Text && mutate) validateTeamTextCharge(session, id, result.charge as TeamTextCharge, true);
-    return node.type === CanvasNodeType.Text ? projectTeamTextStatus(session, id, result) : projectTeamGenerationStatus(session, id, result);
+    if (node.type === CanvasNodeType.Text && options?.mutate) validateTeamTextCharge(session, id, result.charge as TeamTextCharge, true);
+    return node.type === CanvasNodeType.Text ? projectTeamTextStatus(session, id, result) : projectTeamGenerationStatus(session, id, result, options?.includeFailureDiagnostics);
 }
 
-export function queryGenerationTask(id: string, options?: { signal?: AbortSignal }) {
+export function queryGenerationTask(id: string, options?: { signal?: AbortSignal; includeFailureDiagnostics?: boolean }) {
     const team = getTeamCanvasSession();
-    if (team) return queryTeamTask(team, id, options?.signal);
+    if (team) return queryTeamTask(team, id, options?.signal, options);
     const observationRequest = beginTaskReferenceObservation();
     return http.get<GenerationTask>(`/tasks/${encodeURIComponent(id)}`, { signal: options?.signal }).then(task => {
         if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -427,7 +429,7 @@ export async function recoverTask(id: string, options?: { signal?: AbortSignal }
     if (team) {
         const node = teamTaskNode(team, id);
         if (node.type === CanvasNodeType.Text) {
-            const current = await queryTeamTask(team, id, options?.signal, true);
+            const current = await queryTeamTask(team, id, options?.signal, { mutate: true });
             if (current.status === "queued" || current.status === "running") throw new Error("文本任务仍在处理中，请稍后取回原结果");
             const result = await http.post<{ charge: TeamTextCharge; text: string }>(`/team/text-generation/task/${encodeURIComponent(id)}/recover`, undefined, { headers: { Authorization: `Bearer ${team.auth.session}` }, signal: options?.signal });
             requireCurrentTeamCanvasSession(team);
@@ -473,7 +475,7 @@ export function cancelGenerationTask(id: string) {
     if (team) return (async () => {
         const node = teamTaskNode(team, id);
         if (node.type === CanvasNodeType.Text) {
-            await queryTeamTask(team, id, undefined, true);
+            await queryTeamTask(team, id, undefined, { mutate: true });
             requireCurrentTeamCanvasSession(team);
             const result = await http.post<TeamGenerationStatus>(`/team/text-generation/task/${encodeURIComponent(id)}/cancel`, undefined, { headers: { Authorization: `Bearer ${team.auth.session}` } });
             requireCurrentTeamCanvasSession(team);

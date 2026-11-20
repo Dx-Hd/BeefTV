@@ -111,12 +111,12 @@ function VideoSettingsPortal({
     const resetVideoSettings = useCreationPreferencesStore((state) => state.resetVideoSettings);
     const gap = 8;
     const margin = 12;
-    const width = Math.max(0, Math.min(340, window.innerWidth - margin * 2));
+    const width = Math.max(0, Math.min(352, window.innerWidth - margin * 2));
     const alignRight = placement?.endsWith("Right");
     const alignCenter = placement === "top" || placement === "bottom";
     const left = alignCenter ? buttonRect.left + buttonRect.width / 2 - width / 2 : alignRight ? buttonRect.right - width : buttonRect.left;
     const topPlacement = placement?.startsWith("top");
-    const estimatedHeight = 500;
+    const estimatedHeight = 540;
     const topSpace = buttonRect.top - gap - margin;
     const bottomSpace = window.innerHeight - buttonRect.bottom - gap - margin;
     const placeAbove = topPlacement ? topSpace >= estimatedHeight || topSpace >= bottomSpace : bottomSpace < estimatedHeight && topSpace > bottomSpace;
@@ -128,9 +128,9 @@ function VideoSettingsPortal({
         ...(placeAbove ? { bottom: window.innerHeight - buttonRect.top + gap, maxHeight: Math.max(0, topSpace) } : { top: buttonRect.bottom + gap, maxHeight: Math.max(0, bottomSpace) }),
         background: theme.node.panel,
         border: `1px solid ${theme.toolbar.border}`,
-        borderRadius: 16,
+        borderRadius: 18,
         boxShadow: `0 24px 72px ${theme.spatial.shadow}`,
-        padding: 12,
+        padding: 16,
         overflowY: "auto",
         color: theme.node.text,
     } as const;
@@ -145,13 +145,13 @@ function VideoSettingsPortal({
             onClick={(event) => event.stopPropagation()}
         >
             <VideoSettingsPanel config={config} onConfigChange={(key, value) => onConfigChange(key, value)} theme={theme} showTitle={false} className="space-y-4" taskConstraints={taskConstraints} />
-            {outputCount && onOutputCountChange ? <div className="mt-4 space-y-1.5" role="group" aria-label="视频生成数量">
-                <div className="text-xs font-semibold">生成数量</div>
-                <div className="grid grid-cols-3 gap-1.5">{([1, 2, 4] as const).map((count) => <button key={count} type="button" aria-pressed={outputCount === count} onClick={() => onOutputCountChange(count)} className="h-8 rounded-lg border text-xs font-medium" style={{ background: outputCount === count ? theme.toolbar.activeBg : "transparent", borderColor: outputCount === count ? theme.node.activeStroke : theme.toolbar.border, color: theme.node.text }}>{count}个</button>)}</div>
+            {outputCount && onOutputCountChange ? <div className="mt-4 space-y-2" role="group" aria-label="视频生成数量">
+                <div className="text-[13px] font-semibold leading-none">生成数量</div>
+                <div className="grid grid-cols-3 gap-2">{([1, 2, 4] as const).map((count) => <button key={count} type="button" aria-pressed={outputCount === count} onClick={() => onOutputCountChange(count)} className="h-9 cursor-pointer rounded-[10px] border text-[13px] font-medium transition-colors hover:brightness-110" style={{ background: outputCount === count ? theme.toolbar.activeBg : "transparent", borderColor: outputCount === count ? theme.node.activeStroke : theme.toolbar.border, color: theme.node.text }}>{count}个</button>)}</div>
                 {outputCount > 1 ? <p className="text-xs" style={{ color: theme.node.muted }}>每个视频单独提交并计费</p> : null}
             </div> : null}
             {children ? <div className="mt-3">{children}</div> : null}
-            <div className="mt-3 flex items-center justify-between gap-2 border-t pt-2 text-[var(--fs-micro)]" style={{ borderColor: theme.toolbar.border, color: theme.node.muted }}>
+            <div className="mt-4 flex items-center justify-between gap-2 border-t pt-3 text-[var(--fs-micro)]" style={{ borderColor: theme.toolbar.border, color: theme.node.muted }}>
                 <span className="truncate">当前参数已自动设为默认</span>
                 <button
                     type="button"

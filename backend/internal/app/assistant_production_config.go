@@ -58,6 +58,7 @@ func (s *Service) assistantGenerationConfig(target operations.GenerationTarget) 
 				config["capabilityConfig"] = profile.CapabilityConfig
 			}
 			if target.Kind == "video" {
+				config["referenceMediaTransport"] = profile.ReferenceMediaTransport
 				if _, protocol, ok := providerpreset.HostedBeefTVVideoProfile(profile.BaseURL, modelID); ok {
 					config["interfaceType"] = protocol
 				}

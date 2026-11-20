@@ -285,7 +285,9 @@ func TestTeamGenerationAPIHidesCostsAndEnforcesScope(t *testing.T) {
 		phase  string
 		retry  string
 	}{
-		{model.Task{ID: "pending-result", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusFailed, Stage: "生成失败", Error: "401 unauthorized api_key=fixture-secret", ErrorCode: "auth", ProviderRequestID: "accepted-job", RouteRun: 1}, model.TeamGenerationCharge{ID: "pending-charge", TeamID: group.ID, TaskID: "pending-result", Status: "settled", RouteRun: 1}, "retrievable", "blocked"},
+		{model.Task{ID: "pending-result", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusFailed, Stage: "生成失败", Error: "401 unauthorized api_key=fixture-secret", ErrorCode: "auth", ProviderRequestID: "accepted-job", RouteRun: 1,
+			FailureDiagnostics: &model.TaskFailureDiagnostics{Source: "upstream_http", HTTPStatus: 401, ProviderCode: "invalid_api_key", RequestID: "fixture-request-123", Summary: "Unauthorized api_key=fixture-secret", Input: &model.TaskDiagnosticInput{PromptChars: 5}}},
+			model.TeamGenerationCharge{ID: "pending-charge", TeamID: group.ID, TaskID: "pending-result", Status: "settled", RouteRun: 1}, "retrievable", "blocked"},
 		{model.Task{ID: "unsent-result", UserID: group.ID, Type: "canvas_image", Status: model.TaskStatusFailed, Stage: "请求尚未提交", Error: "network error", RouteRun: 1}, model.TeamGenerationCharge{ID: "unsent-charge", TeamID: group.ID, TaskID: "unsent-result", Status: "refunded", RouteRun: 1}, "failed", "allowed"},
 		{model.Task{ID: "delivery-result", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusSucceeded, Stage: "delivery_timed_out", ResultJSON: `{"video":"resource:pending"}`, RouteRun: 1}, model.TeamGenerationCharge{ID: "delivery-charge", TeamID: group.ID, TaskID: "delivery-result", Status: "settled", RouteRun: 1}, "retrievable", "blocked"},
 		{model.Task{ID: "missing-result", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusSucceeded, RouteRun: 1}, model.TeamGenerationCharge{ID: "missing-charge", TeamID: group.ID, TaskID: "missing-result", Status: "settled", RouteRun: 1}, "retrievable", "blocked"},
@@ -310,8 +312,23 @@ func TestTeamGenerationAPIHidesCostsAndEnforcesScope(t *testing.T) {
 			if strings.Contains(response.Body.String(), "fixture-secret") || strings.Contains(response.Body.String(), "apiCost") {
 				t.Fatalf("private task data in member response: %s", response.Body.String())
 			}
-			if fixture.task.ID == "pending-result" && !strings.Contains(decoded.Data.Error, "鉴权") {
-				t.Fatalf("task failure reason omitted: %s", response.Body.String())
+			if fixture.task.ID == "pending-result" {
+				if !strings.Contains(decoded.Data.Error, "鉴权") || decoded.Data.FailureDiagnostics != nil || decoded.Data.ErrorCode != "" {
+					t.Fatalf("viewer received invalid task failure projection: %s", response.Body.String())
+				}
+				for _, reader := range []string{editor, admin} {
+					detailed := call("GET", path, reader, nil)
+					var result struct {
+						Data team.GenerationStatus `json:"data"`
+					}
+					if err := json.Unmarshal(detailed.Body.Bytes(), &result); err != nil || detailed.Code != http.StatusOK || result.Data.ErrorCode != "auth" {
+						t.Fatalf("task diagnostics not available: %d %s %v", detailed.Code, detailed.Body.String(), err)
+					}
+					evidence := result.Data.FailureDiagnostics
+					if evidence == nil || evidence.Source != "upstream_http" || evidence.HTTPStatus != 401 || evidence.RequestID != "fixture-request-123" || evidence.Input != nil || strings.Contains(detailed.Body.String(), "fixture-secret") {
+						t.Fatalf("task diagnostics missing or not sanitized: %s", detailed.Body.String())
+					}
+				}
 			}
 			if foreign := call("GET", path, outsider, nil); foreign.Code != http.StatusNotFound {
 				t.Fatalf("foreign team read task outcome: %d %s", foreign.Code, foreign.Body.String())

@@ -43,11 +43,11 @@ test("explicit server zero and false values cannot be repaired from the model na
     expect(modelCapabilityConfigFor(config, config.model).video).toEqual(video);
     const html = renderToStaticMarkup(<VideoSettingsPanel config={config} theme={canvasThemes.dark} onConfigChange={() => {}} />);
     expect(html).toContain('min="1"');
-    expect(html).not.toContain("生成声音");
+    expect(html).not.toContain("生成音频");
     for (const protocol of ["newapi", "volcengine-jimeng-video"] as const) {
         config.channels[0].modelProfiles![0].protocol = protocol;
         const controls = renderToStaticMarkup(<VideoSettingsPanel config={config} theme={canvasThemes.dark} onConfigChange={() => {}} />);
-        expect(controls).toContain("分辨率");
+        expect(controls).toContain("清晰度");
         expect(controls).toContain('min="1"');
     }
     expect(modelCompatibilityError(config, config.model, { capability: "video", videoSeconds: "1" })).toBe("");
@@ -70,7 +70,7 @@ test("a missing or invalid directory keeps a previous version but never invents 
     expect(modelCapabilityConfigFor(config, config.model).videoCapabilitiesUnavailable).toBeUndefined();
     expect(modelCompatibilityError(config, config.model, { capability: "video" })).toBe("");
     const html = renderToStaticMarkup(<VideoSettingsPanel config={config} theme={canvasThemes.dark} onConfigChange={() => {}} />);
-    expect(html).toContain("分辨率");
+    expect(html).toContain("清晰度");
     const attachments = [{ id: "old-image", type: "image/png", name: "original.png", url: "https://storage.example/original.png" }];
     const references = [{ id: "old-image", attachmentId: "old-image", label: "原图", kind: "image" as const }];
     const kept = reconcileCreationAttachmentLimit(attachments, references, creationReferenceLimitsFor("video", modelCapabilityConfigFor(config, config.model), { videoReferencesDeclared: false }));

@@ -549,7 +549,7 @@ export function CanvasNodePromptPanel({ projectId, node, isRunning, onPromptChan
                                 onConfigChange(node.id, patch);
                             }}
                             capability={mode}
-                            requirements={resolvedRequirements}
+                            requirements={mode === "video" && getTeamCanvasSession() ? undefined : resolvedRequirements}
                             onMissingConfig={() => navigateToSettings({ section: "channels", continueCreation: true })}
                             variant="creation"
                             showConfiguredModelName

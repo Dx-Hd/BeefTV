@@ -204,15 +204,22 @@ func (g *TeamPricingGuard) CheckSpec(ctx context.Context, config Config, spec *p
 		return err
 	}
 	_, modelID := modelcatalog.SplitModelKey(charge.ModelKey)
-	if charge.Status != "reserved" || config.CredentialRef != "" || providerpreset.IsBeefTVEndpoint(config.BaseURL) || config.Model != modelID || spec == nil || spec.Method != http.MethodPost || strings.TrimSpace(spec.ContentType) != "application/json" || len(spec.Files) != 0 {
-		return errTeamPricingMismatch
-	}
-	raw, err := json.Marshal(spec.Body)
-	if err != nil {
+	if charge.Status != "reserved" || config.CredentialRef != "" || providerpreset.IsBeefTVEndpoint(config.BaseURL) || config.Model != modelID || spec == nil || spec.Method != http.MethodPost {
 		return errTeamPricingMismatch
 	}
 	var body map[string]any
-	if json.Unmarshal(raw, &body) != nil || body["model"] != modelID {
+	if charge.Kind == "video" && config.InterfaceType == string(model.ChannelInterfaceNewAPIVideo) {
+		body = openAIVideoPricingBody(spec)
+	} else {
+		if strings.TrimSpace(spec.ContentType) != "application/json" || len(spec.Files) != 0 {
+			return errTeamPricingMismatch
+		}
+		raw, err := json.Marshal(spec.Body)
+		if err != nil || json.Unmarshal(raw, &body) != nil {
+			return errTeamPricingMismatch
+		}
+	}
+	if body["model"] != modelID {
 		return errTeamPricingMismatch
 	}
 	if charge.Kind == "audio" {
@@ -259,7 +266,8 @@ func (g *TeamPricingGuard) CheckSpec(ctx context.Context, config Config, spec *p
 		}
 		return nil
 	}
-	if charge.Kind != "video" || config.InterfaceType != "newapi-channel-2" || spec.Path != "/v1/video/generations" || body["generate_audio"] != charge.GenerateAudio {
+	path := teamDirectVideoPath(model.ChannelInterfaceType(config.InterfaceType))
+	if charge.Kind != "video" || path == "" || spec.Path != path || body["generate_audio"] != charge.GenerateAudio {
 		return errTeamPricingMismatch
 	}
 	for key := range body {

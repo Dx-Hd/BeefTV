@@ -147,6 +147,15 @@ func TestImageAndVideoAdaptersMapProviderShapes(t *testing.T) {
 			if create.Path != tc.path {
 				t.Fatalf("create path = %q, want %q", create.Path, tc.path)
 			}
+			if tc.id == "newapi-channel-2" {
+				if !adapter.Metadata().RequiresPublicMediaURLs {
+					t.Fatal("newapi-channel-2 builtin must declare RequiresPublicMediaURLs")
+				}
+				body, _ := create.Body.(map[string]any)
+				if value, ok := body["generate_audio"].(bool); !ok || value {
+					t.Fatalf("newapi-channel-2 generate_audio = %#v, want false", body["generate_audio"])
+				}
+			}
 			if tc.poll != "" {
 				poll, err := adapter.BuildPoll(context.Background(), PollContext{Model: tc.request.Model, TaskID: "video-1"})
 				if err != nil {

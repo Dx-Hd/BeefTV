@@ -1,9 +1,10 @@
 import { Alert, Button } from "antd";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useState, type ComponentType } from "react";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
 
 import { APP_STATE_STORE_NAME, localForageInstance } from "@/lib/localforage-storage";
+import { isSettingsPath } from "@/lib/settings-navigation";
 import { getActiveUserScope, onStorageNamespaceChange, setWorkspaceStorageScope } from "@/lib/user-scope";
 import { isEmbeddedRuntime } from "@/lib/embedded-runtime";
 import "@/lib/plugins/builtin/ai-art-critique";
@@ -28,7 +29,18 @@ async function acquireCanvasLock(key: string) {
 }
 
 function TeamCanvasWatch({ session }: { session: TeamCanvasSession }) {
+    const navigate = useNavigate();
     const [namespaceVersion, setNamespaceVersion] = useState(0);
+    useEffect(() => {
+        const openSettings = (event: Event) => {
+            const to = (event as CustomEvent<{ to?: string }>).detail?.to;
+            if (!isSettingsPath(to)) return;
+            event.preventDefault();
+            navigate(to);
+        };
+        window.addEventListener("workspace:navigate", openSettings);
+        return () => window.removeEventListener("workspace:navigate", openSettings);
+    }, [navigate]);
     useEffect(() => onStorageNamespaceChange(() => setNamespaceVersion((version) => version + 1)), []);
     useEffect(() => {
         const controller = new AbortController();
@@ -71,6 +83,8 @@ function TeamCanvasWatch({ session }: { session: TeamCanvasSession }) {
 
 function TeamCanvasExit({ session }: { session: TeamCanvasSession }) {
     const navigate = useNavigate();
+    const { pathname, search } = useLocation();
+    const settings = isSettingsPath(pathname + search) ? pathname + search : undefined;
     const [error, setError] = useState("");
     useEffect(() => {
         let cancelled = false;
@@ -80,12 +94,12 @@ function TeamCanvasExit({ session }: { session: TeamCanvasSession }) {
             ]);
             if (session.auth.member.role !== "viewer") await syncLocalCanvasProjectToBackend(session.canvasId);
             await flushCanvasStorePersistence();
-            if (!cancelled) window.parent.postMessage({ type: "dxtv-team-canvas-close" }, window.location.origin);
+            if (!cancelled) window.parent.postMessage({ type: "dxtv-team-canvas-close", settings }, window.location.origin);
         })().catch((cause: unknown) => {
             if (!cancelled) setError(cause instanceof Error ? cause.message : "画布保存未完成，请返回画布重试");
         });
         return () => { cancelled = true; };
-    }, [session]);
+    }, [session, settings]);
     return <div className="team-member-page"><div className="team-member-card team-member-form">
         {error ? <><Alert type="error" showIcon title="画布保存未完成" description={error} /><Button onClick={() => navigate(`/canvas/${encodeURIComponent(session.canvasId)}${session.auth.member.role === "viewer" ? "?readonly=1" : ""}`)}>返回画布</Button></> : "正在保存画布…"}
     </div></div>;
@@ -164,8 +178,11 @@ export function TeamCanvasFrame({ auth, id }: { auth: TeamSession; id: string })
     if (!page || !session) return <main className="team-member-page"><div className="team-member-card">正在打开团队画布…</div></main>;
     const Page = page;
     const canvasRoute = `/canvas/${encodeURIComponent(id)}${session.auth.member.role === "viewer" ? "?readonly=1" : ""}`;
-    return <QueryClientProvider client={queryClient}><TeamCanvasWatch session={session} /><MemoryRouter initialEntries={["/team", canvasRoute]} initialIndex={1}><Routes>
-        <Route path="/canvas/:id" element={<div className="app-user-workspace app-spatial-workspace h-dvh overflow-hidden"><Page /></div>} />
-        <Route path="*" element={<TeamCanvasExit session={session} />} />
-    </Routes></MemoryRouter></QueryClientProvider>;
+    return <QueryClientProvider client={queryClient}><MemoryRouter initialEntries={["/team", canvasRoute]} initialIndex={1}>
+        <TeamCanvasWatch session={session} />
+        <Routes>
+            <Route path="/canvas/:id" element={<div className="app-user-workspace app-spatial-workspace h-dvh overflow-hidden"><Page /></div>} />
+            <Route path="*" element={<TeamCanvasExit session={session} />} />
+        </Routes>
+    </MemoryRouter></QueryClientProvider>;
 }
