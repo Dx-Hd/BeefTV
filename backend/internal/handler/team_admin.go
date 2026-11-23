@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -153,31 +152,7 @@ func RegisterTeamAdminRoutes(r gin.IRouter, owners workspaceOwners, service *tea
 		}
 		ok(c, charge)
 	})
-	r.PUT("/teams/:teamId/members/:memberId/point-limit", func(c *gin.Context) {
-		actor, allowed := admin(c)
-		if !allowed {
-			return
-		}
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
-		var req struct {
-			Limit    json.RawMessage `json:"limit"`
-			Revision *int64          `json:"revision"`
-		}
-		if c.ShouldBindJSON(&req) != nil || req.Revision == nil || len(req.Limit) == 0 {
-			failTeam(c, team.ErrInvalid)
-			return
-		}
-		var limit *int64
-		if json.Unmarshal(req.Limit, &limit) != nil {
-			failTeam(c, team.ErrInvalid)
-			return
-		}
-		if err := service.SetMemberPointLimit(c.Param("teamId"), c.Param("memberId"), actor, limit, *req.Revision); err != nil {
-			failTeam(c, err)
-			return
-		}
-		ok(c, gin.H{"updated": true})
-	})
+	registerTeamPointWrites(r.Group("/teams/:teamId"), service, localPointActor(admin, service))
 	r.GET("/teams/:teamId/points/usage", func(c *gin.Context) {
 		actor, allowed := admin(c)
 		if !allowed {
@@ -201,28 +176,6 @@ func RegisterTeamAdminRoutes(r gin.IRouter, owners workspaceOwners, service *tea
 			return
 		}
 		ok(c, account)
-	})
-	r.POST("/teams/:teamId/points/grants", func(c *gin.Context) {
-		actor, allowed := admin(c)
-		if !allowed {
-			return
-		}
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
-		var req struct {
-			OperationID string `json:"operationId"`
-			Amount      int64  `json:"amount"`
-			Note        string `json:"note"`
-		}
-		if c.ShouldBindJSON(&req) != nil {
-			failTeam(c, team.ErrInvalid)
-			return
-		}
-		event, account, err := service.GrantPoints(c.Param("teamId"), actor, req.OperationID, req.Amount, req.Note)
-		if err != nil {
-			failTeam(c, err)
-			return
-		}
-		ok(c, gin.H{"event": event, "account": account})
 	})
 	r.GET("/teams/:teamId/members", func(c *gin.Context) {
 		actor, allowed := admin(c)

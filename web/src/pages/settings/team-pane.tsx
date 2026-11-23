@@ -2,18 +2,15 @@ import { Alert, App, Button, Checkbox, Input, InputNumber, Modal, Select, Switch
 import { useEffect, useRef, useState } from "react";
 
 import { PageHeader } from "@/components/layout/workspace-page";
-import { APP_STATE_STORE_NAME, localForageInstance } from "@/lib/localforage-storage";
+import { MemberLimitEditor } from "@/components/team/member-point-limit-editor";
+import { getTeamAccountSession } from "@/services/team-account-session";
 import { scopedStorageKey } from "@/lib/user-scope";
 import { ApiError } from "@/services/api/request";
-import { createGroup, createTeam, deleteGroup, formatTeamPointUsage, getTeamEntry, getTeamGenerationCosts, getTeamPoints, getTeamPointUsage, grantTeamPoints, inviteMember, listGroups, listInvitations, listMembers, listTeams, renameGroup, resolveTeamGeneration, revokeInvitation, setGroupMember, setTeamMemberPointLimit, updateMember, type Team, type TeamEntry, type TeamGenerationCost, type TeamGroup, type TeamGroupLink, type TeamInvitation, type TeamMember, type TeamPoints, type TeamPointUsage, type TeamRole } from "@/services/api/team";
+import { createGroup, createTeam, deleteGroup, formatTeamPointUsage, teamPointEventLabel, getTeamEntry, getTeamGenerationCosts, getTeamPoints, getTeamPointUsage, grantTeamPoints, inviteMember, listGroups, listInvitations, listMembers, listTeams, renameGroup, resolveTeamGeneration, revokeInvitation, setGroupMember, setTeamMemberPointLimit, updateMember, type Team, type TeamEntry, type TeamGenerationCost, type TeamGroup, type TeamGroupLink, type TeamInvitation, type TeamMember, type TeamPoints, type TeamPointUsage, type TeamRole } from "@/services/api/team";
 import { SystemAccountPermissions } from "@/components/team/system-account-permissions";
-import { listPendingGrants, removePendingGrant, savePendingGrant, type PendingGrant } from "./team-points-grant-journal";
+import type { PendingGrant } from "./team-points-grant-journal";
+import { pendingTeamGrants, submitTeamGrant } from "./team-point-grant";
 
-async function withGrantLock<T>(key: string, action: () => Promise<T>): Promise<T> {
-    if (!navigator.locks) throw new Error("当前浏览器不支持安全积分操作锁。");
-    return navigator.locks.request(`team-points-grant:${key}`, action);
-}
-const grantJournal = localForageInstance(APP_STATE_STORE_NAME);
 const roles = [{ value: "admin", label: "管理员" }, { value: "editor", label: "编辑成员" }, { value: "viewer", label: "查看成员" }];
 const roleLabel = (role: TeamRole) => roles.find(item => item.value === role)?.label || role;
 const costLabel = (micros: number) => (micros / 1_000_000).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 6 });
@@ -60,7 +57,7 @@ export function TeamPane() {
 
     useEffect(() => {
         let active = true;
-        void withGrantLock(journalKey.current, () => listPendingGrants(grantJournal, journalKey.current)).then(saved => {
+        void pendingTeamGrants(journalKey.current).then(saved => {
             if (!active) return;
             if (saved[0]) {
                 pendingGrant.current = saved[0]; setTeamId(saved[0].teamId); setAmount(saved[0].amount); setUncertainGrant(true);
@@ -143,26 +140,8 @@ export function TeamPane() {
             if (next) setTeamId(next.teamId);
         };
         try {
-            await withGrantLock(journalKey.current, async () => {
-                const outstanding = await listPendingGrants(grantJournal, journalKey.current);
-                if (!pending && outstanding.length) {
-                    adopt(outstanding[0]);
-                    throw new Error("另一个窗口有未确认的积分发放，请先核对原操作。");
-                }
-                await savePendingGrant(grantJournal, journalKey.current, attempt);
-                pendingGrant.current = attempt;
-                try {
-                    await grantTeamPoints(attempt.teamId, attempt.operationId, attempt.amount, "");
-                } catch (cause) {
-                    if (!pending && cause instanceof ApiError && [400, 403].includes(cause.status || 0)) {
-                        await removePendingGrant(grantJournal, journalKey.current, attempt);
-                        adopt((await listPendingGrants(grantJournal, journalKey.current))[0]);
-                    } else adopt(attempt);
-                    throw cause;
-                }
-                await removePendingGrant(grantJournal, journalKey.current, attempt);
-                adopt((await listPendingGrants(grantJournal, journalKey.current))[0]);
-            });
+            await submitTeamGrant(journalKey.current, attempt, Boolean(pending),
+                grant => grantTeamPoints(grant.teamId, grant.operationId, grant.amount, "", getTeamAccountSession()?.user.id), adopt);
             message.success("积分已发放"); reload();
         } catch (cause) {
             if (pendingGrant.current) setUncertainGrant(true);
@@ -171,7 +150,7 @@ export function TeamPane() {
     };
 
     const changeLimit = (memberId: string, usage: TeamPointUsage, limit: number | null) => run(async () => {
-        try { await setTeamMemberPointLimit(teamId, memberId, limit, usage.limitRevision); }
+        try { await setTeamMemberPointLimit(teamId, memberId, limit, usage.limitRevision, getTeamAccountSession()?.user.id); }
         catch (cause) {
             if (cause instanceof ApiError && cause.status === 409) { reload(); throw cause; }
             if (!(cause instanceof ApiError) || !cause.status || cause.status >= 500) {
@@ -232,7 +211,7 @@ export function TeamPane() {
                         <Button type="primary" loading={busy} disabled={!journalReady} onClick={() => void grant()}>{uncertainGrant ? "核对并重试" : "发放积分"}</Button>
                     </div>
                     {uncertainGrant ? <Alert type="warning" showIcon title="上次发放结果待确认，请使用“核对并重试”，不要重复创建发放。" /> : null}
-                    {points?.events.length ? <ul className="space-y-1">{points.events.map(event => <li key={event.id}>{({ grant: "发放", reserve: "预留", settled: "结算", refunded: "退还", limit: "成员上限调整" } as Record<string, string>)[event.kind] || event.kind}{event.amount ? ` ${event.amount > 0 ? "+" : ""}${event.amount} 积分` : ""} · {new Date(event.createdAt).toLocaleString()}{event.note ? ` · 依据：${event.note}` : ""}</li>)}</ul> : null}
+                    {points?.events.length ? <ul className="space-y-1">{points.events.map(event => <li key={event.id}>{teamPointEventLabel(event.kind)}{event.amount ? ` ${event.amount > 0 ? "+" : ""}${event.amount} 积分` : ""} · {new Date(event.createdAt).toLocaleString()}{event.note ? ` · 依据：${event.note}` : ""}</li>)}</ul> : null}
                 </section>
                 <section className="space-y-3" aria-label="生成成本">
                     <h2>生成成本</h2>
@@ -271,10 +250,4 @@ export function TeamPane() {
             </Modal>
         </div>
     </div>;
-}
-
-function MemberLimitEditor({ name, usage, busy, onSave }: { name: string; usage: TeamPointUsage; busy: boolean; onSave: (limit: number | null) => Promise<void> }) {
-    const [value, setValue] = useState<number | null>(usage.limit);
-    useEffect(() => setValue(usage.limit), [usage.limit, usage.limitRevision]);
-    return <details><summary>管理{name}积分上限</summary><div className="space-y-2"><p>累计上限包含已结算和待结算积分，退还后释放额度；不设上限时仍受团队余额限制。</p><div className="flex flex-wrap items-center gap-2"><InputNumber aria-label={`${name}累计积分上限`} min={0} max={Number.MAX_SAFE_INTEGER} precision={0} value={value} disabled={busy} onChange={setValue} /><Button size="small" disabled={busy || value === null || !Number.isSafeInteger(value) || value < 0} onClick={() => void onSave(value)}>保存上限</Button><Button size="small" disabled={busy || usage.limit === null} onClick={() => void onSave(null)}>取消上限</Button></div></div></details>;
 }

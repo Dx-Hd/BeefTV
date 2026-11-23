@@ -33,8 +33,9 @@ const (
 )
 
 type Principal struct {
-	WorkspaceID string
-	MemberID    string
+	WorkspaceID    string
+	MemberID       string
+	pointAccountID string
 }
 
 type Service struct {

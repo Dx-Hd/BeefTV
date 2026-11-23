@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Coins, Settings2, Users } from "lucide-react";
 
-import { systemSettingsHref, systemSettingsTitles, teamManagementPath } from "@/lib/hosted-system-config";
+import { systemSettingsHref, systemSettingsTitles, teamManagementPath, teamPointManagementPath } from "@/lib/hosted-system-config";
 import { appQueryClient } from "@/lib/query-client";
 import { personalAccountId } from "@/services/api/request";
 import type { TeamMember } from "@/services/api/team";
@@ -20,6 +20,9 @@ export function useHostedManagementLinks(member?: TeamMember) {
     const account = !member || data?.teams.some(t => t.active && t.teamId === member.teamId && t.memberId === member.id) ? data : undefined;
     const canManageTeam = member?.role === "admin" || canManageAccountTeams(account);
     const links = canManageTeam ? [{ id: "hosted:team", title: "团队管理", to: teamManagementPath, icon: Users, reloadDocument: true }] : [];
+    if (account?.user.isSuperAdmin) {
+        links.push({ id: "hosted:team-points", title: "团队积分", to: teamPointManagementPath, icon: Coins, reloadDocument: true });
+    }
     for (const section of ["channels", "points"] as const) {
         if (hasSystemConfigPermission(account, section)) {
             links.push({ id: `hosted:${section}`, title: systemSettingsTitles[section], to: systemSettingsHref(section), icon: section === "channels" ? Settings2 : Coins, reloadDocument: true });

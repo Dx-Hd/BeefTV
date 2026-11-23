@@ -134,6 +134,10 @@ func (s *Service) SetMemberPointLimit(teamID, memberID string, principal Princip
 		return ErrInvalid
 	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
+		actorID, authErr := principal.pointAdministrator(tx)
+		if authErr != nil {
+			return authErr
+		}
 		if _, err := authorize(tx, teamID, principal, RoleAdmin); err != nil {
 			return err
 		}
@@ -183,7 +187,7 @@ func (s *Service) SetMemberPointLimit(teamID, memberID string, principal Princip
 		if limit != nil {
 			note = fmt.Sprintf("成员 %s 的累计生成积分上限设为 %d", memberID, *limit)
 		}
-		return tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: teamID, OperationID: "member-limit:" + kernel.NewID(), ActorID: principal.WorkspaceID, Kind: "limit", Note: note}).Error
+		return tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: teamID, OperationID: "member-limit:" + kernel.NewID(), ActorID: actorID, Kind: "limit", Note: note}).Error
 	})
 }
 
@@ -313,13 +317,13 @@ func (s *Service) GrantPoints(teamID string, principal Principal, operationID st
 	if operationID == "" || len(operationID) > 128 || strings.IndexFunc(operationID, unicode.IsControl) >= 0 || utf8.RuneCountInString(note) > 200 || strings.IndexFunc(note, unicode.IsControl) >= 0 || amount <= 0 || amount > maxPoints {
 		return model.TeamPointEvent{}, model.TeamPointAccount{}, ErrInvalid
 	}
-	actorID := principal.MemberID
-	if actorID == "" {
-		actorID = principal.WorkspaceID
-	}
 	var event model.TeamPointEvent
 	var account model.TeamPointAccount
 	err := s.db.Transaction(func(tx *gorm.DB) error {
+		actorID, authErr := principal.pointAdministrator(tx)
+		if authErr != nil {
+			return authErr
+		}
 		if _, err := authorize(tx, teamID, principal, RoleAdmin); err != nil {
 			return err
 		}

@@ -87,6 +87,25 @@ func accountOriginAllowed(r *http.Request) bool {
 	return strings.EqualFold(parsed.Scheme, scheme) && strings.EqualFold(parsed.Host, r.Host)
 }
 
+func requestTeamAccount(c *gin.Context, service *team.Service) (model.TeamUser, string, bool) {
+	token, fromCookie := accountSessionToken(c.Request)
+	if fromCookie && !accountOriginAllowed(c.Request) {
+		failTeam(c, team.ErrForbidden)
+		return model.TeamUser{}, "", false
+	}
+	user, err := service.AuthenticateAccount(token)
+	if err != nil {
+		failTeam(c, err)
+		return model.TeamUser{}, "", false
+	}
+	binding := c.GetHeader("X-DXTV-Account")
+	if (binding != "" && binding != user.ID) || (fromCookie && binding == "" && c.Request.Method != http.MethodGet) {
+		fail(c, http.StatusConflict, errors.New("账号已切换，请刷新页面"))
+		return model.TeamUser{}, "", false
+	}
+	return user, token, true
+}
+
 func requiredSystemConfigPermission(method, path string) string {
 	if permission := hostedSystemConfigPermission(method, path); permission == "points" && strings.HasPrefix(path, "/api/settings/") {
 		return permission

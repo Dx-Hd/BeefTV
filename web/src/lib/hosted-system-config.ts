@@ -1,5 +1,6 @@
 export const systemSettingsPath = "/system-settings";
 export const teamManagementPath = "/team#team-management";
+export const teamPointManagementPath = "/team?manage=points";
 
 export type SystemSettingsSection = "channels" | "points";
 

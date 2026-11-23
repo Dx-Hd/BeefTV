@@ -9,6 +9,8 @@ export type TeamGroup = { id: string; teamId: string; name: string };
 export type TeamGroupLink = { groupId: string; memberId: string };
 export type TeamPoints = { account: { teamId: string; balance: number }; events: { id: string; operationId: string; amount: number; kind: string; note: string; createdAt: string }[] };
 export type TeamPointUsage = { memberId: string; limit: number | null; limitRevision: number; settled: number; reserved: number; refunded: number; settledCapped: boolean; reservedCapped: boolean; refundedCapped: boolean };
+const pointEventLabels: Record<string, string> = { grant: "发放", reserve: "预留", settled: "结算", refunded: "退还", limit: "成员上限调整" };
+export const teamPointEventLabel = (kind: string) => pointEventLabels[kind] || kind;
 export const formatTeamPointUsage = (usage: TeamPointUsage) => `已结算 ${usage.settledCapped ? "≥" : ""}${usage.settled} · 待结算 ${usage.reservedCapped ? "≥" : ""}${usage.reserved} · 已退还 ${usage.refundedCapped ? "≥" : ""}${usage.refunded} 积分${usage.limit == null ? "" : ` · 累计上限 ${usage.limit} 积分`}`;
 export type TeamGenerationCost = { charge: { id: string; taskId: string; kind: "image" | "video" | "audio" | "text" | "transcription" | "upscale" | "art-critique"; modelKey: string; resolution: string; aspectRatio?: string; generateAudio?: boolean; quality?: string; audioVoice?: string; audioFormat?: string; textCharacters?: number; durationMs: number; points: number; status: string; createdAt: string }; apiCostMicros: number | null; apiCostMicrosPerSecond: number | null; imageReference?: boolean; referenceImages?: number; taskStatus: string; reviewable: boolean };
 
@@ -28,7 +30,7 @@ export const deleteGroup = (id: string, groupId: string) => http.delete(`${base(
 export const setGroupMember = (id: string, groupId: string, memberId: string, present: boolean) => http.put(`${base(id)}/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`, { present });
 export const getTeamPoints = (id: string, signal?: AbortSignal) => http.get<TeamPoints>(`${base(id)}/points`, { signal });
 export const getTeamPointUsage = (id: string, signal?: AbortSignal) => http.get<TeamPointUsage[]>(`${base(id)}/points/usage`, { signal });
-export const setTeamMemberPointLimit = (id: string, memberId: string, limit: number | null, revision: number) => http.put(`${base(id)}/members/${encodeURIComponent(memberId)}/point-limit`, { limit, revision });
+export const setTeamMemberPointLimit = (id: string, memberId: string, limit: number | null, revision: number, accountId?: string) => http.put(`${base(id)}/members/${encodeURIComponent(memberId)}/point-limit`, { limit, revision }, accountId ? { headers: { "X-DXTV-Account": accountId } } : {});
 export const getTeamGenerationCosts = (id: string, offset: number, signal?: AbortSignal) => http.get<TeamGenerationCost[]>(`${base(id)}/generation-costs`, { params: { offset }, signal });
 export const resolveTeamGeneration = (id: string, chargeId: string, status: "settled" | "refunded", note: string) => http.post(`${base(id)}/generation-costs/${encodeURIComponent(chargeId)}/resolution`, { status, note });
-export const grantTeamPoints = (id: string, operationId: string, amount: number, note: string) => http.post<{ account: TeamPoints["account"] }>(`${base(id)}/points/grants`, { operationId, amount, note });
+export const grantTeamPoints = (id: string, operationId: string, amount: number, note: string, accountId?: string) => http.post<{ account: TeamPoints["account"] }>(`${base(id)}/points/grants`, { operationId, amount, note }, accountId ? { headers: { "X-DXTV-Account": accountId } } : {});

@@ -2,7 +2,7 @@ import { probeMediaMetadata } from "@/lib/media-metadata";
 import type { GenerationFailureDiagnostics } from "@/lib/generation-error";
 import type { TaskOutcome } from "@/lib/task-outcome";
 import { http } from "@/services/api/request";
-import type { TeamGroup, TeamGroupLink, TeamInvitation, TeamMember, TeamPoints, TeamPointUsage, TeamRole } from "@/services/api/team";
+import type { Team, TeamGroup, TeamGroupLink, TeamInvitation, TeamMember, TeamPoints, TeamPointUsage, TeamRole } from "@/services/api/team";
 import type { CanvasConnection, CanvasNodeData } from "@/types/canvas";
 
 export type SystemConfigPermissionKey = "channels" | "storage" | "points" | "agents";
@@ -34,6 +34,18 @@ export type TeamGenerationBatchRequest = { operationId: string; canvasId: string
 export type TeamGenerationBatchResult = { charges: TeamGenerationCharge[]; points: number; replayed: boolean };
 
 const config = (session: string, signal?: AbortSignal, accountId?: string) => ({ headers: { ...(session ? { Authorization: `Bearer ${session}` } : {}), ...(accountId ? { "X-DXTV-Account": accountId } : {}) }, signal });
+
+export type TeamPointAdministration = TeamPoints & { members: TeamMember[]; usage: TeamPointUsage[] };
+const pointAdminTeams = "/team/account/point-admin/teams";
+const teamPointAdminPath = (teamId: string) => `${pointAdminTeams}/${encodeURIComponent(teamId)}`;
+export const listPointAdminTeams = (accountId: string, signal?: AbortSignal) =>
+    http.get<Team[]>(pointAdminTeams, config("", signal, accountId));
+export const readTeamPointAdministration = (accountId: string, teamId: string, signal?: AbortSignal) =>
+    http.get<TeamPointAdministration>(teamPointAdminPath(teamId), config("", signal, accountId));
+export const grantAccountTeamPoints = (accountId: string, teamId: string, operationId: string, amount: number) =>
+    http.post<{ account: TeamPoints["account"] }>(`${teamPointAdminPath(teamId)}/points/grants`, { operationId, amount }, config("", undefined, accountId));
+export const setAccountMemberPointLimit = (accountId: string, teamId: string, memberId: string, limit: number | null, revision: number) =>
+    http.put(`${teamPointAdminPath(teamId)}/members/${encodeURIComponent(memberId)}/point-limit`, { limit, revision }, config("", undefined, accountId));
 
 export const joinTeam = (invitation: string, login: string, displayName: string, password: string) =>
     http.post<TeamSession>("/team/join", { invitation, login, displayName, password });

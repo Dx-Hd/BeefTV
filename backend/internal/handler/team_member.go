@@ -137,21 +137,8 @@ func TeamMemberHandler(service *team.Service, estimates *points.Service, workspa
 	})
 	accountAPI := router.Group("/api/team/account")
 	accountAPI.Use(func(c *gin.Context) {
-		value, fromCookie := accountSessionToken(c.Request)
-		if fromCookie && !accountOriginAllowed(c.Request) {
-			failTeam(c, team.ErrForbidden)
-			c.Abort()
-			return
-		}
-		user, err := service.AuthenticateAccount(value)
-		if err != nil {
-			failTeam(c, err)
-			c.Abort()
-			return
-		}
-		binding := c.GetHeader("X-DXTV-Account")
-		if (binding != "" && binding != user.ID) || (fromCookie && binding == "" && c.Request.Method != http.MethodGet) {
-			fail(c, http.StatusConflict, errors.New("账号已切换，请刷新页面"))
+		user, value, valid := requestTeamAccount(c, service)
+		if !valid {
 			c.Abort()
 			return
 		}
@@ -161,6 +148,7 @@ func TeamMemberHandler(service *team.Service, estimates *points.Service, workspa
 	})
 	accountUser := func(c *gin.Context) model.TeamUser { return c.MustGet("team-user").(model.TeamUser) }
 	accountToken := func(c *gin.Context) string { return c.MustGet("team-account-token").(string) }
+	registerAccountPointAdministration(accountAPI, service, ownerWorkspaceID)
 	accountAPI.GET("/me", func(c *gin.Context) {
 		user := accountUser(c)
 		teams, err := service.AccountTeams(user.ID)

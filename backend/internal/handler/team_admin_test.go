@@ -121,6 +121,50 @@ func TestTeamAdministrationRequiresTrustedLocalOwner(t *testing.T) {
 	if result := request("POST", path, resolution, "127.0.0.1:4000", trusted, false); result.Code != http.StatusOK || !strings.Contains(result.Body.String(), `"status":"refunded"`) {
 		t.Fatalf("owner review: %d %s", result.Code, result.Body.String())
 	}
+	t.Run("account-enforced ledger writes", func(t *testing.T) {
+		t.Setenv("CANVAS_REQUIRE_ACCOUNT_FOR_ADMIN", "true")
+		if err := db.AutoMigrate(&model.TeamUser{}, &model.TeamUserSession{}, &model.SystemSetting{}); err != nil {
+			t.Fatal(err)
+		}
+		accounts := team.New(db)
+		founder, founderToken, err := accounts.Register("point-owner", "发放账号", "local-qa-passphrase")
+		if err != nil {
+			t.Fatal(err)
+		}
+		other, err := accounts.AdminCreateAccountUser(founder.ID, "point-manager", "定价账号", "local-qa-passphrase")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = accounts.UpdateSystemPermissionUser(founder.ID, other.ID, []string{"points"}); err != nil {
+			t.Fatal(err)
+		}
+		_, otherToken, err := accounts.AccountLogin("point-manager", "local-qa-passphrase")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, check := range []struct {
+			token, id string
+			want      int
+		}{
+			{"", "", http.StatusUnauthorized}, {otherToken, other.ID, http.StatusForbidden}, {founderToken, founder.ID, http.StatusOK},
+		} {
+			headers := map[string]string{"X-Test-Trusted": "yes"}
+			if check.token != "" {
+				headers["Authorization"] = "Bearer " + check.token
+				headers["X-DXTV-Account"] = check.id
+			}
+			resp := request("POST", "/api/teams/"+envelope.Data.ID+"/points/grants", `{"amount":3,"operationId":"legacy-super-only"}`, "127.0.0.1:4000", headers, false)
+			if resp.Code != check.want {
+				t.Fatalf("grant: got %d, want %d", resp.Code, check.want)
+			}
+			if check.want != http.StatusOK {
+				resp = request("PUT", limitPath, `{"limit":2,"revision":0}`, "127.0.0.1:4000", headers, false)
+				if resp.Code != check.want {
+					t.Fatalf("limit: got %d, want %d", resp.Code, check.want)
+				}
+			}
+		}
+	})
 	owners.role = model.UserRoleUser
 	response = request("GET", "/api/teams", "", "127.0.0.1:4000", trusted, false)
 	if response.Code != http.StatusForbidden {

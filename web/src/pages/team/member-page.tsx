@@ -2,9 +2,10 @@ import { Alert, App, Button, Input } from "antd";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { ApiError } from "@/services/api/request";
-import { systemSettingsPath } from "@/lib/hosted-system-config";
+import { systemSettingsPath, teamPointManagementPath } from "@/lib/hosted-system-config";
+import { TeamPointAdministrationPage } from "./team-point-administration-page";
 import { assignTeamCanvasProject, createAccountTeam, createTeamAsset, createTeamCanvas, createTeamProject, deleteTeamCanvas, deleteTeamProject, editTeamAsset, enterAccountTeam, joinAccountTeam, joinTeam, loginTeam, loginTeamAccount, logoutTeam, logoutTeamAccount, readTeamMedia, registerTeamAccount, renameTeamProject, teamAccountMe, teamAsset, teamAssets, teamCanvas, teamCanvases, teamMedia, teamPoints, teamPointUsage, teamProjects, uploadTeamMedia, type TeamAccountSession, type TeamAccountTeam, type TeamAsset, type TeamCanvas, type TeamMedia, type TeamProject, type TeamSession } from "@/services/api/team-member";
-import { formatTeamPointUsage, type TeamPoints, type TeamPointUsage } from "@/services/api/team";
+import { formatTeamPointUsage, teamPointEventLabel, type TeamPoints, type TeamPointUsage } from "@/services/api/team";
 import { canManageAccountTeams, hasAccountSession, hasSystemConfigPermission, markAccountSession, setTeamAccountSession, useTeamAccountSession } from "@/services/team-account-session";
 import { AdminCreateUserModal } from "@/components/team/admin-create-user-modal";
 import { SystemAccountPermissions } from "@/components/team/system-account-permissions";
@@ -105,7 +106,10 @@ export default function TeamMemberPage({ standalone = false }: { standalone?: bo
         else { setMode("login"); setError("登录已失效，请重新登录。"); }
     }, [account]);
     if (restoring) return <main className="team-member-page team-member-auth"><div className="team-member-card team-member-login">正在恢复账号…</div></main>;
-    if (auth) return <TeamDashboard key={auth.member.id} auth={auth} onLeave={() => void leaveTeam()} onExpired={expired} />;
+    if (auth) return <TeamDashboard key={auth.member.id} auth={auth} pointManager={standalone && account?.user.isSuperAdmin === true} onLeave={() => void leaveTeam()} onExpired={expired} />;
+    if (account && standalone && new URLSearchParams(window.location.search).get("manage") === "points") {
+        return <TeamPointAdministrationPage key={account.user.id} account={account} />;
+    }
     if (account) return <TeamAccountHome account={account} standalone={standalone} onEntered={next => { setAuth(next); setError(""); }} onLeave={() => void leaveAccount()} onExpired={() => { markAccountSession(false); setAccount(undefined); setMode("account-login"); setPassword(""); setError("账号登录已失效，请重新登录。"); }} />;
 
     const accountMode = mode === "account-login" || mode === "register";
@@ -203,6 +207,7 @@ function TeamAccountHome({ account, standalone, onEntered, onLeave, onExpired }:
             {notice ? <Alert type="success" showIcon title={notice} /> : null}
             <Button type="primary" href={`/?account=${encodeURIComponent(account.user.id)}`} disabled={busy} block>进入个人工作台</Button>
             {standalone && (hasSystemConfigPermission(account, "channels") || hasSystemConfigPermission(account, "points")) && <Button href={systemSettingsPath} disabled={busy} block>系统配置</Button>}
+            {standalone && account.user.isSuperAdmin && <Button href={teamPointManagementPath} disabled={busy} block>团队积分</Button>}
             {account.user.isSuperAdmin ? <Button disabled={busy} onClick={() => setCreateUserOpen(true)} block>开通成员账号</Button> : null}
             {standalone && account.user.isSuperAdmin ? <Button disabled={busy} onClick={() => setPermissionsOpen(true)} block>账号权限</Button> : null}
             <section className="team-member-form" id="team-management" aria-label="我的团队">
@@ -238,7 +243,7 @@ function TeamAccountHome({ account, standalone, onEntered, onLeave, onExpired }:
     </main>;
 }
 
-function TeamDashboard({ auth, onLeave, onExpired }: { auth: TeamSession; onLeave: () => void; onExpired: () => void }) {
+function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamSession; pointManager: boolean; onLeave: () => void; onExpired: () => void }) {
     const { modal } = App.useApp();
     const [points, setPoints] = useState<TeamPoints>();
     const [usage, setUsage] = useState<TeamPointUsage[]>([]);
@@ -505,9 +510,10 @@ function TeamDashboard({ auth, onLeave, onExpired }: { auth: TeamSession; onLeav
             {auth.member.role === "admin" ? <TeamMemberAdmin auth={auth} usage={usage} onExpired={onExpired} /> : null}
             <div className="team-member-grid">
                 <section className="team-member-card"><h2>团队积分</h2><strong className="team-member-balance">{points?.account.balance ?? "—"} <small>积分</small></strong>
+                    {pointManager && <Button size="small" href={`${teamPointManagementPath}&team=${encodeURIComponent(auth.member.teamId)}`}>管理团队积分</Button>}
                     <p className="team-member-muted">团队编号：{auth.member.teamId}</p>
                     {usage.find(item => item.memberId === auth.member.id) ? <p className="team-member-muted">我的生成：{formatTeamPointUsage(usage.find(item => item.memberId === auth.member.id)!)}</p> : null}
-                    {points?.events.length ? <ul className="team-member-list">{points.events.map(event => <li key={event.id}>{({ grant: "发放", reserve: "预留", settled: "结算", refunded: "退还", limit: "成员上限调整" } as Record<string, string>)[event.kind] || event.kind}{event.amount ? ` ${event.amount > 0 ? "+" : ""}${event.amount} 积分` : ""} · {new Date(event.createdAt).toLocaleString()}</li>)}</ul> : <p className="team-member-muted">暂无积分记录</p>}
+                    {points?.events.length ? <ul className="team-member-list">{points.events.map(event => <li key={event.id}>{teamPointEventLabel(event.kind)}{event.amount ? ` ${event.amount > 0 ? "+" : ""}${event.amount} 积分` : ""} · {new Date(event.createdAt).toLocaleString()}</li>)}</ul> : <p className="team-member-muted">暂无积分记录</p>}
                 </section>
                 <TeamProjectsGallery
                     session={auth.session}

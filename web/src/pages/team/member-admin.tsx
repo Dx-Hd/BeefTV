@@ -64,7 +64,7 @@ export function TeamMemberAdmin({ auth, usage, onExpired }: { auth: TeamSession;
     });
     return <section className="team-member-card team-member-management">
         <h2>团队管理</h2>
-        <p className="team-member-muted">团队积分由工作区所有者充值。</p>
+        <p className="team-member-muted">团队成员共用团队积分余额。</p>
         {error ? <Alert type="error" showIcon title={error} action={<Button size="small" disabled={busy} onClick={() => setRefresh(value => value + 1)}>刷新</Button>} /> : null}
         <h3>邀请成员</h3>
         <div className="team-member-actions"><Select aria-label="邀请角色" value={role} options={roles} disabled={busy} onChange={setRole} /><Button disabled={busy} onClick={invite}>创建邀请码</Button></div>
