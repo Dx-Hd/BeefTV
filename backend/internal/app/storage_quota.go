@@ -1,0 +1,16 @@
+package app
+
+import (
+	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/repository"
+	"infinite-canvas/backend/internal/resource"
+)
+
+type AccountFileStorageUsage = resource.AccountFileStorageUsage
+
+func (s *Service) AccountFileStorageUsage(u string) (*AccountFileStorageUsage, error)                                             { return resource.FileStorageUsageWithLoader(s.repo, s.RuntimePolicy, u) }
+func validateStructuredStorageQuotaWithPolicy(u repository.UserStorageUsage, k string, c bool, d int64, p RuntimeResourcePolicy) error { return resource.ValidateStructuredStorageQuota(u, k, c, d, p) }
+func validateStructuredCountQuotaWithPolicy(u repository.UserStorageUsage, k string, c int, d int64, p RuntimeResourcePolicy) error { return resource.ValidateStructuredCountQuota(u, k, c, d, p) }
+func validateTaskStorageQuotaWithPolicy(u repository.UserStorageUsage, in int64, p RuntimeResourcePolicy) error                   { return resource.ValidateTaskStorageQuota(u, in, p) }
+func validateAPICallLogQuotaWithPolicy(u repository.UserStorageUsage, in int64, p RuntimeResourcePolicy) error                    { return resource.ValidateAPICallLogQuota(u, in, p) }
+func (s *Service) saveTaskCompletionWithinStorageQuota(task *model.Task, resultJSON, opsJSON []byte, hasCanvasOps bool) error     { return resource.SaveTaskCompletionWithLoader(s.repo, &s.storageMu, s.RuntimePolicy, task, resultJSON, opsJSON, hasCanvasOps, s.completionInputJSON, s.captureCanvasWorkflowSource) }

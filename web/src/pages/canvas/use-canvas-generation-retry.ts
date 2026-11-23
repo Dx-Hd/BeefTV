@@ -1,0 +1,624 @@
+import { createClientId } from "@/lib/client-id";
+import { useCallback, useRef, type Dispatch, type SetStateAction } from "react";
+import { App } from "antd";
+
+import { compileNodeGenerationReferences, buildNodeGenerationContext, hydrateNodeGenerationContext } from "@/components/canvas/canvas-node-generation";
+import type { CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
+import { buildEmotionImageArtifacts, emotionGenerationSize, emotionProviderMask, normalizeEmotionPromptForProvider, resolveEmotionEditPlan } from "@/lib/canvas/canvas-emotion";
+import {
+    buildAudioGenerationMetadata,
+    buildGenerationConfig,
+    buildImageGenerationMetadata,
+    buildVideoGenerationMetadata,
+    createGenerationRetryContext,
+    findRetrySourceNode,
+    generationReferenceUrls,
+    isGenerationCanceled,
+    resolveMetadataReferences,
+    resolveStoredReferenceImages,
+    resetGenerationTaskMetadata,
+    runBackendCanvasGenerationTask,
+    runCanvasGenerationTaskToConsumer,
+    sourceNodeReferenceImages,
+    supportsVideoReferenceAudio,
+} from "@/lib/canvas/canvas-project-generation";
+import { isDepthCaptureResultNode } from "@/lib/canvas/canvas-depth-capture";
+import { buildPortraitTexturePrompt } from "@/lib/canvas/canvas-portrait-texture";
+import { pinRetryCharacterReferences, requireRetryCharacterVoice } from "@/lib/canvas/canvas-character-retry";
+import { reconcileImageBatchRoot } from "@/lib/canvas/canvas-image-batch-retry";
+import { resolveCanvasStyleExecution } from "@/lib/canvas/canvas-style-execution";
+import { generationFailureMetadata } from "@/lib/generation-error";
+import { isRegenerateBlocked, isRegenerateConfirm, readNodeTaskOutcome, taskOutcomeCopy } from "@/lib/task-outcome";
+import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
+import { navigateToSettings } from "@/lib/settings-navigation";
+import type { Skill } from "@/services/api/skills";
+import { skillRuntime, type SkillRuntimeMetadata } from "@/services/skill-runtime";
+import { queryGenerationTask, type GenerationTask } from "@/services/api/task-center";
+import { assertStoredCanvasTaskIdentity, authorizeNewCanvasRetry, requireRetryableNewTaskOutcome, retryStoredCanvasGeneration, retryStoredCanvasVideo } from "@/services/canvas-video-retry";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
+import { resolveImageUrl } from "@/services/image-storage";
+import { resolveModelRequestConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
+import type { Asset } from "@/stores/use-asset-store";
+import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type CanvasNodeTypeId } from "@/types/canvas";
+import { canvasGenerationFailureMetadata, type CanvasGenerationFailureInput } from "./canvas-generation-failure";
+import { confirmCanvasGeneration } from "./canvas-generation-preflight";
+
+type UseCanvasGenerationRetryOptions = {
+    projectId: string;
+    domainProjectId?: string;
+    addedSkills: Skill[];
+    assets: Asset[];
+    nodesRef: { current: CanvasNodeData[] };
+    connectionsRef: { current: CanvasConnection[] };
+    setNodes: Dispatch<SetStateAction<CanvasNodeData[]>>;
+    setRunningNodeId: Dispatch<SetStateAction<string | null>>;
+    startGenerationRequest: (targetNodeId: string, originNodeId: string, runningId?: string, controller?: AbortController) => AbortController;
+    finishGenerationRequest: (targetNodeId: string, controller: AbortController) => void;
+    bindGenerationTask: (targetNodeId: string, task: GenerationTask) => void;
+    applyGenerationTaskResult: (targetNodeId: string, task: GenerationTask, isNodeOwned?: () => boolean) => Promise<void>;
+    regenerateImageBatch: (nodeId: string, prompt: string) => Promise<void>;
+    regenerateTeamNode: (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => Promise<void>;
+};
+
+const NODE_STATUS_LOADING = "loading" as const;
+const NODE_STATUS_SUCCESS = "success" as const;
+const NODE_STATUS_ERROR = "error" as const;
+
+export function useCanvasGenerationRetry({
+    projectId,
+    domainProjectId,
+    addedSkills,
+    assets,
+    nodesRef,
+    connectionsRef,
+    setNodes,
+    setRunningNodeId,
+    startGenerationRequest,
+    finishGenerationRequest,
+    bindGenerationTask,
+    applyGenerationTaskResult,
+    regenerateImageBatch,
+    regenerateTeamNode,
+}: UseCanvasGenerationRetryOptions) {
+    const { message, modal } = App.useApp();
+    const effectiveConfig = useEffectiveConfig();
+    const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
+    const projectIdRef = useRef(projectId);
+    projectIdRef.current = projectId;
+    const retryingTasks = useRef(new Set<string>());
+
+    return useCallback(
+        async (node: CanvasNodeData) => {
+            if (isDepthCaptureResultNode(node)) {
+                const reason = "深度动作捕捉节点必须使用本地深度任务重试";
+                message?.warning?.(reason);
+                surfaceRetryFailure(node.id, reason, setNodes);
+                return;
+            }
+            const retryMode = retryModeForNode(node.type);
+            if (!retryMode) {
+                const reason = "当前节点不能使用通用生成重试";
+                message?.warning?.(reason);
+                surfaceRetryFailure(node.id, reason, setNodes);
+                return;
+            }
+            if (getTeamCanvasSession()) {
+                await regenerateTeamNode(node.id, retryMode, node.metadata?.composerContent || node.metadata?.prompt || "");
+                return;
+            }
+            if (node.metadata?.taskId && node.metadata.status === "error") {
+                const outcome = readNodeTaskOutcome(node.metadata);
+                if (isRegenerateBlocked(outcome)) {
+                    const reason = node.metadata?.errorDetails || taskOutcomeCopy(outcome).message;
+                    message?.warning?.(reason);
+                    surfaceRetryFailure(node.id, reason, setNodes);
+                    return;
+                }
+                if (!isRegenerateConfirm(outcome)) {
+                    const taskId = node.metadata.taskId;
+                    const rootId = node.type === CanvasNodeType.Image ? node.metadata.batchRootId || (node.metadata.isBatchRoot ? node.id : undefined) : undefined;
+                    const targets = rootId
+                        ? nodesRef.current.filter((item) => item.metadata?.batchRootId === rootId && item.metadata?.taskId === taskId)
+                        : [node];
+                    if (!targets.length) {
+                        const reason = "原任务的输出节点已变化，请先查看生成历史";
+                        message?.warning?.(reason);
+                        surfaceRetryFailure(node.id, reason, setNodes);
+                        return;
+                    }
+                    if (targets.some((item) => item.metadata?.content || item.metadata?.storageKey)) {
+                        const reason = "该任务已有结果，请先取回原任务，避免重复生成";
+                        message?.warning?.(reason);
+                        surfaceRetryFailure(node.id, reason, setNodes);
+                        return;
+                    }
+                    if (retryingTasks.current.has(taskId)) return;
+                    retryingTasks.current.add(taskId);
+                    const requestProjectId = projectId;
+                    const controller = startGenerationRequest(node.id, node.id);
+                    setRunningNodeId(node.id);
+                    const targetIds = targets.map((item) => item.id);
+                    const identity = { projectId, nodeIds: targetIds };
+                    const ownsTarget = (id: string) => nodesRef.current.some((item) => item.id === id && item.metadata?.taskId === taskId);
+                    try {
+                        const onTaskUpdate = (update: GenerationTask) => {
+                            if (projectIdRef.current === requestProjectId && !controller.signal.aborted) {
+                                const root = rootId && nodesRef.current.find((item) => item.id === rootId && item.metadata?.taskId === taskId && !item.metadata?.content && !item.metadata?.storageKey);
+                                if (root) bindGenerationTask(root.id, update);
+                                targetIds.filter(ownsTarget).forEach((id) => bindGenerationTask(id, update));
+                            }
+                        };
+                        const task = retryMode === "video"
+                            ? await retryStoredCanvasVideo(taskId, controller.signal, onTaskUpdate, undefined, identity)
+                            : await retryStoredCanvasGeneration(taskId, retryMode, controller.signal, onTaskUpdate, identity);
+                        if (projectIdRef.current === requestProjectId && !controller.signal.aborted) {
+                            for (const id of targetIds.filter(ownsTarget)) {
+                                await applyGenerationTaskResult(id, task, () => projectIdRef.current === requestProjectId && !controller.signal.aborted && ownsTarget(id));
+                            }
+                            if (rootId) setNodes((current) => current.map((item) => item.id === rootId ? reconcileImageBatchRoot(item, current) : item));
+                        }
+                        return;
+                    } catch (error) {
+                        if (isGenerationCanceled(error) || projectIdRef.current !== requestProjectId) return;
+                        const reason = error instanceof Error ? error.message : "原任务重试失败";
+                        const failure = canvasGenerationFailureMetadata(error, { mode: retryMode, prompt: node.metadata?.prompt || "" });
+                        message?.error?.(reason);
+                        setNodes((current) => current.map((item) => targetIds.includes(item.id) && item.metadata?.taskId === taskId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, ...failure, generationErrorSummary: failure.generationErrorSummary || reason, generationFailure: undefined } } : item));
+                        return;
+                    } finally {
+                        retryingTasks.current.delete(taskId);
+                        finishGenerationRequest(node.id, controller);
+                        if (projectIdRef.current === requestProjectId) setRunningNodeId(null);
+                    }
+                }
+            }
+            const batchRoot = node.metadata?.batchRootId ? nodesRef.current.find((item) => item.id === node.metadata?.batchRootId) : null;
+            const originalSourceId = node.metadata?.generatedFromNodeId || batchRoot?.metadata?.generatedFromNodeId;
+            const originalSource = nodesRef.current.find((item) => item.id === originalSourceId);
+            const hasOwnMediaGenerationSetup = Boolean(
+                node.type !== CanvasNodeType.Config &&
+                    !batchRoot &&
+                    (node.metadata?.composerContent || node.metadata?.prompt || connectionsRef.current.some((connection) => connection.toNodeId === node.id)),
+            );
+            const sourceNode =
+                (originalSource?.type === CanvasNodeType.Config || !hasOwnMediaGenerationSetup ? originalSource : undefined) ||
+                findRetrySourceNode(node.id, nodesRef.current, connectionsRef.current) ||
+                batchRoot ||
+                node;
+            const savedImageMetadata = node.type === CanvasNodeType.Image ? { ...batchRoot?.metadata, ...node.metadata } : undefined;
+            const hasSavedImageMetadata = Boolean(savedImageMetadata?.generationType);
+            const useStoredSource = hasSavedImageMetadata && !connectionsRef.current.some((connection) => connection.toNodeId === sourceNode.id) && (!originalSourceId || !originalSource);
+            const generationSourceNode = node.metadata?.workflowProvider === "model" ? node : sourceNode;
+            const sourceGenerationConfig = buildGenerationConfig(effectiveConfig, generationSourceNode, retryMode);
+            let generationConfig =
+                hasSavedImageMetadata && savedImageMetadata
+                    ? {
+                          ...sourceGenerationConfig,
+                          model: savedImageMetadata.model || effectiveConfig.imageModel || effectiveConfig.model || sourceGenerationConfig.model,
+                          quality: savedImageMetadata.quality || effectiveConfig.quality || sourceGenerationConfig.quality,
+                          size: savedImageMetadata.size || effectiveConfig.size || sourceGenerationConfig.size,
+                          transparentBackground: (savedImageMetadata.transparentBackground || effectiveConfig.transparentBackground || sourceGenerationConfig.transparentBackground) === "true" ? "true" : "false",
+                          count: "1",
+                      }
+                    : { ...sourceGenerationConfig, count: "1" };
+            if (!isAiConfigReady(generationConfig, generationConfig.model)) {
+                surfaceRetryFailure(node.id, "当前模型尚未完成算力连接配置，请先在设置中完成连接后再重试", setNodes);
+                navigateToSettings({ continueCreation: true });
+                return;
+            }
+
+            const retryPromptSource = sourceNode.metadata?.composerContent || sourceNode.metadata?.prompt || node.metadata?.prompt || "";
+            const nativeOutputs = retryMode === "image" ? modelCapabilityConfigFor(generationConfig, generationConfig.model).image?.fixedOutputs || 0 : 0;
+            const groupRoot = batchRoot || node;
+            const multipleNativeBatches = nativeOutputs > 0 && (groupRoot.metadata?.batchChildIds?.length || 0) > nativeOutputs;
+            if (nativeOutputs && !multipleNativeBatches && !node.metadata?.taskId) {
+                await regenerateImageBatch(groupRoot.id, retryPromptSource);
+                return;
+            }
+            if (multipleNativeBatches && !batchRoot) {
+                const reason = "请使用重试失败批次，或选择失败图片重试；已完成的批次将保留";
+                message?.warning?.(reason);
+                surfaceRetryFailure(node.id, reason, setNodes);
+                return;
+            }
+            const nativeRetryTargets = nativeOutputs && batchRoot && node.metadata?.taskId ? nodesRef.current.filter((item) => item.metadata?.batchRootId === batchRoot.id && item.metadata?.taskId === node.metadata?.taskId) : [];
+            if ((multipleNativeBatches || nativeRetryTargets.length > 0) && (nativeRetryTargets.length !== nativeOutputs || nativeRetryTargets.some((item) => item.metadata?.content || item.metadata?.storageKey))) {
+                const reason = "该批次已有结果或任务状态不完整，请先取回原任务，避免重复生成";
+                message?.warning?.(reason);
+                surfaceRetryFailure(node.id, reason, setNodes);
+                return;
+            }
+            const retryContextPrompt = retryMode === "image" && sourceNode.metadata?.portraitTexture ? buildPortraitTexturePrompt(retryPromptSource, sourceNode.metadata.portraitTexture) : retryPromptSource;
+            let rawContext: Awaited<ReturnType<typeof hydrateNodeGenerationContext>> | null;
+            let originalRetryTask: GenerationTask | undefined;
+            try {
+                const promptOnly = retryMode === "video";
+                let baseContext = useStoredSource ? null : buildNodeGenerationContext(sourceNode.id, nodesRef.current, connectionsRef.current, retryContextPrompt, assets, promptOnly, { preserveMediaBindings: retryMode === "video" });
+                if (node.metadata?.taskId) {
+                    const originalTask = await queryGenerationTask(node.metadata.taskId);
+                    if (projectIdRef.current !== projectId) return;
+                    if (originalTask.id !== node.metadata.taskId) throw new Error("原任务标识不一致，请查询原任务后再继续");
+                    assertStoredCanvasTaskIdentity(originalTask, retryMode, { projectId, nodeIds: nativeRetryTargets.length ? nativeRetryTargets.map((item) => item.id) : [node.id] });
+                    requireRetryableNewTaskOutcome(originalTask);
+                    baseContext = pinRetryCharacterReferences(baseContext, originalTask);
+                    originalRetryTask = originalTask;
+                }
+                rawContext = baseContext ? await hydrateNodeGenerationContext(baseContext, projectId, domainProjectId, retryMode, retryMode === "video" && supportsVideoReferenceAudio(generationConfig), !promptOnly && retryMode !== "audio") : null;
+            } catch (error) {
+                const failure = generationFailureMetadata(error, retryPromptSource, sourceNodeReferenceImages(generationSourceNode));
+                message?.error?.(failure.errorDetails);
+                setNodes((current) => current.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, ...failure } } : item)));
+                return;
+            }
+            let skillMetadata: SkillRuntimeMetadata = {
+                skillIds: node.metadata?.skillIds || [],
+                skillVersions: node.metadata?.skillVersions || [],
+                skillFiles: node.metadata?.skillFiles || [],
+            };
+            let context = rawContext;
+            if (rawContext) {
+                try {
+                    const skillExecution = await skillRuntime.prepare({ profile: "canvas", prompt: rawContext.prompt, skills: addedSkills });
+                    context = { ...rawContext, prompt: skillExecution.prompt };
+                    if (retryMode === "video") context = compileNodeGenerationReferences(context, generationConfig, buildVideoGenerationMetadata(node, context, generationConfig).videoEditOperation);
+                    skillMetadata = skillExecution.metadata;
+                } catch (error) {
+                    const reason = error instanceof Error ? error.message : "技能上下文加载失败";
+                    message?.error?.(reason);
+                    surfaceRetryFailure(node.id, reason, setNodes);
+                    return;
+                }
+            }
+            const prompt = (context?.prompt || savedImageMetadata?.prompt || "").trim();
+            if (!prompt) {
+                const reason = "找不到提示词，无法重试";
+                message?.warning?.(reason);
+                surfaceRetryFailure(node.id, reason, setNodes);
+                return;
+            }
+            let mediaPrompt = prompt;
+            let styleMetadata = {};
+            if (node.type === CanvasNodeType.Image) {
+                try {
+                    const runtime = resolveCanvasStyleExecution(nodesRef.current, sourceNode, prompt, generationConfig, "image");
+                    if (runtime) {
+                        mediaPrompt = runtime.prompt;
+                        styleMetadata = { styleProfileJson: runtime.profileJson, styleExecutionPlan: runtime.plan };
+                    }
+                } catch (error) {
+                    const reason = error instanceof Error ? error.message : "项目画风与当前模型不兼容";
+                    message?.error?.(reason);
+                    surfaceRetryFailure(node.id, reason, setNodes);
+                    return;
+                }
+            }
+            if (retryMode === "audio" && context?.characterReferences.length) {
+                if (context.characterReferences.length !== 1) {
+                    const reason = "角色配音一次只能引用一个角色卡";
+                    message?.error?.(reason);
+                    surfaceRetryFailure(node.id, reason, setNodes);
+                    return;
+                }
+                if (originalRetryTask) {
+                    try { requireRetryCharacterVoice(context, originalRetryTask); }
+                    catch (error) {
+                        const reason = error instanceof Error ? error.message : "原任务的角色声音无法确认";
+                        message?.error?.(reason);
+                        surfaceRetryFailure(node.id, reason, setNodes);
+                        return;
+                    }
+                }
+                const voice = context.resolvedCharacterVoices[0];
+                const hasReferenceMedia = context.referenceImages.length > 0 || context.referenceAudios.length > 0;
+                if (!voice && !hasReferenceMedia) {
+                    const reason = "角色尚未绑定可用声音，无法重试角色配音任务";
+                    message?.error?.(reason);
+                    surfaceRetryFailure(node.id, reason, setNodes);
+                    return;
+                }
+                if (voice) {
+                    generationConfig = { ...generationConfig, audioVoice: voice.voiceKey, audioInstructions: [voice.instructions, generationConfig.audioInstructions].filter(Boolean).join("；") };
+                }
+            }
+            const isEmotionRetry = Boolean(node.metadata?.emotionEdit);
+            if (isEmotionRetry && resolveModelRequestConfig(generationConfig, generationConfig.model).interfaceType !== "openai-image") {
+                const reason = "表情编辑需要支持蒙版的 OpenAI Images 渠道，当前渠道已拒绝整图重绘";
+                message?.error?.(reason);
+                surfaceRetryFailure(node.id, reason, setNodes);
+                return;
+            }
+            const useReferenceImages = !isEmotionRetry && (Boolean(context?.referenceImages.length) || (useStoredSource && savedImageMetadata?.generationType === "edit"));
+            const retryReferenceImages = isEmotionRetry
+                ? []
+                : useStoredSource && savedImageMetadata
+                    ? await resolveMetadataReferences(savedImageMetadata)
+                    : context?.referenceImages || [];
+            if (useReferenceImages && !retryReferenceImages) {
+                markMissingReferences(node.id, setNodes);
+                message?.error?.("参考图片已丢失，无法继续重试");
+                return;
+            }
+            const retryImages = retryReferenceImages || [];
+            const storedVideoImages = node.type === CanvasNodeType.Video && !context?.referenceImages.length ? await resolveStoredReferenceImages(node.metadata?.references) : [];
+            if (storedVideoImages === null) {
+                markMissingReferences(node.id, setNodes);
+                message?.error?.("参考图片已丢失，无法继续重试");
+                return;
+            }
+            const videoReferenceImages = context?.referenceImages.length ? context.referenceImages : storedVideoImages;
+            const videoContext =
+                node.type === CanvasNodeType.Video
+                    ? {
+                          prompt,
+                          referenceImages: videoReferenceImages,
+                          referenceVideos: context?.referenceVideos || [],
+                          referenceAudios: context?.referenceAudios || [],
+                          textCount: context?.textCount || 0,
+                          imageCount: videoReferenceImages.length,
+                          videoCount: context?.referenceVideos.length || 0,
+                          audioCount: context?.referenceAudios.length || 0,
+                      }
+                    : undefined;
+
+            setRunningNodeId(node.id);
+            const controller = startGenerationRequest(node.id, sourceNode.id, node.id);
+            const capturedProjectId = projectId;
+            const isCurrent = () => projectIdRef.current === capturedProjectId && !controller.signal.aborted;
+            let submittedInput: CanvasGenerationFailureInput = { ...context, prompt: mediaPrompt };
+            const runAndConsumeRetry = async (input: Parameters<typeof runBackendCanvasGenerationTask>[0]) => {
+                submittedInput = input;
+                const targetIds = nativeRetryTargets.length ? nativeRetryTargets.map((item) => item.id) : [node.id];
+                const confirmRetry = async (outcome: NonNullable<GenerationTask["outcome"]>) => {
+                    if (!modal?.confirm) throw new Error("无法显示重新生成确认，请稍后重试");
+                    const copy = taskOutcomeCopy(outcome);
+                    return confirmCanvasGeneration(
+                        (callbacks) =>
+                            modal.confirm({
+                                title: copy.confirmTitle || "确认重新生成？",
+                                content: copy.confirmContent || copy.message,
+                                okText: "确认重新生成",
+                                cancelText: "取消",
+                                centered: true,
+                                ...callbacks,
+                            }),
+                        controller.signal,
+                    );
+                };
+                let outcome = readNodeTaskOutcome(node.metadata);
+                if (originalRetryTask) {
+                    outcome = await authorizeNewCanvasRetry(originalRetryTask, retryMode, { projectId, nodeIds: targetIds }, controller.signal, confirmRetry) || undefined;
+                    if (!outcome) return;
+                    if (!isCurrent()) return;
+                    if (targetIds.some((id) => !nodesRef.current.some((item) => item.id === id && item.metadata?.taskId === originalRetryTask?.id && !item.metadata?.content && !item.metadata?.storageKey))) throw new Error("原任务的画布节点已变化，请重新核对");
+                } else {
+                    if (isRegenerateBlocked(outcome)) {
+                        const reason = node.metadata?.errorDetails || taskOutcomeCopy(outcome).message;
+                        message?.warning?.(reason);
+                        surfaceRetryFailure(node.id, reason, setNodes);
+                        return;
+                    }
+                    if (outcome && isRegenerateConfirm(outcome) && !(await confirmRetry(outcome))) return;
+                }
+                const retryContext = originalRetryTask
+                    ? await createGenerationRetryContext(originalRetryTask.id, node.metadata?.attemptGroupId)
+                    : node.metadata?.taskClientOperationId && !node.metadata?.taskId
+                      ? { clientOperationId: node.metadata.taskClientOperationId }
+                      : { clientOperationId: createClientId() };
+                const targetIdSet = new Set(targetIds);
+                setNodes((current) => current.map((item) => targetIdSet.has(item.id) ? {
+                    ...item,
+                    metadata: {
+                        ...resetGenerationTaskMetadata(item.metadata, NODE_STATUS_LOADING),
+                        taskClientOperationId: retryContext.clientOperationId,
+                    },
+                } : item));
+                await runCanvasGenerationTaskToConsumer(
+                    { ...input, ...(nativeRetryTargets.length ? { config: { ...input.config, count: String(nativeOutputs) } } : {}), metadata: { ...input.metadata, ...(nativeRetryTargets.length ? { outputNodeIds: targetIds } : {}), ...(originalRetryTask && outcome ? { retryInputHash: originalRetryTask.retryInputHash, retryOutcome: { phase: outcome.phase, regenerate: outcome.regenerate, reason: outcome.reason } } : {}) }, ...retryContext },
+                    {
+                        onSubmission: (metadata) => setNodes((current) => current.map((item) => targetIdSet.has(item.id) ? { ...item, metadata: { ...item.metadata, ...metadata } } : item)),
+                        bindTask: (task) => targetIds.forEach((id) => bindGenerationTask(id, task)),
+                        consumeTask: async (task) => { for (const id of targetIds) await applyGenerationTaskResult(id, task); },
+                        isCurrent,
+                    },
+                );
+            };
+
+            try {
+                if (node.type === CanvasNodeType.Text) {
+                    if (!context) return;
+                    await runAndConsumeRetry({
+                        projectId,
+                        nodeId: node.id,
+                        mode: "text",
+                        prompt,
+                        config: generationConfig,
+                        referenceImages: context.referenceImages,
+                        referenceVideos: context.referenceVideos,
+                        signal: controller.signal,
+                        metadata: { retry: true, sourceNodeId: sourceNode.id, resolvedCharacterVersions: context.resolvedCharacterVersions },
+                    });
+                    return;
+                }
+                if (node.type === CanvasNodeType.Video) {
+                    const videoGenerationMetadata = buildVideoGenerationMetadata(node, videoContext, generationConfig);
+                    setNodes((current) =>
+                        current.map((item) =>
+                            item.id === node.id
+                                ? {
+                                      ...item,
+                                      metadata: {
+                                          ...item.metadata,
+                                          prompt: mediaPrompt,
+                                          model: generationConfig.model,
+                                          size: generationConfig.size,
+                                          seconds: generationConfig.videoSeconds,
+                                          vquality: generationConfig.vquality,
+                                          generateAudio: generationConfig.videoGenerateAudio,
+                                          watermark: generationConfig.videoWatermark,
+                                          draft: generationConfig.videoDraft,
+                                          ...videoGenerationMetadata,
+                                          ...styleMetadata,
+                                          ...skillMetadata,
+                                          references: videoContext ? generationReferenceUrls(videoContext) : item.metadata?.references,
+                                      },
+                                  }
+                                : item,
+                        ),
+                    );
+                    await runAndConsumeRetry({
+                        projectId,
+                        nodeId: node.id,
+                        mode: "video",
+                        prompt: mediaPrompt,
+                        config: generationConfig,
+                        referenceImages: videoContext?.referenceImages || [],
+                        referenceVideos: videoContext?.referenceVideos || [],
+                        referenceAudios: videoContext?.referenceAudios || [],
+                        signal: controller.signal,
+                        metadata: {
+                            retry: true,
+                            sourceNodeId: sourceNode.id,
+                            resolvedCharacterVersions: context?.resolvedCharacterVersions || [],
+                            resolvedCharacterVoices: context?.resolvedCharacterVoices || [],
+                            promptTemplateOperation: node.metadata?.promptTemplateOperation,
+                            promptTemplateVariables: node.metadata?.promptTemplateVariables,
+                            ...videoGenerationMetadata,
+                            ...styleMetadata,
+                            ...skillMetadata,
+                        },
+                    });
+                    return;
+                }
+                if (node.type === CanvasNodeType.Audio) {
+                    setNodes((current) => current.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, prompt, ...buildAudioGenerationMetadata(generationConfig) } } : item)));
+                    await runAndConsumeRetry({
+                        projectId,
+                        nodeId: node.id,
+                        mode: "audio",
+                        prompt,
+                        config: generationConfig,
+                        referenceImages: context?.referenceImages || [],
+                        referenceAudios: context?.referenceAudios || [],
+                        signal: controller.signal,
+                        metadata: { retry: true, sourceNodeId: sourceNode.id, resolvedCharacterVersions: context?.resolvedCharacterVersions || [], resolvedCharacterVoiceKey: context?.resolvedCharacterVoices[0]?.voiceKey },
+                    });
+                    return;
+                }
+
+                const emotionEdit = node.metadata?.emotionEdit;
+                if (emotionEdit) {
+                    const emotionSource = nodesRef.current.find((item) => item.id === emotionEdit.sourceNodeId);
+                    if (!emotionSource?.metadata?.content) throw new Error("情绪编辑源图片已删除，无法重试");
+                    const sourceDataUrl = await resolveImageUrl(emotionSource.metadata.storageKey, emotionSource.metadata.content, { cacheMiss: true });
+                    if (!sourceDataUrl) throw new Error("无法读取情绪编辑源图片");
+                    const artifacts = await buildEmotionImageArtifacts(sourceDataUrl, emotionEdit.faceBox, emotionSource.metadata.naturalWidth || 0, emotionSource.metadata.naturalHeight || 0);
+                    const emotionConfig = { ...generationConfig, size: emotionGenerationSize(artifacts.editRegion), quality: !generationConfig.quality || generationConfig.quality === "auto" ? "high" : generationConfig.quality };
+                    const imageProfile = modelCapabilityConfigFor(emotionConfig, emotionConfig.model).image!;
+                    const editPlan = resolveEmotionEditPlan(imageProfile.references.maskSupported);
+                    const sourceReference = sourceNodeReferenceImages(emotionSource)[0];
+                    if (!sourceReference) throw new Error("情绪编辑源图片不可用");
+                    const editReference = { id: `${emotionSource.id}-${emotionEdit.presetId}-edit-region`, name: "emotion-edit-region.png", type: "image/png", dataUrl: artifacts.sourceDataUrl };
+                    const characterReference = { id: `${emotionSource.id}-${emotionEdit.presetId}-character`, name: `${emotionEdit.characterName}-face.jpg`, type: "image/jpeg", dataUrl: artifacts.characterDataUrl };
+                    const nextEmotionEdit = { ...emotionEdit, editRegion: artifacts.editRegion, sourceWidth: artifacts.imageWidth, sourceHeight: artifacts.imageHeight, providerSize: emotionConfig.size, editMode: editPlan.mode };
+                    const providerPrompt = normalizeEmotionPromptForProvider(mediaPrompt);
+                    const mask = emotionProviderMask(editPlan, { id: `${emotionSource.id}-emotion-mask`, name: "emotion-mask.png", type: "image/png", dataUrl: artifacts.maskDataUrl });
+                    if (editPlan.notice) message?.info?.(editPlan.notice);
+                    const generationMetadata = { ...buildImageGenerationMetadata("edit", emotionConfig, 1, [sourceReference]), size: `${artifacts.imageWidth}x${artifacts.imageHeight}` };
+                    setNodes((current) =>
+                        current.map((item) =>
+                            item.id === node.id
+                                ? {
+                                      ...item,
+                                      metadata: { ...item.metadata, prompt: providerPrompt, ...generationMetadata, ...styleMetadata, ...skillMetadata, emotionEdit: nextEmotionEdit },
+                                  }
+                                : item,
+                        ),
+                    );
+                    await runAndConsumeRetry({
+                        projectId,
+                        nodeId: node.id,
+                        mode: "image",
+                        prompt: providerPrompt,
+                        config: emotionConfig,
+                        referenceImages: [editReference, characterReference],
+                        mask,
+                        signal: controller.signal,
+                        metadata: { retry: true, sourceNodeId: emotionSource.id, edit: "emotion", emotionEditMode: editPlan.mode, emotion: nextEmotionEdit, resolvedCharacterVersions: context?.resolvedCharacterVersions || [], ...styleMetadata, ...skillMetadata },
+                    });
+                    return;
+                }
+
+                const generationMetadata = buildImageGenerationMetadata(useReferenceImages ? "edit" : "generation", generationConfig, 1, retryImages);
+                setNodes((current) =>
+                    current.map((item) =>
+                        item.id === node.id
+                            ? {
+                                  ...item,
+                                  metadata: { ...item.metadata, prompt: mediaPrompt, ...generationMetadata, ...styleMetadata, ...skillMetadata },
+                              }
+                            : item,
+                    ),
+                );
+                await runAndConsumeRetry({
+                    projectId,
+                    nodeId: node.id,
+                    mode: "image",
+                    prompt: mediaPrompt,
+                    config: generationConfig,
+                    referenceImages: useReferenceImages ? retryImages : [],
+                    signal: controller.signal,
+                    metadata: {
+                        retry: true,
+                        sourceNodeId: sourceNode.id,
+                        resolvedCharacterVersions: context?.resolvedCharacterVersions || [],
+                        promptTemplateOperation: node.metadata?.promptTemplateOperation,
+                        promptTemplateVariables: node.metadata?.promptTemplateVariables,
+                        ...styleMetadata,
+                        ...skillMetadata,
+                    },
+                });
+            } catch (error) {
+                if (isGenerationCanceled(error)) return;
+                const failure = canvasGenerationFailureMetadata(error, submittedInput);
+                message?.error?.(failure.errorDetails);
+                setNodes((current) => current.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, ...failure } } : item)));
+            } finally {
+                finishGenerationRequest(node.id, controller);
+                setRunningNodeId(null);
+            }
+        },
+        [addedSkills, applyGenerationTaskResult, assets, bindGenerationTask, connectionsRef, domainProjectId, effectiveConfig, finishGenerationRequest, isAiConfigReady, message, modal, nodesRef, projectId, regenerateImageBatch, regenerateTeamNode, setNodes, setRunningNodeId, startGenerationRequest],
+    );
+}
+
+// 生成类型必须由明确的节点契约决定，未知节点不能降级成图片任务。
+function retryModeForNode(type: CanvasNodeTypeId): CanvasNodeGenerationMode | null {
+    if (type === CanvasNodeType.Text) return "text";
+    if (type === CanvasNodeType.Image) return "image";
+    if (type === CanvasNodeType.Video) return "video";
+    if (type === CanvasNodeType.Audio) return "audio";
+    return null;
+}
+
+function surfaceRetryFailure(nodeId: string, reason: string, setNodes: Dispatch<SetStateAction<CanvasNodeData[]>>) {
+    setNodes((current) =>
+        current.map((item) =>
+            item.id === nodeId
+                ? {
+                      ...item,
+                      metadata: {
+                          ...item.metadata,
+                          status: NODE_STATUS_ERROR,
+                          errorDetails: reason,
+                          generationErrorSummary: reason,
+                          generationFailure: undefined,
+                      },
+                  }
+                : item,
+        ),
+    );
+}
+
+function markMissingReferences(nodeId: string, setNodes: Dispatch<SetStateAction<CanvasNodeData[]>>) {
+    surfaceRetryFailure(nodeId, "参考图片已丢失，无法继续重试", setNodes);
+}

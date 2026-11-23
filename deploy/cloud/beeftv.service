@@ -1,0 +1,35 @@
+[Unit]
+Description=DXTV / BeefTV Production Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/beeftv
+Environment=GIN_MODE=release
+Environment=CANVAS_BACKEND_ADDR=127.0.0.1:62395
+Environment=CANVAS_TEAM_ADDR=127.0.0.1:57377
+Environment=CANVAS_TEAM_WEB_DIR=/opt/beeftv/web
+Environment=CANVAS_BACKEND_DATA_DIR=/opt/beeftv/data
+Environment=CANVAS_OFFICIAL_PLUGIN_DIR=/opt/beeftv/official-plugins
+Environment=CANVAS_SHUTDOWN_TIMEOUT=10m
+Environment=BEEFTV_UI_BOOTSTRAP=1
+# Explicitly disable private/internal upstream SSRF targets (outbound.go defaults to true when unset):
+Environment=CANVAS_ALLOW_PRIVATE_UPSTREAMS=false
+# Optionally allowlist only specific trusted internal upstream hosts:
+# Environment=CANVAS_ALLOWED_PRIVATE_UPSTREAM_HOSTS=internal-gateway.example.internal
+# Require authenticated TeamUser account with matching system permission on admin/config APIs:
+Environment=CANVAS_REQUIRE_ACCOUNT_FOR_ADMIN=true
+# Disable public self-registration once the initial super-admin account exists on an empty database
+# (legacy alias CANVAS_DISABLE_OPEN_REGISTER=true is also recognized for compatibility):
+Environment=CANVAS_REGISTRATION_ENABLED=false
+# Optionally pin a specific login as super-admin:
+# Environment=CANVAS_SUPER_ADMIN_LOGIN=admin
+ExecStart=/opt/beeftv/bin/beeftv-server
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

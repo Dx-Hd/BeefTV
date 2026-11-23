@@ -1,0 +1,47 @@
+{
+  "name": "beeftv-plugin-sandbox",
+  "version": "1.0.1",
+  "description": "离线生成沙箱：不联网、不花钱，用本地占位素材跑通整条生成流水线。图片现编一张随提示词变色的 PNG，视频用包内自带的占位短片。",
+  "type": "module",
+  "license": "Apache-2.0",
+  "keywords": [
+    "beeftv-plugin",
+    "sandbox",
+    "offline",
+    "mock",
+    "image",
+    "video"
+  ],
+  "beeftv": {
+    "name": "离线沙箱",
+    "contributes": {
+      "providers": [
+        {
+          "id": "sandbox",
+          "label": "离线沙箱",
+          "module": "./provider.mjs",
+          "baseUrl": "http://localhost",
+          "capabilities": [
+            "image",
+            "video"
+          ],
+          "scopes": [
+            "user.custom-channel",
+            "canvas",
+            "creation",
+            "agent"
+          ],
+          "auth": {
+            "type": "none"
+          }
+        }
+      ]
+    }
+  },
+  "files": [
+    "provider.mjs",
+    "placeholder.mp4",
+    "README.md"
+  ],
+  "author": "BeefTV"
+}

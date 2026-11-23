@@ -1,0 +1,41 @@
+/* 自定义皮肤的产品语义令牌（--user-*）表达层。
+   皮肤色值唯一来源是 lib/skin-themes.ts；这里只把画布外产品层（项目库/创作壳/浮层）
+   接到对应皮肤上，按 applySkinTheme 写入的 data-skin 作用域限定，不覆盖 classic。 */
+
+/* carbon-bronze（古铜暗色）：暖黑底 + 古铜金，light 为暖纸配套。 */
+[data-skin="carbon-bronze"] .app-user-workspace,
+[data-skin="carbon-bronze"] .app-user-overlays {
+    --user-page-bg: #f7f4ef;
+    --user-surface: #fffdf9;
+    --user-surface-raised: #fffdf9;
+    --user-surface-muted: #f0ebe2;
+    --user-surface-hover: #f3eee5;
+    --user-border: rgba(42, 36, 25, .12);
+    --user-border-strong: rgba(42, 36, 25, .20);
+    --user-ink: #2a2419;
+    --user-ink-muted: #6e6557;
+    --user-ink-soft: #8a7f6d;
+    --user-accent-soft: #f0e6d2;
+    --user-control-pressed: #e9e1d5;
+    --user-radius-card: 14px;
+    --user-radius-control: 10px;
+    --user-motion: 200ms cubic-bezier(.16, 1, .3, 1);
+}
+
+.dark[data-skin="carbon-bronze"] .app-user-workspace,
+.dark[data-skin="carbon-bronze"] .app-user-overlays {
+    --user-page-bg: #111111;
+    --user-surface: #1a1a1a;
+    --user-surface-raised: #1e1e1e;
+    --user-surface-muted: #202020;
+    --user-surface-hover: #242424;
+    --user-control-pressed: #2c2c2c;
+    --user-border: rgba(242, 239, 233, .09);
+    --user-border-strong: rgba(242, 239, 233, .16);
+    --user-ink: #f2efe9;
+    --user-ink-muted: #9a958c;
+    --user-ink-soft: #7a756b;
+    --user-accent-soft: rgba(201, 164, 90, .14);
+    --user-shadow-card: none;
+    --user-shadow-hover: none;
+}

@@ -1,0 +1,114 @@
+package database
+
+import (
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+	"infinite-canvas/backend/internal/model"
+	"path/filepath"
+	"testing"
+)
+
+func TestContinuationMigrationPreservesHistoryAndChecksReceiptStructure(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "v17.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql, _ := db.DB()
+	defer sql.Close()
+	if err = MigrateLocalSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Migrator().DropTable(&model.AssistantContinuation{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Exec("DELETE FROM local_schema_migrations WHERE version >= 18").Error; err != nil {
+		t.Fatal(err)
+	}
+	var before []localSchemaMigration
+	db.Order("version").Find(&before)
+	if err = db.Create(&model.AssistantTurn{TurnID: "aabbccdd", UserID: "local", CanvasID: "canvas", State: "settled"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err = MigrateLocalSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	if err = RequireLocalSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	if err = MigrateLocalSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	var after []localSchemaMigration
+	db.Order("version").Find(&after)
+	if len(after) != len(before)+41 || after[len(before)+40].Name != "team-media-character-proof" || after[len(before)+39].Name != "team-media-skill-proof" || after[len(before)+38].Name != "team-skill-grants" || after[len(before)+37].Name != "team-art-critique-runs" || after[len(before)+36].Name != "team-transcription-submissions" || after[len(before)+35].Name != "team-upscale-submissions" || after[len(before)+34].Name != "team-canvas-storyboard-runs" || after[len(before)+33].Name != "team-canvas-copy-receipts" || after[len(before)+32].Name != "team-canvas-imports" || after[len(before)+31].Name != "team-assistant-calls" || after[len(before)+30].Name != "team-canvas-workflow-run-steps" || after[len(before)+29].Name != "team-canvas-workflow-runs" || after[len(before)+28].Name != "team-text-send-fence" || after[len(before)+27].Name != "team-canvas-workflow-templates" || after[len(before)+26].Name != "team-self-registration" || after[len(before)+25].Name != "team-image-send-fence" || after[len(before)+24].Name != "team-audio-advanced-options" || after[len(before)+23].Name != "team-generation-batches" || after[len(before)+22].Name != "team-image-advanced-options" || after[len(before)+21].Name != "team-media-reference-snapshots" || after[len(before)+20].Name != "team-image-reference-snapshots" || after[len(before)+19].Name != "team-video-audio" || after[len(before)+18].Name != "team-image-reference" || after[len(before)+17].Name != "team-video-aspect-ratio" || after[len(before)+16].Name != "team-audio-generation-charges" || after[len(before)+15].Name != "team-image-generation-charges" || after[len(before)+14].Name != "team-member-point-limits" || after[len(before)+13].Name != "team-generation-charges" || after[len(before)+12].Name != "team-membership" || after[len(before)].Name != "assistant-generation-continuations" || after[len(before)+1].Name != "assistant-continuation-intent-fence" || after[len(before)+2].Name != "assistant-production-authorization" || after[len(before)+3].Name != "skill-market-release-metadata" || after[len(before)+7].Name != "reconcile-preview-assistant-schema" || after[len(before)+8].Name != "task-recovery-outcome" || after[len(before)+9].Name != "task-beeftv-settlement" || after[len(before)+10].Name != "managed-media-query-identity" || after[len(before)+11].Name != "task-failure-category" {
+		t.Fatal("migration identity")
+	}
+	for i, row := range before {
+		if row.Name != after[i].Name || !row.AppliedAt.Equal(after[i].AppliedAt) {
+			t.Fatal("historical ledger changed")
+		}
+	}
+	var turn model.AssistantTurn
+	if err = db.First(&turn, "turn_id = ?", "aabbccdd").Error; err != nil || turn.State != "settled" {
+		t.Fatal("history changed", err)
+	}
+	if err = db.Exec("ALTER TABLE assistant_continuations DROP COLUMN manifest_json").Error; err != nil {
+		t.Fatal(err)
+	}
+	if RequireLocalSchema(db) == nil {
+		t.Fatal("missing manifest accepted as ready")
+	}
+}
+
+func TestContinuationIntentFenceMigrationPreservesV18History(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "v18.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql, _ := db.DB()
+	defer sql.Close()
+	if err = MigrateLocalSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Create(&model.AssistantTurn{TurnID: "old", UserID: "local", CanvasID: "canvas", State: "settled"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Exec("ALTER TABLE assistant_turns DROP COLUMN continuation_invalidated").Error; err != nil {
+		t.Fatal(err)
+	}
+	if RequireLocalSchema(db) == nil {
+		t.Fatal("missing fence accepted")
+	}
+	if err = db.Exec("DELETE FROM local_schema_migrations WHERE version >= 19").Error; err != nil {
+		t.Fatal(err)
+	}
+	var before []localSchemaMigration
+	db.Order("version").Find(&before)
+	if err = MigrateLocalSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	var turn model.AssistantTurn
+	if err = db.First(&turn, "turn_id = ?", "old").Error; err != nil || turn.State != "settled" || turn.ContinuationInvalidated {
+		t.Fatal("old history damaged", turn, err)
+	}
+	if err = db.Model(&turn).Update("continuation_invalidated", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err = MigrateLocalSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.First(&turn, "turn_id = ?", "old").Error; err != nil || !turn.ContinuationInvalidated {
+		t.Fatal("migration reset revocation", err)
+	}
+	var after []localSchemaMigration
+	db.Order("version").Find(&after)
+	if len(after) != len(before)+40 || after[len(before)+39].Name != "team-media-character-proof" || after[len(before)+38].Name != "team-media-skill-proof" || after[len(before)+37].Name != "team-skill-grants" || after[len(before)+36].Name != "team-art-critique-runs" || after[len(before)+35].Name != "team-transcription-submissions" || after[len(before)+34].Name != "team-upscale-submissions" || after[len(before)+33].Name != "team-canvas-storyboard-runs" || after[len(before)+32].Name != "team-canvas-copy-receipts" || after[len(before)+31].Name != "team-canvas-imports" || after[len(before)+30].Name != "team-assistant-calls" || after[len(before)+29].Name != "team-canvas-workflow-run-steps" || after[len(before)+28].Name != "team-canvas-workflow-runs" || after[len(before)+27].Name != "team-text-send-fence" || after[len(before)+26].Name != "team-canvas-workflow-templates" || after[len(before)+25].Name != "team-self-registration" || after[len(before)+24].Name != "team-image-send-fence" || after[len(before)+23].Name != "team-audio-advanced-options" || after[len(before)+22].Name != "team-generation-batches" || after[len(before)+21].Name != "team-image-advanced-options" || after[len(before)+20].Name != "team-media-reference-snapshots" || after[len(before)+19].Name != "team-image-reference-snapshots" || after[len(before)+18].Name != "team-video-audio" || after[len(before)+17].Name != "team-image-reference" || after[len(before)+16].Name != "team-video-aspect-ratio" || after[len(before)+15].Name != "team-audio-generation-charges" || after[len(before)+14].Name != "team-image-generation-charges" || after[len(before)+13].Name != "team-member-point-limits" || after[len(before)+12].Name != "team-generation-charges" || after[len(before)+11].Name != "team-membership" || after[len(before)].Name != "assistant-continuation-intent-fence" || after[len(before)+1].Name != "assistant-production-authorization" || after[len(before)+2].Name != "skill-market-release-metadata" || after[len(before)+6].Name != "reconcile-preview-assistant-schema" || after[len(before)+7].Name != "task-recovery-outcome" || after[len(before)+8].Name != "task-beeftv-settlement" || after[len(before)+9].Name != "managed-media-query-identity" || after[len(before)+10].Name != "task-failure-category" {
+		t.Fatal("migration identity")
+	}
+	for i, row := range before {
+		if row.Name != after[i].Name || !row.AppliedAt.Equal(after[i].AppliedAt) {
+			t.Fatal("old ledger changed")
+		}
+	}
+}

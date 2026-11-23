@@ -1,0 +1,285 @@
+import { useState } from "react";
+import { ConfigProvider, Modal } from "antd";
+import { CanvasImageSettingsPopover } from "../../src/components/canvas/canvas-image-settings-popover";
+import { CanvasVideoSettingsPopover } from "../../src/components/canvas/canvas-video-settings-popover";
+import { defaultConfig } from "../../src/stores/use-config-store";
+import { getAntThemeConfig } from "../../src/lib/app-theme";
+import { createRoot } from "react-dom/client";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { appQueryClient } from "../../src/lib/query-client";
+import { CanvasResourceMentionTextarea } from "../../src/components/canvas/canvas-resource-mention-textarea";
+import { useAssetStore, type Asset } from "../../src/stores/use-asset-store";
+import { buildAssetMentionReferences, buildCanvasResourceReferences, type CanvasResourceReference } from "../../src/lib/canvas/canvas-resource-references";
+import { replaceCanvasNodeReference } from "../../src/lib/canvas/canvas-reference-replace";
+import { writeCanvasNodePrompt } from "../../src/lib/canvas/canvas-node-prompt";
+import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "../../src/types/canvas";
+
+const pixelDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl9sAAAAASUVORK5CYII=";
+const audioDataUrl = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=";
+
+const mockAssets: Asset[] = [
+    {
+        id: "asset-img-1",
+        kind: "image",
+        title: "IMG_5883.jpg",
+        coverUrl: pixelDataUrl,
+        category: "material",
+        status: "confirmed",
+        tags: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        data: { dataUrl: pixelDataUrl, width: 100, height: 100, bytes: 100, mimeType: "image/jpeg" },
+    },
+    {
+        id: "asset-img-5",
+        kind: "image",
+        title: "生成图片",
+        coverUrl: pixelDataUrl,
+        category: "material",
+        status: "confirmed",
+        tags: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        data: { dataUrl: pixelDataUrl, width: 100, height: 100, bytes: 100, mimeType: "image/jpeg" },
+    },
+    {
+        id: "asset-audio-1",
+        kind: "audio",
+        title: "音频",
+        coverUrl: "",
+        category: "material",
+        status: "confirmed",
+        tags: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        data: { url: audioDataUrl, durationMs: 1000, bytes: 100, mimeType: "audio/wav" },
+    },
+    {
+        id: "asset-char-1",
+        kind: "entity",
+        title: "角色主角",
+        coverUrl: "",
+        category: "character",
+        status: "confirmed",
+        tags: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        data: { definition: {} },
+    },
+    {
+        id: "asset-prop-1",
+        kind: "image",
+        title: "道具钥匙",
+        coverUrl: pixelDataUrl,
+        category: "prop",
+        status: "confirmed",
+        tags: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        data: { dataUrl: pixelDataUrl, width: 100, height: 100, bytes: 100, mimeType: "image/jpeg" },
+    },
+];
+
+useAssetStore.setState({ assets: mockAssets, hydrated: true });
+
+const mockReferences: CanvasResourceReference[] = [
+    {
+        id: "ref-node-1",
+        kind: "audio",
+        label: "音频节点 1",
+        title: "音频节点 1",
+        nodeId: "node-1",
+        active: true,
+    },
+    {
+        id: "ref-node-2",
+        kind: "text",
+        label: "提示词节点 2",
+        title: "提示词节点 2",
+        nodeId: "node-2",
+        active: true,
+    },
+    {
+        id: "ref-skill-1",
+        kind: "skill",
+        label: "智能分镜技能",
+        title: "智能分镜技能",
+        active: true,
+        skill: {
+            skillId: "storyboard-auto",
+            description: "根据剧本文本自动拆分分镜镜头",
+            version: "1.0.0",
+            fileCount: 4,
+        },
+    },
+    {
+        id: "ref-node-char-1",
+        kind: "character",
+        label: "唐妙菱",
+        title: "唐妙菱",
+        nodeId: "node-char-1",
+        active: true,
+    },
+];
+
+function initialVideoGraph() {
+    const image = (id: string, title: string): CanvasNodeData => ({ id, type: CanvasNodeType.Image, title, position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { content: pixelDataUrl } });
+    const nodes: CanvasNodeData[] = [
+        image("old", "旧参考图"), image("connected", "已连接图"), image("next", "新参考图"),
+        { id: "video", type: CanvasNodeType.Video, title: "视频", position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { composerContent: "@[node:old] @[node:old] @图片1 @图片2" } },
+        { id: "other-video", type: CanvasNodeType.Video, title: "另一视频", position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { composerContent: "@图片1" } },
+        { id: "config", type: CanvasNodeType.Config, title: "配置", position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { composerContent: "@图片1 @图片2" } },
+    ];
+    const connections: CanvasConnection[] = [
+        { id: "main", fromNodeId: "video", toNodeId: "config" },
+        { id: "other-main", fromNodeId: "other-video", toNodeId: "config" },
+        { id: "old-edge", fromNodeId: "old", toNodeId: "config" },
+        { id: "connected-edge", fromNodeId: "connected", toNodeId: "config" },
+    ];
+    return { nodes, connections };
+}
+
+function VideoReplacementHarness() {
+    const [graph, setGraph] = useState(initialVideoGraph);
+    const [numbered, setNumbered] = useState(true);
+    const prompt = graph.nodes.find((node) => node.id === "video")?.metadata?.composerContent || "";
+    const references = buildCanvasResourceReferences(graph.nodes, graph.connections, "video");
+    return <section>
+        <button type="button" id="reset-video-replacement" onClick={() => { setGraph(initialVideoGraph()); setNumbered(true); }}>重置视频替换</button>
+        <button type="button" id="disconnect-video-reference" onClick={() => setGraph((current) => ({
+            connections: current.connections.filter((edge) => edge.id !== "old-edge"),
+            nodes: current.nodes.map((node) => node.id === "video" ? writeCanvasNodePrompt(node, "@[node:old]和@[node:old]") : node),
+        }))}>断开旧引用</button>
+        <button type="button" id="toggle-numbered" onClick={() => setNumbered((current) => !current)}>切换编号</button>
+        <button type="button" id="update-video-preview" onClick={() => setGraph((current) => ({ ...current, nodes: current.nodes.map((node) => node.id === "old" ? { ...node, metadata: { ...node.metadata, content: "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%2F%3E" } } : node) }))}>更新预览</button>
+        <CanvasResourceMentionTextarea
+            aria-label="video-replacement-editor"
+            value={prompt}
+            references={references}
+            selectedAssetReferences={buildAssetMentionReferences(mockAssets)}
+            referenceIssues={!graph.connections.some((edge) => edge.id === "old-edge") && prompt.includes("@[node:old]") ? [{ token: "@[node:old]", title: "旧参考图", reason: "未连接到当前生成节点", nodeId: "old" }] : []}
+            includeAssetLibrary
+            numberedReferences={numbered}
+            onSelectReference={(reference) => reference}
+            onReplaceReference={(oldReference, source) => setGraph((current) => {
+                const result = replaceCanvasNodeReference(current.nodes, current.connections, "video", oldReference, source, () => "added-edge");
+                return { nodes: result.nodes, connections: result.connections };
+            })}
+            onChange={(next) => setGraph((current) => ({ ...current, nodes: current.nodes.map((node) => node.id === "video" ? writeCanvasNodePrompt(node, next) : node) }))}
+            style={{ width: "100%", minHeight: 80, color: "#fff" }}
+        />
+        <output id="video-graph">{JSON.stringify(graph)}</output>
+    </section>;
+}
+
+function TestApp() {
+    const [expanded, setExpanded] = useState(false);
+    const [modalLayer, setModalLayer] = useState(1200);
+    const [expandedPrompt, setExpandedPrompt] = useState("");
+    const [imageConfig, setImageConfig] = useState({ ...defaultConfig, model: "gpt-image-1" });
+    const [videoConfig, setVideoConfig] = useState({ ...defaultConfig, model: "seedance-2.0" });
+    const [parameterUpdate, setParameterUpdate] = useState("");
+    const [richPrompt, setRichPrompt] = useState("");
+    const [plainPrompt, setPlainPrompt] = useState("");
+    const [autoLinkPrompt, setAutoLinkPrompt] = useState("");
+    const [underlyingClicks, setUnderlyingClicks] = useState(0);
+
+    return (
+        <div style={{ padding: "40px", maxWidth: "680px", margin: "0 auto", background: "#18181b", minHeight: "100vh", color: "#fff" }}>
+            <button id="open-expanded" onClick={() => setExpanded(true)}>放大编辑</button>
+            <select id="modal-layer" value={modalLayer} onChange={(event) => setModalLayer(Number(event.target.value))}><option value={1200}>1200</option><option value={2400}>2400</option></select>
+            <output id="expanded-prompt">{expandedPrompt}</output>
+            <output id="parameter-update">{parameterUpdate}</output>
+            <ConfigProvider theme={getAntThemeConfig(true)}>
+                <Modal title="放大提示词" open={expanded} zIndex={modalLayer} footer={null} onCancel={() => setExpanded(false)}>
+                    <CanvasResourceMentionTextarea aria-label="expanded-editor" value={expandedPrompt} references={mockReferences} includeAssetLibrary onChange={setExpandedPrompt} onSelectReference={(ref) => ref} style={{ height: 140 }} />
+                    <div data-testid="image-settings">
+                        <CanvasImageSettingsPopover config={imageConfig} onConfigChange={(key, value) => { setImageConfig((config) => ({ ...config, [key]: value })); setParameterUpdate(`image:${key}:${value}`); }} />
+                    </div>
+                    <div data-testid="video-settings">
+                        <CanvasVideoSettingsPopover config={videoConfig} onConfigChange={(key, value) => { setVideoConfig((config) => ({ ...config, [key]: value })); setParameterUpdate(`video:${key}:${value}`); }} />
+                    </div>
+                </Modal>
+            </ConfigProvider>
+            <div style={{ marginBottom: "16px", display: "flex", gap: "16px", alignItems: "center" }}>
+                <span id="rich-prompt-display">RichPrompt: {richPrompt}</span>
+                <span id="underlying-click-count">UnderlyingClicks: {underlyingClicks}</span>
+            </div>
+
+            {/* Rich Editor Section */}
+            <div style={{ background: "#27272a", borderRadius: "8px", padding: "12px", minHeight: "100px", position: "relative" }}>
+                <CanvasResourceMentionTextarea
+                    id="rich-mention-input"
+                    aria-label="rich-editor"
+                    value={richPrompt}
+                    references={mockReferences}
+                    includeAssetLibrary
+                    onChange={setRichPrompt}
+                    onSelectReference={(ref) => ref}
+                    placeholder="富文本输入框，可用 @ 引用"
+                    style={{ width: "100%", height: "80px", color: "#fff", background: "transparent", border: "none", resize: "none" }}
+                />
+            </div>
+
+            {/* Underlying target behind/near the menu to test ghost click */}
+            <div style={{ margin: "16px 0" }}>
+                <button
+                    id="underlying-button"
+                    type="button"
+                    onClick={() => setUnderlyingClicks((prev) => prev + 1)}
+                    style={{ padding: "8px 16px", background: "#3f3f46", border: "none", borderRadius: "4px", color: "#fff" }}
+                >
+                    底层测试按钮
+                </button>
+            </div>
+
+            {/* Plain Textarea Section */}
+            <div style={{ marginTop: "24px" }}>
+                <div style={{ marginBottom: "8px" }}>
+                    <span id="plain-prompt-display">PlainPrompt: {plainPrompt}</span>
+                </div>
+                <div style={{ background: "#27272a", borderRadius: "8px", padding: "12px", minHeight: "100px" }}>
+                    <CanvasResourceMentionTextarea
+                        id="plain-mention-input"
+                    aria-label="secondary-editor"
+                        value={plainPrompt}
+                        references={mockReferences}
+                        includeAssetLibrary
+                        highlightLabels={false}
+                        onChange={setPlainPrompt}
+                        onSelectReference={(ref) => ref}
+                        placeholder="纯原生 textarea 输入框"
+                        style={{ width: "100%", height: "80px", color: "#fff", background: "transparent", border: "none", resize: "none" }}
+                    />
+                </div>
+            </div>
+
+            <VideoReplacementHarness />
+
+            {/* Auto Link Section */}
+            <div style={{ marginTop: "24px" }}>
+                <div style={{ marginBottom: "8px" }}>
+                    <span id="autolink-prompt-display">AutoLinkPrompt: {autoLinkPrompt}</span>
+                </div>
+                <div style={{ background: "#27272a", borderRadius: "8px", padding: "12px", minHeight: "100px" }}>
+                    <CanvasResourceMentionTextarea
+                        id="autolink-mention-input"
+                        aria-label="autolink-editor"
+                        value={autoLinkPrompt}
+                        references={mockReferences}
+                        autoLinkEnabled
+                        onChange={setAutoLinkPrompt}
+                        onSelectReference={(ref) => ref}
+                        placeholder="输入角色名后按 Tab 自动补全引用"
+                        style={{ width: "100%", height: "80px", color: "#fff", background: "transparent", border: "none", resize: "none" }}
+                    />
+                </div>
+            </div>
+        </div>
+    );
+}
+
+const rootElement = document.getElementById("root");
+if (rootElement) {
+    createRoot(rootElement).render(<QueryClientProvider client={appQueryClient}><TestApp /></QueryClientProvider>);
+}

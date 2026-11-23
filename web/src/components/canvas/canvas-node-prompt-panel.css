@@ -1,0 +1,336 @@
+.canvas-node-composer--video {
+    border: 1px solid color-mix(in srgb, var(--cn-text) 12%, transparent);
+    border-radius: var(--r-xl);
+    padding: 12px;
+}
+
+.canvas-node-composer--video,
+.canvas-prompt-editor-modal--video {
+    --canvas-reference-chip-size: 52px;
+    --canvas-reference-preview-radius: 12px;
+    --canvas-composer-compact-trigger-size: 30px;
+}
+
+.canvas-node-composer--video .canvas-node-composer-prompt-tools {
+    justify-content: flex-start;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+}
+
+.canvas-node-composer--video .canvas-node-composer-prompt-tools .canvas-node-composer-header-action {
+    height: 28px;
+    padding-inline: 8px;
+    border-radius: 7px;
+    background: var(--canvas-composer-control-surface);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+}
+
+.canvas-node-composer--video .canvas-node-composer-prompt-tools .canvas-node-composer-header-action span {
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+}
+
+.canvas-node-composer--video .canvas-node-composer-prompt-tools .canvas-node-composer-expand {
+    width: 28px;
+    padding-inline: 0;
+    margin-left: auto;
+    background: transparent;
+    flex-shrink: 0;
+}
+
+.canvas-prompt-editor-modal--video .canvas-node-composer-header,
+.canvas-node-composer--video .canvas-node-composer-header {
+    min-height: 30px;
+    gap: 8px;
+}
+
+.canvas-prompt-editor-modal--video .canvas-node-composer-mode,
+.canvas-node-composer--video .canvas-node-composer-mode {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    line-height: 1;
+}
+
+.canvas-prompt-editor-modal--video .canvas-node-composer-mode > span:nth-child(2),
+.canvas-node-composer--video .canvas-node-composer-mode > span:nth-child(2) {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1;
+}
+
+.canvas-prompt-editor-modal--video .canvas-node-composer-reference-heading,
+.canvas-node-composer--video .canvas-node-composer-reference-heading {
+    margin-left: 4px;
+    padding-left: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+}
+
+.canvas-prompt-editor-modal--video [aria-label="视频参考模式"],
+.canvas-node-composer--video [aria-label="视频参考模式"] {
+    height: 28px;
+    border-radius: 8px;
+    padding: 2px;
+}
+
+.canvas-prompt-editor-modal--video [aria-label="视频参考模式"] button,
+.canvas-node-composer--video [aria-label="视频参考模式"] button {
+    height: 24px;
+    padding-inline: 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+}
+
+.canvas-node-composer--video .canvas-node-composer-footer,
+.canvas-prompt-editor-modal--video .canvas-node-composer-footer {
+    gap: 6px;
+    align-items: center;
+}
+
+.canvas-node-composer--video .canvas-node-composer-model,
+.canvas-prompt-editor-modal--video .canvas-node-composer-model {
+    min-width: 132px;
+    max-width: 184px;
+    flex: 0 1 168px;
+}
+
+.canvas-node-composer--video .canvas-composer-model-picker,
+.canvas-prompt-editor-modal--video .canvas-composer-model-picker {
+    height: 30px !important;
+    min-height: 30px !important;
+    padding-inline: 10px !important;
+    border-radius: var(--r-md) !important;
+    font-size: 12px !important;
+    font-weight: 500 !important;
+    line-height: 1 !important;
+}
+
+.canvas-node-composer--video .canvas-composer-model-picker *,
+.canvas-prompt-editor-modal--video .canvas-composer-model-picker * {
+    font-size: 12px !important;
+    line-height: 1.2 !important;
+}
+
+.canvas-node-composer--video .canvas-composer-model-picker {
+    background: transparent;
+}
+
+.canvas-node-composer--video .canvas-node-composer-video-mode,
+.canvas-prompt-editor-modal--video .canvas-node-composer-video-mode {
+    height: 30px !important;
+    padding-inline: 10px !important;
+    gap: 5px !important;
+    background: transparent;
+    border: 0;
+    border-radius: var(--r-md) !important;
+    font-size: 12px !important;
+    font-weight: 500 !important;
+    line-height: 1 !important;
+    cursor: pointer;
+}
+
+.canvas-node-composer--video .canvas-node-composer-video-mode:hover,
+.canvas-prompt-editor-modal--video .canvas-node-composer-video-mode:hover,
+.canvas-node-composer--video .canvas-composer-model-picker:hover,
+.canvas-prompt-editor-modal--video .canvas-composer-model-picker:hover {
+    background: var(--canvas-composer-control-hover);
+}
+
+.canvas-node-composer--video .canvas-node-composer-footer-controls,
+.canvas-prompt-editor-modal--video .canvas-node-composer-footer-controls {
+    flex: 1 1 auto;
+    gap: 6px;
+    align-items: center;
+}
+
+.canvas-node-composer--video .canvas-node-composer-settings-trigger,
+.canvas-prompt-editor-modal--video .canvas-node-composer-settings-trigger,
+.canvas-node-composer--video .canvas-node-composer-reference-tools-trigger,
+.canvas-prompt-editor-modal--video .canvas-node-composer-reference-tools-trigger,
+.canvas-node-composer--video .canvas-node-composer-camera-tools-trigger,
+.canvas-prompt-editor-modal--video .canvas-node-composer-camera-tools-trigger {
+    height: 30px !important;
+    min-height: 30px !important;
+    border-radius: var(--r-md) !important;
+    padding-inline: 10px !important;
+    gap: 5px !important;
+    font-size: 12px !important;
+    font-weight: 500 !important;
+    line-height: 1 !important;
+}
+
+.canvas-node-composer--video .canvas-node-composer-settings-trigger,
+.canvas-prompt-editor-modal--video .canvas-node-composer-settings-trigger {
+    width: auto !important;
+    max-width: 210px !important;
+}
+
+.canvas-node-composer--video .canvas-node-composer-reference-tools-trigger.is-compact,
+.canvas-prompt-editor-modal--video .canvas-node-composer-reference-tools-trigger.is-compact,
+.canvas-node-composer--video .canvas-node-composer-camera-tools-trigger.is-compact,
+.canvas-prompt-editor-modal--video .canvas-node-composer-camera-tools-trigger.is-compact {
+    width: 30px !important;
+    padding-inline: 0 !important;
+    justify-content: center !important;
+}
+
+.canvas-node-composer--video .canvas-node-composer-footer .lucide,
+.canvas-prompt-editor-modal--video .canvas-node-composer-footer .lucide {
+    width: 14px !important;
+    height: 14px !important;
+    flex-shrink: 0;
+}
+
+.canvas-node-composer--video .canvas-node-composer-video-settings,
+.canvas-prompt-editor-modal--video .canvas-node-composer-video-settings {
+    order: -1;
+}
+
+.canvas-node-composer--video .canvas-node-composer-footer-controls > :last-child,
+.canvas-prompt-editor-modal--video .canvas-node-composer-footer-controls > :last-child {
+    margin-left: auto;
+}
+
+.canvas-node-composer--video .canvas-node-composer-references,
+.canvas-prompt-editor-modal--video .canvas-node-composer-references {
+    margin-bottom: 6px;
+}
+
+.canvas-node-composer--video .canvas-node-composer-references-track,
+.canvas-prompt-editor-modal--video .canvas-node-composer-references-track {
+    gap: 8px;
+    padding: 4px 2px;
+}
+
+.canvas-node-composer--video .canvas-node-reference-chip,
+.canvas-prompt-editor-modal--video .canvas-node-reference-chip {
+    border-radius: 12px !important;
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--foreground) 16%, transparent);
+}
+
+.canvas-node-composer--video .canvas-node-reference-preview,
+.canvas-prompt-editor-modal--video .canvas-node-reference-preview {
+    display: block;
+    border-radius: 12px !important;
+    overflow: hidden !important;
+}
+
+.canvas-node-composer--video .canvas-node-reference-preview > img,
+.canvas-node-composer--video .canvas-node-reference-preview > span,
+.canvas-prompt-editor-modal--video .canvas-node-reference-preview > img,
+.canvas-prompt-editor-modal--video .canvas-node-reference-preview > span {
+    border-radius: 12px !important;
+}
+
+.canvas-node-composer--video .canvas-node-reference-drag-handle,
+.canvas-prompt-editor-modal--video .canvas-node-reference-drag-handle {
+    position: absolute;
+    z-index: 2;
+    inset: 0 auto 0 0;
+    width: 12px;
+    opacity: 0;
+}
+
+.canvas-node-composer--video .canvas-node-reference-order,
+.canvas-prompt-editor-modal--video .canvas-node-reference-order {
+    top: 4px;
+    left: 4px;
+    width: 18px;
+    height: 18px;
+    background: rgba(17, 17, 19, 0.78);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+    backdrop-filter: blur(4px);
+}
+
+.canvas-node-composer--video .canvas-node-reference-label,
+.canvas-prompt-editor-modal--video .canvas-node-reference-label {
+    position: absolute;
+    z-index: 2;
+    right: 4px;
+    bottom: 4px;
+    display: grid;
+    width: 18px;
+    height: 18px;
+    place-items: center;
+    border: 0;
+    border-radius: 6px;
+    background: var(--canvas-composer-control-surface);
+    padding: 0;
+    font-size: 0;
+    opacity: 0;
+}
+
+.canvas-node-composer--video .canvas-node-reference-label::after,
+.canvas-prompt-editor-modal--video .canvas-node-reference-label::after {
+    content: "+";
+    font-size: var(--fs-body);
+    line-height: 1;
+}
+
+.canvas-node-composer--video [data-reference-frame-role],
+.canvas-node-composer--video [data-reference-omni-first-frame],
+.canvas-prompt-editor-modal--video [data-reference-frame-role],
+.canvas-prompt-editor-modal--video [data-reference-omni-first-frame] {
+    position: absolute;
+    z-index: 2;
+    left: 4px;
+    bottom: 4px;
+    display: grid;
+    width: 20px;
+    height: 18px;
+    place-items: center;
+    border-radius: 6px;
+    margin: 0;
+    padding: 0;
+    font-size: 0;
+}
+
+.canvas-node-composer--video [data-reference-frame-role]::after,
+.canvas-node-composer--video [data-reference-omni-first-frame]::after,
+.canvas-prompt-editor-modal--video [data-reference-frame-role]::after,
+.canvas-prompt-editor-modal--video [data-reference-omni-first-frame]::after {
+    content: "帧";
+    font-size: 10px;
+    line-height: 1;
+}
+
+.canvas-node-composer--video [data-reference-frame-role="none"],
+.canvas-node-composer--video [data-reference-omni-first-frame="false"],
+.canvas-prompt-editor-modal--video [data-reference-frame-role="none"],
+.canvas-prompt-editor-modal--video [data-reference-omni-first-frame="false"] {
+    background: rgba(17, 17, 19, 0.78) !important;
+    color: rgba(255, 255, 255, 0.92) !important;
+    box-shadow: none !important;
+    backdrop-filter: blur(4px);
+}
+
+.canvas-node-composer--video .canvas-node-reference-chip:hover .canvas-node-reference-label,
+.canvas-node-composer--video .canvas-node-reference-chip:hover .canvas-node-reference-drag-handle,
+.canvas-prompt-editor-modal--video .canvas-node-reference-chip:hover .canvas-node-reference-label,
+.canvas-prompt-editor-modal--video .canvas-node-reference-chip:hover .canvas-node-reference-drag-handle,
+.canvas-node-composer--video .canvas-node-reference-label:focus-visible,
+.canvas-node-composer--video .canvas-node-reference-drag-handle:focus-visible,
+.canvas-prompt-editor-modal--video .canvas-node-reference-label:focus-visible,
+.canvas-prompt-editor-modal--video .canvas-node-reference-drag-handle:focus-visible {
+    opacity: 1;
+}
+
+.canvas-node-composer--video .canvas-node-composer-resize-handle {
+    opacity: 0;
+}
+
+.canvas-node-composer--video .canvas-node-composer-resize-handle:hover,
+.canvas-node-composer--video .canvas-node-composer-resize-handle:focus-visible {
+    opacity: 1;
+}

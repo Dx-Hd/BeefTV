@@ -1,0 +1,178 @@
+import { App, Button } from "antd";
+import { ArrowLeft } from "lucide-react";
+import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import { Navigate, useNavigate, useSearchParams } from "react-router";
+
+import { useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
+import { useUserStore } from "@/stores/use-user-store";
+import { ChannelSettingsPane, channelValidationError, focusInvalidChannelField, isChannelReady } from "./channel-settings-pane";
+import { ModelDefaultGrid } from "./model-default-grid";
+import DiagnosticsPanel from "./diagnostics-panel";
+import { StorageSettingsPane } from "./storage-settings-pane";
+import { DepthComponentsPanel } from "@/components/depth-components-panel";
+import { ReferenceStoragePane } from "./reference-storage-pane";
+import { getDesktopAppBinding } from "@/services/desktop-runtime";
+import { isPersonalAccountWorkspace } from "@/lib/runtime-mode";
+import { PageHeader } from "@/components/layout/workspace-page";
+import { EmptyState } from "@/components/ui/product/empty-state";
+import { hasSystemConfigPermission, useTeamAccountSession } from "@/services/team-account-session";
+import { PointRatesPane } from "./point-rates-pane";
+import { TeamPane } from "./team-pane";
+
+type ConfigSectionKey = "channels" | "models" | "storage" | "points" | "team" | "diagnostics";
+
+export function isConfigSection(value: string | null): value is ConfigSectionKey {
+    return value === "channels" || value === "storage" || value === "points" || value === "team" || value === "diagnostics";
+}
+
+export default function SettingsPage() {
+    const { message } = App.useApp();
+    const navigate = useNavigate();
+    const [searchParams, setSearchParams] = useSearchParams();
+    const requestedSection = searchParams.get("section");
+    const customChannelsEnabled = useUserStore((state) => state.features.customChannelsEnabled);
+    const initialSection = isConfigSection(requestedSection) ? requestedSection : "channels";
+    const [activeTab, setActiveTab] = useState<ConfigSectionKey>(initialSection === "models" ? "channels" : initialSection);
+    const config = useConfigStore((state) => state.config);
+    const effectiveConfig = useEffectiveConfig();
+    const updateConfig = useConfigStore((state) => state.updateConfig);
+    const shouldPromptContinue = searchParams.get("continue") === "1";
+    const account = useTeamAccountSession();
+    const userChannels = config.channels.filter((channel) => channel.scope !== "system");
+    const hasDepthComponents = Boolean(getDesktopAppBinding()?.DepthComponentStatus);
+    useLayoutEffect(() => {
+        document.body.classList.add("app-user-overlays");
+        return () => document.body.classList.remove("app-user-overlays");
+    }, []);
+
+    useEffect(() => {
+        setActiveTab(isConfigSection(requestedSection) ? requestedSection : "channels");
+    }, [requestedSection]);
+
+    const selectSection = (section: ConfigSectionKey) => {
+        setActiveTab(section);
+        const next = new URLSearchParams(searchParams);
+        next.set("section", section);
+        setSearchParams(next, { replace: true });
+    };
+
+    const finishConfig = () => {
+        const invalidChannel = customChannelsEnabled ? userChannels.find((channel) => channelValidationError(channel)) : undefined;
+        if (invalidChannel) {
+            selectSection("channels");
+            message.warning(`${invalidChannel.name || "未命名渠道"}：${channelValidationError(invalidChannel)}`);
+            focusInvalidChannelField(invalidChannel);
+            return;
+        }
+        if (!effectiveConfig.channels.some(isChannelReady)) {
+            selectSection("channels");
+            message.error(customChannelsEnabled ? (shouldPromptContinue ? "请先完成至少一个渠道的 Base URL、API Key 和模型配置" : "当前没有可用渠道，请先完成连接信息和模型配置") : "当前没有可用的系统模型，请联系管理员配置系统渠道");
+            return;
+        }
+        message.success("配置已保存，正在返回创作页面");
+        navigate(-1);
+    };
+
+    const panes: Record<Exclude<ConfigSectionKey, "diagnostics">, ReactNode> = {
+        points: <PointRatesPane />,
+        team: <TeamPane />,
+        channels: (
+            <SettingsPane>
+                <ChannelSettingsPane onOpenDiagnostics={isPersonalAccountWorkspace() ? undefined : () => selectSection("diagnostics")} />
+                <div className="settings-section model-default-section">
+                    <div className="settings-pane-header">
+                        <div className="min-w-0">
+                            <h2>默认模型</h2>
+                        </div>
+                    </div>
+                    <ModelDefaultGrid config={effectiveConfig} onChange={(key, model) => updateConfig(key, model)} />
+                </div>
+            </SettingsPane>
+        ),
+        storage: (
+            <SettingsPane>
+                <PageHeader title="存储设置" />
+                <div className="storage-settings-sections">
+                    <StorageSettingsPane />
+                    {!isPersonalAccountWorkspace() ? <ReferenceStoragePane /> : null}
+                    {hasDepthComponents ? (
+                        <section className="settings-section storage-settings-block space-y-4" aria-label="深度捕捉组件">
+                            <div className="settings-pane-header"><h2>深度捕捉组件</h2></div>
+                            <DepthComponentsPanel />
+                        </section>
+                    ) : null}
+                </div>
+            </SettingsPane>
+        ),
+        models: (
+            <SettingsPane>
+                <div className="settings-pane-header">
+                    <div className="min-w-0">
+                        <h2>模型选择</h2>
+                        <p>按领域选择默认模型；模型能力和接口格式在渠道“模型与能力”中配置。</p>
+                    </div>
+                </div>
+                <div className="settings-section">
+                            <ModelDefaultGrid config={effectiveConfig} onChange={(key, model) => updateConfig(key, model)} onOpenChannels={customChannelsEnabled ? () => selectSection("channels") : undefined} />
+                </div>
+            </SettingsPane>
+        ),
+    };
+
+    if (requestedSection === "assistant") {
+        return <Navigate to="/skills" replace />;
+    }
+    if (isPersonalAccountWorkspace() && (requestedSection === "points" || requestedSection === "team")) {
+        return <Navigate to="/settings?section=channels" replace />;
+    }
+
+    const requiredPermission = activeTab === "team"
+        ? null
+        : activeTab === "storage"
+            ? "storage"
+            : activeTab === "points"
+                ? "points"
+                : "channels";
+    const accessDenied = Boolean(account?.user && requiredPermission && !hasSystemConfigPermission(account, requiredPermission));
+
+    return (
+        <main className="settings-page app-workspace-page app-user-workspace app-section-page flex h-full min-h-0 flex-col text-foreground">
+                {shouldPromptContinue && !accessDenied ? <div className="settings-topbar shrink-0">
+                    <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+                        {shouldPromptContinue ? <>
+                        <Button icon={<ArrowLeft className="size-4" />} onClick={() => navigate(-1)}>返回创作</Button>
+                        <Button type="primary" onClick={finishConfig}>保存并返回</Button>
+                        </> : null}
+                    </div>
+                </div> : null}
+            <div className="settings-library-frame flex min-h-0 flex-1 flex-col md:flex-row">
+                <section className="settings-content flex min-h-0 min-w-0 flex-1 flex-col">
+                    <div className="app-workspace-scroll app-section-page-content min-h-0 flex-1 overflow-y-auto overscroll-contain">
+                        <div className="settings-pane-root mx-auto w-full max-w-none">
+                            {accessDenied ? (
+                                <SettingsPane>
+                                    <EmptyState
+                                        title="暂无访问权限"
+                                        description="当前账号无权查看或修改此项系统配置，请联系最高权限账号在「团队管理」中授权。"
+                                    />
+                                </SettingsPane>
+                            ) : panes[activeTab === "diagnostics" ? "channels" : activeTab]}
+                        </div>
+                    </div>
+                </section>
+            </div>
+            {!accessDenied ? (
+                <DiagnosticsPanel
+                    open={activeTab === "diagnostics"}
+                    onClose={() => selectSection("channels")}
+                    taskId={searchParams.get("taskId") || undefined}
+                    projectId={searchParams.get("projectId") || undefined}
+                />
+            ) : null}
+        </main>
+    );
+}
+
+function SettingsPane({ children, fill = false }: { children: ReactNode; fill?: boolean }) {
+    return <div className={fill ? "settings-pane h-full" : "settings-pane"}>{children}</div>;
+}
