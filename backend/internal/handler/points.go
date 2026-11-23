@@ -311,7 +311,7 @@ func RegisterPointRoutes(r gin.IRouter, owners workspaceOwners, service pointRat
 	})
 	if binder, available := owners.(operations.DomainBinder); available {
 		r.POST("/settings/catalog-price-reference", func(c *gin.Context) {
-			if _, allowed := localWorkspaceAdmin(c, owners, "渠道参考价格仅限本地管理员查看"); !allowed {
+			if _, allowed := pointRateAdmin(c, owners); !allowed {
 				return
 			}
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 2<<20)
@@ -358,6 +358,9 @@ func RegisterPointRoutes(r gin.IRouter, owners workspaceOwners, service pointRat
 }
 
 func pointRateAdmin(c *gin.Context, owners workspaceOwners) (*model.User, bool) {
+	if principal, ok := hostedSystemConfig(c.Request); ok && principal.permission == "points" {
+		return &model.User{ID: principal.accountID}, true
+	}
 	return localWorkspaceAdmin(c, owners, "积分定价仅限本地管理员管理")
 }
 

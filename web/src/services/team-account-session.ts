@@ -41,7 +41,7 @@ export function useTeamAccountSession(): TeamAccountSession | undefined {
 }
 
 export function hasSystemConfigPermission(
-    account: TeamAccountSession | undefined,
+    account: Pick<TeamAccountSession, "user"> | undefined,
     key: SystemConfigPermissionKey,
 ): boolean {
     if (!account?.user) return false;
@@ -54,6 +54,10 @@ export function markAccountSession(active: boolean) {
         if (active) localStorage.setItem(accountSessionMarker, "1");
         else localStorage.removeItem(accountSessionMarker);
     } catch { /* Browser storage may be disabled. */ }
+}
+
+export function canManageAccountTeams(account?: Pick<TeamAccountSession, "user" | "teams">) {
+    return Boolean(account?.user.isSuperAdmin || account?.teams.some(team => team.active && team.role === "admin"));
 }
 
 export function hasAccountSession() {

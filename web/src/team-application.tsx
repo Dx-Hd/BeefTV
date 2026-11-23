@@ -26,5 +26,5 @@ if (window.parent !== window && new URLSearchParams(window.location.search).get(
     window.addEventListener("message", receive);
     window.parent.postMessage({ type: "dxtv-team-canvas-ready" }, window.location.origin);
 } else {
-    void import("@/pages/team/member-page").then(({ default: TeamMemberPage }) => root.render(<React.StrictMode>{providers(<TeamMemberPage />)}</React.StrictMode>));
+    void import("@/pages/team/member-page").then(({ default: TeamMemberPage }) => root.render(<React.StrictMode>{providers(<TeamMemberPage standalone />)}</React.StrictMode>));
 }

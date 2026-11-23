@@ -11,6 +11,7 @@ export type WorkspaceNavItem = {
     title: string;
     icon?: ComponentType<{ className?: string; strokeWidth?: number }>;
     to?: string;
+    reloadDocument?: boolean;
     shortcut?: string;
     badge?: string | number;
     disabled?: boolean;
@@ -33,13 +34,15 @@ export function buildWorkspaceNav(
     personal: boolean,
     brandName: string,
     account?: TeamAccountSession,
+    hostedLinks: WorkspaceNavItem[] = [],
 ): { groups: WorkspaceNavGroup[]; footer: WorkspaceNavItem[] } {
     const canChannels = hasSystemConfigPermission(account, "channels");
     const canStorage = hasSystemConfigPermission(account, "storage");
     const canPoints = !personal && hasSystemConfigPermission(account, "points");
     const canAgents = !personal && hasSystemConfigPermission(account, "agents");
     const systemItems: WorkspaceNavItem[] = [
-        ...(canChannels ? [{ id: "settings:channels", title: "模型配置", icon: Settings2, to: "/settings?section=channels" }] : []),
+        ...hostedLinks,
+        ...(personal || canChannels ? [{ id: "settings:channels", title: personal ? "个人模型服务" : "模型配置", icon: Settings2, to: "/settings?section=channels" }] : []),
         ...(canStorage ? [{ id: "settings:storage", title: "存储设置", icon: HardDrive, to: "/settings?section=storage" }] : []),
         ...(canPoints ? [{ id: "settings:points", title: "积分定价", icon: Coins, to: "/settings?section=points" }] : []),
         ...(personal ? [] : [{ id: "settings:team", title: "团队管理", icon: Users, to: "/settings?section=team" }]),

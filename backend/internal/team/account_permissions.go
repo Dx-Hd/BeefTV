@@ -398,18 +398,23 @@ func (s *Service) AdminManageAccountUser(actorUserID, targetUserID string, activ
 
 func (s *Service) CheckAccountSystemPermission(token, permission string) (model.TeamUser, bool) {
 	user, err := s.AuthenticateAccount(token)
-	if err != nil {
+	if err != nil || !AccountHasSystemPermission(user, permission) {
 		return model.TeamUser{}, false
 	}
+	return user, true
+}
+
+// AccountHasSystemPermission checks an authenticated account's global grants.
+func AccountHasSystemPermission(user model.TeamUser, permission string) bool {
 	if user.IsSuperAdmin {
-		return user, true
+		return true
 	}
 	for _, granted := range user.Permissions {
 		if granted == permission {
-			return user, true
+			return true
 		}
 	}
-	return model.TeamUser{}, false
+	return false
 }
 
 // AdminCreateAccountUser allows the super-admin to provision a brand-new TeamUser account

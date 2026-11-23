@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -43,6 +44,12 @@ func RegisterChannelModelRoutes(r *gin.RouterGroup, catalogs channelModelCatalog
 			fail(c, http.StatusBadRequest, errors.New("模型渠道参数格式错误"))
 			return
 		}
+		if principal, hosted := hostedSystemConfig(c.Request); hosted && principal.permission == "channels" {
+			if err := restoreHostedCatalogCredentials(c, &input); err != nil {
+				failService(c, err)
+				return
+			}
+		}
 		// handler 不接触上游响应细节，密钥校验和模型目录解析统一收敛到 service。
 		models, err := catalogs.FetchChannelModelCatalog(c.Request.Context(), user, input)
 		if err != nil {
@@ -69,6 +76,38 @@ func RegisterChannelModelRoutes(r *gin.RouterGroup, catalogs channelModelCatalog
 		}
 		ok(c, channelRequestURLs(input.BaseURL, input.APIFormat, input.Protocols))
 	})
+}
+
+func restoreHostedCatalogCredentials(c *gin.Context, input *app.ChannelModelsRequest) error {
+	if input.ChannelID == "" || input.APIKey != "" || len(input.Headers) > 0 {
+		return nil
+	}
+	deps, ok := runtimeDependencies(c)
+	if !ok || deps.ProviderConfig == nil {
+		return errors.New("系统模型配置暂时无法读取")
+	}
+	raw, err := deps.ProviderConfig.ReadLocalModelConfig()
+	if err != nil || len(raw) == 0 {
+		return err
+	}
+	var config struct {
+		Channels []struct {
+			app.ChannelModelsRequest
+			ID            string `json:"id"`
+			InterfaceType string `json:"interfaceType"`
+		} `json:"channels"`
+	}
+	if err := json.Unmarshal(raw, &config); err != nil {
+		return err
+	}
+	for _, channel := range config.Channels {
+		if channel.ID == input.ChannelID && modelConfigEndpoint(channel.BaseURL) == modelConfigEndpoint(input.BaseURL) &&
+			channel.APIFormat == input.APIFormat && channel.InterfaceType == input.Protocol {
+			input.APIKey, input.Headers = channel.APIKey, channel.Headers
+			break
+		}
+	}
+	return nil
 }
 
 func channelRequestURLs(baseURL, apiFormat string, protocols []string) gin.H {

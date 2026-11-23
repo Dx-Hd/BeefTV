@@ -9,8 +9,8 @@ import { normalizeConfigSnapshot, useConfigStore } from "@/stores/use-config-sto
 
 const BeefTVConnectionContext = createContext<ReturnType<typeof useConnectionState> | null>(null);
 
-export function BeefTVConnectionProvider({ children }: { children: ReactNode }) {
-    const connection = useConnectionState();
+export function BeefTVConnectionProvider({ children, enabled = true }: { children: ReactNode; enabled?: boolean }) {
+    const connection = useConnectionState(enabled);
     return <BeefTVConnectionContext.Provider value={connection}>{children}</BeefTVConnectionContext.Provider>;
 }
 
@@ -20,7 +20,7 @@ export function useBeefTVConnection() {
     return connection;
 }
 
-function useConnectionState() {
+function useConnectionState(enabled: boolean) {
     const { message } = App.useApp();
     const [connection, setConnection] = useState<BeefTVConnectionSummary | null>(null);
     const [busy, setBusy] = useState(false);
@@ -73,6 +73,7 @@ function useConnectionState() {
     const refresh = async (options?: { allowRetry?: boolean }) => applyConnection(await getBeefTVConnection(), options);
 
     useEffect(() => {
+        if (!enabled) return;
         let stopped = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const arm = (state = currentConnection.current?.state) => {
@@ -103,7 +104,7 @@ function useConnectionState() {
             scheduleNextPoll.current = null;
             clearTimeout(timer);
         };
-    }, []);
+    }, [enabled]);
 
     const runAction = async (action: () => Promise<BeefTVConnectionSummary>, options?: { allowRetry?: boolean }) => {
         if (actionPending.current) return;

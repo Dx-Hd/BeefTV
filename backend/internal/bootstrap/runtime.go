@@ -384,7 +384,7 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		teamHandler, err = canvasHandler.NewTeamWebHandler(teamRouter, cfg.TeamWebDir)
 		if err == nil && strings.TrimSpace(cfg.TeamWebDir) != "" {
 			personalWorkspaces = newPersonalWorkspaceManager(cfg.DataDir)
-			teamHandler, err = canvasHandler.NewPersonalAccountWebHandler(teamHandler, rootHandler, accounts, personalWorkspaces, cfg.TeamWebDir)
+			teamHandler, err = canvasHandler.NewPersonalAccountWebHandler(teamHandler, rootHandler, router, accounts, personalWorkspaces, cfg.TeamWebDir)
 		}
 		if err != nil {
 			beefTVConnection.Close()

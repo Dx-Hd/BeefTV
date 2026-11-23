@@ -77,6 +77,8 @@ MiniMax speech 的 OpenAI 音频兼容目录通过 `audioOptions` 提供官方�
 | `/settings/catalog-price-reference` | 本地管理员查看渠道发布的参考报价；它可能不同于管理员配置的 API 实际成本，普通成员不可访问 |
 | `/settings/image-point-rates`、`/settings/audio-point-rates` | 本地管理员配置图片每张和配音每千 Unicode 码点的积分及 API 成本，按 revision 防止并发覆盖 |
 | `/settings/text-point-rates` | 本地管理员按模型配置每次文本调用的积分和输出 Token 上限；必须明确填写，按 revision 防止并发覆盖 |
+| `/system-config/workspace/model-config` | 团队 Web 入口的全局模型配置。模型配置权限可读写，定价权限可读取模型目录。响应隐藏已保存的密钥，写入需要 `expectedRevision` |
+| `/system-config/settings/*-point-rates` | 团队 Web 入口的全局定价。具备积分定价权限的账号可读写视频、图片、文本、配音、超分、审美批改与字幕转写定价，写入需要当前 `revision` |
 | `/points/estimate` | 根据渠道、模型及对应的视频或图片参数返回积分预估；未配置时返回未知，不包含 API 成本，不创建任务或扣减积分 |
 | `/team-entry` | 本地管理员查询成员入口启用、页面和传输状态；仅在实际绑定的回环地址可用于访问时返回入口地址 |
 | `/teams`、`/teams/:teamId/members`、`/teams/:teamId/invitations`、`/teams/:teamId/groups` | 受信任的本地管理员管理团队、成员、一次性邀请码和分组 |

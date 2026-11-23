@@ -10,17 +10,28 @@ import "@/lib/plugins/builtin";
 import { RouterProvider } from "react-router";
 
 import { AppProviders } from "@/components/layout/app-providers";
+import { FullScreenLoader } from "@/components/ui/aceternity/full-screen-loader";
 import { installBackspaceNavigationGuard } from "@/lib/backspace-navigation-guard";
+import { isHostedSystemConfig } from "@/lib/hosted-system-config";
 import { router } from "@/router";
+import { configureApiRuntime } from "@/services/api/request";
 
 installBackspaceNavigationGuard();
+
+const systemConfig = isHostedSystemConfig();
+const SystemSettingsPage = React.lazy(() => import("@/pages/settings/system-settings-page"));
+if (systemConfig) configureApiRuntime("/api/system-config");
 
 document.body.style.fontFamily = '"SF Pro Display","SF Pro Text","PingFang SC","Microsoft YaHei","Helvetica Neue",sans-serif';
 
 createRoot(document.getElementById("root")!).render(
     <React.StrictMode>
         <AppProviders>
-            <RouterProvider router={router} />
+            {systemConfig ? (
+                <React.Suspense fallback={<FullScreenLoader label="正在加载系统配置" />}>
+                    <SystemSettingsPage />
+                </React.Suspense>
+            ) : <RouterProvider router={router} />}
         </AppProviders>
     </React.StrictMode>,
 );

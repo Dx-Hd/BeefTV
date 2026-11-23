@@ -110,12 +110,19 @@ func externalSecretValue(value any) bool {
 	return strings.TrimSpace(text) != ""
 }
 
-func preserveExternalConfigSecrets(incoming, existing map[string]any) {
-	stripExternalCredentialState(incoming)
+func modelConfigEndpoint(value any) string {
+	endpoint, _ := value.(string)
+	return strings.TrimRight(strings.TrimSpace(endpoint), "/")
+}
+
+func preserveExternalConfigSecrets(incoming, existing map[string]any, matchEndpoint bool) {
+	reuse := !matchEndpoint || modelConfigEndpoint(incoming["baseUrl"]) == modelConfigEndpoint(existing["baseUrl"])
 	for key, old := range existing {
 		if externalSecretField(key) {
 			value, present := incoming[key]
-			if !present || value == "" || value == nil {
+			headers, _ := value.([]any)
+			redactedHeaders := matchEndpoint && key == "headers" && headers != nil && len(headers) == 0
+			if reuse && (!present || value == "" || value == nil || redactedHeaders) {
 				incoming[key] = old
 			}
 			continue
@@ -123,7 +130,7 @@ func preserveExternalConfigSecrets(incoming, existing map[string]any) {
 		switch oldValue := old.(type) {
 		case map[string]any:
 			if next, ok := incoming[key].(map[string]any); ok {
-				preserveExternalConfigSecrets(next, oldValue)
+				preserveExternalConfigSecrets(next, oldValue, matchEndpoint)
 			}
 		case []any:
 			next, _ := incoming[key].([]any)
@@ -139,7 +146,7 @@ func preserveExternalConfigSecrets(incoming, existing map[string]any) {
 				for _, oldItem := range oldValue {
 					o, ok := oldItem.(map[string]any)
 					if ok && o["id"] == id {
-						preserveExternalConfigSecrets(n, o)
+						preserveExternalConfigSecrets(n, o, matchEndpoint)
 						break
 					}
 				}

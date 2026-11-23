@@ -20,7 +20,7 @@ type PersonalWorkspaces interface {
 	HandlerFor(model.TeamUser) (http.Handler, error)
 }
 
-func NewPersonalAccountWebHandler(teamWeb, ownerAPI http.Handler, accounts *team.Service, workspaces PersonalWorkspaces, webDir string) (http.Handler, error) {
+func NewPersonalAccountWebHandler(teamWeb, ownerAPI, systemConfigAPI http.Handler, accounts *team.Service, workspaces PersonalWorkspaces, webDir string) (http.Handler, error) {
 	root, err := filepath.Abs(webDir)
 	if err != nil {
 		return nil, err
@@ -45,7 +45,6 @@ func NewPersonalAccountWebHandler(teamWeb, ownerAPI http.Handler, accounts *team
 		}
 	}
 	policy += "; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
-	index = bytes.Replace(index, []byte("<head>"), []byte("<head><meta name=\"dxtv-personal-workspace\" content=\"true\">"), 1)
 	if !bytes.Contains(index, []byte("<base ")) {
 		index = bytes.Replace(index, []byte("<head>"), []byte("<head><base href=\"/\">"), 1)
 	}
@@ -81,11 +80,15 @@ func NewPersonalAccountWebHandler(teamWeb, ownerAPI http.Handler, accounts *team
 				personalFailure(w, http.StatusConflict, "账号已切换，请刷新页面")
 				return
 			}
+			w.Header().Set("Cache-Control", "private, no-store")
+			if strings.HasPrefix(path, systemConfigAPIPrefix) {
+				serveHostedSystemConfig(w, r, systemConfigAPI, user)
+				return
+			}
 			if forbiddenPersonalAPI(r) {
 				personalFailure(w, http.StatusForbidden, "当前账号无权访问该接口")
 				return
 			}
-			w.Header().Set("Cache-Control", "private, no-store")
 			if path == "/api/points/estimate" && r.Method == http.MethodPost {
 				request := r.Clone(r.Context())
 				request.Header = r.Header.Clone()
@@ -125,17 +128,35 @@ func NewPersonalAccountWebHandler(teamWeb, ownerAPI http.Handler, accounts *team
 			http.Error(w, "账号已切换，请返回账号页面重新进入", http.StatusConflict)
 			return
 		}
-		if _, err := workspaces.HandlerFor(user); err != nil {
-			http.Error(w, "个人工作区暂时无法加载，请稍后重试", http.StatusServiceUnavailable)
+		if path == "/settings" && r.URL.Query().Get("section") == "points" && team.AccountHasSystemPermission(user, "points") {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Redirect(w, r, "/system-settings?section=points", http.StatusSeeOther)
 			return
+		}
+		accountMeta := `<meta name="dxtv-personal-account" content="` + html.EscapeString(user.ID) + `">`
+		contentPolicy := policy
+		if path == "/system-settings" {
+			sections := hostedSystemConfigSections(user)
+			if len(sections) == 0 {
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, "当前账号无权管理系统配置", http.StatusForbidden)
+				return
+			}
+			accountMeta += `<meta name="dxtv-system-config" content="` + strings.Join(sections, " ") + `">`
+			contentPolicy += "; font-src 'self' data:"
+		} else {
+			if _, err := workspaces.HandlerFor(user); err != nil {
+				http.Error(w, "个人工作区暂时无法加载，请稍后重试", http.StatusServiceUnavailable)
+				return
+			}
+			accountMeta += `<meta name="dxtv-personal-workspace" content="true">`
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", policy)
+		w.Header().Set("Content-Security-Policy", contentPolicy)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		accountMeta := []byte(`<meta name="dxtv-personal-account" content="` + html.EscapeString(user.ID) + `">`)
-		_, _ = w.Write(bytes.Replace(index, []byte("<head>"), append([]byte("<head>"), accountMeta...), 1))
+		_, _ = w.Write(bytes.Replace(index, []byte("<head>"), []byte("<head>"+accountMeta), 1))
 	}), nil
 }
 
@@ -176,7 +197,10 @@ func forbiddenPersonalAPI(r *http.Request) bool {
 	if path == "/api/ops/canvas.document.commit" && r.Method == http.MethodPost {
 		return false
 	}
-	for _, prefix := range []string{"/api/teams", "/api/team-entry", "/api/settings/point-rates", "/api/settings/image-point-rates", "/api/settings/audio-point-rates", "/api/settings/text-point-rates", "/api/settings/catalog-price-reference", "/api/settings/reference-storage", "/api/ops", "/api/agent", "/api/agent-clients", "/api/assistant", "/api/diagnostics", "/api/media-upscale", "/api/beeftv/connection/topup", "/api/skills/market"} {
+	if hostedSystemConfigPermission(r.Method, path) == "points" {
+		return true
+	}
+	for _, prefix := range []string{"/api/teams", "/api/team-entry", "/api/settings/reference-storage", "/api/ops", "/api/agent", "/api/agent-clients", "/api/assistant", "/api/diagnostics", "/api/media-upscale", "/api/beeftv/connection/topup", "/api/skills/market"} {
 		if path == prefix || strings.HasPrefix(path, prefix+"/") {
 			return true
 		}

@@ -4,6 +4,7 @@ import { Check, ChevronDown, ChevronUp, Clapperboard, CloudUpload, Columns2, Cop
 import { App, Button, Dropdown, Tooltip } from "antd";
 
 import { AppModal } from "@/components/ui/product/app-modal";
+import { useHostedManagementLinks } from "@/components/layout/use-hosted-management-links";
 import { BrandLogoFrame } from "@/components/brand/brand-logo";
 import { canvasDockStyle } from "@/lib/canvas/canvas-aceternity-style";
 import type { CanvasContextSummary } from "@/lib/canvas/canvas-context-summary";
@@ -12,6 +13,7 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { exportCanvasProjectsByIds } from "@/lib/canvas/canvas-export";
 import { resolveWorkspaceExportCanvasIds } from "@/lib/canvas/canvas-workspace-project";
 import { loadCanvasProjectForEditing } from "@/services/local-workspace-sync";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useCanvasThemeStore } from "@/stores/canvas/use-canvas-theme-store";
 import type { CanvasMediaPerformanceMode } from "@/types/canvas";
@@ -122,6 +124,8 @@ export function CanvasTopBar({
     teamMode = false,
 }: CanvasTopBarProps) {
     const { message } = App.useApp();
+    const teamMember = teamMode ? getTeamCanvasSession()?.auth.member : undefined;
+    const managementLinks = useHostedManagementLinks(teamMember);
     const theme = canvasThemes[useCanvasThemeStore((state) => state.theme)];
     const dockStyle = canvasDockStyle(theme, theme.node.text);
     const currentCanvasIndex = Math.max(0, projectCanvases.findIndex((canvas) => canvas.id === currentCanvasId));
@@ -222,6 +226,12 @@ export function CanvasTopBar({
                                         { key: "home", label: <Link to="/">回到主页</Link> },
                                         { key: "projects", label: <Link to="/canvas">全部项目</Link> },
                                     ]),
+                                    ...managementLinks.map(item => ({
+                                        key: item.id,
+                                        label: item.id === "hosted:team" && teamMember?.role === "admin"
+                                            ? <Link to="/team">{item.title}</Link>
+                                            : <a href={item.to} target="_blank" rel="noopener noreferrer">{item.title}</a>,
+                                    })),
                                     { type: "divider" },
                                     ...(!readOnly && !teamMode ? [{ key: "new", label: <Link to="/canvas?mode=new">创建新项目</Link> }] : []),
                                     ...(teamMode && !readOnly && onImportTeamCanvases ? [{ key: "import-team", label: "导入画布", onClick: () => setTeamImportOpen(true) }] : []),

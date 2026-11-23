@@ -1,4 +1,5 @@
 import { sanitizeChannelModelCatalogItem, type ChannelModelCatalogItem } from "@/lib/channel-model-catalog";
+import { isHostedSystemConfig } from "@/lib/hosted-system-config";
 import { createChannelTransport } from "@/services/api/channel-transport";
 import { readAxiosError, validateGeminiPayload } from "@/services/api/image-response";
 import { geminiApiUrl, geminiHeaders } from "@/services/api/image-transport";
@@ -93,7 +94,7 @@ export async function fetchChannelModels(channel: ModelChannel, viaBackend = fal
             apiKey: managed ? "" : channel.apiKey,
             apiFormat: channel.apiFormat,
             headers: channel.headers,
-            channelId: managed ? channel.id : undefined,
+            channelId: isHostedSystemConfig() ? channel.id : undefined,
             credentialRef: managed ? "beeftv" : undefined,
             // 渠道用插件 JS 接口时，后端改由插件列出模型。
             protocol: channel.interfaceType || undefined,

@@ -6,6 +6,7 @@ import { ChevronRight, FlaskConical, Settings2 } from "lucide-react";
 import { ModelEditorModal } from "@/components/model-editor-modal";
 import { ModelProtocolBrowser } from "@/components/model-protocol-browser";
 import { builtinPresetForProtocol } from "@/lib/builtin-service-presets";
+import { isHostedSystemConfig } from "@/lib/hosted-system-config";
 import { testChannelModelConnection } from "@/lib/model-connection-test";
 import { seedancePortraitLabel } from "@/lib/seedance-portrait";
 import { ModelCapabilityEditor } from "@/components/model-capability-editor";
@@ -45,7 +46,8 @@ export function ChannelModelSettings({
     const [interfaceOpen, setInterfaceOpen] = useState(false);
     const [availableProtocols, setAvailableProtocols] = useState<ModelProtocolDefinition[]>([]);
     const { receipts, record } = useModelConnectionTests();
-    const testResult = activeModel ? currentModelConnectionReceipt(receipts, channel, activeModel) : undefined;
+    const hosted = isHostedSystemConfig();
+    const testResult = activeModel && !hosted ? currentModelConnectionReceipt(receipts, channel, activeModel) : undefined;
     const channelRef = useRef(channel);
     channelRef.current = channel;
 
@@ -201,7 +203,7 @@ export function ChannelModelSettings({
             <div className="mb-2 flex items-center justify-between gap-3">
                 <div>
                     <div className="text-xs font-medium">模型能力</div>
-                    <div className="mt-0.5 text-[var(--fs-tiny)] text-foreground/42">按服务商要求调整参数，也可以生成一次来验证连接。</div>
+                    {!hosted && <div className="mt-0.5 text-[var(--fs-tiny)] text-foreground/42">按服务商要求调整参数，也可以生成一次来验证连接。</div>}
                 </div>
                 <span className="text-[var(--fs-tiny)] text-foreground/35">{channel.models.length} 个模型</span>
             </div>
@@ -246,7 +248,7 @@ export function ChannelModelSettings({
                     <div className="model-editor-footer">
                         <span className="text-xs text-foreground/50">{draft ? "完成后，点击「保存并使用」保存更改" : "更改实时保存到本地工作区"}</span>
                         <div className="model-editor-footer-actions">
-                            <Popconfirm title="生成一次测试结果？" description="会向当前服务商提交真实生成任务，费用由服务商收取。结果可在任务中心查看。" okText="开始生成" cancelText="取消" disabled={Boolean(testDisabledReason) || detecting} onConfirm={() => { if (activeModel && activeProtocol) void testModel(activeModel, activeCapability, activeProtocol); }}>
+                            {!hosted && <Popconfirm title="生成一次测试结果？" description="会向当前服务商提交真实生成任务，费用由服务商收取。结果可在任务中心查看。" okText="开始生成" cancelText="取消" disabled={Boolean(testDisabledReason) || detecting} onConfirm={() => { if (activeModel && activeProtocol) void testModel(activeModel, activeCapability, activeProtocol); }}>
                             <Tooltip title={testDisabledReason}>
                                 <Button
                                     icon={<FlaskConical className="size-4" />}
@@ -256,7 +258,7 @@ export function ChannelModelSettings({
                                     生成测试
                                 </Button>
                             </Tooltip>
-                            </Popconfirm>
+                            </Popconfirm>}
                             <Button disabled={Boolean(testingModel) || detecting} onClick={() => setActiveModel(null)}>完成</Button>
                         </div>
                     </div>
@@ -328,7 +330,7 @@ export function ChannelModelSettings({
                                         />
                                     </>
                                 )}
-                                {activeCapability === "text" && channel.scope !== "system" && !protocolLoading && !protocolError ? (
+                                {!hosted && activeCapability === "text" && channel.scope !== "system" && !protocolLoading && !protocolError ? (
                                     <TextProtocolDetection
                                         key={activeModel}
                                         channel={channel}

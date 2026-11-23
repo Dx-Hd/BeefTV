@@ -34,6 +34,30 @@ async function makeVideo(page) {
 before(async () => { if (viteOrigin) browser = await chromium.launch({ headless: true, args: ["--autoplay-policy=no-user-gesture-required"] }); });
 after(async () => { await browser?.close(); });
 
+test("独立团队页可以用滚轮到达视口外的内容并返回顶部", { skip: !viteOrigin }, async () => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 220 } });
+    try {
+        await page.route("**/api/team/account/me", route => route.fulfill({ status: 401, json: { code: 401, msg: "请登录" } }));
+        await page.goto(`${viteOrigin}/team.html`);
+        const lastAction = page.getByRole("button", { name: "直接用邀请码加入", exact: true });
+        await lastAction.waitFor({ state: "attached" });
+        const beyondViewport = () => lastAction.evaluate(button => button.getBoundingClientRect().bottom > window.innerHeight);
+        assert.equal(await beyondViewport(), true);
+        await page.mouse.move(32, 100);
+        await page.mouse.wheel(0, 1200);
+        await page.waitForFunction(() => {
+            const main = document.querySelector("main");
+            return main.scrollTop > 0 && main.scrollTop + main.clientHeight >= main.scrollHeight - 1;
+        }, undefined, { timeout: 3000 });
+        assert.equal(await beyondViewport(), false);
+        await page.mouse.wheel(0, -1200);
+        await page.waitForFunction(() => document.querySelector("main").scrollTop === 0, undefined, { timeout: 3000 });
+        assert.equal(await beyondViewport(), true);
+    } finally {
+        await page.close();
+    }
+});
+
 for (const [role, width] of [["editor", 1280], ["viewer", 375]]) {
     test(`团队成员操作 ${role}`, { skip: !viteOrigin, timeout: 30000 }, async () => {
         const page = await browser.newPage({ viewport: { width, height: 900 } });

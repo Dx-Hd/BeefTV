@@ -1,3 +1,4 @@
+import { isHostedSystemConfig } from "@/lib/hosted-system-config";
 import { getLocalModelConfig, saveLocalModelConfig, type LocalModelConfigPayload } from "@/services/api/workspace";
 import type { AiConfig } from "@/stores/use-config-store";
 
@@ -11,6 +12,7 @@ export type ModelConfigPersistenceState = {
 type ModelConfigRepositoryDependencies = {
     read: () => Promise<LocalModelConfigPayload>;
     write: (config: AiConfig, expectedRevision: number) => Promise<{ saved: boolean; revision: number }>;
+    retryRevisionConflict?: boolean;
 };
 
 export function createModelConfigRepository(dependencies: ModelConfigRepositoryDependencies) {
@@ -71,7 +73,7 @@ export function createModelConfigRepository(dependencies: ModelConfigRepositoryD
                 const result = await write(config, state.revision);
                 state = { status: "saved", revision: result.revision, dirty: generation !== savingGeneration, error: "" };
             } catch (error) {
-                if (isRevisionConflict(error)) {
+                if (dependencies.retryRevisionConflict !== false && isRevisionConflict(error)) {
                     try {
                         const current = await dependencies.read();
                         state = { ...state, revision: current.revision, status: "saving", dirty: true, error: "" };
@@ -137,6 +139,7 @@ function omitManagedBeefTVSecrets(config: AiConfig): AiConfig {
 const repository = createModelConfigRepository({
     read: getLocalModelConfig,
     write: (config, expectedRevision) => saveLocalModelConfig(omitManagedBeefTVSecrets(config), expectedRevision),
+    retryRevisionConflict: !isHostedSystemConfig(),
 });
 
 export const hydrateModelConfig = repository.hydrate;

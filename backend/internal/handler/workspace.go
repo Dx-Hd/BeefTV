@@ -136,7 +136,7 @@ func RegisterWorkspaceRoutes(r *gin.RouterGroup, bootstrap workspaceBootstrap) {
 			fail(c, http.StatusBadRequest, errors.New("本地模型配置格式错误"))
 			return
 		}
-		if _, external := externalBusiness(c); external && envelope.ExpectedRevision == nil {
+		if usesRedactedModelConfig(c) && envelope.ExpectedRevision == nil {
 			fail(c, http.StatusBadRequest, errors.New("修改模型配置需要 expectedRevision"))
 			return
 		}
@@ -192,7 +192,10 @@ func RegisterWorkspaceRoutes(r *gin.RouterGroup, bootstrap workspaceBootstrap) {
 }
 
 func redactModelConfig(c *gin.Context, connections beefTVConnections, config map[string]any) map[string]any {
-	if _, external := externalBusiness(c); external {
+	if principal, hosted := hostedSystemConfig(c.Request); hosted && principal.pricingModels {
+		return pricingModelConfig(redactExternalConfig(config))
+	}
+	if usesRedactedModelConfig(c) {
 		// 标记要在清空密钥之前算出来，否则前端只能看到一对空字符串。
 		config = markExternalCredentialState(redactExternalConfig(config), config)
 	}
@@ -217,8 +220,10 @@ func preserveManagedModelConfig(c *gin.Context, bootstrap workspaceBootstrap, ra
 		}
 	}
 	managed := false
-	if _, external := externalBusiness(c); external {
-		preserveExternalConfigSecrets(incoming, existing)
+	if usesRedactedModelConfig(c) {
+		_, hosted := hostedSystemConfig(c.Request)
+		stripExternalCredentialState(incoming)
+		preserveExternalConfigSecrets(incoming, existing, hosted)
 	}
 	if connection, err := requestBeefTV(c, bootstrap); err == nil && connection != nil {
 		managed = connection.HasManagedCredential()
@@ -231,6 +236,12 @@ func preserveManagedModelConfig(c *gin.Context, bootstrap workspaceBootstrap, ra
 		return raw
 	}
 	return encoded
+}
+
+func usesRedactedModelConfig(c *gin.Context) bool {
+	_, external := externalBusiness(c)
+	_, hosted := hostedSystemConfig(c.Request)
+	return external || hosted
 }
 
 func workspaceForLocalRequest(c *gin.Context, connections beefTVConnections) (workspace.Context, error) {

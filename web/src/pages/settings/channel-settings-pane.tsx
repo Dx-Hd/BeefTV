@@ -7,6 +7,7 @@ import { ChannelHeadersEditor, validateChannelHeaders } from "@/components/chann
 import { WorkspaceState } from "@/components/layout/workspace-state";
 import { PageHeader } from "@/components/layout/workspace-page";
 import { applyFetchedChannelModelCatalog } from "@/lib/channel-model-catalog";
+import { isHostedSystemConfig } from "@/lib/hosted-system-config";
 import { ensureModelProfilesWithUiDefaults } from "@/lib/model-protocols";
 import { isPersonalAccountWorkspace } from "@/lib/runtime-mode";
 import { fetchChannelModels } from "@/services/api/image";
@@ -44,6 +45,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenModels }: Channel
     const config = useConfigStore((state) => state.config);
     const replaceConfig = useConfigStore((state) => state.replaceConfig);
     const localMode = workspaceCapabilities().local;
+    const hosted = isHostedSystemConfig();
     const persistence = useSyncExternalStore(subscribeModelConfigPersistence, getModelConfigPersistenceState, getModelConfigPersistenceState);
     const [loadingChannelIds, setLoadingChannelIds] = useState<string[]>([]);
     const [editingChannelId, setEditingChannelId] = useState<string | null>(null);
@@ -60,7 +62,9 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenModels }: Channel
         setLoadingChannelIds((items) => items.filter((item) => item !== id));
     };
 
-    const userChannels = config.channels.filter((channel) => channel.scope !== "system" && (!isPersonalAccountWorkspace() || (!isBuiltinBeefTVChannel(channel) && !isTopazUpscaleChannel(channel))));
+    const userChannels = config.channels.filter((channel) => channel.scope !== "system"
+        && (!hosted || !isBuiltinBeefTVChannel(channel))
+        && (!isPersonalAccountWorkspace() || (!isBuiltinBeefTVChannel(channel) && !isTopazUpscaleChannel(channel))));
     useEffect(() => {
         let cancelled = false;
         void fetchPluginProviderCatalog("user.custom-channel")
@@ -116,7 +120,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenModels }: Channel
         await flushModelConfig();
         const saved = getModelConfigPersistenceState();
         if (saved.status === "error" || saved.dirty) throw new Error(saved.error || "模型服务尚未保存，请重试");
-        message.success("模型服务已保存，可在创作页选择模型");
+        message.success(hosted ? "全局模型配置已保存" : "模型服务已保存，可在创作页选择模型");
     };
 
     const closeChannelEditor = () => {
@@ -273,7 +277,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenModels }: Channel
         <Form layout="vertical" requiredMark={false}>
             {Object.entries(deleteFailures).map(([id, detail]) => <Alert key={id} type="error" showIcon title={detail} action={<Button onClick={() => void deleteChannel(id)}>重试删除</Button>} />)}
             <PageHeader
-                title={localMode ? "本地模型渠道" : "个人渠道"}
+                title={hosted ? "全局模型渠道" : localMode ? "本地模型渠道" : "个人渠道"}
                 actions={(
                     <div className="settings-pane-header-actions flex w-full gap-2 sm:w-auto sm:shrink-0">
                     {onOpenDiagnostics ? <Button className="h-10 flex-1 sm:h-8 sm:flex-none" icon={<Bug className="size-4" />} onClick={onOpenDiagnostics}>问题诊断</Button> : null}
@@ -354,7 +358,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenModels }: Channel
                                             编辑
                                         </Button>
                                         {!builtinBeefTV ? (
-                                            <Popconfirm classNames={{ root: "model-channel-delete-confirm" }} title="删除个人模型渠道？" description="该渠道关联的模型选择会同时移除。" okText="删除" cancelText="取消" okButtonProps={{ danger: true }} onOpenChange={recordChannelDeleteConfirmOpen} onConfirm={() => deleteChannel(channel.id)}>
+                                            <Popconfirm classNames={{ root: "model-channel-delete-confirm" }} title={hosted ? "删除全局模型渠道？" : "删除个人模型渠道？"} description="该渠道关联的模型选择会同时移除。" okText="删除" cancelText="取消" okButtonProps={{ danger: true }} onOpenChange={recordChannelDeleteConfirmOpen} onConfirm={() => deleteChannel(channel.id)}>
                                                     <Button
                                                         title="删除渠道"
                                                         className="size-10 p-0 sm:size-8"
@@ -491,9 +495,9 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenModels }: Channel
                 <WorkspaceState
                     icon="settings"
                     compact
-                    title="连接你的第一个模型服务"
+                    title={hosted ? "尚未配置全局模型渠道" : "连接你的第一个模型服务"}
                     action={
-                        <Button icon={<Plus className="size-4" />} onClick={addChannel}>
+                        !hosted && <Button icon={<Plus className="size-4" />} onClick={addChannel}>
                             添加模型服务
                         </Button>
                     }
@@ -546,7 +550,7 @@ export function modelConfigChannelStatusLabel(channel: ModelChannel, persistence
         if (channelHasManagedBeefTVCredential(channel)) return "待确认连接";
         return "未连接";
     }
-    if (!channelHasGenerationCredential(channel) && !channelAllowsEmptyAPIKey(channel)) return "待配置";
+    if (!channelHasGenerationCredential(channel) && !(isHostedSystemConfig() && channel.hasApiKey) && !channelAllowsEmptyAPIKey(channel)) return "待配置";
     if (persistence.status === "saving") return "保存中";
     if (persistence.status === "error") return "保存失败";
     if (persistence.status === "saved") return "已保存 · 尚未测试";
@@ -592,8 +596,9 @@ function channelConnectionError(channel: ModelChannel, connection?: BeefTVConnec
         if (connection?.state === "connected" || channelHasManagedBeefTVCredential(channel)) return "";
         return "请先连接 BeefTV";
     }
-    if (!channelHasGenerationCredential(channel) && !channelAllowsEmptyAPIKey(channel)) return "请填写 API Key / Access Key";
-    if (requiresSecretKey(channel) && !channel.secretKey?.trim()) return "当前协议需要填写 Secret Key";
+    const hosted = isHostedSystemConfig();
+    if (!channelHasGenerationCredential(channel) && !(hosted && channel.hasApiKey) && !channelAllowsEmptyAPIKey(channel)) return "请填写 API Key / Access Key";
+    if (requiresSecretKey(channel) && !channel.secretKey?.trim() && !(hosted && channel.hasSecretKey)) return "当前协议需要填写 Secret Key";
     return "";
 }
 

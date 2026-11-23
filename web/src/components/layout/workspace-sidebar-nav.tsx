@@ -8,6 +8,7 @@ import { WorkspaceSidebarUpdate } from "@/components/layout/workspace-sidebar-up
 import { WorkspaceSidebarAccount } from "@/components/layout/workspace-sidebar-account";
 import { WorkspaceSidebarSocialLinks } from "@/components/layout/workspace-sidebar-social-links";
 import { buildWorkspaceNav, type WorkspaceNavGroup, type WorkspaceNavItem } from "@/components/layout/workspace-nav-config";
+import { useHostedManagementLinks } from "@/components/layout/use-hosted-management-links";
 import { Kbd } from "@/components/ui/base/kbd";
 import { aceternityMotion } from "@/lib/aceternity-motion";
 import "@/lib/plugins/builtin";
@@ -16,9 +17,8 @@ import { usePluginSlot } from "@/lib/plugins/slot-registry";
 import { cn } from "@/lib/utils";
 import { preloadWorkspaceRoute } from "@/lib/workspace-route-modules";
 import { isPersonalAccountWorkspace } from "@/lib/runtime-mode";
-import type { TeamAccountSession } from "@/services/api/team-member";
 import { useTeamAccountSession } from "@/services/team-account-session";
-import { useUserStore, type FeatureAvailability } from "@/stores/use-user-store";
+import { useUserStore } from "@/stores/use-user-store";
 import { useAppearanceStore } from "@/stores/use-appearance-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { getDesktopAppBinding } from "@/services/desktop-runtime";
@@ -26,18 +26,6 @@ import { AnimatedThemeToggler } from "@/components/ui/animated-theme-toggler";
 import { OnboardingEntry } from "@/components/onboarding/first-creation-guide";
 
 export type { WorkspaceNavItem };
-
-function buildNav(
-    features: FeatureAvailability,
-    personal: boolean,
-    brandName: string,
-    account?: TeamAccountSession,
-): { groups: WorkspaceNavGroup[]; footer: WorkspaceNavItem[] } {
-    const { groups } = buildWorkspaceNav(features, personal, brandName, account);
-    // 管理、设置和退出登录不再占据参考站式侧栏底部，而是通过用户卡片菜单进入。
-    // 路由和写操作仍保留，避免把用户端导航变成无法访问的装饰。
-    return { groups, footer: [] };
-}
 
 function WorkspaceSwitcher({ collapsed, onNavigate, onExpand, onCollapse }: { collapsed: boolean; onNavigate: () => void; onExpand: () => void; onCollapse: () => void }) {
     const appearance = useAppearanceStore((state) => state.appearance);
@@ -155,6 +143,7 @@ function NavItem({
             {linkTo && !item.disabled ? (
                 <Link
                     to={linkTo}
+                    reloadDocument={item.reloadDocument}
                     className={rowClassName}
                     data-nav-id={item.id}
                     style={rowStyle}
@@ -241,7 +230,8 @@ export function WorkspaceSidebarNav({ collapsed, onNavigate, onOpenSearch, onExp
     const pluginSidebarEntries = usePluginSlot("app.sidebar");
     const personal = isPersonalAccountWorkspace();
     const account = useTeamAccountSession();
-    const { groups: baseGroups, footer } = useMemo(() => buildNav(features, personal, appearance.brandName, account), [account, appearance.brandName, features, personal]);
+    const hostedLinks = useHostedManagementLinks();
+    const { groups: baseGroups, footer } = buildWorkspaceNav(features, personal, appearance.brandName, account, hostedLinks);
     const groups = useMemo(() => {
         if (!pluginSidebarEntries.length) return baseGroups;
         return [

@@ -88,17 +88,14 @@ func accountOriginAllowed(r *http.Request) bool {
 }
 
 func requiredSystemConfigPermission(method, path string) string {
+	if permission := hostedSystemConfigPermission(method, path); permission == "points" && strings.HasPrefix(path, "/api/settings/") {
+		return permission
+	}
 	switch {
 	case (method == http.MethodPut && path == "/api/workspace/model-config") || (method == http.MethodPost && path == "/api/workspace/model-config/capability"):
 		return "channels"
 	case path == "/api/settings/reference-storage" || strings.HasPrefix(path, "/api/settings/reference-storage/") || (method == http.MethodPatch && path == "/api/workspace/canvas-document-limit"):
 		return "storage"
-	case path == "/api/settings/point-rates" || strings.HasPrefix(path, "/api/settings/point-rates/") ||
-		path == "/api/settings/image-point-rates" || strings.HasPrefix(path, "/api/settings/image-point-rates/") ||
-		path == "/api/settings/audio-point-rates" || strings.HasPrefix(path, "/api/settings/audio-point-rates/") ||
-		path == "/api/settings/text-point-rates" || strings.HasPrefix(path, "/api/settings/text-point-rates/") ||
-		path == "/api/settings/catalog-price-reference" || strings.HasPrefix(path, "/api/settings/catalog-price-reference/"):
-		return "points"
 	case path == "/api/agent-clients" || strings.HasPrefix(path, "/api/agent-clients/"):
 		return "agents"
 	default:
@@ -114,6 +111,11 @@ func EnforceSystemConfigPermissionMiddleware(accounts *team.Service) gin.Handler
 		}
 		permission := requiredSystemConfigPermission(c.Request.Method, c.Request.URL.Path)
 		if permission == "" {
+			c.Next()
+			return
+		}
+		_, personal := personalAccount(c.Request)
+		if _, hosted := hostedSystemConfig(c.Request); hosted || (personal && permission == "channels") {
 			c.Next()
 			return
 		}

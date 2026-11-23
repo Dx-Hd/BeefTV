@@ -1,5 +1,6 @@
 .team-member-page {
-    min-height: 100dvh;
+    height: 100%;
+    overflow-y: auto;
     padding: 32px;
     background: var(--background);
     color: var(--user-ink, var(--foreground));
@@ -9,7 +10,7 @@
 .team-canvas-frame { display: block; width: 100%; height: 100dvh; border: 0; }
 /* 主界面内嵌：工作区内容区是定高 flex 容器，团队页自持滚动，画布 iframe 撑满剩余高度。 */
 .workspace-teams-embed { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.workspace-teams-embed > .team-member-page { flex: 1; min-height: 0; overflow-y: auto; }
+.workspace-teams-embed > .team-member-page { flex: 1; min-height: 0; }
 .workspace-teams-embed > .team-canvas-frame { flex: 1; min-height: 0; height: 100%; }
 .team-member-card {
     min-width: 0;

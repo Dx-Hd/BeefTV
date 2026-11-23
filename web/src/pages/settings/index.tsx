@@ -13,6 +13,7 @@ import { DepthComponentsPanel } from "@/components/depth-components-panel";
 import { ReferenceStoragePane } from "./reference-storage-pane";
 import { getDesktopAppBinding } from "@/services/desktop-runtime";
 import { isPersonalAccountWorkspace } from "@/lib/runtime-mode";
+import { systemSettingsHref, teamManagementPath } from "@/lib/hosted-system-config";
 import { PageHeader } from "@/components/layout/workspace-page";
 import { EmptyState } from "@/components/ui/product/empty-state";
 import { hasSystemConfigPermission, useTeamAccountSession } from "@/services/team-account-session";
@@ -30,6 +31,12 @@ export default function SettingsPage() {
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
     const requestedSection = searchParams.get("section");
+    const hostedDestination = isPersonalAccountWorkspace()
+        ? requestedSection === "points" ? systemSettingsHref("points") : requestedSection === "team" ? teamManagementPath : undefined
+        : undefined;
+    useEffect(() => {
+        if (hostedDestination) window.location.replace(hostedDestination);
+    }, [hostedDestination]);
     const customChannelsEnabled = useUserStore((state) => state.features.customChannelsEnabled);
     const initialSection = isConfigSection(requestedSection) ? requestedSection : "channels";
     const [activeTab, setActiveTab] = useState<ConfigSectionKey>(initialSection === "models" ? "channels" : initialSection);
@@ -122,9 +129,7 @@ export default function SettingsPage() {
     if (requestedSection === "assistant") {
         return <Navigate to="/skills" replace />;
     }
-    if (isPersonalAccountWorkspace() && (requestedSection === "points" || requestedSection === "team")) {
-        return <Navigate to="/settings?section=channels" replace />;
-    }
+    if (hostedDestination) return null;
 
     const requiredPermission = activeTab === "team"
         ? null

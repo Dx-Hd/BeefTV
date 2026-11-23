@@ -2,10 +2,13 @@ import { Alert, App, Button, Input } from "antd";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { ApiError } from "@/services/api/request";
+import { systemSettingsPath } from "@/lib/hosted-system-config";
 import { assignTeamCanvasProject, createAccountTeam, createTeamAsset, createTeamCanvas, createTeamProject, deleteTeamCanvas, deleteTeamProject, editTeamAsset, enterAccountTeam, joinAccountTeam, joinTeam, loginTeam, loginTeamAccount, logoutTeam, logoutTeamAccount, readTeamMedia, registerTeamAccount, renameTeamProject, teamAccountMe, teamAsset, teamAssets, teamCanvas, teamCanvases, teamMedia, teamPoints, teamPointUsage, teamProjects, uploadTeamMedia, type TeamAccountSession, type TeamAccountTeam, type TeamAsset, type TeamCanvas, type TeamMedia, type TeamProject, type TeamSession } from "@/services/api/team-member";
 import { formatTeamPointUsage, type TeamPoints, type TeamPointUsage } from "@/services/api/team";
-import { hasAccountSession, markAccountSession, setTeamAccountSession, useTeamAccountSession } from "@/services/team-account-session";
+import { canManageAccountTeams, hasAccountSession, hasSystemConfigPermission, markAccountSession, setTeamAccountSession, useTeamAccountSession } from "@/services/team-account-session";
 import { AdminCreateUserModal } from "@/components/team/admin-create-user-modal";
+import { SystemAccountPermissions } from "@/components/team/system-account-permissions";
+import { AppModal } from "@/components/ui/product/app-modal";
 import { TeamMemberAdmin } from "./member-admin";
 import { TeamCanvasHost } from "./team-canvas-host";
 import { TeamCanvasesGallery, TeamProjectsGallery } from "./team-gallery-cards";
@@ -15,7 +18,7 @@ const roles = { admin: "管理员", editor: "编辑成员", viewer: "查看成�
 
 type AuthMode = "account-login" | "register" | "login" | "join";
 
-export default function TeamMemberPage() {
+export default function TeamMemberPage({ standalone = false }: { standalone?: boolean }) {
     const [auth, setAuth] = useState<TeamSession>();
     const account = useTeamAccountSession();
     const setAccount = setTeamAccountSession;
@@ -103,7 +106,7 @@ export default function TeamMemberPage() {
     }, [account]);
     if (restoring) return <main className="team-member-page team-member-auth"><div className="team-member-card team-member-login">正在恢复账号…</div></main>;
     if (auth) return <TeamDashboard key={auth.member.id} auth={auth} onLeave={() => void leaveTeam()} onExpired={expired} />;
-    if (account) return <TeamAccountHome account={account} onEntered={next => { setAuth(next); setError(""); }} onLeave={() => void leaveAccount()} onExpired={() => { markAccountSession(false); setAccount(undefined); setMode("account-login"); setPassword(""); setError("账号登录已失效，请重新登录。"); }} />;
+    if (account) return <TeamAccountHome account={account} standalone={standalone} onEntered={next => { setAuth(next); setError(""); }} onLeave={() => void leaveAccount()} onExpired={() => { markAccountSession(false); setAccount(undefined); setMode("account-login"); setPassword(""); setError("账号登录已失效，请重新登录。"); }} />;
 
     const accountMode = mode === "account-login" || mode === "register";
     return <main className="team-member-page team-member-auth">
@@ -139,7 +142,7 @@ export default function TeamMemberPage() {
     </main>;
 }
 
-function TeamAccountHome({ account, onEntered, onLeave, onExpired }: { account: TeamAccountSession; onEntered: (next: TeamSession) => void; onLeave: () => void; onExpired: () => void }) {
+function TeamAccountHome({ account, standalone, onEntered, onLeave, onExpired }: { account: TeamAccountSession; standalone: boolean; onEntered: (next: TeamSession) => void; onLeave: () => void; onExpired: () => void }) {
     const [teams, setTeams] = useState<TeamAccountTeam[]>(account.teams);
     const [teamName, setTeamName] = useState("");
     const [joinCode, setJoinCode] = useState("");
@@ -147,6 +150,7 @@ function TeamAccountHome({ account, onEntered, onLeave, onExpired }: { account: 
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
     const [createUserOpen, setCreateUserOpen] = useState(false);
+    const [permissionsOpen, setPermissionsOpen] = useState(false);
     const action = useRef(false);
 
     useEffect(() => {
@@ -198,9 +202,11 @@ function TeamAccountHome({ account, onEntered, onLeave, onExpired }: { account: 
             {error ? <Alert type="error" showIcon title={error} /> : null}
             {notice ? <Alert type="success" showIcon title={notice} /> : null}
             <Button type="primary" href={`/?account=${encodeURIComponent(account.user.id)}`} disabled={busy} block>进入个人工作台</Button>
+            {standalone && (hasSystemConfigPermission(account, "channels") || hasSystemConfigPermission(account, "points")) && <Button href={systemSettingsPath} disabled={busy} block>系统配置</Button>}
             {account.user.isSuperAdmin ? <Button disabled={busy} onClick={() => setCreateUserOpen(true)} block>开通成员账号</Button> : null}
-            <section className="team-member-form" aria-label="我的团队">
-                <strong>我的团队</strong>
+            {standalone && account.user.isSuperAdmin ? <Button disabled={busy} onClick={() => setPermissionsOpen(true)} block>账号权限</Button> : null}
+            <section className="team-member-form" id="team-management" aria-label="我的团队">
+                <strong>{standalone && window.location.hash === "#team-management" && canManageAccountTeams({ user: account.user, teams }) ? "团队管理" : "我的团队"}</strong>
                 {teams.length === 0 ? <span className="team-member-muted">还没有团队，创建一个或凭邀请码加入。</span> : null}
                 {teams.map(item => <div key={item.teamId} style={{ display: "flex", alignItems: "center", gap: 8 }}>
                     <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{item.teamName} <span className="team-member-muted">（{roles[item.role]}）</span></span>
@@ -216,6 +222,11 @@ function TeamAccountHome({ account, onEntered, onLeave, onExpired }: { account: 
                 <Button htmlType="submit" loading={busy} block>使用邀请码加入</Button>
             </form>
             <Button type="text" disabled={busy} onClick={onLeave}>退出登录</Button>
+            {standalone && account.user.isSuperAdmin ? (
+                <AppModal title="账号权限" open={permissionsOpen} width={860} footer={null} scrollBody onCancel={() => setPermissionsOpen(false)}>
+                    <SystemAccountPermissions />
+                </AppModal>
+            ) : null}
             <AdminCreateUserModal
                 open={createUserOpen}
                 session={account.session}

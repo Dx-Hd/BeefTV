@@ -10,12 +10,12 @@
 | :--- | :--- | :--- | :--- |
 | Nginx HTTPS | `0.0.0.0:80 / 443` | **是**（80 跳转 443） | 唯一公网 Web/API 入口，配置见 [`nginx-beeftv.conf`](./nginx-beeftv.conf) |
 | 团队入口 | `127.0.0.1:57377` (`CANVAS_TEAM_ADDR`) | 否（仅 Nginx 反代访问） | `/team` 页面、`/api/team/*`、`/api/canvas-projects/*/events` 等 |
-| 管理员工作区 | `127.0.0.1:62395` (`CANVAS_BACKEND_ADDR`) | **严禁开放** | 仅本机回环访问，如需在本地浏览器运维请通过 SSH 隧道映射 `ssh -L 62395:127.0.0.1:62395 ...` |
+| 本机运维工作区 | `127.0.0.1:62395` (`CANVAS_BACKEND_ADDR`) | **严禁开放** | 本机回环运维，远程运维可通过 SSH 隧道映射 |
 
 关键约束：
 1. **生产云机默认显式禁用私网/内网模型通道**：[`beeftv.service`](./beeftv.service) 已显式设置 `CANVAS_ALLOW_PRIVATE_UPSTREAMS=false`（因后端在环境变量缺省时实际允许私网地址）。确有信任的私有网关时，请结合 `CANVAS_ALLOWED_PRIVATE_UPSTREAM_HOSTS` 按主机名单独放行，切勿无条件放开。
 2. **统一可执行文件路径与 Ubuntu 24.04 Nginx 1.24 兼容**：[`build-linux-release.sh`](./build-linux-release.sh) 输出 `bin/beeftv-server`，与 [`beeftv.service`](./beeftv.service) 的 `ExecStart=/opt/beeftv/bin/beeftv-server` 解包即对齐；[`nginx-beeftv.conf`](./nginx-beeftv.conf) 使用 Ubuntu 24.04 官方 Nginx 1.24 原生支持的 `listen 443 ssl http2;` 语法（部署前必须在目标主机执行 `nginx -t` 实测校验）。
-3. **`CANVAS_REQUIRE_ACCOUNT_FOR_ADMIN=true`**（`beeftv.service` 已默认启用）：所有 `/api/workspace/model-config`、`/api/settings/*`、`/api/agent-clients*` 必须凭拥有对应系统权限的账号 Cookie/Bearer 会话访问。
+3. **账号授权**：团队入口的「系统配置」通过 `/api/system-config/*` 管理全局模型和积分定价，每次请求都会校验当前账号及分项权限。`beeftv.service` 默认启用 `CANVAS_REQUIRE_ACCOUNT_FOR_ADMIN=true`，本机运维入口上的受保护系统配置也要求相应账号权限。
 4. **SSE 代理要求**：[`nginx-beeftv.conf`](./nginx-beeftv.conf) 已针对 `/api/tasks/*/text-events`、`/api/canvas-projects/*/events`、`/api/agent/runs/*/events`、`/api/ai/*`、`/api/team/assistant/(chat|turns/*/model/dispatch)` 关闭 `proxy_buffering`、`proxy_cache` 与 `gzip`，保持 `Connection ""` 和 `3600s` 超时，确保逐段流式输出及断线 `Last-Event-ID`/`after` 续读。
 5. 根目录 `docker-compose*.yml` 仅限本机回环测试（已锁定 `127.0.0.1`），云端生产部署以 [`beeftv.service`](./beeftv.service) + [`nginx-beeftv.conf`](./nginx-beeftv.conf) 为准。
 
@@ -29,8 +29,11 @@
    - 在空数据目录启动服务后，先通过受限管理/内网 HTTPS 或白名单 IP 访问 `/team`，用首个账号完成一次注册（`POST /api/team/register`）。
    - 系统规则：只要当前不存在任何已启用账号，空库允许注册首个账号，并自动将其设为**最高权限账号**（`isSuperAdmin: true`）。
    - **首个账号建立完毕后**，因为 `CANVAS_REGISTRATION_ENABLED=false` 已生效，此后任何陌生访客再调用自由注册（`POST /api/team/register`）都会被拒绝并返回 HTTP `403`。
-2. **在 `/team` 或系统设置创建团队与充值积分**：
-   - 最高权限账号登录后，创建协作团队、生成团队画布，并为团队充值积分与配置模型/渠道价格；如另有同事需协助管理渠道/存储/积分，可在系统权限面板勾选授权（普通成员默认无任何系统配置权限）。
+2. **登录账号管理团队与系统配置**：
+   - 在 `/team` 登录后，最高权限账号可从团队首页的「系统配置」、个人工作台侧栏或画布左上角菜单进入「模型配置」和「积分定价」。画布里的全站配置会在新标签页打开，保留当前创作。换电脑后在同一站点登录即可恢复该账号的权限。
+   - 在个人工作台或画布选择「团队管理」可找到自己管理的团队。团队管理员在本团队画布内选择此项会返回当前团队管理面板。
+   - 团队管理员管理本团队的成员，编辑成员可以创作和生成，查看成员只读。最高权限账号可在「账号权限」中分别委派模型配置和积分定价。
+   - 「进入个人工作台」中的模型服务保存到当前账号的工作区。团队共享渠道和积分定价保存在服务器主工作区。
 3. **为从未有过账号的新同事开通账号并入组（实测可用步骤）**：
    1. 最高权限账号在公网 `/team` 登录后点击「**开通成员账号**」（或在本机管理端 `/settings` 的团队管理点击「开通成员账号」），输入新同事的登录账号、显示名称与初始密码（至少 12 个字节），提交 `POST /api/team/account/system-permissions/users`。
    2. 最高权限账号（或团队管理员）在团队管理面板生成一次性**团队邀请码**（默认有效期 24 小时）。
