@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 
-import { versionedVideoCapability, type ModelCapabilityConfig } from "@/lib/model-capabilities";
+import { versionedVideoCapability, type ModelCapabilityConfig, type VideoCapabilityConfig } from "@/lib/model-capabilities";
 import { http } from "@/services/api/request";
 import { teamAudioPointRates, teamImagePointRates, teamPointRates, type TeamAudioPointRate, type TeamImagePointRate, type TeamPointRate } from "@/services/api/team-member";
 import { requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
@@ -14,12 +14,15 @@ export type TeamAudioOptions = {
     instructionsSupported: boolean;
 };
 
+export type CanvasReferenceLimits = Pick<VideoCapabilityConfig["references"], "maxImages" | "maxVideos" | "maxAudios" | "totalReferences">;
+
 export type TeamCanvasModel = {
     modelKey: string;
     displayName: string;
     capability: "image" | "video" | "audio" | "text";
     protocol: string;
     capabilityConfig?: ModelCapabilityConfig;
+    canvasReferenceLimits?: CanvasReferenceLimits;
     videoCapabilitiesVersion?: string;
     supportsFirstFrame?: boolean;
     audioOptions?: TeamAudioOptions;

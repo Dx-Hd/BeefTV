@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { getTeamCanvasSession } from "@/services/team-canvas-session";
-import { teamFixedVideoAudio, useTeamCanvasCatalog, type TeamCanvasCatalog } from "@/services/team-canvas-models";
+import { teamFixedVideoAudio, useTeamCanvasCatalog, type CanvasReferenceLimits, type TeamCanvasCatalog } from "@/services/team-canvas-models";
 import type { MediaCapabilities } from "@/lib/media-capabilities";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
@@ -62,6 +62,7 @@ export type ModelChannel = {
         referenceMediaTransport?: ReferenceMediaTransport;
         authType?: string;
         capabilityConfig?: ModelCapabilityConfig;
+        canvasReferenceLimits?: CanvasReferenceLimits;
         /** "user" 表示能力参数由用户在「能力与参数」里亲手改过；未标记的配置只是界面默认值，不能拿来拦截生成。 */
         capabilitySource?: "user";
         imageCapabilitiesVersion?: string;
@@ -639,7 +640,11 @@ export function teamCanvasModelConfig(catalog: TeamCanvasCatalog): AiConfig {
         }
         if (channel.models.includes(decoded.model)) continue;
         channel.models.push(decoded.model);
-        channel.modelProfiles!.push({ model: decoded.model, displayName: item.displayName, capability: item.capability, protocol: normalizeModelProtocol(item.protocol), capabilityConfig: item.capabilityConfig, videoCapabilitiesVersion: item.videoCapabilitiesVersion, authType: "none" });
+        channel.modelProfiles!.push({
+            model: decoded.model, displayName: item.displayName, capability: item.capability,
+            protocol: normalizeModelProtocol(item.protocol), capabilityConfig: item.capabilityConfig,
+            canvasReferenceLimits: item.canvasReferenceLimits, videoCapabilitiesVersion: item.videoCapabilitiesVersion, authType: "none",
+        });
     }
     const models = catalog.models.map((item) => item.modelKey);
     const first = (kind: TeamCanvasCatalog["models"][number]["capability"]) => catalog.models.find((item) => item.capability === kind)?.modelKey || "";

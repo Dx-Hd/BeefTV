@@ -5,7 +5,8 @@ import { planBatchConnections } from "../src/lib/canvas/canvas-batch-connection"
 import { buildGenerationConfig, resolveCanvasGenerationModel } from "../src/lib/canvas/canvas-project-generation";
 import { defaultModelCapabilityConfig } from "../src/lib/model-capabilities";
 import { groupModelsByDisplayName, inferVideoOperation, modelCompatibilityError, modelGroupReferenceLimits, resolveCompatibleModel, resolveModelGenerationDefaults, resolveModelVideoBooleanOptions } from "../src/lib/model-selection";
-import { defaultConfig, normalizeModelOptionValue, type AiConfig, type ModelChannel } from "../src/stores/use-config-store";
+import type { CanvasReferenceLimits } from "../src/services/team-canvas-models";
+import { defaultConfig, normalizeModelOptionValue, teamCanvasModelConfig, type AiConfig, type ModelChannel } from "../src/stores/use-config-store";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "../src/types/canvas";
 
 function policyConfig(): AiConfig {
@@ -370,6 +371,33 @@ describe("画布连线能力", () => {
         const nodes = [node("image-a", CanvasNodeType.Image), node("image-b", CanvasNodeType.Image), node("target", CanvasNodeType.Config, "video")];
         const connections: CanvasConnection[] = [{ id: "existing", fromNodeId: "image-a", toNodeId: "target" }];
         expect(canvasConnectionError(config, nodes, connections, { fromNodeId: "image-b", toNodeId: "target" })).toContain("最多支持 1");
+    });
+
+    test("团队画布按模型配置保留多条连线，生成仍使用接口能力", () => {
+        const modelKey = "studio::motion";
+        const capabilityConfig = defaultModelCapabilityConfig("newapi", "motion");
+        Object.assign(capabilityConfig.video!.references, { maxImages: 1, maxVideos: 0, maxAudios: 0, totalReferences: 1 });
+        const teamConfig = (canvasReferenceLimits?: CanvasReferenceLimits) => teamCanvasModelConfig({
+            status: "ready", imageRates: [], videoRates: [], audioRates: [],
+            models: [{ modelKey, displayName: "团队视频", protocol: "newapi", capability: "video", capabilityConfig, canvasReferenceLimits }],
+        });
+        const nodes = [
+            node("a", CanvasNodeType.Image), node("b", CanvasNodeType.Image), node("audio", CanvasNodeType.Audio),
+            node("v1", CanvasNodeType.Video), node("v2", CanvasNodeType.Video),
+        ];
+        const edges = [{ id: "a-v1", fromNodeId: "a", toNodeId: "v1" }];
+        const second = { fromNodeId: "b", toNodeId: "v1" };
+        for (const totalReferences of [12, undefined]) {
+            const config = teamConfig({ maxImages: 9, maxVideos: 3, maxAudios: 3, totalReferences });
+            expect(canvasConnectionError(config, nodes, edges, second)).toBe("");
+            expect(canvasConnectionError(config, nodes, edges, { fromNodeId: "a", toNodeId: "v2" })).toBe("");
+            expect(planBatchConnections({ sourceNodeIds: ["b", "audio"], targetNodeId: "v1", nodes, connections: edges, config }).connections).toHaveLength(2);
+            expect(modelGroupReferenceLimits(config, modelKey, "video")).toEqual({ maxImages: 1, maxVideos: 0, maxAudios: 0 });
+        }
+        expect(canvasConnectionError(teamConfig(), nodes, edges, second)).toContain("合计最多 1");
+        expect(canvasConnectionError(teamConfig({ maxImages: 1, maxVideos: 3, maxAudios: 3 }), nodes, edges, second)).toContain("最多支持 1");
+        expect(canvasConnectionError(teamConfig({ maxImages: 9, maxVideos: 3, maxAudios: 3, totalReferences: 2 }), nodes,
+            [...edges, { id: "b-v1", ...second }], { fromNodeId: "audio", toNodeId: "v1" })).toContain("合计最多 2");
     });
 
     test("存在音频细分模型时允许音频连接视频生成节点", () => {

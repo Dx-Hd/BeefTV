@@ -19,6 +19,8 @@ import (
 
 	"infinite-canvas/backend/internal/app"
 	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/modelcatalog"
+	"infinite-canvas/backend/internal/operations"
 	"infinite-canvas/backend/internal/points"
 	"infinite-canvas/backend/internal/repository"
 )
@@ -91,6 +93,8 @@ func TestTeamVideoNewAPIPlainReferenceConsistencyAndFirstFrameRejection(t *testi
 	dataDir := t.TempDir()
 	appService := app.NewLocal(repository.New(db), dataDir)
 	t.Cleanup(func() { _ = appService.Close() })
+	profile := modelcatalog.DefaultModelCapabilityConfigForModel("newapi", "veo-ref")
+	profile.Video.References.MaxImages, profile.Video.References.MaxVideos, profile.Video.References.MaxAudios, profile.Video.References.TotalReferences = 9, 3, 3, 12
 	cfgJSON, _ := json.Marshal(map[string]any{
 		"videoModel": "newapi-ch::veo-ref",
 		"channels": []any{map[string]any{
@@ -100,9 +104,10 @@ func TestTeamVideoNewAPIPlainReferenceConsistencyAndFirstFrameRejection(t *testi
 			"apiKey":  "fixture-key",
 			"models":  []string{"veo-ref"},
 			"modelProfiles": []any{map[string]any{
-				"model":      "veo-ref",
-				"capability": "video",
-				"protocol":   "newapi",
+				"model":            "veo-ref",
+				"capability":       "video",
+				"protocol":         "newapi",
+				"capabilityConfig": profile,
 			}},
 		}},
 	})
@@ -145,22 +150,27 @@ func TestTeamVideoNewAPIPlainReferenceConsistencyAndFirstFrameRejection(t *testi
 		t.Fatalf("newapi model must retain maxImages=1 for plain ref, got %+v", projected.CapabilityConfig.Video.References)
 	}
 
-	objectKey := "users/" + group.ID + "/image/ref-img-1"
-	imgPath := filepath.Join(dataDir, "resources", filepath.FromSlash(objectKey))
-	if err := os.MkdirAll(filepath.Dir(imgPath), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(imgPath, imageBytes, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Create(&model.Resource{ID: "ref-img-1", UserID: group.ID, Kind: "image", Provider: "local", ObjectKey: objectKey, MimeType: "image/png", Status: model.ResourceStatusReady, Size: int64(len(imageBytes)), Width: 1, Height: 1}).Error; err != nil {
-		t.Fatal(err)
+	if limits := projected.CanvasReferenceLimits; limits == nil || *limits != (CanvasReferenceLimits{MaxImages: 9, MaxVideos: 3, MaxAudios: 3, TotalReferences: 12}) {
+		t.Fatalf("configured canvas reference limits = %+v", limits)
 	}
 
 	workspace := NewCanvasWorkspace(db, appService.CanvasService(), appService.ResourceService(), appService)
-	assetRaw, _ := json.Marshal(map[string]any{"id": "asset-ref-img-1", "kind": "image", "title": "ref-img-1", "coverUrl": "", "tags": []string{}, "data": map[string]any{"storageKey": "resource:ref-img-1", "mimeType": "image/png", "bytes": len(imageBytes), "width": 1, "height": 1}})
-	if _, err := workspace.CreateAsset(tokenA, assetRaw); err != nil {
-		t.Fatal(err)
+	for _, resourceID := range []string{"ref-img-1", "ref-img-2"} {
+		objectKey := "users/" + group.ID + "/image/" + resourceID
+		imgPath := filepath.Join(dataDir, "resources", filepath.FromSlash(objectKey))
+		if err := os.MkdirAll(filepath.Dir(imgPath), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(imgPath, imageBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.Resource{ID: resourceID, UserID: group.ID, Kind: "image", Provider: "local", ObjectKey: objectKey, MimeType: "image/png", Status: model.ResourceStatusReady, Size: int64(len(imageBytes)), Width: 1, Height: 1}).Error; err != nil {
+			t.Fatal(err)
+		}
+		assetRaw, _ := json.Marshal(map[string]any{"id": "asset-" + resourceID, "kind": "image", "title": resourceID, "coverUrl": "", "tags": []string{}, "data": map[string]any{"storageKey": "resource:" + resourceID, "mimeType": "image/png", "bytes": len(imageBytes), "width": 1, "height": 1}})
+		if _, err := workspace.CreateAsset(tokenA, assetRaw); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := workspace.CreateCanvas(tokenA, json.RawMessage(`{"id":"newapi-canvas","revision":0,"title":"普通参考图视频","nodes":[{"id":"img-1","type":"image","metadata":{"status":"success","assetId":"asset-ref-img-1","storageKey":"resource:ref-img-1"}},{"id":"video-first","type":"video","metadata":{"model":"newapi-ch::veo-ref","prompt":"指定首帧应被拒绝","size":"16:9","seconds":"5","vquality":"720p","generateAudio":false,"videoEditOperation":"image_to_video","videoStartFrameNodeId":"img-1"}},{"id":"video-plain","type":"video","metadata":{"model":"newapi-ch::veo-ref","prompt":"根据@图片1生成海浪动画","size":"16:9","seconds":"5","vquality":"720p","generateAudio":false}}],"connections":[{"id":"e-first","fromNodeId":"img-1","toNodeId":"video-first"},{"id":"e-plain","fromNodeId":"img-1","toNodeId":"video-plain"}]}`)); err != nil {
 		t.Fatal(err)
@@ -177,6 +187,35 @@ func TestTeamVideoNewAPIPlainReferenceConsistencyAndFirstFrameRejection(t *testi
 	if quote.Pricing.Points != 60 || quote.Pricing.ReferenceImages != 1 {
 		t.Fatalf("expected 60 pts with 1 reference image, got %+v", quote.Pricing)
 	}
+	t.Run("multiple canvas references fail before billing", func(t *testing.T) {
+		raw := json.RawMessage(`{"id":"multi-canvas","revision":0,"title":"双参考连线","nodes":[
+			{"id":"img-1","type":"image","metadata":{"status":"success","assetId":"asset-ref-img-1","storageKey":"resource:ref-img-1"}},
+			{"id":"img-2","type":"image","metadata":{"status":"success","assetId":"asset-ref-img-2","storageKey":"resource:ref-img-2"}},
+			{"id":"vid","type":"video","metadata":{"model":"newapi-ch::veo-ref","prompt":"组合两张图","size":"16:9","seconds":"5","vquality":"720p","generateAudio":false}}],
+			"connections":[{"id":"e1","fromNodeId":"img-1","toNodeId":"vid"},{"id":"e2","fromNodeId":"img-2","toNodeId":"vid"}]}`)
+		if _, err := workspace.CreateCanvas(tokenA, raw); err != nil {
+			t.Fatal(err)
+		}
+		check := func(err error) {
+			t.Helper()
+			var problem *operations.Error
+			if !errors.As(err, &problem) || problem.Reason != "team_video_references_unsupported" || !strings.Contains(problem.Message, "引用了 2 张图") || !strings.Contains(problem.Message, "最多可发送 1 张图") {
+				t.Fatalf("expected a two-image protocol limit error, got %v", err)
+			}
+		}
+		_, err := generation.Quote(tokenA, "multi-canvas", "vid")
+		check(err)
+		_, _, err = generation.Submit(tokenA, GenerationRequest{OperationID: "multi-op", CanvasID: "multi-canvas", NodeID: "vid", CanvasRevision: 1, ConfigRevision: quote.ConfigRevision, RateRevision: quote.Pricing.RateRevision})
+		check(err)
+		view, err := s.PointAccount(group.ID, Principal{MemberID: memberA.ID})
+		if err != nil || view.Account.Balance != 500 || creates.Load() != 0 {
+			t.Fatalf("unsupported request changed balance or reached upstream: balance=%d creates=%d err=%v", view.Account.Balance, creates.Load(), err)
+		}
+		var charges int64
+		if err := db.Model(&model.TeamGenerationCharge{}).Where("team_id = ?", group.ID).Count(&charges).Error; err != nil || charges != 0 {
+			t.Fatalf("expected no generation reservations, got %d, err=%v", charges, err)
+		}
+	})
 	charge, _, err := generation.Submit(tokenA, GenerationRequest{
 		OperationID:    "newapi-plain-ref-op",
 		CanvasID:       quote.CanvasID,

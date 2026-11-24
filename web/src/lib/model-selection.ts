@@ -394,15 +394,21 @@ export function resolveModelVideoBooleanOptions(config: AiConfig, model: string,
     };
 }
 
+function canvasVideoReferenceLimits(config: AiConfig, model: string) {
+    const profile = channelModelProfile(resolveModelChannel(config, model), modelOptionName(model));
+    return profile?.canvasReferenceLimits ?? modelCapabilityConfigFor(config, model).video!.references;
+}
+
 export function maxModelInputCapacity(config: AiConfig, capability: "image" | "video", kind: "image" | "video" | "audio") {
     const options = selectableModelsByCapability(config, capability);
     if (!options.length) return null;
     if (options.some((model) => !hasDeclaredModelCapability(config, model, capability))) return null;
     return options.reduce((maximum, model) => {
-        const profile = modelCapabilityConfigFor(config, model);
-        const value =
-            capability === "image" ? (kind === "image" ? profile.image!.references.maxImages : 0) : kind === "image" ? profile.video!.references.maxImages : kind === "video" ? profile.video!.references.maxVideos : profile.video!.references.maxAudios;
-        return Math.max(maximum, value);
+        if (capability === "image") {
+            return kind === "image" ? Math.max(maximum, modelCapabilityConfigFor(config, model).image!.references.maxImages) : maximum;
+        }
+        const refs = canvasVideoReferenceLimits(config, model);
+        return Math.max(maximum, kind === "image" ? refs.maxImages : kind === "video" ? refs.maxVideos : refs.maxAudios);
     }, 0);
 }
 
@@ -412,7 +418,7 @@ export function maxModelTotalReferenceCapacity(config: AiConfig, selected?: stri
     if (options.some((model) => !hasDeclaredModelCapability(config, model, "video"))) return null;
     let maximum: number | null = null;
     for (const model of options) {
-        const total = modelCapabilityConfigFor(config, model).video!.references.totalReferences;
+        const total = canvasVideoReferenceLimits(config, model).totalReferences;
         if (total === undefined) return null;
         maximum = Math.max(maximum ?? 0, total);
     }

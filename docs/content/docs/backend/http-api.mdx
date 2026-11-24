@@ -109,6 +109,8 @@ MiniMax speech 的 OpenAI 音频兼容目录通过 `audioOptions` 提供官方�
 
 `GET /api/team/models` 需要有效的团队成员令牌，查看成员也可读取；可选 `teamId` 必须与令牌所属团队一致。响应的 `data.models` 是数组，每项包含 `modelKey`（渠道与模型标识）、`displayName`、`capability`、`protocol`，以及适用时的 `capabilityConfig`、`audioOptions`。目录只包含启用且具有可用团队公开积分定价的图片、视频和音频模型；未配置时返回空数组。该接口不返回渠道地址、凭据、认证标头、API 成本或人民币价格，也不会访问上游。具体可用参数以报价接口为准。
 
+当视频模型的画布连线容量与提交协议不同，目录项会提供 `canvasReferenceLimits`，包含 `maxImages`、`maxVideos`、`maxAudios` 和可选的 `totalReferences`。团队画布在编辑连线时使用这些字段，缺省时使用 `capabilityConfig.video.references`。报价和提交均由服务端按提交协议检查全部参考素材。
+
 `GET /api/team/text-models` 返回已启用且由本地管理员明确配置每次积分和输出 Token 上限的文本模型。文本生成先调用 `POST /api/team/text-generation/quote`，确认积分后再以画布、模型和定价版本及稳定的 `operationId` 调用 `POST /api/team/text-generation/submit`；回执不明确时通过 `/api/team/text-generation/by-operation/:operationId` 核对原操作。团队成员可读取 `/api/team/text-generation/task/:taskId` 状态，任务创建者或团队管理员可取消或恢复原结果。每次生成只接受一个文本目标。可使用已连接的文本节点、团队文字素材和角色卡。角色设定由服务端按角色节点的当前或固定版本策略读取，关联项目的画布只能使用该项目已关联的团队角色。使用引用时，报价返回实际提示词和 `referenceFingerprint`，确认时必须带回该摘要。首次发送前再次核对引用内容和成员权限。发送状态不明确时，积分保持待核对，后续操作沿用原任务。
 
 团队媒体使用 `POST /api/team/resources` 上传、`GET /api/team/resources` 列表、`GET /api/team/resources/:resourceId` 查询详情和 `GET /api/team/resources/:resourceId/file` 读取文件，均需成员令牌；查看成员只读。上传遵守本地资源配额，必须提供 `X-Idempotency-Key`，同一文件的重试复用原键；文件按团队归属，读取支持单段 Range，响应不包含本机路径和对象存储信息。媒体读取需通过带认证头的请求，不能将令牌放入文件链接。团队素材列表和详情返回 `teamRevision`；编辑成员通过 `PATCH /api/team/assets/:assetId` 提交当前版本、名称及文字素材内容，版本变化时返回冲突，避免覆盖其他成员的修改。成员管理员可管理成员、分组与邀请，团队余额只能由工作区所有者增加；角色和启用状态可分别更新。分组可重命名或删除，删除只移除分组及成员关联，不删除成员、画布或素材。

@@ -26,9 +26,19 @@ type CatalogModel struct {
 	Capability               string                              `json:"capability"`
 	Protocol                 model.ChannelInterfaceType          `json:"protocol"`
 	CapabilityConfig         *modelcatalog.ModelCapabilityConfig `json:"capabilityConfig,omitempty"`
+	CanvasReferenceLimits    *CanvasReferenceLimits              `json:"canvasReferenceLimits,omitempty"`
 	VideoCapabilitiesVersion *string                             `json:"videoCapabilitiesVersion,omitempty"`
 	SupportsFirstFrame       *bool                               `json:"supportsFirstFrame,omitempty"`
 	AudioOptions             *CatalogAudioOptions                `json:"audioOptions,omitempty"`
+}
+
+// CanvasReferenceLimits describes the model's configured graph inputs when the
+// selected submission protocol can transmit fewer references.
+type CanvasReferenceLimits struct {
+	MaxImages       int `json:"maxImages"`
+	MaxVideos       int `json:"maxVideos"`
+	MaxAudios       int `json:"maxAudios"`
+	TotalReferences int `json:"totalReferences,omitempty"`
 }
 
 type CatalogAudioOptions struct {
@@ -241,6 +251,10 @@ func projectCatalogModel(key string, item modelcatalog.PublicChannelModel) (Cata
 			result.CapabilityConfig = modelcatalog.DefaultModelCapabilityConfigForModel(string(item.Protocol), modelID)
 		}
 		video := result.CapabilityConfig.Video
+		refs := video.References
+		result.CanvasReferenceLimits = &CanvasReferenceLimits{
+			MaxImages: refs.MaxImages, MaxVideos: refs.MaxVideos, MaxAudios: refs.MaxAudios, TotalReferences: refs.TotalReferences,
+		}
 		video.References.MaxImages = min(video.References.MaxImages, 1)
 		video.References.MaxVideos, video.References.MaxAudios = 0, 0
 		video.References.TotalReferences = 1

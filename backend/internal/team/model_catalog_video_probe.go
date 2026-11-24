@@ -1,6 +1,7 @@
 package team
 
 import (
+	"fmt"
 	"sort"
 
 	"infinite-canvas/backend/internal/beeftv"
@@ -19,7 +20,12 @@ func catalogVideoReferenceCountsSupported(item CatalogModel, target points.Targe
 	}
 	channelID, _ := modelcatalog.SplitModelKey(item.ModelKey)
 	if item.Protocol == model.ChannelInterfaceNewAPIVideo && channelID != beeftv.ChannelID {
-		return target.Parameters["videoFrameRoles"] == "" && target.Parameters["videoFrameOperation"] == "" && target.ReferenceImages <= 1 && target.ReferenceVideos == 0 && target.ReferenceAudios == 0
+		if item.CapabilityConfig == nil || item.CapabilityConfig.Video == nil {
+			return false
+		}
+		refs := item.CapabilityConfig.Video.References
+		return target.Parameters["videoFrameRoles"] == "" && target.Parameters["videoFrameOperation"] == "" &&
+			target.ReferenceImages <= refs.MaxImages && target.ReferenceVideos <= refs.MaxVideos && target.ReferenceAudios <= refs.MaxAudios
 	}
 	if (item.VideoCapabilitiesVersion == nil && item.Protocol != model.ChannelInterfaceNewAPIChannel2) || item.CapabilityConfig == nil || item.CapabilityConfig.Video == nil {
 		return target.Parameters["videoFrameRoles"] == "" && target.Parameters["videoFrameOperation"] == ""
@@ -71,10 +77,16 @@ func validateDirectVideoQuoteReferences(domain operations.Domain, target points.
 			if model.ModelKey != modelID || model.Capability != "video" || !model.Available || !generation.TeamDirectProtocolSupported("video", model.Protocol) {
 				continue
 			}
-			if item, ok := projectCatalogModel(target.ModelKey, model); ok && catalogVideoReferenceCountsSupported(item, target) {
+			item, ok := projectCatalogModel(target.ModelKey, model)
+			if ok && catalogVideoReferenceCountsSupported(item, target) {
 				return nil
 			}
-			return operations.InvalidArg("team_video_references_unsupported", "所选视频接口无法发送当前参考素材组合，请选择支持这些素材的模型或接口格式")
+			message := "所选视频接口无法发送当前参考素材组合，请选择支持这些素材的模型或接口格式"
+			if ok && item.CanvasReferenceLimits != nil && target.Parameters["videoFrameRoles"] == "" && target.Parameters["videoFrameOperation"] == "" {
+				refs := item.CapabilityConfig.Video.References
+				message = fmt.Sprintf("当前节点引用了 %d 张图、%d 段视频和 %d 段音频。所选接口最多可发送 %d 张图、%d 段视频和 %d 段音频。可保留连线并切换到支持该组合的模型。", target.ReferenceImages, target.ReferenceVideos, target.ReferenceAudios, refs.MaxImages, refs.MaxVideos, refs.MaxAudios)
+			}
+			return operations.InvalidArg("team_video_references_unsupported", message)
 		}
 	}
 	return ErrGenerationMode
