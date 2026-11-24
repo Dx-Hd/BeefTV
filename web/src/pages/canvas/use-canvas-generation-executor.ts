@@ -1,3 +1,4 @@
+import { withTeamAvailablePoints } from "@/components/team/team-available-points";
 import { isCanvasNodeGenerating } from "@/lib/canvas/canvas-node-task-state";
 import { createClientId } from "@/lib/client-id";
 import { createElement, useCallback, useRef, type Dispatch, type SetStateAction } from "react";
@@ -181,7 +182,7 @@ export function useCanvasGenerationExecutor({
                                     const summary = `本次生成 ${count} 项，预计使用 ${points} 积分。${voice}${audio}${frames ? `${frames}。` : ""}`;
                                     return confirmCanvasGeneration((callbacks) => modal.confirm({
                                         title: "确认团队积分生成",
-                                        content: actualPrompt ? createElement("div", null, summary, createElement("div", { style: { marginTop: 12 } }, "实际发送的提示词"), createElement("pre", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 240, overflowY: "auto" } }, actualPrompt)) : summary,
+                                        content: withTeamAvailablePoints(actualPrompt ? createElement("div", null, summary, createElement("div", { style: { marginTop: 12 } }, "实际发送的提示词"), createElement("pre", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 240, overflowY: "auto" } }, actualPrompt)) : summary, points, team.auth.session),
                                         okText: "确认生成", cancelText: "取消", centered: true, ...callbacks,
                                     }), controller.signal);
                                 },

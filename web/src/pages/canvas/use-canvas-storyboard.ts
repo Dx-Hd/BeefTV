@@ -1,3 +1,4 @@
+import { withTeamAvailablePoints } from "@/components/team/team-available-points";
 import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import { App } from "antd";
 import { nanoid } from "nanoid";
@@ -606,7 +607,7 @@ export function useCanvasStoryboard({
                         }).join("");
                         return confirmCanvasGeneration((callbacks) => modal.confirm({
                             title: "确认团队首帧视频生成",
-                            content: `本次使用指定首帧生成 ${quote.totalTasks} 个视频，预计使用 ${quote.totalPoints} 积分。有声 ${withAudio} 个，无声 ${quote.totalTasks - withAudio} 个。${frames}`,
+                            content: withTeamAvailablePoints(`本次使用指定首帧生成 ${quote.totalTasks} 个视频，预计使用 ${quote.totalPoints} 积分。有声 ${withAudio} 个，无声 ${quote.totalTasks - withAudio} 个。${frames}`, quote.totalPoints),
                             okText: "确认生成", cancelText: "取消", centered: true, ...callbacks,
                         }), signal);
                     },

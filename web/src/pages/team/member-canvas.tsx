@@ -1,3 +1,4 @@
+import { withTeamAvailablePoints } from "@/components/team/team-available-points";
 import { Alert, App, Button, Checkbox, Input, InputNumber, Select } from "antd";
 import { useEffect, useRef, useState } from "react";
 import { createCanvasNode } from "@/lib/canvas/canvas-project-domain";
@@ -480,7 +481,7 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
             const summary = image ? `本次生成将预留 ${quote.pricing.points} 积分（${quote.pricing.size}，${quote.pricing.quality}，1 张${quote.pricing.referenceImages ? `，${quote.pricing.referenceImages} 张参考图${referenceOrder ? `：${referenceOrder}` : ""}` : "，无参考图"}${imageOptions ? `，${imageOptions}` : ""}）。` : audio ? `本次生成将预留 ${quote.pricing.points} 积分（${quote.pricing.textCharacters} 字符，按 Unicode 码点计数；音色 ${quote.pricing.audioVoice}，${quote.pricing.audioFormat}，语速 ${quote.pricing.audioSpeed || "1"}，音高 ${quote.pricing.audioPitch || "0"}，音量 ${quote.pricing.audioVolume || "1"}，${quote.pricing.referenceAudios || 0} 个参考音频${referenceOrder ? `：${referenceOrder}` : ""}）。` : `本次生成将预留 ${quote.pricing.points} 积分（${quote.pricing.durationMs / 1000} 秒，${quote.pricing.resolution}，${quote.pricing.aspectRatio || "16:9"}，${quote.pricing.generateAudio ? "生成声音" : "无声音"}${references ? `，${references}` : ""}${frameSummary ? `，${frameSummary}` : ""}）。`;
             modal.confirm({
                 title: image ? "确认生成图片？" : audio ? "确认生成配音？" : "确认生成视频？",
-                content: quote.effectivePrompt ? <div>{summary}<details><summary>查看实际发送的提示词</summary><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 240, overflowY: "auto" }}>{quote.effectivePrompt}</pre></details></div> : summary,
+                content: withTeamAvailablePoints(quote.effectivePrompt ? <div>{summary}<details><summary>查看实际发送的提示词</summary><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 240, overflowY: "auto" }}>{quote.effectivePrompt}</pre></details></div> : summary, quote.pricing.points, auth.session),
                 okText: "确认生成", cancelText: "取消",
                 onCancel: () => { action.current = false; setBusy(false); },
                 onOk: async () => {
@@ -756,7 +757,7 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
                 })}
             </section> : null}
         </div>
-        {batchNodes ? <TeamBatchGenerationDialog nodes={batchNodes} onClose={closeBatch}
+        {batchNodes ? <TeamBatchGenerationDialog session={auth.session} nodes={batchNodes} onClose={closeBatch}
             onQuote={async items => {
                 const before = draftRef.current;
                 if (!before || dirtyRef.current || conflict) throw new Error("画布已变化，请保存后重新报价。");

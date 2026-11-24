@@ -1,8 +1,10 @@
+import { TeamAvailablePoints } from "@/components/team/team-available-points";
 import { Alert, App, Button, Input } from "antd";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { ApiError } from "@/services/api/request";
 import { systemSettingsPath, teamPointManagementPath } from "@/lib/hosted-system-config";
+import { TeamLedgerCanvas } from "./team-ledger-canvas";
 import { TeamPointAdministrationPage } from "./team-point-administration-page";
 import { assignTeamCanvasProject, createAccountTeam, createTeamAsset, createTeamCanvas, createTeamProject, deleteTeamCanvas, deleteTeamProject, editTeamAsset, enterAccountTeam, joinAccountTeam, joinTeam, loginTeam, loginTeamAccount, logoutTeam, logoutTeamAccount, readTeamMedia, registerTeamAccount, renameTeamProject, teamAccountMe, teamAsset, teamAssets, teamCanvas, teamCanvases, teamMedia, teamPoints, teamPointUsage, teamProjects, uploadTeamMedia, type TeamAccountSession, type TeamAccountTeam, type TeamAsset, type TeamCanvas, type TeamMedia, type TeamProject, type TeamSession } from "@/services/api/team-member";
 import { formatTeamPointUsage, teamPointEventLabel, type TeamPoints, type TeamPointUsage } from "@/services/api/team";
@@ -107,7 +109,13 @@ export default function TeamMemberPage({ standalone = false }: { standalone?: bo
     }, [account]);
     if (restoring) return <main className="team-member-page team-member-auth"><div className="team-member-card team-member-login">正在恢复账号…</div></main>;
     if (auth) return <TeamDashboard key={auth.member.id} auth={auth} pointManager={standalone && account?.user.isSuperAdmin === true} onLeave={() => void leaveTeam()} onExpired={expired} />;
-    if (account && standalone && new URLSearchParams(window.location.search).get("manage") === "points") {
+    const query = new URLSearchParams(window.location.search);
+    const linkedTeam = query.get("team");
+    const linkedCanvas = query.get("openCanvas");
+    if (account && standalone && linkedTeam && linkedCanvas) {
+        return <TeamLedgerCanvas key={`${account.user.id}:${linkedTeam}:${linkedCanvas}`} account={account} teamId={linkedTeam} canvasId={linkedCanvas} />;
+    }
+    if (account && standalone && query.get("manage") === "points") {
         return <TeamPointAdministrationPage key={account.user.id} account={account} />;
     }
     if (account) return <TeamAccountHome account={account} standalone={standalone} onEntered={next => { setAuth(next); setError(""); }} onLeave={() => void leaveAccount()} onExpired={() => { markAccountSession(false); setAccount(undefined); setMode("account-login"); setPassword(""); setError("账号登录已失效，请重新登录。"); }} />;
@@ -513,6 +521,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                     {pointManager && <Button size="small" href={`${teamPointManagementPath}&team=${encodeURIComponent(auth.member.teamId)}`}>管理团队积分</Button>}
                     <p className="team-member-muted">团队编号：{auth.member.teamId}</p>
                     {usage.find(item => item.memberId === auth.member.id) ? <p className="team-member-muted">我的生成：{formatTeamPointUsage(usage.find(item => item.memberId === auth.member.id)!)}</p> : null}
+                    <TeamAvailablePoints session={auth.session} required={0} refresh={refresh} />
                     {points?.events.length ? <ul className="team-member-list">{points.events.map(event => <li key={event.id}>{teamPointEventLabel(event.kind)}{event.amount ? ` ${event.amount > 0 ? "+" : ""}${event.amount} 积分` : ""} · {new Date(event.createdAt).toLocaleString()}</li>)}</ul> : <p className="team-member-muted">暂无积分记录</p>}
                 </section>
                 <TeamProjectsGallery

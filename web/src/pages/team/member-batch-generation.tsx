@@ -1,3 +1,4 @@
+import { TeamAvailablePoints } from "@/components/team/team-available-points";
 import { Alert, Button, InputNumber } from "antd";
 import { useRef, useState } from "react";
 import { AppModal } from "@/components/ui/product/app-modal";
@@ -36,7 +37,8 @@ export function batchQuoteItems(quote: TeamGenerationBatchQuote, canvasId: strin
     return items;
 }
 
-export function TeamBatchGenerationDialog({ nodes, onQuote, onConfirm, onClose }: {
+export function TeamBatchGenerationDialog({ session, nodes, onQuote, onConfirm, onClose }: {
+    session?: string;
     nodes: BatchNode[];
     onQuote: (items: TeamGenerationBatchItem[]) => Promise<TeamGenerationBatchQuote>;
     onConfirm: (quote: TeamGenerationBatchQuote, items: TeamGenerationBatchItem[]) => Promise<void>;
@@ -79,6 +81,7 @@ export function TeamBatchGenerationDialog({ nodes, onQuote, onConfirm, onClose }
             {error ? <Alert type="error" showIcon title={error} /> : null}
             {quoted ? <>
                 <p>共 {quoted.quote.totalTasks} 个结果，将预留 {quoted.quote.totalPoints} 积分。</p>
+                <TeamAvailablePoints session={session} required={quoted.quote.totalPoints} />
                 {quoted.quote.items.map(item => <div key={item.quote.nodeId}><p>{nodes.find(node => node.id === item.quote.nodeId)?.title || "未命名节点"}：{item.count} 个结果，每个 {item.quote.pricing.points} 积分</p>{item.quote.effectivePrompt ? <details><summary>查看实际发送的提示词</summary><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{item.quote.effectivePrompt}</pre></details> : null}</div>)}
             </> : <>
                 {nodes.map(node => <label key={node.id}>{node.title || "未命名节点"}

@@ -301,6 +301,17 @@ func failTeam(c *gin.Context, err error) {
 			return
 		}
 	}
+	if errors.Is(err, team.ErrPointBalanceChanged) || errors.Is(err, team.ErrPointGrantChanged) || errors.Is(err, team.ErrPointCorrectionFunds) {
+		reason := "team_point_balance_changed"
+		if errors.Is(err, team.ErrPointGrantChanged) {
+			reason = "team_point_grant_changed"
+		}
+		if errors.Is(err, team.ErrPointCorrectionFunds) {
+			reason = "team_point_correction_funds"
+		}
+		c.JSON(http.StatusConflict, gin.H{"code": http.StatusConflict, "data": nil, "msg": err.Error(), "reason": reason})
+		return
+	}
 	if errors.Is(err, team.ErrGenerationChanged) {
 		c.JSON(http.StatusConflict, gin.H{"code": http.StatusConflict, "data": nil, "msg": err.Error(), "reason": "team_generation_changed"})
 		return

@@ -1,3 +1,4 @@
+import { TeamAvailablePoints } from "@/components/team/team-available-points";
 import { useEffect, useRef, useState } from "react";
 import { Button, Select } from "antd";
 import { BeefTVConnectionChangedError } from "@/services/api/beeftv-connection";
@@ -278,6 +279,7 @@ export function CanvasTranscriptionControls({
             </div>
             {teamQuote && <div className="flex flex-wrap items-center gap-2" role="group" aria-label="云端转写积分确认">
                 <span>音频 {(teamQuote.quote.durationMs / 1000).toFixed(2)} 秒 · {teamQuote.quote.points} 积分</span>
+                <TeamAvailablePoints required={teamQuote.quote.points} />
                 <Button size="small" type="primary" disabled={disabled || teamReadOnly || running} onClick={() => { const current = teamQuote; setTeamQuote(null); void transcribeTeam(current.startNew, current.quote); }}>确认并转写</Button>
                 <Button size="small" disabled={running} onClick={() => { setTeamQuote(null); setStatus("已取消本次云端转写。"); }}>取消</Button>
             </div>}

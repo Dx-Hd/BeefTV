@@ -80,7 +80,10 @@ MiniMax speech 的 OpenAI 音频兼容目录通过 `audioOptions` 提供官方�
 | `/system-config/workspace/model-config` | 团队 Web 入口的全局模型配置。模型配置权限可读写，定价权限可读取模型目录。响应隐藏已保存的密钥，写入需要 `expectedRevision` |
 | `/system-config/settings/*-point-rates` | 团队 Web 入口的全局定价。具备积分定价权限的账号可读写视频、图片、文本、配音、超分、审美批改与字幕转写定价，写入需要当前 `revision` |
 | `GET /team/account/point-admin/teams`、`GET /team/account/point-admin/teams/:teamId` | 最高权限账号可选取当前站点的团队，查看余额、最近流水、成员及累计用量。团队管理员和仅获定价授权的账号均不能访问此管理入口 |
-| `POST /team/account/point-admin/teams/:teamId/points/grants` | 最高权限账号提交正整数 `amount` 和唯一 `operationId` 发放积分。相同操作安全重试，余额与流水在同一事务中更新，记录实际操作账号 |
+| `POST /team/account/point-admin/teams/:teamId/points/grants` | 最高权限账号提交正整数 `amount` 和唯一 `operationId` 发放积分。网站同时提交预览时的 `expectedBalance`，余额变化返回 409。相同操作安全重试，余额与流水在同一事务中更新，记录实际操作账号 |
+| `GET /team/points/availability?required=N` | 当前团队成员的报价前余额。返回团队余额、个人剩余额度（未设上限时为 `null`）、实际可用积分及不足来源。正式提交按当时的余额与上限再次校验 |
+| `GET /team/account/point-admin/teams/:teamId/ledger` | 最高权限账号分页对账。支持 `from`（含）、`until`（不含，均为 RFC3339）、`memberId`、`kind`、`eventId`，默认每页 20 条。翻页传回首屏的 `snapshot`，每条提供操作人及可核对的生成任务、节点和画布标识 |
+| `POST /team/account/point-admin/teams/:teamId/ledger/:eventId/corrections` | 最高权限账号按原发放单提交 `operationId`、`expectedTotal`、`correctedTotal` 和 `reason`。目标可以是零。按差额记一条关联流水，原单保留。余额不足以扣回，或原单已被其他人更正时返回 409 |
 | `PUT /team/account/point-admin/teams/:teamId/members/:memberId/point-limit` | 最高权限账号提交 `limit` 和当前 `revision`。零表示零额度，`null` 取消上限，版本过期返回 409。上限调整不会增加团队余额 |
 | `/points/estimate` | 根据渠道、模型及对应的视频或图片参数返回积分预估；未配置时返回未知，不包含 API 成本，不创建任务或扣减积分 |
 | `/team-entry` | 本地管理员查询成员入口启用、页面和传输状态；仅在实际绑定的回环地址可用于访问时返回入口地址 |

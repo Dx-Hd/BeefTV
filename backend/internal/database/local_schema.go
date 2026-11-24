@@ -16,7 +16,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const CurrentSchemaVersion int64 = 58
+const CurrentSchemaVersion int64 = 59
 
 type localSchemaMigration struct {
 	Version   int64 `gorm:"primaryKey;autoIncrement:false"`
@@ -280,6 +280,7 @@ func canonicalLocalMigrations() []localMigration {
 		{version: 58, name: "team-media-character-proof", apply: func(tx *gorm.DB) error {
 			return ensureSQLiteColumn(tx, "dxtv_team_generation_charges", "media_character_proof_hash", "TEXT NOT NULL DEFAULT ''")
 		}},
+		{version: 59, name: "team-point-ledger-links", apply: migrateTeamPointLedger},
 	}
 }
 

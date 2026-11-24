@@ -215,12 +215,16 @@ type TeamGenerationCharge struct {
 }
 
 type TeamPointEvent struct {
-	ID          string    `json:"id" gorm:"primaryKey;size:36"`
-	TeamID      string    `json:"teamId" gorm:"not null;size:36;index;uniqueIndex:idx_dxtv_team_point_operation,priority:1"`
-	OperationID string    `json:"operationId" gorm:"not null;size:128;uniqueIndex:idx_dxtv_team_point_operation,priority:2"`
-	ActorID     string    `json:"actorId" gorm:"not null;size:36"`
-	Kind        string    `json:"kind" gorm:"not null;size:24"`
-	Amount      int64     `json:"amount" gorm:"not null"`
-	Note        string    `json:"note" gorm:"size:200"`
-	CreatedAt   time.Time `json:"createdAt"`
+	MemberID       string    `json:"-" gorm:"size:36;default:''"`
+	ChargeID       string    `json:"-" gorm:"size:36;default:''"`
+	SourceEventID  string    `json:"-" gorm:"size:36;default:''"`
+	CorrectedTotal *int64    `json:"-"`
+	ID             string    `json:"id" gorm:"primaryKey;size:36"`
+	TeamID         string    `json:"teamId" gorm:"not null;size:36;index;uniqueIndex:idx_dxtv_team_point_operation,priority:1"`
+	OperationID    string    `json:"operationId" gorm:"not null;size:128;uniqueIndex:idx_dxtv_team_point_operation,priority:2"`
+	ActorID        string    `json:"actorId" gorm:"not null;size:36"`
+	Kind           string    `json:"kind" gorm:"not null;size:24"`
+	Amount         int64     `json:"amount" gorm:"not null"`
+	Note           string    `json:"note" gorm:"size:200"`
+	CreatedAt      time.Time `json:"createdAt"`
 }

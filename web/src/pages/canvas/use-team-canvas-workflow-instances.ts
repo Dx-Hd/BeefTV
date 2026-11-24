@@ -1,3 +1,4 @@
+import { withTeamAvailablePoints } from "@/components/team/team-available-points";
 import { useEffect, useRef, type MutableRefObject } from "react";
 import { App } from "antd";
 import { nanoid } from "nanoid";
@@ -213,7 +214,7 @@ export function useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, node
                 const frozenPrompt = textInput ? useCanvasStore.getState().openProject(canvasId)?.nodes.find(node => node.id === run.canvasNodeId)?.metadata?.composerContent : "";
                 if (textInput && !frozenPrompt?.trim()) throw new Error("工作流提示词尚未同步，请重新核对");
                 const prompt = frozenPrompt ? `提示词：${frozenPrompt}。` : "";
-                return confirmCanvasGeneration(callbacks => modal.confirm({ title: "确认团队积分生成", content: `${step}${reference}${prompt}本次生成 1 张图片，预计使用 ${quote.pricing.points} 积分。`, okText: "确认生成", cancelText: "取消", centered: true, ...callbacks }), controller.current.signal);
+                return confirmCanvasGeneration(callbacks => modal.confirm({ title: "确认团队积分生成", content: withTeamAvailablePoints(`${step}${reference}${prompt}本次生成 1 张图片，预计使用 ${quote.pricing.points} 积分。`, quote.pricing.points), okText: "确认生成", cancelText: "取消", centered: true, ...callbacks }), controller.current.signal);
             },
             beforeSubmit: async () => {
                 const next = { ...journal, runId: run.id, confirming: true, confirmingStepOperationId: run.stepOperationId };

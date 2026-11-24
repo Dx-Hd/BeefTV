@@ -284,7 +284,7 @@ func (g *Generation) SubmitText(token string, request TextGenerationRequest) (mo
 		if err := tx.Create(&actual).Error; err != nil {
 			return err
 		}
-		return tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: member.TeamID, OperationID: "generation-reserve:" + charge.ID, ActorID: member.ID, Kind: "reserve", Amount: -charge.Points}).Error
+		return tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: member.TeamID, OperationID: "generation-reserve:" + charge.ID, ChargeID: charge.ID, MemberID: member.ID, ActorID: member.ID, Kind: "reserve", Amount: -charge.Points}).Error
 	})
 	return charge, replayed, err
 }

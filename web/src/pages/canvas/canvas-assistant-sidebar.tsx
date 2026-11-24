@@ -1,3 +1,4 @@
+import { TeamAvailablePoints } from "@/components/team/team-available-points";
 import { createClientId } from "@/lib/client-id";
 import { Button, Dropdown, Tooltip } from "antd";
 import { History, MessageSquarePlus, Trash2, X, ArrowUpRight } from "lucide-react";
@@ -399,6 +400,7 @@ function CanvasAssistantSidebarContent(props: Props & { sidePanelEntries: Readon
 
                 {team && assistant.teamModelQuote ? <div className="canvas-assistant-card" role="group" aria-label="确认助手模型积分">
                     <span>本次模型调用需要 {assistant.teamModelQuote.points} 积分，输出上限 {assistant.teamModelQuote.maxOutputTokens} tokens。</span>
+                    <TeamAvailablePoints required={assistant.teamModelQuote.points} />
                     <div className="canvas-assistant-card-actions">
                         <Button size="small" type="primary" loading={assistant.teamQuoteBusy} onClick={() => void assistant.decideQuote(true)}>确认调用</Button>
                         <Button size="small" disabled={assistant.teamQuoteBusy} onClick={() => void assistant.decideQuote(false)}>拒绝</Button>

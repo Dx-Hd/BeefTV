@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { chromium } from "playwright";
+import { checkLedgerGeneration } from "./team-ledger-workflow.browser.mjs";
 
 const origin = process.env.HOSTED_MANAGEMENT_QA_ORIGIN;
 const secret = "local-navigation-fixture-only";
@@ -172,8 +173,12 @@ test("网站团队积分只允许最高权限账号发放和调整成员上限",
             await api(ctx, limit, { method: "PUT", userId, body: { limit: 3, revision: 0 }, status: 403 });
         }
         await link(p, "团队积分").click();
-        await p.getByRole("combobox", { name: "选择团队" }).click();
-        await p.getByText(group.team.name, { exact: true }).click();
+        const picker = p.getByRole("combobox", { name: "选择团队" });
+        await picker.click();
+        const option = p.getByText(group.team.name, { exact: true });
+        const available = await api(a, route, { userId: root.id });
+        for (let row = 0; row < available.length && !(await option.isVisible()); row++) await picker.press("ArrowDown");
+        await option.click();
         await q.goto(target);
         const balance = page => page.locator(".team-member-balance");
         await balance(q).waitFor();
@@ -193,6 +198,7 @@ test("网站团队积分只允许最高权限账号发放和调整成员上限",
             return request.abort("failed");
         });
         await p.getByLabel("发放数量").fill("120");
+        await p.getByText(`向「${group.team.name}」发放 120 积分，团队余额从 0 变为 120。`).waitFor();
         await p.getByRole("button", { name: "发放积分", exact: true }).click();
         await firstGrantCommitted;
         await p.getByRole("button", { name: "核对并重试" }).waitFor();
@@ -228,5 +234,58 @@ test("网站团队积分只允许最高权限账号发放和调整成员上限",
         const visible = await api(editor, "/api/team/points", { teamSession: joined.session });
         assert.equal(visible.account.balance, 120);
         assert.equal(visible.events.some(v => v.actorId || v.operationId), false);
+        const sourceId = credited.events.find(v => v.kind === "grant").id;
+        const correction = detail + "/ledger/" + sourceId + "/corrections";
+        await api(guest, detail + "/ledger", { status: 401 });
+        for (const [ctx, userId] of [[manager, managerId], [editor, editorId]]) {
+            await api(ctx, detail + "/ledger", { userId, status: 403 });
+            await api(ctx, correction, { method: "POST", userId, body: { operationId: randomUUID(), expectedTotal: 120, correctedTotal: 80, reason: "权限测试" }, status: 403 });
+        }
+        await api(b, grant, { method: "POST", userId: root.id, body: { operationId: randomUUID(), expectedBalance: 0, amount: 10 }, status: 409 });
+        await p.reload();
+        const original = p.getByRole("listitem").filter({ hasText: "当前计入 120 积分" });
+        await original.getByRole("button", { name: "更正发放" }).click();
+        const adjust = p.getByRole("dialog", { name: "更正发放" });
+        await adjust.getByLabel("正确发放数量").fill("80");
+        await adjust.getByLabel("更正原因").fill("验收错发更正");
+        await adjust.getByText("本次余额变动 -40 积分。").waitFor();
+        let correctionId;
+        await p.route("**/ledger/*/corrections", async route => {
+            correctionId = route.request().postDataJSON().operationId;
+            const response = await route.fetch();
+            assert.equal(response.status(), 200);
+            await route.abort("failed");
+        });
+        await adjust.getByRole("button", { name: "确认更正" }).click();
+        await adjust.getByRole("button", { name: "核对并重试更正" }).waitFor();
+        await q.reload();
+        await q.getByText("当前计入 80 积分").waitFor();
+        assert.match(await balance(q).innerText(), /^80\s*积分$/);
+        await p.unroute("**/ledger/*/corrections");
+        await p.reload();
+        const receipt = p.waitForRequest(r => r.method() === "POST" && r.url().endsWith(correction));
+        await p.getByRole("button", { name: "核对并重试更正" }).click();
+        assert.equal((await receipt).postDataJSON().operationId, correctionId);
+        await p.getByText("发放已更正，原流水与更正流水均已保留。").waitFor();
+        const siteHistory = () => api(b, detail + "/ledger", { userId: root.id });
+        const history = await siteHistory();
+        assert.equal(history.items.filter(row => row.kind === "grant_correction").length, 1);
+        assert.equal(history.items.find(row => row.kind === "grant_correction").actorName, "导航验收");
+        await q.getByLabel("筛选成员").click();
+        await q.locator(".ant-select-item-option").filter({ hasText: editorLogin }).click();
+        await q.getByText("成员 " + editorLogin, { exact: true }).first().waitFor();
+        assert.equal(await q.getByRole("button", { name: "更正发放" }).count(), 0);
+        await q.getByRole("button", { name: "清除筛选" }).click();
+        await q.getByLabel("筛选类型").click();
+        await q.locator(".ant-select-item-option").filter({ hasText: "更正" }).click();
+        await q.getByRole("button", { name: "查看原单" }).click();
+        await q.getByText("当前计入 80 积分").waitFor();
+        await q.getByRole("button", { name: "清除筛选" }).click();
+        await q.getByLabel("结束日期").fill("2000-01-01");
+        await q.getByText("没有符合条件的积分流水。").waitFor();
+        await q.getByRole("button", { name: "清除筛选" }).click();
+        if (process.env.LEDGER_TEST_LOCAL_MODEL) {
+            await checkLedgerGeneration({ api, origin, a, b, editor, p, q, e, joined, manager, group, root, detail, limit, target, sourceId, editorId });
+        }
     } finally { await browser.close(); }
 });

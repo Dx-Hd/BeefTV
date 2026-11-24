@@ -187,39 +187,19 @@ func (s *Service) SetMemberPointLimit(teamID, memberID string, principal Princip
 		if limit != nil {
 			note = fmt.Sprintf("成员 %s 的累计生成积分上限设为 %d", memberID, *limit)
 		}
-		return tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: teamID, OperationID: "member-limit:" + kernel.NewID(), ActorID: actorID, Kind: "limit", Note: note}).Error
+		return tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: teamID, OperationID: "member-limit:" + kernel.NewID(), ActorID: actorID, Kind: "limit", MemberID: memberID, Note: note}).Error
 	})
 }
 
 func checkMemberPointLimit(tx *gorm.DB, teamID, memberID string, points int64) error {
-	var limit model.TeamMemberPointLimit
-	err := tx.First(&limit, "team_id = ? AND member_id = ?", teamID, memberID).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && limit.Limit == nil) {
-		return nil
-	}
+	remaining, err := remainingMemberPoints(tx, teamID, memberID)
 	if err != nil {
 		return err
 	}
-	if *limit.Limit < 0 || *limit.Limit > maxPoints || points < 0 || points > *limit.Limit {
+	if remaining != nil && (points < 0 || points > *remaining) {
 		return ErrGenerationQuota
 	}
-	remaining := *limit.Limit - points
-	rows, err := tx.Model(&model.TeamGenerationCharge{}).Select("points").Where("team_id = ? AND member_id = ? AND status IN ?", teamID, memberID, []string{"settled", "reserved"}).Rows()
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var charged int64
-		if err := rows.Scan(&charged); err != nil {
-			return err
-		}
-		if charged < 0 || charged > remaining {
-			return ErrGenerationQuota
-		}
-		remaining -= charged
-	}
-	return rows.Err()
+	return nil
 }
 
 type GenerationCostView struct {
@@ -310,11 +290,15 @@ func (s *Service) PointAccount(teamID string, principal Principal) (PointAccount
 }
 
 func (s *Service) GrantPoints(teamID string, principal Principal, operationID string, amount int64, note string) (model.TeamPointEvent, model.TeamPointAccount, error) {
+	return s.GrantPointsAtBalance(teamID, principal, operationID, amount, note, nil)
+}
+
+func (s *Service) GrantPointsAtBalance(teamID string, principal Principal, operationID string, amount int64, note string, expectedBalance *int64) (model.TeamPointEvent, model.TeamPointAccount, error) {
 	if principal.WorkspaceID == "" || principal.MemberID != "" {
 		return model.TeamPointEvent{}, model.TeamPointAccount{}, ErrForbidden
 	}
 	operationID, note = strings.TrimSpace(operationID), strings.TrimSpace(note)
-	if operationID == "" || len(operationID) > 128 || strings.IndexFunc(operationID, unicode.IsControl) >= 0 || utf8.RuneCountInString(note) > 200 || strings.IndexFunc(note, unicode.IsControl) >= 0 || amount <= 0 || amount > maxPoints {
+	if operationID == "" || len(operationID) > 128 || strings.IndexFunc(operationID, unicode.IsControl) >= 0 || utf8.RuneCountInString(note) > 200 || strings.IndexFunc(note, unicode.IsControl) >= 0 || amount <= 0 || amount > maxPoints || (expectedBalance != nil && (*expectedBalance < 0 || *expectedBalance > maxPoints)) {
 		return model.TeamPointEvent{}, model.TeamPointAccount{}, ErrInvalid
 	}
 	var event model.TeamPointEvent
@@ -343,19 +327,8 @@ func (s *Service) GrantPoints(teamID string, principal Principal, operationID st
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		var reserved int64
-		if err := tx.Model(&model.TeamGenerationCharge{}).Where("team_id = ? AND status = ?", teamID, "reserved").Select("COALESCE(SUM(points), 0)").Scan(&reserved).Error; err != nil {
+		if err := changePointBalance(tx, teamID, amount, expectedBalance); err != nil {
 			return err
-		}
-		if reserved < 0 || reserved > maxPoints-amount {
-			return ErrPointLimit
-		}
-		updated := tx.Model(&model.TeamPointAccount{}).Where("team_id = ? AND balance >= 0 AND balance <= ?", teamID, maxPoints-amount-reserved).Update("balance", gorm.Expr("balance + ?", amount))
-		if updated.Error != nil {
-			return updated.Error
-		}
-		if updated.RowsAffected != 1 {
-			return ErrPointLimit
 		}
 		event = model.TeamPointEvent{ID: kernel.NewID(), TeamID: teamID, OperationID: operationID, ActorID: actorID, Kind: "grant", Amount: amount, Note: note}
 		if err := tx.Create(&event).Error; err != nil {

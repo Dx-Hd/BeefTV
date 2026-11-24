@@ -1,4 +1,6 @@
-export type PendingGrant = { teamId: string; operationId: string; amount: number };
+import type { GrantAdjustment } from "@/services/api/team-ledger";
+
+export type PendingGrant = { teamId: string; operationId: string; amount: number; expectedBalance?: number; adjustment?: GrantAdjustment };
 
 type GrantStore = {
     getItem<T>(key: string): Promise<T | null>;
@@ -10,11 +12,18 @@ type GrantStore = {
 function validGrant(value: unknown): value is PendingGrant {
     if (!value || typeof value !== "object") return false;
     const grant = value as Partial<PendingGrant>;
+    if (grant.expectedBalance !== undefined && (!Number.isSafeInteger(grant.expectedBalance) || grant.expectedBalance < 0)) return false;
+    if (grant.adjustment !== undefined) {
+        const a = grant.adjustment;
+        if (!a || typeof a.sourceEventId !== "string" || !a.sourceEventId || !Number.isSafeInteger(a.expectedTotal) || a.expectedTotal < 0 || !Number.isSafeInteger(a.correctedTotal) || a.correctedTotal < 0 || Math.abs(a.correctedTotal - a.expectedTotal) !== grant.amount || typeof a.reason !== "string" || !a.reason.trim()) return false;
+    }
     return typeof grant.teamId === "string" && !!grant.teamId && typeof grant.operationId === "string" && !!grant.operationId && Number.isSafeInteger(grant.amount) && (grant.amount || 0) > 0;
 }
 
 function sameGrant(left: PendingGrant, right: PendingGrant) {
-    return left.teamId === right.teamId && left.operationId === right.operationId && left.amount === right.amount;
+    return left.teamId === right.teamId && left.operationId === right.operationId && left.amount === right.amount && left.expectedBalance === right.expectedBalance
+        && left.adjustment?.sourceEventId === right.adjustment?.sourceEventId && left.adjustment?.expectedTotal === right.adjustment?.expectedTotal
+        && left.adjustment?.correctedTotal === right.adjustment?.correctedTotal && left.adjustment?.reason === right.adjustment?.reason;
 }
 
 function operationKey(base: string, operationId: string) {

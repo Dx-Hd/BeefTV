@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/team"
@@ -49,6 +51,67 @@ func registerAccountPointAdministration(accountAPI *gin.RouterGroup, service *te
 		}
 		ok(c, view)
 	})
+	teamRoutes.GET("/ledger", func(c *gin.Context) {
+		p, allowed := actor(c)
+		if !allowed {
+			return
+		}
+		var req struct {
+			Page     int    `form:"page"`
+			Size     int    `form:"size"`
+			Snapshot int64  `form:"snapshot"`
+			From     string `form:"from"`
+			Until    string `form:"until"`
+			Kind     string `form:"kind"`
+			MemberID string `form:"memberId"`
+			EventID  string `form:"eventId"`
+		}
+		req.Page, req.Size = 1, 20
+		if c.ShouldBindQuery(&req) != nil {
+			failTeam(c, team.ErrInvalid)
+			return
+		}
+		filter := team.LedgerFilter{Page: req.Page, Size: req.Size, Snapshot: req.Snapshot, Kind: req.Kind, MemberID: req.MemberID, EventID: req.EventID}
+		var err error
+		if req.From != "" {
+			filter.From, err = time.Parse(time.RFC3339Nano, req.From)
+			if err != nil {
+				failTeam(c, team.ErrInvalid)
+				return
+			}
+		}
+		if req.Until != "" {
+			filter.Until, err = time.Parse(time.RFC3339Nano, req.Until)
+			if err != nil {
+				failTeam(c, team.ErrInvalid)
+				return
+			}
+		}
+		page, err := service.PointLedger(c.Param("teamId"), p, filter)
+		if err != nil {
+			failTeam(c, err)
+			return
+		}
+		ok(c, page)
+	})
+	teamRoutes.POST("/ledger/:eventId/corrections", func(c *gin.Context) {
+		p, allowed := actor(c)
+		if !allowed {
+			return
+		}
+		var req team.PointCorrection
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
+		if c.ShouldBindJSON(&req) != nil {
+			failTeam(c, team.ErrInvalid)
+			return
+		}
+		event, err := service.CorrectPointGrant(c.Param("teamId"), c.Param("eventId"), p, req)
+		if err != nil {
+			failTeam(c, err)
+			return
+		}
+		ok(c, event)
+	})
 	registerTeamPointWrites(teamRoutes, service, actor)
 }
 
@@ -83,15 +146,16 @@ func registerTeamPointWrites(r gin.IRoutes, service *team.Service, admin pointAc
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
 		var req struct {
-			OperationID string `json:"operationId"`
-			Amount      int64  `json:"amount"`
-			Note        string `json:"note"`
+			OperationID     string `json:"operationId"`
+			Amount          int64  `json:"amount"`
+			Note            string `json:"note"`
+			ExpectedBalance *int64 `json:"expectedBalance"`
 		}
 		if c.ShouldBindJSON(&req) != nil {
 			failTeam(c, team.ErrInvalid)
 			return
 		}
-		event, account, err := service.GrantPoints(c.Param("teamId"), actor, req.OperationID, req.Amount, req.Note)
+		event, account, err := service.GrantPointsAtBalance(c.Param("teamId"), actor, req.OperationID, req.Amount, req.Note, req.ExpectedBalance)
 		if err != nil {
 			failTeam(c, err)
 			return
@@ -122,5 +186,22 @@ func registerTeamPointWrites(r gin.IRoutes, service *team.Service, admin pointAc
 			return
 		}
 		ok(c, gin.H{"updated": true})
+	})
+}
+
+func registerMemberPointAvailability(routes gin.IRoutes, service *team.Service) {
+	routes.GET("/points/availability", func(c *gin.Context) {
+		member := c.MustGet("team-member").(model.TeamMember)
+		required, err := strconv.ParseInt(c.DefaultQuery("required", "0"), 10, 64)
+		if err != nil {
+			failTeam(c, team.ErrInvalid)
+			return
+		}
+		view, err := service.AvailablePoints(member.TeamID, member.ID, required)
+		if err != nil {
+			failTeam(c, err)
+			return
+		}
+		ok(c, view)
 	})
 }

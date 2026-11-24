@@ -25,7 +25,7 @@ export async function submitTeamGrant(key: string, attempt: PendingGrant, retry:
         try {
             await send(attempt);
         } catch (cause) {
-            if (!retry && cause instanceof ApiError && [400, 403].includes(cause.status || 0)) {
+            if (cause instanceof ApiError && ((!retry && [400, 403].includes(cause.status || 0)) || ["team_point_balance_changed", "team_point_grant_changed", "team_point_correction_funds"].includes(cause.reason || ""))) {
                 await removePendingGrant(grantJournal, key, attempt);
                 adopt((await listPendingGrants(grantJournal, key))[0]);
             }

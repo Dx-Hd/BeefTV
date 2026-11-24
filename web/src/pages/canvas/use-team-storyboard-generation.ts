@@ -1,3 +1,4 @@
+import { withTeamAvailablePoints } from "@/components/team/team-available-points";
 import { createElement, useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import { App } from "antd";
 import { canonicalize } from "json-canonicalize";
@@ -179,7 +180,7 @@ export function useTeamStoryboardGeneration(options: TeamStoryboardOptions) {
                 },
                 confirm: (quote) => confirmCanvasGeneration((callbacks) => modal.confirm({
                     title: "确认团队分镜生成",
-                    content: `本次生成预计使用 ${quote.pricing.points} 积分。已有镜头将被替换，原图片和视频会保留。引用的媒体素材仅以标题、标签和文字描述参与，模型不会读取图片、视频、音频或绘图内容。`,
+                    content: withTeamAvailablePoints(`本次生成预计使用 ${quote.pricing.points} 积分。已有镜头将被替换，原图片和视频会保留。引用的媒体素材仅以标题、标签和文字描述参与，模型不会读取图片、视频、音频或绘图内容。`, quote.pricing.points),
                     okText: "确认生成", cancelText: "取消", centered: true, ...callbacks,
                 }), owner.signal),
                 prepareApply: async (receipt: TeamStoryboardReceipt) => {

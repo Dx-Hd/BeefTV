@@ -1,3 +1,4 @@
+import { withTeamAvailablePoints } from "@/components/team/team-available-points";
 import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import { App } from "antd";
 
@@ -54,7 +55,7 @@ export function useTeamUpscale(options: TeamUpscaleOptions) {
                 assertCurrent,
                 confirm: (quote, guardSignal) => confirmCanvasGeneration(callbacks => modal.confirm({
                     title: "确认团队超分",
-                    content: quote.pricing.mediaType === "video" ? `视频时长 ${quote.pricing.durationMs! / 1000} 秒，本次超分预计使用 ${quote.pricing.points} 积分。` : `本次超分预计使用 ${quote.pricing.points} 积分。`,
+                    content: withTeamAvailablePoints(quote.pricing.mediaType === "video" ? `视频时长 ${quote.pricing.durationMs! / 1000} 秒，本次超分预计使用 ${quote.pricing.points} 积分。` : `本次超分预计使用 ${quote.pricing.points} 积分。`, quote.pricing.points),
                     okText: "确认超分",
                     cancelText: "取消",
                     centered: true,
@@ -96,7 +97,7 @@ export function useTeamUpscale(options: TeamUpscaleOptions) {
                 assertCurrent,
                 confirm: (quote, guardSignal) => confirmCanvasGeneration(callbacks => modal.confirm({
                     title: "确认团队批量超分",
-                    content: `${quote.items.map((item, index) => `${sources[index]?.title || `素材 ${index + 1}`}：${item.pricing.mediaType === "video" ? `${item.pricing.durationMs! / 1000} 秒，` : ""}${item.pricing.points} 积分`).join("；")}。本次共预留 ${quote.totalPoints} 积分。`,
+                    content: withTeamAvailablePoints(`${quote.items.map((item, index) => `${sources[index]?.title || `素材 ${index + 1}`}：${item.pricing.mediaType === "video" ? `${item.pricing.durationMs! / 1000} 秒，` : ""}${item.pricing.points} 积分`).join("；")}。本次共预留 ${quote.totalPoints} 积分。`, quote.totalPoints),
                     okText: "确认超分",
                     cancelText: "取消",
                     centered: true,

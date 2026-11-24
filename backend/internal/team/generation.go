@@ -808,7 +808,7 @@ func (g *Generation) submit(token string, request GenerationRequest, accept gene
 		if err := tx.Create(&charge).Error; err != nil {
 			return err
 		}
-		if err := tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: member.TeamID, OperationID: "generation-reserve:" + charge.ID, ActorID: member.ID, Kind: "reserve", Amount: -price.Points}).Error; err != nil {
+		if err := tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: member.TeamID, OperationID: "generation-reserve:" + charge.ID, ChargeID: charge.ID, MemberID: member.ID, ActorID: member.ID, Kind: "reserve", Amount: -price.Points}).Error; err != nil {
 			return err
 		}
 		return applyGenerationAcceptance(tx, charge, accept)

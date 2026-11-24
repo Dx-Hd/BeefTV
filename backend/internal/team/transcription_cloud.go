@@ -247,7 +247,7 @@ func (s *CanvasWorkspace) ConfirmTeamCloudTranscription(token string, req TeamCl
 		if err := tx.Create(&submission).Error; err != nil {
 			return err
 		}
-		if err := tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: member.TeamID, OperationID: "generation-reserve:" + charge.ID, ActorID: member.ID, Kind: "reserve", Amount: -charge.Points}).Error; err != nil {
+		if err := tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: member.TeamID, OperationID: "generation-reserve:" + charge.ID, ChargeID: charge.ID, MemberID: member.ID, ActorID: member.ID, Kind: "reserve", Amount: -charge.Points}).Error; err != nil {
 			return err
 		}
 		result, err = s.cloudTranscriptionView(tx, member, current.ID)

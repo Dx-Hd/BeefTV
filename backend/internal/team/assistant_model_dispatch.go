@@ -346,7 +346,7 @@ func (s *AssistantCanvas) ReserveAssistantModel(ctx context.Context, token strin
 			HeaderFingerprint: proposal.HeaderFingerprint, MaxOutputTokens: proposal.MaxOutputTokens, State: model.TeamTextReady}
 		call := model.TeamAssistantModelCall{TurnID: s.turnID, CallID: request.CallID, TeamID: member.TeamID, MemberID: member.ID,
 			CanvasID: s.canvasID, SessionHash: secretHash(token), TaskID: taskID, ChargeID: chargeID, State: model.TeamTextReady}
-		for _, value := range []any{&task, &charge, &submission, &call, &model.TeamPointEvent{ID: kernel.NewID(), TeamID: member.TeamID, OperationID: "generation-reserve:" + chargeID, ActorID: member.ID, Kind: "reserve", Amount: -proposal.Points}} {
+		for _, value := range []any{&task, &charge, &submission, &call, &model.TeamPointEvent{ID: kernel.NewID(), TeamID: member.TeamID, OperationID: "generation-reserve:" + chargeID, ChargeID: chargeID, MemberID: member.ID, ActorID: member.ID, Kind: "reserve", Amount: -proposal.Points}} {
 			if err := tx.Create(value).Error; err != nil {
 				return err
 			}

@@ -308,5 +308,5 @@ func finalizeCharge(tx *gorm.DB, charge model.TeamGenerationCharge, status, oper
 		}
 		amount = charge.Points
 	}
-	return tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: charge.TeamID, OperationID: operationID, ActorID: actorID, Kind: status, Amount: amount, Note: note}).Error
+	return tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: charge.TeamID, OperationID: operationID, ChargeID: charge.ID, MemberID: charge.MemberID, ActorID: actorID, Kind: status, Amount: amount, Note: note}).Error
 }

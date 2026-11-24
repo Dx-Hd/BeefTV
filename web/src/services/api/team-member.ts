@@ -37,13 +37,13 @@ const config = (session: string, signal?: AbortSignal, accountId?: string) => ({
 
 export type TeamPointAdministration = TeamPoints & { members: TeamMember[]; usage: TeamPointUsage[] };
 const pointAdminTeams = "/team/account/point-admin/teams";
-const teamPointAdminPath = (teamId: string) => `${pointAdminTeams}/${encodeURIComponent(teamId)}`;
+export const teamPointAdminPath = (teamId: string) => `${pointAdminTeams}/${encodeURIComponent(teamId)}`;
 export const listPointAdminTeams = (accountId: string, signal?: AbortSignal) =>
     http.get<Team[]>(pointAdminTeams, config("", signal, accountId));
 export const readTeamPointAdministration = (accountId: string, teamId: string, signal?: AbortSignal) =>
     http.get<TeamPointAdministration>(teamPointAdminPath(teamId), config("", signal, accountId));
-export const grantAccountTeamPoints = (accountId: string, teamId: string, operationId: string, amount: number) =>
-    http.post<{ account: TeamPoints["account"] }>(`${teamPointAdminPath(teamId)}/points/grants`, { operationId, amount }, config("", undefined, accountId));
+export const grantAccountTeamPoints = (accountId: string, teamId: string, operationId: string, amount: number, expectedBalance?: number) =>
+    http.post<{ account: TeamPoints["account"] }>(`${teamPointAdminPath(teamId)}/points/grants`, { operationId, amount, expectedBalance }, config("", undefined, accountId));
 export const setAccountMemberPointLimit = (accountId: string, teamId: string, memberId: string, limit: number | null, revision: number) =>
     http.put(`${teamPointAdminPath(teamId)}/members/${encodeURIComponent(memberId)}/point-limit`, { limit, revision }, config("", undefined, accountId));
 

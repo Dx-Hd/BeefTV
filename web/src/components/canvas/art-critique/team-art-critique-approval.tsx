@@ -1,3 +1,4 @@
+import { TeamAvailablePoints } from "@/components/team/team-available-points";
 import { AppModal } from "@/components/ui/product/app-modal";
 import type { TeamArtCritiqueQuote } from "@/services/team-art-critique-execution";
 
@@ -24,5 +25,6 @@ export function TeamArtCritiqueApproval({ quote, decide }: { quote?: TeamArtCrit
         maskClosable={false}
     >
         <p>{quote ? `${stageLabels[quote.pricing.stage] || "批改阶段"}：${quote.pricing.points} 积分` : ""}</p>
+        {quote && <TeamAvailablePoints required={quote.pricing.points} />}
     </AppModal>;
 }

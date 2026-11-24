@@ -221,7 +221,7 @@ func (g *Generation) SubmitStoryboard(token string, request StoryboardGeneration
 		if err := tx.Create(&run).Error; err != nil {
 			return err
 		}
-		if err := tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: member.TeamID, OperationID: "generation-reserve:" + charge.ID, ActorID: member.ID, Kind: "reserve", Amount: -charge.Points}).Error; err != nil {
+		if err := tx.Create(&model.TeamPointEvent{ID: kernel.NewID(), TeamID: member.TeamID, OperationID: "generation-reserve:" + charge.ID, ChargeID: charge.ID, MemberID: member.ID, ActorID: member.ID, Kind: "reserve", Amount: -charge.Points}).Error; err != nil {
 			return err
 		}
 		receipt = storyboardReceipt(run, charge)

@@ -1,8 +1,9 @@
 import { Alert, Button, InputNumber, Select } from "antd";
 import { useEffect, useRef, useState } from "react";
 
+import { TeamPointLedger } from "./team-point-ledger";
 import { MemberLimitEditor } from "@/components/team/member-point-limit-editor";
-import { formatTeamPointUsage, teamPointEventLabel, type Team, type TeamPointUsage } from "@/services/api/team";
+import { formatTeamPointUsage, type Team, type TeamPointUsage } from "@/services/api/team";
 import {
     grantAccountTeamPoints, listPointAdminTeams, readTeamPointAdministration, setAccountMemberPointLimit,
     type TeamAccountSession, type TeamPointAdministration,
@@ -44,7 +45,7 @@ export function TeamPointAdministrationPage({ account }: { account: TeamAccountS
                     <Button disabled={busy} onClick={() => setRefresh(n => n + 1)}>刷新</Button>
                 </div>
                 {error ? <Alert type="error" showIcon title={error} /> : selected ? (
-                    <TeamPointDetails key={selected.id} accountId={account.user.id} team={selected} refresh={refresh} reload={() => setRefresh(n => n + 1)} busy={busy} setBusy={setBusy} />
+                    <TeamPointDetails key={selected.id} accountId={account.user.id} canOpenCanvas={account.teams.some(t => t.active && t.teamId === selected.id)} team={selected} refresh={refresh} reload={() => setRefresh(n => n + 1)} busy={busy} setBusy={setBusy} />
                 ) : teams && <p className="team-member-muted">{!teams.length ? "还没有团队。" : teamId ? "指定的团队不可用，请重新选择。" : "请选择要管理的团队。"}</p>}
             </>}
         </div>
@@ -52,11 +53,11 @@ export function TeamPointAdministrationPage({ account }: { account: TeamAccountS
 }
 
 type DetailProps = {
-    accountId: string; team: Team; refresh: number; reload: () => void;
+    accountId: string; canOpenCanvas: boolean; team: Team; refresh: number; reload: () => void;
     busy: boolean; setBusy: (value: boolean) => void;
 };
 
-function TeamPointDetails({ accountId, team, refresh, reload, busy, setBusy }: DetailProps) {
+function TeamPointDetails({ accountId, canOpenCanvas, team, refresh, reload, busy, setBusy }: DetailProps) {
     const [view, setView] = useState<TeamPointAdministration>();
     const [loading, setLoading] = useState(true);
     const [loadError, setLoadError] = useState("");
@@ -99,10 +100,10 @@ function TeamPointDetails({ accountId, team, refresh, reload, busy, setBusy }: D
     };
     const grant = () => {
         const attempt = pending || (amount !== null && Number.isSafeInteger(amount) && amount > 0
-            ? { teamId: team.id, operationId: crypto.randomUUID(), amount } : undefined);
+            ? { teamId: team.id, operationId: crypto.randomUUID(), amount, expectedBalance: view?.account.balance } : undefined);
         if (!attempt || !journalReady) return;
         void save(() => submitTeamGrant(journalKey, attempt, Boolean(pending),
-            item => grantAccountTeamPoints(accountId, item.teamId, item.operationId, item.amount), adoptGrant), "积分已发放");
+            item => grantAccountTeamPoints(accountId, item.teamId, item.operationId, item.amount, item.expectedBalance), adoptGrant), "积分已发放");
     };
     const setLimit = (member: TeamPointUsage, limit: number | null) =>
         save(() => setAccountMemberPointLimit(accountId, team.id, member.memberId, limit, member.limitRevision), limit === null ? "成员上限已取消" : "成员上限已保存");
@@ -116,10 +117,13 @@ function TeamPointDetails({ accountId, team, refresh, reload, busy, setBusy }: D
         {notice && <Alert role="status" type="success" showIcon title={notice} />}
         <section className="team-member-card team-member-form" aria-label="积分发放">
             <h2>团队余额</h2><strong className="team-member-balance">{view.account.balance} <small>积分</small></strong>
+            {!pending && amount !== null && Number.isSafeInteger(amount) && amount > 0 && <p aria-live="polite" aria-label="发放预览">{Number.isSafeInteger(view.account.balance + amount)
+                ? `向「${team.name}」发放 ${amount} 积分，团队余额从 ${view.account.balance} 变为 ${view.account.balance + amount}。`
+                : "发放后余额将超过允许的范围。"}</p>}
             <form className="team-member-actions" onSubmit={event => { event.preventDefault(); grant(); }}>
                 <label htmlFor="team-grant-amount">发放数量</label>
                 <InputNumber id="team-grant-amount" aria-label="发放数量" min={1} max={Number.MAX_SAFE_INTEGER} precision={0} value={amount} disabled={disabled || !journalReady || !!pending} onChange={setAmount} />
-                <Button type="primary" htmlType="submit" disabled={disabled || !journalReady || !amount || !Number.isSafeInteger(amount) || amount < 1}>{pending ? "核对并重试" : "发放积分"}</Button>
+                <Button type="primary" htmlType="submit" disabled={disabled || !journalReady || !amount || !Number.isSafeInteger(amount) || amount < 1 || (!pending && !Number.isSafeInteger(view.account.balance + amount))}>{pending ? "核对并重试" : "发放积分"}</Button>
             </form>
             {pending && !busy && <Alert type="warning" showIcon title="上次发放结果待确认，可按原操作编号核对并重试。" />}
         </section>
@@ -132,11 +136,6 @@ function TeamPointDetails({ accountId, team, refresh, reload, busy, setBusy }: D
                 </li>;
             })}</ul> : <p className="team-member-muted">这个团队还没有成员。</p>}
         </section>
-        <section className="team-member-card" aria-label="积分流水"><h2>积分流水</h2>
-            {view.events.length ? <ul className="team-member-list">{view.events.map(event => <li key={event.id}>
-                <span>{teamPointEventLabel(event.kind)}</span>{event.amount !== 0 && <strong>{event.amount > 0 ? "+" : ""}{event.amount} 积分</strong>}
-                <time dateTime={event.createdAt}>{new Date(event.createdAt).toLocaleString()}</time>{event.note && <span>{event.note}</span>}
-            </li>)}</ul> : <p className="team-member-muted">暂无积分记录</p>}
-        </section>
+        <TeamPointLedger accountId={accountId} team={team} members={view.members} canOpenCanvas={canOpenCanvas} busy={busy} setBusy={setBusy} refresh={refresh} onChanged={reload} />
     </>;
 }

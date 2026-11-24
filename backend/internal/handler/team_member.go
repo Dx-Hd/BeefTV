@@ -330,6 +330,7 @@ func TeamMemberHandler(service *team.Service, estimates *points.Service, workspa
 		c.Next()
 	})
 	registerTeamTimelinePlanRoutes(memberAPI)
+	registerMemberPointAvailability(memberAPI, service)
 	member := func(c *gin.Context) model.TeamMember { return c.MustGet("team-member").(model.TeamMember) }
 	token := func(c *gin.Context) string {
 		return strings.TrimPrefix(strings.TrimSpace(c.GetHeader("Authorization")), "Bearer ")
