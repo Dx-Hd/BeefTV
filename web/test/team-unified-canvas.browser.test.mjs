@@ -322,8 +322,8 @@ for (const role of ["editor", "viewer", "admin"]) {
     });
 }
 
-for (const role of ["editor", "viewer"]) {
-    test(`团队完整画布菜单允许 ${role} 切换并限制非当前项操作`, { skip: origin !== "http://127.0.0.1:4318", timeout: 150000 }, async () => {
+for (const [role, entry] of [["editor", "dashboard"], ["viewer", "dashboard"], ["editor", "direct"]]) {
+    test(`团队完整画布菜单允许 ${role} 从 ${entry} 切换并限制非当前项操作`, { skip: origin !== "http://127.0.0.1:4318", timeout: 150000 }, async () => {
         const browser = await chromium.launch({ headless: true });
         const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
         const page = await context.newPage();
@@ -364,8 +364,17 @@ for (const role of ["editor", "viewer"]) {
             if (!url.pathname.startsWith("/api/")) return route.continue();
             calls.push(`${request.method()} ${url.pathname}`);
             const reply = data => route.fulfill({ json: { code: 0, data, msg: "ok" } });
+            if (entry === "direct" && url.pathname === "/api/team/account/me") {
+                return reply({ user: { id: "fixture-owner", active: true }, teams: [{ teamId: member.teamId, active: true }] });
+            }
+            if (entry === "direct" && url.pathname === "/api/team/account/enter") {
+                assert.equal(request.headers()["x-dxtv-account"], "fixture-owner");
+                assert.equal(request.postDataJSON().teamId, member.teamId);
+                return reply({ member, session: "fixture-session" });
+            }
             if (url.pathname === "/api/team/login") return reply({ member, session: "fixture-session" });
             if (url.pathname === "/api/team/me") return reply(member);
+            if (url.pathname === "/api/team/points/availability") return reply({ required: Number(url.searchParams.get("required")), teamBalance: 100, memberRemaining: null, available: 100 });
             if (url.pathname === "/api/team/points") return reply({ account: { balance: 100 }, events: [] });
             if (["/api/team/points/usage", "/api/team/projects", "/api/team/assets", "/api/team/resources", "/api/team/point-rates", "/api/team/image-point-rates", "/api/team/audio-point-rates"].includes(url.pathname)) return reply([]);
             if (["/api/team/models", "/api/team/text-models"].includes(url.pathname)) return reply({ models: [] });
@@ -421,13 +430,17 @@ for (const role of ["editor", "viewer"]) {
             return route.fulfill({ status: 404, json: { code: 404, msg: "未配置的测试接口" } });
         });
         try {
-            await page.goto(`${origin}/team.html`);
-            await page.getByRole("button", { name: "按团队编号登录", exact: true }).click();
-            await page.getByLabel("团队编号").fill("menu-team");
-            await page.getByLabel("成员账号").fill("fixture");
-            await page.getByLabel("密码").fill("fixture-password");
-            await page.getByRole("button", { name: /^登\s*录$/ }).click();
-            await page.getByRole("listitem").filter({ hasText: "团队画布" }).getByRole("button", { name: "打开", exact: true }).click();
+            if (entry === "direct") {
+                await page.goto(`${origin}/team.html?team=${member.teamId}&openCanvas=${source.id}`);
+            } else {
+                await page.goto(`${origin}/team.html`);
+                await page.getByRole("button", { name: "按团队编号登录", exact: true }).click();
+                await page.getByLabel("团队编号").fill("menu-team");
+                await page.getByLabel("成员账号").fill("fixture");
+                await page.getByLabel("密码").fill("fixture-password");
+                await page.getByRole("button", { name: /^登\s*录$/ }).click();
+                await page.getByRole("listitem").filter({ hasText: "团队画布" }).getByRole("button", { name: "打开", exact: true }).click();
+            }
             const frame = page.frameLocator('iframe[title="团队画布"]');
             await frame.locator("[data-canvas-editor]").waitFor({ timeout: 90000 });
             await frame.getByText("源画布内容", { exact: true }).first().waitFor();
@@ -464,7 +477,7 @@ for (const role of ["editor", "viewer"]) {
             }
             await frame.getByRole("button", { name: "切换画布" }).click();
             await frame.getByRole("button", { name: "其他画布", exact: true }).waitFor();
-            if (role === "editor") {
+            if (role === "editor" && entry === "dashboard") {
                 await frame.getByRole("button", { name: "其他画布", exact: true }).hover();
                 const more = frame.getByRole("button", { name: "画布操作：其他画布" });
                 const box = await more.boundingBox();
@@ -517,12 +530,13 @@ for (const role of ["editor", "viewer"]) {
                 await frame.getByRole("button", { name: "其他画布新名称", exact: true }).waitFor();
                 assert.equal(documents.get(other.id).title, "其他画布新名称");
                 assert.equal(documents.get(source.id).title, "恢复编辑的画布");
-            } else {
+            } else if (role === "viewer") {
                 assert.equal(await frame.getByRole("button", { name: "画布操作：其他画布" }).count(), 0);
                 assert.equal(await frame.getByRole("menuitem", { name: "复制画布" }).count(), 0);
             }
             const targetRequested = role === "viewer" ? page.waitForRequest(request => request.method() === "GET" && new URL(request.url()).pathname === "/api/team/canvases/menu-other", { timeout: 15000 }) : undefined;
-            await frame.getByRole("button", { name: role === "editor" ? "其他画布新名称" : "其他画布", exact: true }).click();
+            const originalFrame = await page.locator('iframe[title="团队画布"]').elementHandle();
+            await frame.getByRole("button", { name: documents.get(other.id).title, exact: true }).click();
             if (targetRequested) {
                 await targetRequested;
                 await switchRequest;
@@ -534,6 +548,12 @@ for (const role of ["editor", "viewer"]) {
             }
             await frame.getByText("其他画布内容", { exact: true }).first().waitFor({ timeout: 60000 });
             await frame.locator('main[aria-busy="false"]:not([inert])').waitFor();
+            assert.ok(await originalFrame.evaluate(el => el === document.querySelector('iframe[title="团队画布"]')));
+            if (entry === "direct") {
+                assert.equal(new URL(page.url()).searchParams.get("openCanvas"), other.id);
+                await page.reload();
+                await frame.getByText("其他画布内容", { exact: true }).first().waitFor();
+            }
             assert.ok(calls.includes("GET /api/team/canvases/menu-other"));
             if (role === "viewer") assert.ok(calls.every(call => call.startsWith("GET ") || call === "POST /api/team/login"));
             assert.ok(calls.every(call => call.includes(" /api/team/")));

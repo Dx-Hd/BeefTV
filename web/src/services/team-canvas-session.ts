@@ -1,13 +1,22 @@
-import type { TeamSession } from "@/services/api/team-member";
+import type { TeamCanvas, TeamSession } from "@/services/api/team-member";
 
 export type TeamCanvasSession = {
     auth: TeamSession;
     canvasId: string;
+    /** The frame has authorized and reconciled this document before mounting the editor. */
+    initialDocumentLoaded?: true;
+    openingDocument?: TeamCanvas;
     scope: string;
 };
 
 let activeSession: TeamCanvasSession | undefined;
 let restoreFetch: (() => void) | undefined;
+let pendingOpen: { auth: TeamSession; document: TeamCanvas } | undefined;
+
+export function prepareTeamCanvasOpen(source: TeamCanvasSession, document: TeamCanvas) {
+    requireCurrentTeamCanvasSession(source);
+    pendingOpen = { auth: source.auth, document };
+}
 
 function isEmbeddedTeamCanvas() {
     return typeof window !== "undefined" && window.parent !== window && new URLSearchParams(window.location?.search).get("editor") === "1";
@@ -33,7 +42,16 @@ export function protectTeamCanvasFetch() {
 export function startTeamCanvasSession(auth: TeamSession, canvasId: string): TeamCanvasSession {
     if (!auth.session || !auth.member.id || !auth.member.teamId || !canvasId) throw new Error("团队画布会话无效，请重新进入团队");
     if (activeSession) throw new Error("请先关闭当前团队画布");
-    const session = { auth, canvasId, scope: `team-workspace-v1:${auth.member.teamId}:${auth.member.id}:${auth.member.role === "viewer" ? "viewer" : "editor"}` };
+    const session: TeamCanvasSession = { auth, canvasId, scope: `team-workspace-v1:${auth.member.teamId}:${auth.member.id}:${auth.member.role === "viewer" ? "viewer" : "editor"}` };
+    // A menu switch has just read this document with the same credentials.
+    // Only its immediate destination, after member revalidation, may consume it.
+    const pending = pendingOpen;
+    pendingOpen = undefined;
+    if (pending?.document.id === canvasId && pending.auth.session === auth.session
+        && pending.auth.member.id === auth.member.id && pending.auth.member.teamId === auth.member.teamId
+        && pending.auth.member.role === auth.member.role && auth.member.active) {
+        session.openingDocument = pending.document;
+    }
     activeSession = session;
     if (typeof window !== "undefined") {
         const previous = globalThis.fetch;

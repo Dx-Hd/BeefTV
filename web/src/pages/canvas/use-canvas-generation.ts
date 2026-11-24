@@ -292,6 +292,8 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
             try {
                 assertCurrent();
                 const ids = [...new Set(nodesRef.current.map((node) => node.metadata?.taskId).filter((id): id is string => typeof id === "string" && id.length > 0))];
+                // The frame already checks remote revisions for canvases without tasks.
+                if (ids.length === 0) return;
                 const statuses = await Promise.allSettled(ids.map((id) => queryGenerationTask(id, { signal: controller.signal })));
                 assertCurrent();
                 if (statuses.some((result) => result.status === "fulfilled")) void queryClient.invalidateQueries({ queryKey: ["canvas-active-tasks", projectId] });

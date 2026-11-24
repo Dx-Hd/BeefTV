@@ -8,7 +8,9 @@ import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
 export async function readTeamCanvasProject(session: TeamCanvasSession, id: string): Promise<CanvasProject> {
     requireCurrentTeamCanvasSession(session);
     if (id !== session.canvasId) throw new Error("请从团队页面打开其他画布");
-    const document = await teamCanvas(session.auth.session, id);
+    const opening = session.openingDocument;
+    delete session.openingDocument;
+    const document = opening ?? await teamCanvas(session.auth.session, id);
     requireCurrentTeamCanvasSession(session);
     if (document.id !== id || !Number.isSafeInteger(document.revision) || (document.revision ?? 0) < 1) {
         throw new Error("团队画布数据不完整，请刷新后重试");

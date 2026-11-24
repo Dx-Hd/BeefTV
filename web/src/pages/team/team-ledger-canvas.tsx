@@ -31,7 +31,12 @@ export function TeamLedgerCanvas({ account, teamId, canvasId }: { account: TeamA
             <TeamCanvasHost
                 auth={auth}
                 id={activeId}
-                onSwitch={setActiveId}
+                onSwitch={(next) => {
+                    const url = new URL(window.location.href);
+                    url.searchParams.set("openCanvas", next);
+                    window.history.replaceState(window.history.state, "", url);
+                    setActiveId(next);
+                }}
                 onExpired={() => setError("团队会话已失效，请返回后重新打开画布。")}
                 onClose={() => {
                     void logoutTeam(auth.session)

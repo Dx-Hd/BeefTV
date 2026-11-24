@@ -499,7 +499,9 @@ export function useCanvasProjectLifecycle({
             }
             // An explicit "load latest" or history restore replaces the editor on purpose.
             const mergeLiveEdits = !latest && !historyRestore;
-            const loadedProject = await loadCanvasProjectForEditing(projectId, { latest, historyRestore: historyRestore || undefined, onLoad: (project) => applyRestoredProject(project, { mergeLiveEdits }) });
+            const team = getTeamCanvasSession();
+            const openedByFrame = cachedProject && loadAttempt === 0 && !latest && !historyRestore && team?.initialDocumentLoaded && team.canvasId === projectId;
+            const loadedProject = openedByFrame ? cachedProject : await loadCanvasProjectForEditing(projectId, { latest, historyRestore: historyRestore || undefined, onLoad: (project) => applyRestoredProject(project, { mergeLiveEdits }) });
             traceCanvasGraph("editor.load.return", { loaded: loadedProject, stored: useCanvasStore.getState().openProject(projectId) });
             if (cancelled) return;
             if (historyRestoreRef.current === historyRestore) {

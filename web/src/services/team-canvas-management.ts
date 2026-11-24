@@ -7,11 +7,11 @@ import { localForageStorageForScope } from "@/lib/localforage-storage";
 import { sameCanvasDocument } from "@/lib/canvas/canvas-content";
 import { acquireTeamDrawingExportGuard, type TeamDrawingExportGuard } from "@/lib/canvas/canvas-drawing-guard";
 import { FOLDER_COLLAPSED_HEIGHT, FOLDER_COLLAPSED_WIDTH, FRAME_COLLAPSED_HEIGHT, FRAME_COLLAPSED_WIDTH, isCanvasFolderNode, isFrameNode } from "@/lib/canvas/canvas-frame";
-import { normalizeCanvasNodeTimestamps } from "@/lib/canvas/canvas-node-timestamps";
+import { canvasNodeUpdatedAt, normalizeCanvasNodeTimestamps } from "@/lib/canvas/canvas-node-timestamps";
 import { normalizeCanvasMediaNodeSemanticsList } from "@/lib/canvas/canvas-node-semantics";
 import { getActiveUserScope, onStorageNamespaceChange } from "@/lib/user-scope";
 import { ApiError, http } from "@/services/api/request";
-import { teamCanvas, teamCanvases } from "@/services/api/team-member";
+import { teamCanvas, teamCanvases, type TeamCanvas } from "@/services/api/team-member";
 import { loadCanvasOperationJournal } from "@/services/canvas-operation-journal";
 import { hasUnconfirmedCanvasEdits } from "@/services/local-workspace-repository";
 import { normalizeTeamCanvasProject } from "@/services/team-canvas-document";
@@ -97,8 +97,16 @@ export function teamCanvasLiveMatchesSaved(saved: CanvasProject, live: CanvasPro
     const opened = normalizeCanvasMediaNodeSemanticsList(normalizeCanvasNodeTimestamps(saved.nodes, { createdAt: saved.createdAt, updatedAt: saved.updatedAt }));
     const nodes = live.nodes.map((node, index) => {
         const original = saved.nodes[index];
-        const normalized = opened[index];
         if (original.id !== node.id) return node;
+        let normalized = opened[index];
+        // Old nodes inherit the document's time when opened. Saving just its title
+        // advances the document clock, while the already-open node keeps its fallback.
+        if (node.updatedAt && node.updatedAt !== normalized.updatedAt && !canvasNodeUpdatedAt(original)) {
+            const time = Date.parse(node.updatedAt);
+            if (time >= Date.parse(saved.createdAt) && time <= Date.parse(saved.updatedAt)) {
+                normalized = { ...normalized, updatedAt: node.updatedAt };
+            }
+        }
         if (canonicalize(normalized) === canonicalize(node) || (viewer && viewerFrameViewMatches(normalized, node))) return original;
         return node;
     });
@@ -193,17 +201,18 @@ export async function renameTeamCanvasProject(session: TeamCanvasSession, target
     }
 }
 
-export async function switchTeamCanvasProject(session: TeamCanvasSession, targetId: string, access: TeamCanvasEditorAccess, open: (id: string) => void, signal?: AbortSignal): Promise<void> {
+export async function switchTeamCanvasProject(session: TeamCanvasSession, targetId: string, access: TeamCanvasEditorAccess, open: (id: string, document: TeamCanvas) => void, signal?: AbortSignal): Promise<void> {
     const guard = guardSession(session, signal);
     try {
         if (!targetId || targetId.trim() !== targetId) throw new Error("目标画布无效");
         if (targetId === session.canvasId) return;
         await saveCurrent(session, access, guard);
-        teamProject(await teamCanvas(session.auth.session, targetId, guard.signal), targetId);
+        const document = await teamCanvas(session.auth.session, targetId, guard.signal);
+        teamProject(document, targetId);
         guard.check();
         confirmedCurrent(session, access);
         guard.check();
-        open(targetId);
+        open(targetId, document);
     } catch (error) {
         guard.check();
         throw error;

@@ -3,13 +3,20 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { acquireTeamDrawingExportGuard, type TeamDrawingExportGuard } from "@/lib/canvas/canvas-drawing-guard";
 import { onStorageNamespaceChange } from "@/lib/user-scope";
 import { ApiError } from "@/services/api/request";
+import type { TeamCanvas } from "@/services/api/team-member";
 import { acknowledgeTeamCanvasCopy, confirmTeamCanvasSaved, duplicateTeamCanvasProject, listTeamCanvasProjects, renameTeamCanvasProject, switchTeamCanvasProject, type TeamCanvasEditorAccess, type TeamCanvasMenuItem } from "@/services/team-canvas-management";
 import { clearTeamCanvasCreationIntent, createTeamCanvasRequest, teamCanvasCreationIntent } from "./use-team-canvas-creation";
 import { deleteOtherTeamCanvas, prepareTeamCanvasDelete, type TeamCanvasDeleteTarget } from "@/services/team-canvas-delete";
 import { exportTeamCanvasArchive } from "@/services/team-canvas-export";
 import { getTeamCanvasImportStatus, prepareAnotherTeamCanvasImport, prepareTeamCanvasImport, submitTeamCanvasImport, type TeamCanvasImportIntent } from "@/services/team-canvas-import";
-import { requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
+import { prepareTeamCanvasOpen, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 import { loadWorkspaceAssetLibraryPage } from "@/services/workspace-asset-read";
+
+function requestHostSwitch(session: TeamCanvasSession, document: TeamCanvas) {
+    if (window.parent === window) throw new Error("团队画布宿主不可用，请重新打开画布");
+    prepareTeamCanvasOpen(session, document);
+    window.parent.postMessage({ type: "dxtv-team-canvas-switch", fromCanvasId: session.canvasId, canvasId: document.id }, window.location.origin);
+}
 
 export function useTeamCanvasManagement(session: TeamCanvasSession | undefined, readOnly: boolean, access: TeamCanvasEditorAccess) {
     const [canvases, setCanvases] = useState<TeamCanvasMenuItem[]>([]);
@@ -76,9 +83,8 @@ export function useTeamCanvasManagement(session: TeamCanvasSession | undefined, 
         setBusy(true);
         let switched = false;
         try {
-            await switchTeamCanvasProject(session, id, access, (target) => {
-                if (window.parent === window) throw new Error("团队画布宿主不可用，请重新打开画布");
-                window.parent.postMessage({ type: "dxtv-team-canvas-switch", canvasId: target }, window.location.origin);
+            await switchTeamCanvasProject(session, id, access, (_target, document) => {
+                requestHostSwitch(session, document);
                 switched = true;
             }, controller.signal);
         } catch (error) {
@@ -105,9 +111,8 @@ export function useTeamCanvasManagement(session: TeamCanvasSession | undefined, 
                 if (fresh && error instanceof ApiError && error.status && error.status < 500 && ![408, 409, 425, 429].includes(error.status)) clearTeamCanvasCreationIntent(session, id);
                 throw error;
             }
-            await switchTeamCanvasProject(session, id, access, (target) => {
-                if (window.parent === window) throw new Error("团队画布宿主不可用，请重新打开画布");
-                window.parent.postMessage({ type: "dxtv-team-canvas-switch", canvasId: target }, window.location.origin);
+            await switchTeamCanvasProject(session, id, access, (_target, document) => {
+                requestHostSwitch(session, document);
                 switched = true;
                 clearTeamCanvasCreationIntent(session, id);
             }, controller.signal);

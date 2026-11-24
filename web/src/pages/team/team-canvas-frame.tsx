@@ -69,7 +69,7 @@ function TeamCanvasWatch({ session }: { session: TeamCanvasSession }) {
                 }
             } catch (cause) {
                 if (!controller.signal.aborted && cause instanceof ApiError && cause.status === 401) {
-                    window.parent.postMessage({ type: "dxtv-team-canvas-expired" }, window.location.origin);
+                    window.parent.postMessage({ type: "dxtv-team-canvas-expired", fromCanvasId: session.canvasId }, window.location.origin);
                 }
             } finally {
                 if (!controller.signal.aborted) timer = setTimeout(() => void refresh(), 3000);
@@ -94,7 +94,7 @@ function TeamCanvasExit({ session }: { session: TeamCanvasSession }) {
             ]);
             if (session.auth.member.role !== "viewer") await syncLocalCanvasProjectToBackend(session.canvasId);
             await flushCanvasStorePersistence();
-            if (!cancelled) window.parent.postMessage({ type: "dxtv-team-canvas-close", settings }, window.location.origin);
+            if (!cancelled) window.parent.postMessage({ type: "dxtv-team-canvas-close", fromCanvasId: session.canvasId, settings }, window.location.origin);
         })().catch((cause: unknown) => {
             if (!cancelled) setError(cause instanceof Error ? cause.message : "画布保存未完成，请返回画布重试");
         });
@@ -153,11 +153,12 @@ export function TeamCanvasFrame({ auth, id }: { auth: TeamSession; id: string })
             const project = await openLocalCanvasProjectFromBackend(id);
             if (!project) throw new Error("团队画布不存在或无权访问");
             if (cancelled) return;
+            current.initialDocumentLoaded = true;
             setSession(current);
             setPage(() => CanvasPage);
         })().catch((cause: unknown) => {
             if (cancelled) return;
-            if (cause instanceof ApiError && cause.status === 401) window.parent.postMessage({ type: "dxtv-team-canvas-expired" }, window.location.origin);
+            if (cause instanceof ApiError && cause.status === 401) window.parent.postMessage({ type: "dxtv-team-canvas-expired", fromCanvasId: id }, window.location.origin);
             else setError(cause instanceof Error ? cause.message : "团队画布加载失败");
         });
         return () => {
@@ -170,10 +171,10 @@ export function TeamCanvasFrame({ auth, id }: { auth: TeamSession; id: string })
         };
     }, [auth, id]);
 
-    if (error) return <main className="team-member-page"><div className="team-member-card team-member-form"><Alert type="error" showIcon title="团队画布无法打开" description={error} /><Button onClick={() => window.parent.postMessage({ type: "dxtv-team-canvas-close" }, window.location.origin)}>返回团队</Button></div></main>;
+    if (error) return <main className="team-member-page"><div className="team-member-card team-member-form"><Alert type="error" showIcon title="团队画布无法打开" description={error} /><Button onClick={() => window.parent.postMessage({ type: "dxtv-team-canvas-close", fromCanvasId: id }, window.location.origin)}>返回团队</Button></div></main>;
     if (legacyEditor) {
         const LegacyEditor = legacyEditor;
-        return <><Alert type="info" showIcon message="发现之前未处理的团队草稿或生成记录，请先核对并保存后重新打开画布。" /><LegacyEditor auth={auth} id={id} onClose={() => window.parent.postMessage({ type: "dxtv-team-canvas-close" }, window.location.origin)} onExpired={() => window.parent.postMessage({ type: "dxtv-team-canvas-expired" }, window.location.origin)} /></>;
+        return <><Alert type="info" showIcon message="发现之前未处理的团队草稿或生成记录，请先核对并保存后重新打开画布。" /><LegacyEditor auth={auth} id={id} onClose={() => window.parent.postMessage({ type: "dxtv-team-canvas-close", fromCanvasId: id }, window.location.origin)} onExpired={() => window.parent.postMessage({ type: "dxtv-team-canvas-expired", fromCanvasId: id }, window.location.origin)} /></>;
     }
     if (!page || !session) return <main className="team-member-page"><div className="team-member-card">正在打开团队画布…</div></main>;
     const Page = page;

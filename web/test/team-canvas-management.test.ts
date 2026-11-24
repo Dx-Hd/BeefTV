@@ -14,7 +14,8 @@ import { pauseCanvasBackendSubmit } from "@/services/canvas-revision-conflict";
 import { resetCanvasOperationJournalMemory, updateCanvasOperationJournal } from "@/services/canvas-operation-journal";
 import { resetLocalCanvasBackendSaveState, syncLocalCanvasProjectToBackend } from "@/services/local-workspace-repository";
 import { acknowledgeTeamCanvasCopy, confirmTeamCanvasSaved, duplicateTeamCanvasProject, listTeamCanvasProjects, renameTeamCanvasProject, switchTeamCanvasProject, type TeamCanvasEditorAccess } from "@/services/team-canvas-management";
-import { endTeamCanvasSession, startTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
+import { readTeamCanvasProject } from "@/services/team-canvas-repository";
+import { endTeamCanvasSession, prepareTeamCanvasOpen, startTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 import { clearCanvasDocumentBase, clearCanvasExternalRevisionConflict, recordCanvasDocumentBase, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { useSyncProgressStore } from "@/stores/use-sync-progress-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
@@ -216,6 +217,30 @@ describe("团队画布列表与切换", () => {
         expect(order).toEqual(["save", "get /team/canvases/other", "open other"]);
     });
 
+    test.each(["same", "role", "token", "member", "team", "target"])("切换时只有本次目标和相同授权可以使用刚读取的文档一次 (%s)", async (change) => {
+        const auth = session.auth;
+        const target = canvas("other");
+        prepareTeamCanvasOpen(session, target);
+        endTeamCanvasSession(session);
+        const id = change === "target" ? "different" : target.id;
+        session = startTeamCanvasSession({
+            session: change === "token" ? "new-session" : auth.session,
+            member: { ...auth.member, id: change === "member" ? "other-member" : auth.member.id,
+                teamId: change === "team" ? "other-team" : auth.member.teamId,
+                role: change === "role" ? "viewer" : auth.member.role },
+        }, id);
+        let reads = 0;
+        apiClient.defaults.adapter = async config => {
+            expect(config.url).toBe(`/team/canvases/${id}`);
+            reads++;
+            return { config, status: 200, statusText: "OK", headers: {}, data: { code: 0, data: { ...canvas(id), title: "新读取的标题" } } };
+        };
+        expect((await readTeamCanvasProject(session, id)).title).toBe(change === "same" ? target.title : "新读取的标题");
+        expect(reads).toBe(change === "same" ? 0 : 1);
+        expect((await readTeamCanvasProject(session, id)).title).toBe("新读取的标题");
+        expect(reads).toBe(change === "same" ? 1 : 2);
+    });
+
     test("实际保存链先用团队 CAS 提交编辑，再切换", async () => {
         let remote = structuredClone(source);
         const paths: string[] = [];
@@ -253,6 +278,22 @@ describe("团队画布列表与切换", () => {
         expect(opened).toEqual(["other"]);
         expect(saves).toBe(1);
         expect(useCanvasStore.getState().openProject("source")?.nodes).toEqual(project.nodes);
+    });
+
+    test("保存标题后旧节点保留打开时的补齐时间，仍可切换", async () => {
+        const project = canvas();
+        project.createdAt = "2026-01-01T00:00:00.000Z";
+        project.updatedAt = "2026-02-01T00:00:00.000Z";
+        setSource({ ...project, title: "已保存的新标题", updatedAt: "2026-03-01T00:00:00.000Z" });
+        const nodes = normalizeCanvasMediaNodeSemanticsList(normalizeCanvasNodeTimestamps(project.nodes, project));
+        live = { ...live, nodes };
+        apiClient.defaults.adapter = async config => reply(config, canvas("other"));
+        const opened: string[] = [];
+        await switchTeamCanvasProject(session, "other", access, id => opened.push(id));
+        expect(opened).toEqual(["other"]);
+        live = { ...live, nodes: nodes.map(node => ({ ...node, title: "另外编辑过的节点" })) };
+        await expect(switchTeamCanvasProject(session, "other", access, id => opened.push(id))).rejects.toThrow("保存期间发生变化");
+        expect(opened).toEqual(["other"]);
     });
 
     test("编辑者规范化后的真实节点修改仍阻断切换", async () => {

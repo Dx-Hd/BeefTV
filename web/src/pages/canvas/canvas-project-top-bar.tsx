@@ -353,7 +353,10 @@ export function CanvasTopBar({
                                                         }}
                                                     />
                                                 ) : (
-                                                    <button type="button" className="canvas-topbar-canvas-menu-select" onClick={() => onSwitchCanvas?.(canvas.id)} aria-current={selected ? "page" : undefined}>
+                                                    <button type="button" className="canvas-topbar-canvas-menu-select" aria-current={selected ? "page" : undefined} onClick={() => {
+                                                        setCanvasMenuOpen(false);
+                                                        if (!selected) onSwitchCanvas?.(canvas.id);
+                                                    }}>
                                                         <span>{canvasLabel}</span>
                                                     </button>
                                                 )}

@@ -15,13 +15,17 @@ const providers = (content: React.ReactNode) => <ConfigProvider locale={zhCN} th
 
 if (window.parent !== window && new URLSearchParams(window.location.search).get("editor") === "1") {
     protectTeamCanvasFetch();
+    let requestedCanvas = "";
     const receive = (event: MessageEvent) => {
         if (event.origin !== window.location.origin || event.source !== window.parent || event.data?.type !== "dxtv-team-canvas-open") return;
         const auth = event.data.auth as TeamSession | undefined;
         const canvasId = event.data.canvasId;
         if (!auth?.session || !auth.member?.id || !auth.member.teamId || typeof canvasId !== "string" || !canvasId) return;
-        window.removeEventListener("message", receive);
-        void import("@/pages/team/team-canvas-frame").then(({ TeamCanvasFrame }) => root.render(providers(<TeamCanvasFrame auth={auth} id={canvasId} />)));
+        if (requestedCanvas === canvasId) return;
+        requestedCanvas = canvasId;
+        void import("@/pages/team/team-canvas-frame").then(({ TeamCanvasFrame }) => {
+            if (requestedCanvas === canvasId) root.render(providers(<TeamCanvasFrame key={canvasId} auth={auth} id={canvasId} />));
+        });
     };
     window.addEventListener("message", receive);
     window.parent.postMessage({ type: "dxtv-team-canvas-ready" }, window.location.origin);

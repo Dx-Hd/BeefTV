@@ -504,7 +504,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
         }, "文件已读取。");
     };
 
-    if (activeCanvasId) return <TeamCanvasHost key={activeCanvasId} auth={auth} id={activeCanvasId} onExpired={onExpired} onSwitch={setActiveCanvasId} onClose={() => { setActiveCanvasId(""); setRefresh(value => value + 1); }} />;
+    if (activeCanvasId) return <TeamCanvasHost auth={auth} id={activeCanvasId} onExpired={onExpired} onSwitch={setActiveCanvasId} onClose={() => { setActiveCanvasId(""); setRefresh(value => value + 1); }} />;
 
     return <main className="team-member-page">
         <header className="team-member-header">
