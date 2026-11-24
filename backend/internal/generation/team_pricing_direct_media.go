@@ -9,7 +9,6 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"infinite-canvas/backend/internal/model"
@@ -155,8 +154,8 @@ func openAIVideoPricingBody(spec *protocol.RequestSpec) map[string]any {
 // Map the documented JSON envelope to the fields verified against the frozen quote.
 func newAPIVideoReferencePricingBody(body map[string]any) map[string]any {
 	metadata, ok := body["metadata"].(map[string]any)
-	seconds, numeric := body["seconds"].(float64)
-	if !ok || !numeric || len(metadata) != 3 {
+	seconds, hasSeconds := body["seconds"].(string)
+	if !ok || !hasSeconds || len(metadata) != 3 {
 		return nil
 	}
 	for key := range body {
@@ -167,7 +166,7 @@ func newAPIVideoReferencePricingBody(body map[string]any) map[string]any {
 		}
 	}
 	result := map[string]any{
-		"model": body["model"], "prompt": body["prompt"], "seconds": strconv.FormatFloat(seconds, 'f', -1, 64),
+		"model": body["model"], "prompt": body["prompt"], "seconds": seconds,
 		"aspect_ratio": metadata["ratio"], "resolution": metadata["resolution"], "generate_audio": metadata["generate_audio"],
 	}
 	if images, exists := body["images"]; exists {

@@ -1,12 +1,12 @@
 # 多图请求与结果
 
-创建路径为 `POST /v1/videos`，鉴权使用渠道的 Bearer 凭据。请求使用 JSON。按顺序将参考图片地址放入 `images` 数组，`seconds` 表示输出秒数。`metadata.ratio`、`metadata.resolution` 和 `metadata.generate_audio` 分别表示画幅、分辨率和声音开关。
+创建路径为 `POST /v1/videos`，鉴权使用渠道的 Bearer 凭据。请求使用 JSON。按顺序将参考图片地址放入 `images` 数组，`seconds` 使用十进制字符串表示输出秒数。`metadata.ratio`、`metadata.resolution` 和 `metadata.generate_audio` 分别表示画幅、分辨率和声音开关。
 
 ```json
 {
   "model": "配置的模型标识",
   "prompt": "让两张图中的物件同时出现在桌面上",
-  "seconds": 4,
+  "seconds": "4",
   "images": ["https://example.org/first.png", "https://example.org/second.png"],
   "metadata": { "ratio": "16:9", "resolution": "720p", "generate_audio": false }
 }

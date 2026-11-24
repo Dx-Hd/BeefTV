@@ -81,14 +81,14 @@ func TestTeamNewAPIVideoReferencesReachProviderInOrder(t *testing.T) {
 			var body struct {
 				Model    string         `json:"model"`
 				Prompt   string         `json:"prompt"`
-				Seconds  int            `json:"seconds"`
+				Seconds  string         `json:"seconds"`
 				Images   []string       `json:"images"`
 				Metadata map[string]any `json:"metadata"`
 			}
 			dec := json.NewDecoder(r.Body)
 			dec.DisallowUnknownFields()
-			if err := dec.Decode(&body); err != nil || body.Seconds != 4 || body.Prompt != "组合两张图片" || !reflect.DeepEqual(body.Images, expectedImages) || !reflect.DeepEqual(body.Metadata, map[string]any{"ratio": "16:9", "resolution": "720p", "generate_audio": false}) {
-				t.Errorf("wrong payload for model=%s duration=%d images=%d metadata=%v err=%v", body.Model, body.Seconds, len(body.Images), body.Metadata, err)
+			if err := dec.Decode(&body); err != nil || body.Seconds != "4" || body.Prompt != "组合两张图片" || !reflect.DeepEqual(body.Images, expectedImages) || !reflect.DeepEqual(body.Metadata, map[string]any{"ratio": "16:9", "resolution": "720p", "generate_audio": false}) {
+				t.Errorf("wrong payload for model=%s duration=%q images=%d metadata=%v err=%v", body.Model, body.Seconds, len(body.Images), body.Metadata, err)
 				http.Error(w, "invalid test request", http.StatusBadRequest)
 				return
 			}

@@ -247,13 +247,15 @@ func TestTeamPricingGuardRejectsChangedWireRequest(t *testing.T) {
 	t.Run("multi-image JSON preserves the confirmed quote", func(t *testing.T) {
 		cfg := config
 		cfg.InterfaceType = string(model.ChannelInterfaceNewAPIVideoReferences)
-		for _, change := range []string{"none", "duration", "ratio", "resolution", "audio", "images", "nested override", "top-level override"} {
+		for _, change := range []string{"none", "duration", "numeric seconds", "ratio", "resolution", "audio", "images", "nested override", "top-level override"} {
 			t.Run(change, func(t *testing.T) {
 				meta := map[string]any{"ratio": "9:16", "resolution": "720p", "generate_audio": false}
-				body := map[string]any{"model": "video", "prompt": "scene", "seconds": 15, "metadata": meta}
+				body := map[string]any{"model": "video", "prompt": "scene", "seconds": "15", "metadata": meta}
 				switch change {
 				case "duration":
-					body["seconds"] = 16
+					body["seconds"] = "16"
+				case "numeric seconds":
+					body["seconds"] = 15
 				case "ratio":
 					meta["ratio"] = "16:9"
 				case "resolution":

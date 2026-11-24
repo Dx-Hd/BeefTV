@@ -2,10 +2,10 @@
   "apiVersion": "beeftv.plugin/v2",
   "id": "newapi-video-references",
   "name": "New API 视频 · 多参考图 JSON",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "BeefTV Contributors",
   "description": "使用 JSON 图片数组和 metadata 参数提交多图视频。",
-  "documentation": "# New API 视频 · 多参考图 JSON\n\n通过 `POST /v1/videos` 提交 New API 的 JSON 视频任务。该协议用于选择图片数组的第三方渠道。请按模型指明的请求格式选用。\n\n完整字段与响应见 [接口说明](docs/interface.md)。\n\n---\n\n# 多图请求与结果\n\n创建路径为 `POST /v1/videos`，鉴权使用渠道的 Bearer 凭据。请求使用 JSON。按顺序将参考图片地址放入 `images` 数组，`seconds` 表示输出秒数。`metadata.ratio`、`metadata.resolution` 和 `metadata.generate_audio` 分别表示画幅、分辨率和声音开关。\n\n```json\n{\n  \"model\": \"配置的模型标识\",\n  \"prompt\": \"让两张图中的物件同时出现在桌面上\",\n  \"seconds\": 4,\n  \"images\": [\"https://example.org/first.png\", \"https://example.org/second.png\"],\n  \"metadata\": { \"ratio\": \"16:9\", \"resolution\": \"720p\", \"generate_audio\": false }\n}\n```\n\n用创建响应的任务 ID 请求 `GET /v1/videos/{id}`。任务完成后读取返回的视频地址，或下载 `GET /v1/videos/{id}/content`。本协议提交普通参考图。关键帧、蒙版、参考视频和参考音频需要各自支持这些素材角色的协议。\n\n[New API 豆包视频接口](https://github.com/QuantumNous/new-api-plugins/blob/main/plugins/tasks/doubao/README.zh-CN.md)",
+  "documentation": "# New API 视频 · 多参考图 JSON\n\n通过 `POST /v1/videos` 提交 New API 的 JSON 视频任务。该协议用于选择图片数组的第三方渠道。请按模型指明的请求格式选用。\n\n完整字段与响应见 [接口说明](docs/interface.md)。\n\n---\n\n# 多图请求与结果\n\n创建路径为 `POST /v1/videos`，鉴权使用渠道的 Bearer 凭据。请求使用 JSON。按顺序将参考图片地址放入 `images` 数组，`seconds` 使用十进制字符串表示输出秒数。`metadata.ratio`、`metadata.resolution` 和 `metadata.generate_audio` 分别表示画幅、分辨率和声音开关。\n\n```json\n{\n  \"model\": \"配置的模型标识\",\n  \"prompt\": \"让两张图中的物件同时出现在桌面上\",\n  \"seconds\": \"4\",\n  \"images\": [\"https://example.org/first.png\", \"https://example.org/second.png\"],\n  \"metadata\": { \"ratio\": \"16:9\", \"resolution\": \"720p\", \"generate_audio\": false }\n}\n```\n\n用创建响应的任务 ID 请求 `GET /v1/videos/{id}`。任务完成后读取返回的视频地址，或下载 `GET /v1/videos/{id}/content`。本协议提交普通参考图。关键帧、蒙版、参考视频和参考音频需要各自支持这些素材角色的协议。\n\n[New API 豆包视频接口](https://github.com/QuantumNous/new-api-plugins/blob/main/plugins/tasks/doubao/README.zh-CN.md)",
   "permissions": [
     "generation.run",
     "media.read"
@@ -68,7 +68,7 @@
             "type": "integer",
             "required": false,
             "mapping": "seconds",
-            "description": "输出秒数。"
+            "description": "输出秒数，发送时转为十进制字符串。"
           },
           {
             "name": "aspectRatio",
@@ -163,7 +163,9 @@
               "$ref": "request.prompt"
             },
             "seconds": {
-              "$ref": "request.duration"
+              "$toString": {
+                "$ref": "request.duration"
+              }
             },
             "images": {
               "$omitEmpty": {
