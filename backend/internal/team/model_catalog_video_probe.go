@@ -19,13 +19,14 @@ func catalogVideoReferenceCountsSupported(item CatalogModel, target points.Targe
 		return false
 	}
 	channelID, _ := modelcatalog.SplitModelKey(item.ModelKey)
-	if item.Protocol == model.ChannelInterfaceNewAPIVideo && channelID != beeftv.ChannelID {
+	if item.CanvasReferenceLimits != nil && channelID != beeftv.ChannelID {
 		if item.CapabilityConfig == nil || item.CapabilityConfig.Video == nil {
 			return false
 		}
 		refs := item.CapabilityConfig.Video.References
 		return target.Parameters["videoFrameRoles"] == "" && target.Parameters["videoFrameOperation"] == "" &&
-			target.ReferenceImages <= refs.MaxImages && target.ReferenceVideos <= refs.MaxVideos && target.ReferenceAudios <= refs.MaxAudios
+			target.ReferenceImages <= refs.MaxImages && target.ReferenceVideos <= refs.MaxVideos && target.ReferenceAudios <= refs.MaxAudios &&
+			(refs.TotalReferences == 0 || target.ReferenceImages+target.ReferenceVideos+target.ReferenceAudios <= refs.TotalReferences)
 	}
 	if (item.VideoCapabilitiesVersion == nil && item.Protocol != model.ChannelInterfaceNewAPIChannel2) || item.CapabilityConfig == nil || item.CapabilityConfig.Video == nil {
 		return target.Parameters["videoFrameRoles"] == "" && target.Parameters["videoFrameOperation"] == ""

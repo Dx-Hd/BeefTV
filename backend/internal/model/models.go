@@ -54,6 +54,7 @@ const (
 	ChannelInterfaceOpenAIAudio                 ChannelInterfaceType = "openai-audio"
 	ChannelInterfaceAsyncAudio                  ChannelInterfaceType = "async-audio"
 	ChannelInterfaceNewAPIVideo                 ChannelInterfaceType = "newapi"
+	ChannelInterfaceNewAPIVideoReferences       ChannelInterfaceType = "newapi-video-references"
 	ChannelInterfaceNewAPIChannel1              ChannelInterfaceType = "newapi-channel-1"
 	ChannelInterfaceNewAPIChannel2              ChannelInterfaceType = "newapi-channel-2"
 	ChannelInterfaceXAIVideo                    ChannelInterfaceType = "xai-video"

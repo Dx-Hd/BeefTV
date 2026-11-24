@@ -246,7 +246,7 @@ func projectCatalogModel(key string, item modelcatalog.PublicChannelModel) (Cata
 		result.CapabilityConfig = config
 	}
 	channelID, modelID := modelcatalog.SplitModelKey(key)
-	if item.Capability == "video" && channelID != beeftv.ChannelID && item.Protocol == model.ChannelInterfaceNewAPIVideo {
+	if item.Capability == "video" && channelID != beeftv.ChannelID && (item.Protocol == model.ChannelInterfaceNewAPIVideo || item.Protocol == model.ChannelInterfaceNewAPIVideoReferences) {
 		if result.CapabilityConfig == nil || result.CapabilityConfig.Video == nil {
 			result.CapabilityConfig = modelcatalog.DefaultModelCapabilityConfigForModel(string(item.Protocol), modelID)
 		}
@@ -255,12 +255,17 @@ func projectCatalogModel(key string, item modelcatalog.PublicChannelModel) (Cata
 		result.CanvasReferenceLimits = &CanvasReferenceLimits{
 			MaxImages: refs.MaxImages, MaxVideos: refs.MaxVideos, MaxAudios: refs.MaxAudios, TotalReferences: refs.TotalReferences,
 		}
-		video.References.MaxImages = min(video.References.MaxImages, 1)
+		if item.Protocol == model.ChannelInterfaceNewAPIVideo {
+			video.References.MaxImages = min(video.References.MaxImages, 1)
+			video.References.TotalReferences = 1
+		}
 		video.References.MaxVideos, video.References.MaxAudios = 0, 0
-		video.References.TotalReferences = 1
 		video.Operations = []string{"text_to_video"}
 		if video.References.MaxImages > 0 {
 			video.Operations = append(video.Operations, "image_to_video")
+		}
+		if item.Protocol == model.ChannelInterfaceNewAPIVideoReferences && video.References.MaxImages > 1 {
+			video.Operations = append(video.Operations, "reference_to_video")
 		}
 		video.DefaultOperation = "text_to_video"
 		video.OperationReferences = nil

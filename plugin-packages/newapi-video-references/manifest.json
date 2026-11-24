@@ -1,0 +1,292 @@
+{
+  "apiVersion": "beeftv.plugin/v2",
+  "id": "newapi-video-references",
+  "name": "New API 视频 · 多参考图 JSON",
+  "version": "1.0.0",
+  "author": "BeefTV Contributors",
+  "description": "使用 JSON 图片数组和 metadata 参数提交多图视频。",
+  "documentation": "# New API 视频 · 多参考图 JSON\n\n通过 `POST /v1/videos` 提交 New API 的 JSON 视频任务。该协议用于选择图片数组的第三方渠道。请按模型指明的请求格式选用。\n\n完整字段与响应见 [接口说明](docs/interface.md)。\n\n---\n\n# 多图请求与结果\n\n创建路径为 `POST /v1/videos`，鉴权使用渠道的 Bearer 凭据。请求使用 JSON。按顺序将参考图片地址放入 `images` 数组，`seconds` 表示输出秒数。`metadata.ratio`、`metadata.resolution` 和 `metadata.generate_audio` 分别表示画幅、分辨率和声音开关。\n\n```json\n{\n  \"model\": \"配置的模型标识\",\n  \"prompt\": \"让两张图中的物件同时出现在桌面上\",\n  \"seconds\": 4,\n  \"images\": [\"https://example.org/first.png\", \"https://example.org/second.png\"],\n  \"metadata\": { \"ratio\": \"16:9\", \"resolution\": \"720p\", \"generate_audio\": false }\n}\n```\n\n用创建响应的任务 ID 请求 `GET /v1/videos/{id}`。任务完成后读取返回的视频地址，或下载 `GET /v1/videos/{id}/content`。本协议提交普通参考图。关键帧、蒙版、参考视频和参考音频需要各自支持这些素材角色的协议。\n\n[New API 豆包视频接口](https://github.com/QuantumNous/new-api-plugins/blob/main/plugins/tasks/doubao/README.zh-CN.md)",
+  "permissions": [
+    "generation.run",
+    "media.read"
+  ],
+  "configuration": {
+    "fields": [
+      {
+        "name": "apiKey",
+        "type": "secret",
+        "label": "API Key",
+        "required": true
+      }
+    ]
+  },
+  "contributes": {
+    "providers": [
+      {
+        "id": "newapi-video-references",
+        "label": "New API 视频 · 多参考图 JSON",
+        "capabilities": [
+          "video"
+        ],
+        "scopes": [
+          "admin.system-channel",
+          "user.custom-channel",
+          "canvas",
+          "creation",
+          "agent"
+        ],
+        "baseUrl": "http://127.0.0.1:3000",
+        "requiresPublicMediaUrls": false,
+        "auth": {
+          "type": "bearer",
+          "field": "apiKey"
+        },
+        "parameters": [
+          {
+            "name": "model",
+            "type": "string",
+            "required": true,
+            "mapping": "model",
+            "description": "渠道中的模型标识。"
+          },
+          {
+            "name": "prompt",
+            "type": "string",
+            "required": true,
+            "mapping": "prompt",
+            "description": "视频提示词。"
+          },
+          {
+            "name": "images",
+            "type": "media[]",
+            "required": false,
+            "mapping": "images[]",
+            "description": "按参考顺序发送图片。"
+          },
+          {
+            "name": "duration",
+            "type": "integer",
+            "required": false,
+            "mapping": "seconds",
+            "description": "输出秒数。"
+          },
+          {
+            "name": "aspectRatio",
+            "type": "string",
+            "required": false,
+            "mapping": "metadata.ratio",
+            "description": "画幅比例。"
+          },
+          {
+            "name": "resolution",
+            "type": "string",
+            "required": false,
+            "mapping": "metadata.resolution",
+            "description": "输出分辨率。"
+          },
+          {
+            "name": "generateAudio",
+            "type": "boolean",
+            "required": false,
+            "mapping": "metadata.generate_audio",
+            "description": "生成音频开关。"
+          }
+        ],
+        "validations": [
+          {
+            "assert": {
+              "$eq": [
+                {
+                  "$len": {
+                    "$ref": "request.videos"
+                  }
+                },
+                0
+              ]
+            },
+            "message": "此接口格式只接收参考图，无法提交参考视频。"
+          },
+          {
+            "assert": {
+              "$eq": [
+                {
+                  "$len": {
+                    "$ref": "request.audios"
+                  }
+                },
+                0
+              ]
+            },
+            "message": "此接口格式只接收参考图，无法提交参考音频。"
+          },
+          {
+            "assert": {
+              "$eq": [
+                {
+                  "$len": {
+                    "$filter": {
+                      "from": {
+                        "$ref": "request.images"
+                      },
+                      "as": "media",
+                      "where": {
+                        "$in": [
+                          {
+                            "$ref": "media.role"
+                          },
+                          [
+                            "first_frame",
+                            "last_frame",
+                            "middle_frame",
+                            "mask"
+                          ]
+                        ]
+                      }
+                    }
+                  }
+                },
+                0
+              ]
+            },
+            "message": "此接口格式使用普通参考图，无法指定关键帧或蒙版。"
+          }
+        ],
+        "create": {
+          "method": "POST",
+          "path": "/v1/videos",
+          "contentType": "application/json",
+          "body": {
+            "model": {
+              "$ref": "request.model"
+            },
+            "prompt": {
+              "$ref": "request.prompt"
+            },
+            "seconds": {
+              "$ref": "request.duration"
+            },
+            "images": {
+              "$omitEmpty": {
+                "$map": {
+                  "from": {
+                    "$sortByOrder": {
+                      "$ref": "request.images"
+                    }
+                  },
+                  "as": "media",
+                  "in": {
+                    "$ref": "media.value"
+                  }
+                }
+              }
+            },
+            "metadata": {
+              "ratio": {
+                "$coalesce": [
+                  {
+                    "$ref": "request.aspectRatio"
+                  },
+                  "16:9"
+                ]
+              },
+              "resolution": {
+                "$ref": "request.resolution"
+              },
+              "generate_audio": {
+                "$ref": "request.generateAudio"
+              }
+            }
+          }
+        },
+        "poll": {
+          "method": "GET",
+          "path": "/v1/videos/{{taskId}}"
+        },
+        "result": {
+          "method": "GET",
+          "path": "/v1/videos/{{taskId}}/content",
+          "headers": {
+            "Accept": "video/mp4"
+          }
+        },
+        "response": {
+          "taskId": {
+            "$coalesce": [
+              {
+                "$ref": "response.id"
+              },
+              {
+                "$ref": "response.task_id"
+              },
+              {
+                "$ref": "response.taskId"
+              },
+              {
+                "$ref": "response.data.id"
+              },
+              {
+                "$ref": "taskId"
+              }
+            ]
+          },
+          "status": {
+            "$coalesce": [
+              {
+                "$ref": "response.status"
+              },
+              {
+                "$ref": "response.state"
+              },
+              {
+                "$ref": "response.data.status"
+              },
+              "pending"
+            ]
+          },
+          "message": {
+            "$coalesce": [
+              {
+                "$ref": "response.error.message"
+              },
+              {
+                "$ref": "response.message"
+              },
+              {
+                "$ref": "response.fail_reason"
+              }
+            ]
+          },
+          "videos": {
+            "$coalesce": [
+              {
+                "$ref": "response.video_url"
+              },
+              {
+                "$ref": "response.url"
+              },
+              {
+                "$ref": "response.output.url"
+              },
+              {
+                "$ref": "response.content.video_url"
+              },
+              {
+                "$ref": "response.data.video_url"
+              },
+              {
+                "$ref": "response.metadata.url"
+              }
+            ]
+          },
+          "errorPaths": [
+            "error.code"
+          ],
+          "resultEphemeral": true,
+          "messagePaths": [
+            "error.message"
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -76,6 +76,8 @@ func OfficialDeclarativeVideoInterface(interfaceType string) (string, bool) {
 		return "火山方舟", true
 	case string(model.ChannelInterfaceVolcengineJiMengVideo):
 		return "即梦", true
+	case string(model.ChannelInterfaceNewAPIVideoReferences):
+		return "New API 视频 · 多参考图 JSON", true
 	case string(model.ChannelInterfaceNewAPIVideo):
 		return "OpenAI Videos", true
 	default:

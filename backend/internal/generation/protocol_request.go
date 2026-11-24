@@ -226,7 +226,7 @@ func ProtocolImageReferences(input Input) []protocol.MediaReference {
 func ProtocolVideoImageReferences(input Input) []protocol.MediaReference {
 	result := make([]protocol.MediaReference, 0, len(input.ReferenceImages))
 	fallbackRole := ""
-	if metadataString(input.Metadata, "videoStartFrameNodeId") != "" || metadataString(input.Metadata, "videoEndFrameNodeId") != "" {
+	if input.Config.InterfaceType == string(model.ChannelInterfaceNewAPIVideoReferences) || metadataString(input.Metadata, "videoStartFrameNodeId") != "" || metadataString(input.Metadata, "videoEndFrameNodeId") != "" {
 		fallbackRole = "reference_image"
 	}
 	for index, value := range input.ReferenceImages {

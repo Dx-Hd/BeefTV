@@ -10,7 +10,7 @@ func teamDirectVideoPath(protocol model.ChannelInterfaceType) string {
 	switch protocol {
 	case model.ChannelInterfaceNewAPIChannel2:
 		return "/v1/video/generations"
-	case model.ChannelInterfaceNewAPIVideo:
+	case model.ChannelInterfaceNewAPIVideo, model.ChannelInterfaceNewAPIVideoReferences:
 		return "/v1/videos"
 	default:
 		return ""

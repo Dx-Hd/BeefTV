@@ -244,6 +244,36 @@ func TestTeamPricingGuardRejectsChangedWireRequest(t *testing.T) {
 	if err := guard.CheckSpec(ctx, config, &protocol.RequestSpec{Method: "POST", Path: "/v1/video/generations", ContentType: "application/json", Body: base}); err == nil {
 		t.Fatal("portrait quote allowed a landscape request")
 	}
+	t.Run("multi-image JSON preserves the confirmed quote", func(t *testing.T) {
+		cfg := config
+		cfg.InterfaceType = string(model.ChannelInterfaceNewAPIVideoReferences)
+		for _, change := range []string{"none", "duration", "ratio", "resolution", "audio", "images", "nested override", "top-level override"} {
+			t.Run(change, func(t *testing.T) {
+				meta := map[string]any{"ratio": "9:16", "resolution": "720p", "generate_audio": false}
+				body := map[string]any{"model": "video", "prompt": "scene", "seconds": 15, "metadata": meta}
+				switch change {
+				case "duration":
+					body["seconds"] = 16
+				case "ratio":
+					meta["ratio"] = "16:9"
+				case "resolution":
+					meta["resolution"] = "1080p"
+				case "audio":
+					meta["generate_audio"] = true
+				case "images":
+					body["images"] = []string{"https://example.invalid/extra.png"}
+				case "nested override":
+					meta["duration"] = 30
+				case "top-level override":
+					body["duration"] = 30
+				}
+				err := guard.CheckSpec(ctx, cfg, &protocol.RequestSpec{Method: "POST", Path: "/v1/videos", ContentType: "application/json", Body: body})
+				if (err == nil) != (change == "none") {
+					t.Fatalf("pricing check for %s: %v", change, err)
+				}
+			})
+		}
+	})
 	if err := db.Model(&model.TeamGenerationCharge{}).Where("id = ?", charge.ID).Update("generate_audio", true).Error; err != nil {
 		t.Fatal(err)
 	}

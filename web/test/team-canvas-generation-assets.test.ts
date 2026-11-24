@@ -111,6 +111,16 @@ test("regenerating an emotion edit retains its composite and bound references", 
     expect(() => build(multiple)).toThrow("表情参考素材已变化");
 }));
 
+test("JSON multi-image generation retains both ordinary references in the selected order", async () => withTeam(async ({ team, config }) => {
+    const sources = ["a", "b"].map((id) => createCanvasNode(CanvasNodeType.Image, { x: 0, y: 0 }, { status: "success", storageKey: "resource:" + id }));
+    const [first, second] = sources;
+    const target = createCanvasNode(CanvasNodeType.Video, { x: 500, y: 0 }, { model: "fixture::video", videoEditOperation: "reference_to_video", videoReferenceOrder: [second.id, first.id] });
+    const connections = sources.map(node => ({ id: "edge-" + node.id, fromNodeId: node.id, toNodeId: target.id }));
+    const prepared = prepareTeamGenerationNode({ session: team, source: target, mode: "video", prompt: "使用 @图片1 和 @图片2", config, nodes: [...sources, target], connections, previousMayRetry: false });
+    expect(prepared.references.image).toEqual([second.id, first.id]);
+    expect(generatedNode(prepared).metadata?.composerContent).toBe("使用 @图片2 和 @图片1");
+}, "newapi-video-references"));
+
 test("team assets are read from authenticated team records and ready resources", async () => withTeam(async ({ team, paths, documents, resources }) => {
     const prompt = "@[asset:picture] @[asset:clip] @[asset:sound] @[asset:words] @[asset:picture]";
     const snapshots = await loadTeamGenerationAssets(team, prompt);

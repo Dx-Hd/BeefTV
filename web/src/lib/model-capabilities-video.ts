@@ -343,6 +343,10 @@ export function defaultVideoCapabilityConfig(protocol?: ModelProtocol, model = "
         video.defaultResolution = "480p";
         video.operations = ["text_to_video", "image_to_video", "reference_to_video"];
     }
+    if (protocol === "newapi-video-references") {
+        video.operations.push("reference_to_video");
+        video.generateAudio = { supported: true, default: false };
+    }
     if (protocol === "volcengine-jimeng-video") {
         video.duration = { selection: "enum", values: [5, 10], default: 5 };
         video.resolutions = ["720p"];
@@ -496,7 +500,7 @@ export function alignDocumentedVideoRouteLimits(video: VideoCapabilityConfig | u
 }
 
 export function isSeedance2Family(protocol: ModelProtocol | undefined, modelName: string) {
-    return Boolean((!protocol || ["openai", "openai-videos", "newapi", "newapi-channel-1", "newapi-channel-2", "video-generations-json", "seedance-videos-compatible", "full-video", "volcengine-ark-video", "volcengine-ark-agent-plan-video"].includes(protocol)) && String(modelName).toLowerCase().includes("seedance-2"));
+    return Boolean((!protocol || ["openai", "openai-videos", "newapi", "newapi-video-references", "newapi-channel-1", "newapi-channel-2", "video-generations-json", "seedance-videos-compatible", "full-video", "volcengine-ark-video", "volcengine-ark-agent-plan-video"].includes(protocol)) && String(modelName).toLowerCase().includes("seedance-2"));
 }
 
 export function isSeedance25Model(modelName: string) {

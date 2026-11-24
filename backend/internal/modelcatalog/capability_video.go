@@ -30,6 +30,9 @@ func defaultVideoCapabilityConfig(protocol string, modelName string) *VideoCapab
 		DefaultOperation:  "text_to_video",
 	}
 	switch model.ChannelInterfaceType(protocol) {
+	case model.ChannelInterfaceNewAPIVideoReferences:
+		video.Operations = append(video.Operations, "reference_to_video")
+		video.GenerateAudio = VideoBooleanConfig{Supported: true, Default: false}
 	case model.ChannelInterfaceVolcengineJiMengVideo:
 		video.Duration = VideoDurationConfig{Selection: "enum", Values: []int{5, 10}, Default: 5}
 		video.Resolutions = []string{"720p"}

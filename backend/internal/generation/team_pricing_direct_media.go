@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"infinite-canvas/backend/internal/model"
@@ -45,7 +46,7 @@ func (g *TeamPricingGuard) VerifyDirectMedia(ctx context.Context, input Input, k
 	if kind == "video" {
 		path = teamDirectVideoPath(model.ChannelInterfaceType(input.Config.InterfaceType))
 	}
-	if path == "" || !strings.HasSuffix(u.Path, strings.TrimPrefix(path, "/v1")) {
+	if (input.Config.InterfaceType == string(model.ChannelInterfaceNewAPIVideoReferences) && u.RawQuery != "") || path == "" || !strings.HasSuffix(u.Path, strings.TrimPrefix(path, "/v1")) {
 		return nil, errTeamPricingMismatch
 	}
 	spec := protocol.RequestSpec{Method: http.MethodPost, Path: path, ContentType: mediaType}
@@ -149,4 +150,28 @@ func openAIVideoPricingBody(spec *protocol.RequestSpec) map[string]any {
 		body["image_urls"] = []any{"input_reference"}
 	}
 	return body
+}
+
+// Map the documented JSON envelope to the fields verified against the frozen quote.
+func newAPIVideoReferencePricingBody(body map[string]any) map[string]any {
+	metadata, ok := body["metadata"].(map[string]any)
+	seconds, numeric := body["seconds"].(float64)
+	if !ok || !numeric || len(metadata) != 3 {
+		return nil
+	}
+	for key := range body {
+		switch key {
+		case "model", "prompt", "seconds", "images", "metadata":
+		default:
+			return nil
+		}
+	}
+	result := map[string]any{
+		"model": body["model"], "prompt": body["prompt"], "seconds": strconv.FormatFloat(seconds, 'f', -1, 64),
+		"aspect_ratio": metadata["ratio"], "resolution": metadata["resolution"], "generate_audio": metadata["generate_audio"],
+	}
+	if images, exists := body["images"]; exists {
+		result["image_urls"] = images
+	}
+	return result
 }

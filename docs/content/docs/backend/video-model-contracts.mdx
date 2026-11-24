@@ -25,6 +25,7 @@ Seedance 专用调度与声明式视频插件共用该下载合同，包括直�
 
 团队画布按模型设置的参考素材数量保存连线。例如，可把两张图连到同一个视频节点，也可把一张图连到多个视频节点。报价时，服务端会统计该节点实际引用的素材。如果所选接口无法发送这个组合，报价和提交会在预留积分前返回原因，已有连线可供切换模型后继续使用。
 
+- 「New API 视频 · 多参考图 JSON」用 `POST /v1/videos`，按顺序发送 `images` 数组，在 `metadata` 中传画幅、分辨率和声音开关。团队报价包含实际参考图数量，重复查询同一任务使用 `GET /v1/videos/{id}`。适用于服务商指明采用此 JSON 格式的渠道。
 - OpenAI Videos / Sora 使用 `POST /v1/videos` 和 multipart，最多一张参考图。不支持的多图、参考视频、参考音频、尾帧及蒙版会在提交前报错。
 - OpenAI 已于 2026-09-24 关闭官方 Sora 2 模型与 Videos API，且没有一对一的替代接口；这条协议现在只对仍转发同名 `/v1/videos` 合同的第三方中转有意义。用普通 OpenAI Key 直接在 `api.openai.com` 生成视频不保证可用。
 - Google 已停止 Gemini API 的 Veo 预览模型（2026-10-22）与 Veo 3.0 / 2.0 正式模型（2026-06-30），官方建议改用 Gemini Omni Flash；`gemini-veo` 协议保留给仍转发同名 `predictLongRunning` 的中转或尚未关闭的模型。

@@ -218,6 +218,12 @@ func (g *TeamPricingGuard) CheckSpec(ctx context.Context, config Config, spec *p
 		if err != nil || json.Unmarshal(raw, &body) != nil {
 			return errTeamPricingMismatch
 		}
+		if config.InterfaceType == string(model.ChannelInterfaceNewAPIVideoReferences) {
+			if len(spec.Query) != 0 {
+				return errTeamPricingMismatch
+			}
+			body = newAPIVideoReferencePricingBody(body)
+		}
 	}
 	if body["model"] != modelID {
 		return errTeamPricingMismatch

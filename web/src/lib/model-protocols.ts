@@ -39,6 +39,7 @@ const BUILTIN_PROTOCOL_CAPABILITIES: Record<ModelProtocol, ProtocolCapability> =
     "volcengine-ark-agent-plan-image": "image",
     "volcengine-jimeng-image": "image",
     newapi: "video",
+    "newapi-video-references": "video",
     "newapi-channel-1": "video",
     "newapi-channel-2": "video",
     "video-generations-json": "video",

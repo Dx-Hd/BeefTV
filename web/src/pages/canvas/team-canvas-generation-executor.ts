@@ -206,7 +206,7 @@ export function prepareTeamGenerationNode(input: {
         const hasCharacters = prepared.references.image.some((id) => nodes.find((node) => node.id === id)?.metadata?.workflowKind === "character");
         const model = teamCanvasModel(session, prepared.modelKey);
         const videoProfile = model?.capabilityConfig?.video;
-        if (model?.protocol === "newapi-channel-2" && operation === "reference_to_video" && !frameIds.length && meta.videoMiddleFrameTime == null && !hasCharacters && !storyboard && videoProfile?.operations.includes(operation)) {
+        if ((model?.protocol === "newapi-channel-2" || model?.protocol === "newapi-video-references") && operation === "reference_to_video" && !frameIds.length && meta.videoMiddleFrameTime == null && !hasCharacters && !storyboard && videoProfile?.operations.includes(operation)) {
             const order = remapTeamVideoReferenceOrder(meta.videoReferenceOrder, prepared.references, prepared.nodes) || [];
             const referenceOrder = [...new Set([...order, ...prepared.references.image, ...prepared.references.video, ...prepared.references.audio])];
             const nextConnections = reorderCanvasResourceConnections(prepared.nodeId, referenceOrder, prepared.nodes, prepared.connections);
