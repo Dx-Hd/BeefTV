@@ -3,17 +3,20 @@ package team
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +24,7 @@ import (
 	"infinite-canvas/backend/internal/app"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/points"
+	"infinite-canvas/backend/internal/referencestorage"
 	"infinite-canvas/backend/internal/repository"
 )
 
@@ -49,7 +53,42 @@ func TestTeamNewAPIVideoReferencesReachProviderInOrder(t *testing.T) {
 	t.Cleanup(func() { _ = svc.Close() })
 	workspace := NewCanvasWorkspace(db, svc.CanvasService(), svc.ResourceService(), svc)
 	nodes := []map[string]any{}
-	var expectedImages []string
+	var objects sync.Map
+	// The loopback fixture models a private object store. Production uses a
+	// public HTTPS S3 endpoint; this test uses local HTTP for an isolated trust root.
+	referenceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "read", 500)
+				return
+			}
+			objects.Store(r.URL.Path, data)
+		case http.MethodGet:
+			data, ok := objects.Load(r.URL.Path)
+			if !ok || r.URL.Query().Get("X-Amz-Signature") == "" || r.URL.Query().Get("X-Amz-Expires") != "3600" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(data.([]byte))
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(referenceServer.Close)
+	if _, err := referencestorage.Save(svc.DataDir(), referencestorage.Config{
+		Enabled: true, Endpoint: referenceServer.URL, Region: "fixture-region", Bucket: "fixture-bucket",
+		AccessKeyID: "fixture-access", SecretAccessKey: "fixture-secret",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var expectedImages [][]byte
 	var links []map[string]string
 	for index, col := range []color.RGBA{{R: 235, A: 255}, {B: 220, A: 255}} {
 		img := image.NewPaletted(image.Rect(0, 0, 768, 768), color.Palette{col})
@@ -57,7 +96,7 @@ func TestTeamNewAPIVideoReferencesReachProviderInOrder(t *testing.T) {
 		if err := png.Encode(&raw, img); err != nil {
 			t.Fatal(err)
 		}
-		expectedImages = append(expectedImages, "data:image/png;base64,"+base64.StdEncoding.EncodeToString(raw.Bytes()))
+		expectedImages = append(expectedImages, bytes.Clone(raw.Bytes()))
 		id := fmt.Sprintf("ref-%d", index+1)
 		res, err := svc.ResourceService().UploadLocalFile(group.ID, id+".png", int64(raw.Len()), "image", 768, 768, 0, bytes.NewReader(raw.Bytes()))
 		if err != nil {
@@ -87,10 +126,42 @@ func TestTeamNewAPIVideoReferencesReachProviderInOrder(t *testing.T) {
 			}
 			dec := json.NewDecoder(r.Body)
 			dec.DisallowUnknownFields()
-			if err := dec.Decode(&body); err != nil || body.Seconds != "4" || body.Prompt != "组合两张图片" || !reflect.DeepEqual(body.Images, expectedImages) || !reflect.DeepEqual(body.Metadata, map[string]any{"ratio": "16:9", "resolution": "720p", "generate_audio": false}) {
+			if err := dec.Decode(&body); err != nil || body.Seconds != "4" || body.Prompt != "组合两张图片" || len(body.Images) != len(expectedImages) || !reflect.DeepEqual(body.Metadata, map[string]any{"ratio": "16:9", "resolution": "720p", "generate_audio": false}) {
 				t.Errorf("wrong payload for model=%s duration=%q images=%d metadata=%v err=%v", body.Model, body.Seconds, len(body.Images), body.Metadata, err)
 				http.Error(w, "invalid test request", http.StatusBadRequest)
 				return
+			}
+			for i, address := range body.Images {
+				if !strings.HasPrefix(address, referenceServer.URL+"/fixture-bucket/beeftv/references/") {
+					t.Error("expected signed image from the reference store")
+					http.Error(w, "invalid reference", 400)
+					return
+				}
+				response, err := referenceServer.Client().Get(address)
+				if err != nil {
+					t.Error("cannot fetch submitted reference")
+					http.Error(w, "unreachable", 400)
+					return
+				}
+				got, readErr := io.ReadAll(response.Body)
+				response.Body.Close()
+				if readErr != nil || response.StatusCode != 200 || !bytes.Equal(got, expectedImages[i]) {
+					t.Errorf("image %d mismatch, status=%d", i+1, response.StatusCode)
+					http.Error(w, "wrong reference", 400)
+					return
+				}
+				u, _ := url.Parse(address)
+				u.RawQuery = ""
+				probe, err := referenceServer.Client().Get(u.String())
+				if err != nil {
+					t.Error("unsigned reference check failed")
+					http.Error(w, "verification failed", 500)
+					return
+				}
+				probe.Body.Close()
+				if probe.StatusCode != http.StatusForbidden {
+					t.Error("unsigned reference could be read")
+				}
 			}
 			creates.Add(1)
 			w.Header().Set("Content-Type", "application/json")

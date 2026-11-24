@@ -87,7 +87,7 @@ func upload(ctx context.Context, config Config, path string, client *http.Client
 		return "", fmt.Errorf("对象存储拒绝上传（HTTP %d），请检查区域、密钥和存储桶权限", response.StatusCode)
 	}
 	observe(stat.Size(), "processing")
-	publicURL, err := url.JoinPath(config.PublicBaseURL, key)
+	publicURL, err := objectReadURL(ctx, config, key, endpoint)
 	if err != nil {
 		return "", err
 	}
@@ -99,7 +99,7 @@ func upload(ctx context.Context, config Config, path string, client *http.Client
 	probe.Header.Set("Range", "bytes=0-511")
 	check, err := client.Do(probe)
 	if err != nil {
-		return "", errors.New("素材已上传，但公网地址无法访问，请检查公开读取设置")
+		return "", errors.New("素材已上传，但公网地址无法访问，请检查读取权限或链接设置")
 	}
 	defer check.Body.Close()
 	if check.StatusCode != http.StatusOK && check.StatusCode != http.StatusPartialContent {
@@ -113,6 +113,27 @@ func upload(ctx context.Context, config Config, path string, client *http.Client
 		return "", errors.New("公网地址未返回上传的素材，请检查地址与存储桶的对应关系")
 	}
 	return publicURL, nil
+}
+
+// An empty public base selects a private bucket. Sign the exact object and host
+// used for PUT, leaving Range unsigned so the provider can also fetch the full file.
+func objectReadURL(ctx context.Context, config Config, key, endpoint string) (string, error) {
+	if config.PublicBaseURL != "" {
+		return url.JoinPath(config.PublicBaseURL, key)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", errors.New("参考素材下载地址无效")
+	}
+	query := req.URL.Query()
+	query.Set("X-Amz-Expires", "3600")
+	req.URL.RawQuery = query.Encode()
+	credentials := aws.Credentials{AccessKeyID: config.AccessKeyID, SecretAccessKey: config.SecretAccessKey}
+	link, _, err := v4.NewSigner().PresignHTTP(ctx, credentials, req, "UNSIGNED-PAYLOAD", "s3", config.Region, time.Now(), func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true })
+	if err != nil {
+		return "", errors.New("无法签发参考素材下载链接")
+	}
+	return link, nil
 }
 
 func classifyUploadTransportError(err error) string {

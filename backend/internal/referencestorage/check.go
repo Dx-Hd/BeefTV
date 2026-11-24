@@ -18,7 +18,7 @@ import (
 	"infinite-canvas/backend/internal/outbound"
 )
 
-// Check uploads a unique tiny PNG, verifies anonymous reads, and removes it.
+// Check verifies the same upload and download path as generation.
 // It never invokes a generation provider or uploads a user's reference media.
 func Check(ctx context.Context, config Config, tempDir string) error {
 	if !config.Enabled {
@@ -34,8 +34,10 @@ func Check(ctx context.Context, config Config, tempDir string) error {
 
 func check(ctx context.Context, config Config, tempDir string, client *http.Client) (result error) {
 	picture := image.NewNRGBA(image.Rect(0, 0, 8, 8))
-	if _, err := rand.Read(picture.Pix); err != nil {
-		return errors.New("无法准备存储测试文件")
+	if config.PublicBaseURL != "" {
+		if _, err := rand.Read(picture.Pix); err != nil {
+			return errors.New("无法准备存储测试文件")
+		}
 	}
 	var content bytes.Buffer
 	if err := png.Encode(&content, picture); err != nil {
@@ -50,6 +52,12 @@ func check(ctx context.Context, config Config, tempDir string, client *http.Clie
 	closeErr := file.Close()
 	if writeErr != nil || closeErr != nil {
 		return errors.New("无法写入存储测试文件，请检查本地磁盘")
+	}
+	// Private mode only needs PUT and GET. Reuse one tiny content-addressed
+	// probe across checks, without granting the service account delete access.
+	if config.PublicBaseURL == "" {
+		_, err := upload(ctx, config, file.Name(), client)
+		return err
 	}
 	digest := sha256.Sum256(content.Bytes())
 	key := fmt.Sprintf("beeftv/references/%x", digest)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,6 +129,26 @@ func TestConfigAllowsLocalHTTPWhenPrivateUpstreamsEnabled(t *testing.T) {
 	config := Config{Endpoint: "http://127.0.0.1:9000", PublicBaseURL: "http://127.0.0.1:9000", Bucket: "fixture", Region: "auto", AccessKeyID: "access", SecretAccessKey: "secret"}
 	if err := config.Validate(); err == nil {
 		t.Fatal("strict mode accepted allowlisted loopback HTTP")
+	}
+}
+
+func TestPrivateReadURLIsLimitedToOneObjectAndHour(t *testing.T) {
+	config := Config{Enabled: true, Endpoint: "https://s3.example.com", Region: "ap-hongkong", Bucket: "fixture", AccessKeyID: "fixture-access", SecretAccessKey: "fixture-secret"}
+	endpoint, err := objectEndpointURL(config, "beeftv/references/abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := objectReadURL(context.Background(), config, "beeftv/references/abc", endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(link)
+	if err != nil || u.Scheme != "https" || u.Host != "s3.example.com" || u.Path != "/fixture/beeftv/references/abc" || strings.Contains(link, config.SecretAccessKey) {
+		t.Fatal("private download targeted another object or exposed the secret")
+	}
+	q := u.Query()
+	if q.Get("X-Amz-Expires") != "3600" || len(q.Get("X-Amz-Signature")) != 64 || q.Get("X-Amz-SignedHeaders") != "host" || !strings.Contains(q.Get("X-Amz-Credential"), "/ap-hongkong/s3/aws4_request") {
+		t.Fatal("private GET must carry an expiring, host-bound S3 signature")
 	}
 }
 

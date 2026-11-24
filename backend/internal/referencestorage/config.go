@@ -128,7 +128,11 @@ func (c Config) Validate() error {
 	if !bucketName.MatchString(c.Bucket) || c.AccessKeyID == "" || c.SecretAccessKey == "" || c.Region == "" {
 		return errors.New("请填写存储桶、区域和完整访问密钥")
 	}
-	for _, address := range []string{c.Endpoint, c.PublicBaseURL} {
+	addresses := []string{c.Endpoint}
+	if c.PublicBaseURL != "" {
+		addresses = append(addresses, c.PublicBaseURL)
+	}
+	for _, address := range addresses {
 		parsed, err := outbound.ValidateOutboundURL(address)
 		if err != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 			return errors.New("对象存储端点和公网地址须为可访问的地址，不含认证信息或查询参数")
