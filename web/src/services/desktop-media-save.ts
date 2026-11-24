@@ -2,7 +2,8 @@ import { saveAs } from "file-saver";
 import { nanoid } from "nanoid";
 
 import { sanitizeDownloadFileName } from "@/lib/canvas/canvas-media-download";
-import { uploadResourceFile } from "@/services/api/resources";
+import { ownedResourceIdFromMediaRef, uploadResourceFile } from "@/services/api/resources";
+import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
 
 export type OwnedMediaSaveResult = "saved" | "cancelled";
 
@@ -24,6 +25,18 @@ export async function downloadOwnedOrBrowserMedia(options: { fileName: string; r
         return saved ? "saved" : "cancelled";
     }
     const browserUrl = options.browserUrl?.trim();
+    if (isTeamCanvasContext()) {
+        const id = options.resourceId?.trim() || ownedResourceIdFromMediaRef(undefined, browserUrl);
+        if (id) {
+            const session = getTeamCanvasSession();
+            if (!session) throw new Error("团队登录已失效，请重新进入画布后下载");
+            const { readTeamResource } = await import("@/services/team-resource");
+            // A native download cannot attach the member's Authorization header.
+            const original = await readTeamResource(session, id);
+            saveAs(original, fileName);
+            return "saved";
+        }
+    }
     if (!browserUrl) throw new Error("没有可导出的文件");
     saveAs(browserUrl, fileName);
     return "saved";

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { ownedResourceIdFromMediaRef } from "@/services/api/resources";
 import { apiClient, configureApiRuntime } from "@/services/api/request";
 import { downloadOwnedOrBrowserMedia, isWailsNativeShell, reportOwnedMediaSave, saveOwnedNativeArchiveFiles, saveOwnedOrBrowserBlob, saveOwnedOrBrowserVideoBlob } from "@/services/desktop-media-save";
+import { endTeamCanvasSession, startTeamCanvasSession } from "@/services/team-canvas-session";
 import { sanitizeDownloadFileName } from "@/lib/canvas/canvas-media-download";
 import { getActiveUserScope, setActiveUserScope } from "@/lib/user-scope";
 
@@ -74,6 +75,27 @@ describe("native media save", () => {
         });
         await expect(downloadOwnedOrBrowserMedia({ fileName: "clip.mp4", browserUrl: "https://example.com/video.mp4" })).rejects.toThrow("没有可导出的本机文件");
         expect(fetched).toBe(false);
+    });
+
+    test("a team browser downloads the owned original with the member credential", async () => {
+        const session = startTeamCanvasSession({ session: "fixture-member", member: {
+            id: "member", teamId: "team", role: "editor", active: true, login: "member", displayName: "Member",
+        } }, "canvas");
+        const calls: string[] = [];
+        try {
+            apiClient.defaults.adapter = async request => {
+                expect(request.headers.get("Authorization")).toBe("Bearer fixture-member");
+                expect(request.responseType).toBe("blob");
+                calls.push(request.url || "");
+                return { config: request, data: new Blob(["original"], { type: "video/mp4" }), headers: {}, status: 200, statusText: "OK" };
+            };
+            expect(await downloadOwnedOrBrowserMedia({ fileName: "two.mp4", browserUrl: "/api/team/resources/clip/file" })).toBe("saved");
+            expect(calls).toEqual(["/team/resources/clip/file"]);
+            apiClient.defaults.adapter = async () => { throw new Error("member cannot read this file"); };
+            await expect(downloadOwnedOrBrowserMedia({ fileName: "two.mp4", resourceId: "other-team", browserUrl: "/api/team/resources/other-team/file" })).rejects.toThrow();
+        } finally {
+            endTeamCanvasSession(session);
+        }
     });
 
     test("browser path keeps saveAs and does not require a Wails binding", () => {
