@@ -19,6 +19,11 @@ export function normalizeVideoBoolean(value: unknown): "true" | "false" | undefi
     return parsed === undefined ? undefined : parsed ? "true" : "false";
 }
 
+// A missing node setting follows the canvas default; fixed model output takes precedence.
+export function canvasVideoAudioSetting(selected: unknown, defaultEnabled: boolean, fixed?: boolean): "true" | "false" {
+    return (fixed ?? parseVideoBoolean(selected) ?? defaultEnabled) ? "true" : "false";
+}
+
 export function normalizeVideoDuration(value: string | number | undefined) {
     if (Number(value) === -1) return "-1";
     const seconds = Math.floor(Number(value) || VIDEO_DURATION_OPTIONS[0]);

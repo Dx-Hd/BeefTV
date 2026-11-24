@@ -17,7 +17,7 @@ import { resourceIdFromStorageKey } from "@/lib/resource-reference";
 import { queryGenerationTask, type GenerationTask } from "@/services/api/task-center";
 import { teamCanvas, teamGenerationCapabilities, teamGenerationStatusByTask, type TeamCanvas, type TeamGenerationBatchQuote, type TeamGenerationCharge, type TeamGenerationQuote } from "@/services/api/team-member";
 import { TeamGenerationQuoteError, teamCanvasGeneration, type TeamTextGenerationQuote } from "@/services/team-canvas-generation";
-import { teamCanvasCatalog, teamCanvasModel, teamFixedVideoAudio, teamModelSupportsFirstFrame } from "@/services/team-canvas-models";
+import { teamCanvasCatalog, teamCanvasModel, teamVideoAudioSetting, teamModelSupportsFirstFrame } from "@/services/team-canvas-models";
 import { persistCanvasDocument, refreshLocalCanvasProjectIfChanged } from "@/services/local-workspace-repository";
 import { assertCanvasSaveOwner, captureCanvasSaveOwner } from "@/services/canvas-backend-save-owner";
 import { requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
@@ -361,7 +361,7 @@ export function prepareTeamGenerationNode(input: {
         settings.size = meta.size || (displayRatio === "9:16" && effectiveVideoRate?.allowPortrait ? "9:16" : "16:9");
         settings.seconds = meta.seconds || config.videoSeconds || "6";
         if (parseVideoBoolean(meta.watermark ?? config.videoWatermark) || parseVideoBoolean(meta.draft ?? config.videoDraft) || parseVideoBoolean(meta.returnLastFrame ?? config.videoReturnLastFrame)) throw new Error("当前视频高级选项暂不支持团队积分生成");
-        settings.generateAudio = String(teamFixedVideoAudio(model) ?? parseVideoBoolean(meta.generateAudio ?? config.videoGenerateAudio));
+        settings.generateAudio = teamVideoAudioSetting(model, effectiveVideoRate, meta.generateAudio);
     } else {
         if ((meta.audioInstructions ?? config.audioInstructions)?.trim()) throw new Error("声音指令暂不支持团队积分生成");
         if (!audioCharacterNodeId) settings.audioVoice = meta.audioVoice || (key === config.audioModel ? config.audioVoice : "") || audioRate!.voice;

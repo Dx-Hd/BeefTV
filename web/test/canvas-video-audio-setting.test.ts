@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { preferredMediaGeneratorMetadata } from "../src/lib/canvas/canvas-generation-config";
+import { buildGenerationConfig, preferredMediaGeneratorMetadata } from "../src/lib/canvas/canvas-generation-config";
 import { inferVideoHasAudio } from "../src/lib/canvas/canvas-media-preview";
 import { mediaResultMetadata, normalizeCanvasMediaNodeSemantics } from "../src/lib/canvas/canvas-node-semantics";
 import { normalizeVideoBoolean, parseVideoBoolean } from "../src/lib/video-generation-options";
@@ -46,16 +46,16 @@ describe("video audio setting at JSON boundaries", () => {
         [false, [false, "false", " FALSE ", "0", 0, "no", "off", "disabled"]],
     ] as const) {
         for (const value of values) {
-            test(`plays persisted ${JSON.stringify(value)} without changing its meaning`, () => {
+            test(`keeps persisted request setting ${JSON.stringify(value)} separate from playback`, () => {
                 const saved = metadata(value);
-                expect(inferVideoHasAudio(saved)).toBe(expected);
+                expect(inferVideoHasAudio(saved)).toBeUndefined();
                 const node: CanvasNodeData = { id: "video", type: CanvasNodeType.Video, title: "video", position: { x: 0, y: 0 }, width: 320, height: 180, metadata: saved };
                 const normalized = normalizeCanvasMediaNodeSemantics(node);
                 expect(normalized.metadata?.generateAudio).toBe(String(expected));
                 expect(saved.generateAudio as unknown).toBe(value);
                 expect(normalizeCanvasMediaNodeSemantics(normalized)).toBe(normalized);
                 const reopened = JSON.parse(JSON.stringify(normalized));
-                expect(inferVideoHasAudio(reopened.metadata)).toBe(expected);
+                expect(inferVideoHasAudio(reopened.metadata)).toBeUndefined();
                 expect(mediaResultMetadata("generated", saved).generateAudio).toBe(String(expected));
             });
         }
@@ -81,11 +81,11 @@ describe("video audio setting at JSON boundaries", () => {
             const explicit = JSON.parse(JSON.stringify({ videoGenerateAudio: value }));
             const defaults = resolveModelGenerationDefaults(defaultConfig, "seedance-2.0", "video", explicit);
             expect(defaults.videoGenerateAudio).toBe(String(value));
-            expect(inferVideoHasAudio(mediaResultMetadata("generated", { generateAudio: defaults.videoGenerateAudio }))).toBe(value);
+            expect(inferVideoHasAudio(mediaResultMetadata("generated", { generateAudio: defaults.videoGenerateAudio }))).toBeUndefined();
         }
     });
 
-    test("preferredMediaGeneratorMetadata carries remembered image and video parameters to newly created nodes", () => {
+    test("new canvas nodes remember the layout and duration but keep audio per node", () => {
         const previous = useCreationPreferencesStore.getState().preferences;
         try {
             useCreationPreferencesStore.setState({
@@ -117,7 +117,17 @@ describe("video audio setting at JSON boundaries", () => {
             expect(videoMeta.nodeRole).toBe("generator");
             expect(videoMeta.size).toBe("9:16");
             expect(videoMeta.seconds).toBe("10");
-            expect(videoMeta.generateAudio).toBe("false");
+            expect(videoMeta.generateAudio).toBeUndefined();
+            const node = { id: "new", type: CanvasNodeType.Video, title: "new", position: { x: 0, y: 0 }, width: 320, height: 180, metadata: videoMeta };
+            const supported = defaultModelCapabilityConfig("video-generations-json", "fixture");
+            supported.video!.generateAudio = { supported: true, default: false };
+            const selectable = { ...config, videoModel: "custom::fixture", channels: [{
+                id: "custom", name: "Custom", baseUrl: "https://example.test", apiKey: "fixture", apiFormat: "openai" as const, models: ["fixture"],
+                modelProfiles: [{ model: "fixture", capability: "video" as const, protocol: "video-generations-json" as const, capabilityConfig: supported }],
+            }] };
+            expect(buildGenerationConfig(selectable, node, "video").videoGenerateAudio).toBe("true");
+            const silent = { ...node, metadata: { ...videoMeta, generateAudio: "false" } };
+            expect(buildGenerationConfig(selectable, silent, "video").videoGenerateAudio).toBe("false");
         } finally {
             useCreationPreferencesStore.setState({ preferences: previous });
         }

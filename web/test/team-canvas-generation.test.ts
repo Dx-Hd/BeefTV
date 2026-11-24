@@ -715,6 +715,9 @@ test("team video preparation uses and confirms versioned fixed audio defaults", 
     const video = (supported: boolean, defaultValue: boolean) => ({ ...defaultVideoCapabilityConfig("video-generations-json", "fixture"), generateAudio: { supported, default: defaultValue } });
     const definitions = [
         { modelKey: "beeftv::fixed-on", supported: false, defaultValue: true, version: "v1", input: "false", expected: "true" },
+        { modelKey: "fixture::switchable", supported: true, defaultValue: false, version: undefined, input: undefined, expected: "true" },
+        { modelKey: "fixture::unpriced-sound", supported: true, defaultValue: true, version: undefined, input: undefined, expected: "false" },
+        { modelKey: "fixture::silent", supported: false, defaultValue: false, version: undefined, input: undefined, expected: "false" },
         { modelKey: "beeftv::fixed-off", supported: false, defaultValue: false, version: "v1", input: "true", expected: "false" },
         { modelKey: "beeftv::selectable", supported: true, defaultValue: true, version: "v1", input: "false", expected: "false" },
         { modelKey: "beeftv::legacy", supported: false, defaultValue: true, version: undefined, input: "false", expected: "false" },
@@ -723,7 +726,7 @@ test("team video preparation uses and confirms versioned fixed audio defaults", 
     apiClient.defaults.adapter = async (request) => {
         const path = request.url || "";
         const data = path === "/team/models" ? { models: definitions.map((item) => ({ modelKey: item.modelKey, displayName: item.modelKey, capability: "video", protocol: "video-generations-json", videoCapabilitiesVersion: item.version, capabilityConfig: { version: 1, video: video(item.supported, item.defaultValue) } })) }
-            : path === "/team/point-rates" ? definitions.map((item) => ({ modelKey: item.modelKey, resolution: "720p", pointsPerSecond: 3, allowGenerateAudio: true }))
+            : path === "/team/point-rates" ? definitions.map((item) => ({ modelKey: item.modelKey, resolution: "720p", pointsPerSecond: 3, allowGenerateAudio: item.modelKey !== "fixture::unpriced-sound" }))
             : path === "/team/image-point-rates" || path === "/team/audio-point-rates" ? [] : undefined;
         if (!data) throw new Error(`Unexpected route ${path}`);
         return { config: request, data: { code: 0, data }, headers: {}, status: 200, statusText: "OK" };

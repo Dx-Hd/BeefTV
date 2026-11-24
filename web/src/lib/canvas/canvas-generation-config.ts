@@ -1,12 +1,26 @@
 import { configuredModelMatchesCapability, defaultConfig, normalizeModelOptionValue, type AiConfig } from "@/stores/use-config-store";
 import { resolveAudioSpeechSettings } from "@/lib/audio-generation";
-import { normalizeVideoDuration, normalizeVideoResolution } from "@/lib/video-generation-options";
+import { canvasVideoAudioSetting, isVideoResolutionMatch, normalizeVideoDuration, normalizeVideoResolution } from "@/lib/video-generation-options";
+import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
+import { teamCanvasCatalog, teamVideoAudioSetting } from "@/services/team-canvas-models";
 import { isH3Model, h3VideoOperation } from "@/lib/h3-video";
 import { seedancePortraitModel } from "@/lib/seedance-portrait";
 import { modelRequestOptions, resolveCompatibleModel, resolveModelGenerationDefaults, resolveModelVideoBooleanOptions, type ModelGenerationDefaults, type ModelInputSummary, type ModelRequirements } from "@/lib/model-selection";
 import { mediaGeneratorMetadata } from "@/lib/canvas/canvas-node-semantics";
 import { useCreationPreferencesStore } from "@/stores/use-creation-preferences-store";
 import type { CanvasGenerationMode, CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
+
+function nodeVideoAudioSetting(config: AiConfig, model: string, resolution: string, selected: unknown) {
+    const session = getTeamCanvasSession();
+    if (!session) {
+        const option = modelCapabilityConfigFor(config, model).video?.generateAudio;
+        return canvasVideoAudioSetting(selected, option?.supported === true, option?.supported === false ? option.default : undefined);
+    }
+    const catalog = teamCanvasCatalog(session);
+    const rate = catalog.videoRates.find((item) => item.modelKey === model && isVideoResolutionMatch(item.resolution, resolution));
+    return teamVideoAudioSetting(catalog.models.find((item) => item.modelKey === model), rate, selected);
+}
 
 // Preview counts may reserve character images; resolved counts contain the actual
 // representations. Callers choose their input summary for each validation stage.
@@ -19,7 +33,7 @@ export function buildCanvasGenerationRequirements(config: AiConfig, node: Canvas
         transparentBackground: node?.metadata?.transparentBackground ?? config.transparentBackground,
         videoSeconds: node?.metadata?.seconds ?? config.videoSeconds,
         vquality: node?.metadata?.vquality ?? config.vquality,
-        videoGenerateAudio: node?.metadata?.generateAudio ?? config.videoGenerateAudio,
+        videoGenerateAudio: mode === "video" ? nodeVideoAudioSetting(config, node?.metadata?.model || config.videoModel, node?.metadata?.vquality || config.vquality, node?.metadata?.generateAudio) : config.videoGenerateAudio,
         videoWatermark: node?.metadata?.watermark ?? config.videoWatermark,
         videoDraft: node?.metadata?.draft ?? config.videoDraft,
         videoReturnLastFrame: node?.metadata?.returnLastFrame ?? config.videoReturnLastFrame,
@@ -62,7 +76,7 @@ export function buildGenerationConfig(config: AiConfig, node: CanvasNodeData | u
             ? normalizeVideoDuration(node?.metadata?.seconds ?? config.videoSeconds ?? defaultConfig.videoSeconds)
             : String(node?.metadata?.seconds ?? config.videoSeconds ?? defaultConfig.videoSeconds),
         vquality: normalizeVideoResolution(node?.metadata?.vquality ?? config.vquality ?? defaultConfig.vquality),
-        videoGenerateAudio: node?.metadata?.generateAudio ?? config.videoGenerateAudio ?? defaultConfig.videoGenerateAudio,
+        videoGenerateAudio: mode === "video" ? nodeVideoAudioSetting(config, preferredModel, node?.metadata?.vquality || config.vquality, node?.metadata?.generateAudio) : config.videoGenerateAudio,
         videoWatermark: node?.metadata?.watermark ?? config.videoWatermark ?? defaultConfig.videoWatermark,
         videoDraft: node?.metadata?.draft ?? config.videoDraft ?? defaultConfig.videoDraft,
         videoReturnLastFrame: node?.metadata?.returnLastFrame ?? config.videoReturnLastFrame ?? defaultConfig.videoReturnLastFrame,
@@ -122,7 +136,7 @@ export function buildGenerationConfig(config: AiConfig, node: CanvasNodeData | u
         transparentBackground: generationDefaults.transparentBackground || (requestedConfig.transparentBackground === "true" ? "true" : "false"),
         videoSeconds: generationDefaults.videoSeconds || requestedConfig.videoSeconds,
         vquality: resolvedVquality,
-        videoGenerateAudio: generationDefaults.videoGenerateAudio || requestedConfig.videoGenerateAudio,
+        videoGenerateAudio: mode === "video" ? nodeVideoAudioSetting(config, model, resolvedVquality, node?.metadata?.generateAudio) : requestedConfig.videoGenerateAudio,
         videoWatermark: generationDefaults.videoWatermark || requestedConfig.videoWatermark,
         videoDraft: requestedConfig.videoDraft === "true" && (!resolvedVquality || /^480p?$/i.test(String(resolvedVquality))) ? "true" : "false",
         videoReturnLastFrame: requestedConfig.videoReturnLastFrame,
@@ -187,7 +201,7 @@ export function preferredMediaGeneratorMetadata(
             size: overrides.size ?? prefs.video.ratio,
             videoSeconds: overrides.seconds ?? prefs.video.seconds,
             vquality: overrides.vquality ?? prefs.video.videoQuality,
-            videoGenerateAudio: overrides.generateAudio ?? prefs.video.generateAudio,
+            videoGenerateAudio: overrides.generateAudio,
             videoWatermark: overrides.watermark ?? prefs.video.watermark,
         };
         const model = resolveCompatibleModel(config, preferredModel, {
@@ -203,7 +217,6 @@ export function preferredMediaGeneratorMetadata(
             ...(prefs.video.ratio && normalized.size ? { size: normalized.size } : {}),
             ...(prefs.video.seconds && normalized.videoSeconds ? { seconds: normalized.videoSeconds } : {}),
             ...(prefs.video.videoQuality && normalized.vquality ? { vquality: normalized.vquality } : {}),
-            ...(prefs.video.generateAudio !== undefined ? { generateAudio: booleans.videoGenerateAudio } : {}),
             ...(prefs.video.watermark !== undefined ? { watermark: booleans.videoWatermark } : {}),
             ...overrides,
         });

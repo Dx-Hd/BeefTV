@@ -3,10 +3,10 @@ import { Alert, App, Button, Checkbox, Input, InputNumber, Select } from "antd";
 import { useEffect, useRef, useState } from "react";
 import { createCanvasNode } from "@/lib/canvas/canvas-project-domain";
 import { APP_STATE_STORE_NAME, localForageInstance } from "@/lib/localforage-storage";
-import { parseVideoBoolean } from "@/lib/video-generation-options";
+import { isVideoResolutionMatch, parseVideoBoolean } from "@/lib/video-generation-options";
 import { PromptTemplateOperation } from "@/lib/prompts/operations";
 import { ApiError } from "@/services/api/request";
-import { fetchTeamCanvasModels, teamFixedVideoAudio, type TeamCanvasModel } from "@/services/team-canvas-models";
+import { fetchTeamCanvasModels, teamFixedVideoAudio, teamVideoAudioSetting, type TeamCanvasModel } from "@/services/team-canvas-models";
 import { validTeamCanvasIntent, type TeamCanvasGenerationIntent } from "@/services/team-canvas-generation";
 import { cancelTeamGeneration, isTeamOriginalMediaRecovery, quoteTeamGeneration, quoteTeamGenerationBatch, recoverTeamDelivery, recoverTeamOriginalMedia, saveTeamCanvas, submitTeamGeneration, submitTeamGenerationBatch, teamAssets, teamAudioPointRates, teamCanvas, teamCanvasRevision, teamGenerationCapabilities, teamGenerationStatusByTask, teamImagePointRates, teamPointRates, type TeamAsset, type TeamAudioPointRate, type TeamCanvas, type TeamGenerationStatus, type TeamImagePointRate, type TeamPointRate, type TeamSession } from "@/services/api/team-member";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
@@ -330,7 +330,7 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
         const videoModel = kind === CanvasNodeType.Video ? videoModels?.find(item => item.modelKey === rate.modelKey) : undefined;
         if (kind === CanvasNodeType.Video && !videoModel) throw new Error("视频模型目录尚未就绪，请稍后重试。");
         const fixedAudio = teamFixedVideoAudio(videoModel);
-        const defaults = "pointsPerImage" in rate ? { size: rate.size, quality: rate.quality, count: 1 } : "pointsPerThousand" in rate ? { audioVoice: rate.voice, audioFormat: rate.format, audioSpeed: "1" } : { vquality: rate.resolution, seconds: "15", generateAudio: "false", size: "16:9" };
+        const defaults = "pointsPerImage" in rate ? { size: rate.size, quality: rate.quality, count: 1 } : "pointsPerThousand" in rate ? { audioVoice: rate.voice, audioFormat: rate.format, audioSpeed: "1" } : { vquality: rate.resolution, seconds: "15", generateAudio: teamVideoAudioSetting(videoModel, rate), size: "16:9" };
         return { ...createCanvasNode(kind, position, { ...defaults, ...parameters, ...(fixedAudio === undefined ? {} : { generateAudio: String(fixedAudio) }), status: "idle", model: rate.modelKey, prompt, composerContent: prompt }), id: crypto.randomUUID() };
     };
     const addGenerated = (kind: CanvasNodeType.Image | CanvasNodeType.Video | CanvasNodeType.Audio) => {
@@ -597,7 +597,9 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
         if (!source) return current;
         const id = crypto.randomUUID();
         const metadata = source.metadata;
-        const node = createCanvasNode(CanvasNodeType.Video, { x: (source.position?.x || 0) + 300, y: source.position?.y || 0 }, { status: "idle", model: metadata?.model, prompt: metadata?.prompt, composerContent: metadata?.composerContent, size: metadata?.size, seconds: metadata?.seconds, vquality: metadata?.vquality, generateAudio: metadata?.generateAudio || "false" });
+        const model = videoModels?.find((item) => item.modelKey === metadata?.model);
+        const rate = rates.find((item) => item.modelKey === metadata?.model && isVideoResolutionMatch(item.resolution, metadata?.vquality));
+        const node = createCanvasNode(CanvasNodeType.Video, { x: (source.position?.x || 0) + 300, y: source.position?.y || 0 }, { status: "idle", model: metadata?.model, prompt: metadata?.prompt, composerContent: metadata?.composerContent, size: metadata?.size, seconds: metadata?.seconds, vquality: metadata?.vquality, generateAudio: teamVideoAudioSetting(model, rate, metadata?.generateAudio) });
         const mediaIds = new Set(current.nodes.filter(item => item.id !== nodeId && (item.type === CanvasNodeType.Image || item.type === CanvasNodeType.Video || item.type === CanvasNodeType.Audio)).map(item => item.id));
         const references = (current.connections || []).filter(connection => connection.toNodeId === nodeId && mediaIds.has(connection.fromNodeId)).map(connection => ({ id: crypto.randomUUID(), fromNodeId: connection.fromNodeId, toNodeId: id }));
         return { ...current, nodes: [...current.nodes, { ...node, id, title: `${source.title || "视频"} 副本` }], connections: [...(current.connections || []), ...references] };

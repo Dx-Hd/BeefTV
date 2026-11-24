@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { versionedVideoCapability, type ModelCapabilityConfig, type VideoCapabilityConfig } from "@/lib/model-capabilities";
 import { http } from "@/services/api/request";
+import { canvasVideoAudioSetting } from "@/lib/video-generation-options";
 import { teamAudioPointRates, teamImagePointRates, teamPointRates, type TeamAudioPointRate, type TeamImagePointRate, type TeamPointRate } from "@/services/api/team-member";
 import { requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 
@@ -97,6 +98,12 @@ export function teamFixedVideoAudio(model: TeamCanvasModel | undefined): boolean
     if (model?.capability !== "video" || !model.modelKey.startsWith("beeftv::")) return undefined;
     const video = versionedVideoCapability(model.capabilityConfig?.video, model.videoCapabilitiesVersion);
     return video && !video.generateAudio.supported ? video.generateAudio.default : undefined;
+}
+
+export function teamVideoAudioSetting(model: TeamCanvasModel | undefined, rate: TeamPointRate | undefined, selected?: unknown) {
+    const option = model?.capabilityConfig?.video?.generateAudio;
+    const defaultEnabled = rate?.allowGenerateAudio === true && (!option || option.supported || option.default);
+    return canvasVideoAudioSetting(selected, defaultEnabled, teamFixedVideoAudio(model));
 }
 
 export function fetchTeamCanvasModels(token: string, signal?: AbortSignal) {

@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { getTeamCanvasSession } from "@/services/team-canvas-session";
-import { teamFixedVideoAudio, useTeamCanvasCatalog, type CanvasReferenceLimits, type TeamCanvasCatalog } from "@/services/team-canvas-models";
+import { teamVideoAudioSetting, useTeamCanvasCatalog, type CanvasReferenceLimits, type TeamCanvasCatalog } from "@/services/team-canvas-models";
 import type { MediaCapabilities } from "@/lib/media-capabilities";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
@@ -659,7 +659,7 @@ export function teamCanvasModelConfig(catalog: TeamCanvasCatalog): AiConfig {
         videoModels: catalog.models.filter((item) => item.capability === "video").map((item) => item.modelKey),
         audioModels: catalog.models.filter((item) => item.capability === "audio").map((item) => item.modelKey),
         textModels: catalog.models.filter((item) => item.capability === "text").map((item) => item.modelKey), size: imageRate?.size || "1:1", quality: imageRate?.quality || "auto",
-        vquality: videoRate?.resolution || "720p", videoGenerateAudio: String(teamFixedVideoAudio(catalog.models.find((item) => item.modelKey === videoModel)) ?? false), videoWatermark: "false",
+        vquality: videoRate?.resolution || "720p", videoGenerateAudio: teamVideoAudioSetting(catalog.models.find((item) => item.modelKey === videoModel), videoRate), videoWatermark: "false",
         audioVoice: audioRate?.voice || "", audioFormat: audioRate?.format || "mp3",
     };
 }
