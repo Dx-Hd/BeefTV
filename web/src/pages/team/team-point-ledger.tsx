@@ -123,7 +123,7 @@ export function TeamPointLedger({ accountId, team, members, canOpenCanvas, refre
     return (
         <section className="team-member-card team-member-form" aria-label="积分流水">
             <h2>积分流水</h2>
-            <div className="team-member-actions">
+            <div className="team-points-filters">
                 <label>
                     开始日期
                     <Input type="date" aria-label="开始日期" value={filters.start} onChange={(e) => filter({ start: e.target.value })} />
@@ -132,8 +132,14 @@ export function TeamPointLedger({ accountId, team, members, canOpenCanvas, refre
                     结束日期
                     <Input type="date" aria-label="结束日期" value={filters.end} onChange={(e) => filter({ end: e.target.value })} />
                 </label>
-                <Select aria-label="筛选成员" className="min-w-32" value={filters.memberId} options={[{ value: "", label: "全部成员" }, ...members.map((m) => ({ value: m.id, label: m.displayName }))]} onChange={(memberId) => filter({ memberId })} />
-                <Select aria-label="筛选类型" className="min-w-32" value={filters.kind} options={[{ value: "", label: "全部类型" }, ...kinds.map((kind) => ({ value: kind, label: teamPointEventLabel(kind) }))]} onChange={(kind) => filter({ kind })} />
+                <label>
+                    成员
+                    <Select aria-label="筛选成员" value={filters.memberId} options={[{ value: "", label: "全部成员" }, ...members.map((m) => ({ value: m.id, label: m.displayName }))]} onChange={(memberId) => filter({ memberId })} />
+                </label>
+                <label>
+                    流水类型
+                    <Select aria-label="筛选类型" value={filters.kind} options={[{ value: "", label: "全部类型" }, ...kinds.map((kind) => ({ value: kind, label: teamPointEventLabel(kind) }))]} onChange={(kind) => filter({ kind })} />
+                </label>
                 <Button onClick={() => filter(emptyFilters)}>清除筛选</Button>
             </div>
             {filters.eventId && (
@@ -163,36 +169,38 @@ export function TeamPointLedger({ accountId, team, members, canOpenCanvas, refre
                 (!result ? (
                     <p role="status">正在读取积分流水…</p>
                 ) : result.items.length ? (
-                    <ul className="team-member-list">
+                    <ul className="team-points-ledger">
                         {result.items.map((e) => (
                             <li key={e.id}>
                                 <strong>
                                     {teamPointEventLabel(e.kind)}
                                     {e.kind === "settled" ? (e.taskId ? ` ${e.chargePoints} 积分` : "") : e.kind === "limit" ? "" : ` ${e.amount > 0 ? "+" : ""}${e.amount} 积分`}
                                 </strong>
-                                {e.kind === "settled" && <span>余额变动 {e.amount} 积分，已在预留时扣除。</span>}
+                                <div className="team-points-ledger-detail">
+                                    {e.kind === "settled" && <span>余额变动 {e.amount} 积分，已在预留时扣除。</span>}
+                                    {e.kind === "grant" && <span>当前计入 {e.effectiveTotal} 积分</span>}
+                                    {e.note && <span>{e.note}</span>}
+                                </div>
                                 <time dateTime={e.createdAt}>{new Date(e.createdAt).toLocaleString()}</time>
                                 <span>操作人 {e.actorName}</span>
-                                {e.memberName && <span>成员 {e.memberName}</span>}
-                                {e.note && <span>{e.note}</span>}
-                                {e.kind === "grant" && (
-                                    <>
-                                        <span>当前计入 {e.effectiveTotal} 积分</span>
+                                <span>{e.memberName && `成员 ${e.memberName}`}</span>
+                                <div className="team-points-ledger-actions">
+                                    {e.kind === "grant" && (
                                         <Button size="small" disabled={busy || !!pending || !journalReady} onClick={() => startCorrection(e)}>
                                             更正发放
                                         </Button>
-                                    </>
-                                )}
-                                {e.sourceEventId && (
-                                    <Button size="small" onClick={() => filter({ ...emptyFilters, eventId: e.sourceEventId! })}>
-                                        查看原单
-                                    </Button>
-                                )}
-                                {e.taskId && (
-                                    <Button size="small" onClick={() => setTask(e)}>
-                                        查看画布任务
-                                    </Button>
-                                )}
+                                    )}
+                                    {e.sourceEventId && (
+                                        <Button size="small" onClick={() => filter({ ...emptyFilters, eventId: e.sourceEventId! })}>
+                                            查看原单
+                                        </Button>
+                                    )}
+                                    {e.taskId && (
+                                        <Button size="small" onClick={() => setTask(e)}>
+                                            查看画布任务
+                                        </Button>
+                                    )}
+                                </div>
                             </li>
                         ))}
                     </ul>

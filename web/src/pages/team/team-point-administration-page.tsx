@@ -33,7 +33,7 @@ export function TeamPointAdministrationPage({ account }: { account: TeamAccountS
     }, [account.user.id, account.user.isSuperAdmin, refresh]);
     const selected = teams?.find(t => t.id === teamId);
 
-    return <main className="team-member-page">
+    return <main className="team-member-page team-points-page">
         <header className="team-member-header"><h1>团队积分</h1><Button href="/team">返回团队空间</Button></header>
         <div className="team-member-content">
             {!account.user.isSuperAdmin ? <Alert type="warning" showIcon title="仅最高权限账号可以管理团队积分" /> : <>
@@ -129,7 +129,7 @@ function TeamPointDetails({ accountId, canOpenCanvas, team, refresh, reload, bus
         </section>
         <section className="team-member-card team-member-form" aria-label="成员使用上限">
             <h2>成员使用上限</h2>
-            {view.members.length ? <ul className="team-member-list">{view.members.map(member => {
+            {view.members.length ? <ul className="team-points-members">{view.members.map(member => {
                 const item = usage.get(member.id);
                 return <li key={member.id}><strong>{member.displayName}</strong><span className="team-member-muted">{member.login}</span>
                     {item && <><span>{formatTeamPointUsage(item)}</span><MemberLimitEditor name={member.displayName} usage={item} busy={disabled} onSave={value => setLimit(item, value)} /></>}

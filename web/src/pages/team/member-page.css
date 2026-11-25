@@ -39,6 +39,41 @@
 .team-member-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .team-member-list li { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 13px; line-height: 20px; }
 .team-member-list strong { font-weight: 500; overflow-wrap: anywhere; }
+.team-points-page .team-points-filters {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 9.5rem)) max-content;
+    align-items: end;
+    gap: 8px;
+}
+.team-points-page .team-points-filters label { min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.team-points-page .team-points-filters input[type="date"] { width: 100%; min-width: 0; }
+.team-points-page :is(.team-points-members, .team-points-ledger) {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 13px;
+    line-height: 20px;
+    font-variant-numeric: tabular-nums;
+}
+.team-points-page :is(.team-points-members, .team-points-ledger) > li {
+    display: grid;
+    align-items: baseline;
+    gap: 8px 12px;
+    padding-block: 8px;
+    overflow-wrap: anywhere;
+}
+.team-points-page :is(.team-points-members, .team-points-ledger) > li + li { border-top: 1px solid var(--user-border, var(--border)); }
+.team-points-page :is(.team-points-members, .team-points-ledger) strong { font-weight: 500; }
+.team-points-page .team-points-members > li {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1.25fr);
+}
+.team-points-page .team-points-members details[open] { grid-column: 1 / -1; }
+.team-points-page .team-points-ledger > li {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.8fr) minmax(0, 1.35fr) repeat(2, minmax(0, 1fr)) 7rem;
+}
+.team-points-page .team-points-ledger-detail,
+.team-points-page .team-points-ledger-actions { display: grid; align-content: start; gap: 4px; }
+.team-points-page .team-points-ledger-actions { justify-items: start; }
 .team-member-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .team-member-asset-edit { width: 100%; }
 .team-member-node { display: grid; min-width: 0; gap: 12px; padding: 16px; border: 1px solid var(--user-border, var(--border)); border-radius: var(--r-md); }
@@ -76,6 +111,14 @@
 .team-canvas-board-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--user-ink-muted, var(--muted-foreground)); font-size: 13px; pointer-events: none; }
 .team-canvas-board-controls { position: absolute; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px; padding: 6px; border: 1px solid var(--user-border, var(--border)); border-radius: var(--r-md); background: var(--user-surface, var(--surface)); font-size: 12px; font-variant-numeric: tabular-nums; }
 @media (max-width: 720px) {
+    .team-points-page .team-points-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .team-points-page .team-points-filters > button { justify-self: start; }
+    .team-points-page :is(.team-points-members, .team-points-ledger) > li {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 4px;
+        padding-block: 12px;
+    }
+    .team-points-page .team-points-ledger > li > :empty { display: none; }
     .team-member-page { padding: 20px; }
     .team-member-grid { grid-template-columns: minmax(0, 1fr); }
     .team-member-card { padding: 20px; }
