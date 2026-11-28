@@ -13,12 +13,15 @@ import { AppProviders } from "@/components/layout/app-providers";
 import { FullScreenLoader } from "@/components/ui/aceternity/full-screen-loader";
 import { installBackspaceNavigationGuard } from "@/lib/backspace-navigation-guard";
 import { isHostedSystemConfig } from "@/lib/hosted-system-config";
+import { isPersonalAccountWorkspace } from "@/lib/runtime-mode";
 import { router } from "@/router";
 import { configureApiRuntime } from "@/services/api/request";
 
 installBackspaceNavigationGuard();
 
 const systemConfig = isHostedSystemConfig();
+// Hosted navigation can update browser history while the transition leaves the previous page mounted.
+const workspaceTransitions = isPersonalAccountWorkspace() ? false : undefined;
 const SystemSettingsPage = React.lazy(() => import("@/pages/settings/system-settings-page"));
 if (systemConfig) configureApiRuntime("/api/system-config");
 
@@ -31,7 +34,7 @@ createRoot(document.getElementById("root")!).render(
                 <React.Suspense fallback={<FullScreenLoader label="正在加载系统配置" />}>
                     <SystemSettingsPage />
                 </React.Suspense>
-            ) : <RouterProvider router={router} />}
+            ) : <RouterProvider router={router} useTransitions={workspaceTransitions} />}
         </AppProviders>
     </React.StrictMode>,
 );

@@ -13,8 +13,6 @@ import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 
 const AgentsPage = lazy(loadAgentsPage);
 const AssetsPage = lazy(loadAssetsPage);
-const HomePage = lazy(loadHomePage);
-const CanvasPage = lazy(loadCanvasPage);
 const CanvasProjectPage = lazy(loadCanvasProjectPage);
 const CreatePage = lazy(loadCreatePage);
 const NotFound = lazy(() => import("@/pages/not-found"));
@@ -27,6 +25,11 @@ const TeamsPage = lazy(loadTeamsPage);
 const TestVoiceRecording = lazy(() => import("@/pages/test-voice-recording"));
 const UserLayout = lazy(() => import("@/layouts/user-layout"));
 const RequireFeature = lazy(() => import("@/components/workspace/require-feature").then((module) => ({ default: module.RequireFeature })));
+
+const canvasLibraryRoute = {
+    lazy: { Component: async () => (await loadCanvasPage()).default },
+    HydrateFallback: WorkspaceRouteLoader,
+};
 
 function deferred(element: ReactNode) {
     return <Suspense fallback={<WorkspaceRouteLoader />}>{element}</Suspense>;
@@ -104,7 +107,11 @@ export const router = createWorkspaceRouter([
         element: <WorkspaceLayout />,
         errorElement: <RouteErrorPage />,
         children: [
-            { path: "/", element: deferred(<HomePage />) },
+            {
+                path: "/",
+                lazy: { Component: async () => (await loadHomePage()).default },
+                HydrateFallback: WorkspaceRouteLoader,
+            },
             { path: "/create", element: deferred(<CreatePage />) },
             {
                 path: "/tasks",
@@ -135,16 +142,10 @@ export const router = createWorkspaceRouter([
             { path: "/settings", element: deferred(<SettingsPage />) },
             { path: "/agents", element: deferred(<AgentsPage />) },
             { path: "/test-voice-recording", element: deferred(<TestVoiceRecording />) },
-            {
-                path: "/projects",
-                element: deferred(<CanvasPage />),
-            },
+            { path: "/projects", ...canvasLibraryRoute },
             // LibTV 使用单数 `/project` 作为项目库入口；直接渲染本地项目库，
             // 保留原始 URL，避免像素复刻时出现一次重定向造成的布局/加载闪烁。
-            {
-                path: "/project",
-                element: deferred(<CanvasPage />),
-            },
+            { path: "/project", ...canvasLibraryRoute },
             {
                 path: "/projects/:projectId",
                 element: <LocalAwareProjectRoute />,
@@ -163,7 +164,7 @@ export const router = createWorkspaceRouter([
                 path: "/projects/:projectId/workflow/:unitId/:stage",
                 element: <LocalAwareProjectRoute />,
             },
-            { path: "/canvas", element: deferred(<CanvasPage />) },
+            { path: "/canvas", ...canvasLibraryRoute },
             { path: "/canvas/:id", element: <CanvasProjectPage /> },
         ],
     },
