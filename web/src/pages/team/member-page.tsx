@@ -273,6 +273,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
     const [editAssetContent, setEditAssetContent] = useState("");
     const [media, setMedia] = useState<TeamMedia[]>([]);
     const [file, setFile] = useState<File>();
+    const fileInputRef = useRef<HTMLInputElement>(null);
     const [uploadUncertain, setUploadUncertain] = useState(false);
     const uploadIntent = useRef<{ file: File; operationId: string } | null>(null);
     const [assetTitle, setAssetTitle] = useState("");
@@ -517,12 +518,27 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
             {notice ? <Alert type="success" showIcon title={notice} /> : null}
             {auth.member.role === "admin" ? <TeamMemberAdmin auth={auth} usage={usage} onExpired={onExpired} /> : null}
             <div className="team-member-grid">
-                <section className="team-member-card"><h2>团队积分</h2><strong className="team-member-balance">{points?.account.balance ?? "—"} <small>积分</small></strong>
-                    {pointManager && <Button size="small" href={`${teamPointManagementPath}&team=${encodeURIComponent(auth.member.teamId)}`}>管理团队积分</Button>}
-                    <p className="team-member-muted">团队编号：{auth.member.teamId}</p>
-                    {usage.find(item => item.memberId === auth.member.id) ? <p className="team-member-muted">我的生成：{formatTeamPointUsage(usage.find(item => item.memberId === auth.member.id)!)}</p> : null}
-                    <TeamAvailablePoints session={auth.session} required={0} refresh={refresh} />
-                    {points?.events.length ? <ul className="team-member-list">{points.events.map(event => <li key={event.id}>{teamPointEventLabel(event.kind)}{event.amount ? ` ${event.amount > 0 ? "+" : ""}${event.amount} 积分` : ""} · {new Date(event.createdAt).toLocaleString()}</li>)}</ul> : <p className="team-member-muted">暂无积分记录</p>}
+                <section className="team-member-card team-member-card--wide team-member-points-card">
+                    <div className="team-member-section-head">
+                        <h2>团队积分</h2>
+                        {pointManager && <Button size="small" href={`${teamPointManagementPath}&team=${encodeURIComponent(auth.member.teamId)}`}>管理团队积分</Button>}
+                    </div>
+                    <div className="team-member-points-content">
+                        <div className="team-member-points-summary">
+                            <strong className="team-member-balance">{points?.account.balance ?? "—"} <small>积分</small></strong>
+                            <p className="team-member-muted">团队编号：{auth.member.teamId}</p>
+                            {usage.find(item => item.memberId === auth.member.id) ? <p className="team-member-muted">我的生成：{formatTeamPointUsage(usage.find(item => item.memberId === auth.member.id)!)}</p> : null}
+                            <TeamAvailablePoints session={auth.session} required={0} refresh={refresh} />
+                        </div>
+                        {points?.events.length ? (
+                            <ul className="team-member-list team-member-point-events" aria-label="积分记录">
+                                {points.events.map(event => <li key={event.id}>
+                                    <span>{teamPointEventLabel(event.kind)}{event.amount ? ` ${event.amount > 0 ? "+" : ""}${event.amount} 积分` : ""}</span>
+                                    <time className="team-member-muted" dateTime={event.createdAt}>{new Date(event.createdAt).toLocaleString()}</time>
+                                </li>)}
+                            </ul>
+                        ) : <p className="team-member-muted">暂无积分记录</p>}
+                    </div>
                 </section>
                 <TeamProjectsGallery
                     session={auth.session}
@@ -568,18 +584,29 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                     onRemoveCanvas={removeCanvas}
                 />
                 <section className="team-member-card"><h2>团队素材</h2>
-                    {assets.length ? <ul className="team-member-list">{assets.map(item => <li key={item.id}>
+                    {assets.length ? <ul className="team-member-list team-member-asset-list">{assets.map(item => <li key={item.id}>
                         {item.kind === "text" && item.data?.content ? <details><summary>{item.title || "未命名素材"}</summary><p className="team-member-text">{item.data.content}</p></details> : <strong>{item.title || "未命名素材"}</strong>}
                         <div className="team-member-actions"><span className="team-member-muted">{item.kind}</span>{editable && editingAsset?.id !== item.id ? <Button size="small" disabled={busy || loading || !!editingAsset} onClick={() => { setEditingAsset(item); setEditAssetTitle(item.title); setEditAssetContent(item.data?.content || ""); }}>编辑素材</Button> : null}</div>
                         {editable && editingAsset?.id === item.id ? <div className="team-member-form team-member-asset-edit"><label>素材新名称<Input aria-label="素材新名称" value={editAssetTitle} maxLength={120} disabled={busy} onChange={event => setEditAssetTitle(event.target.value)} /></label>{item.kind === "text" ? <label>修改文字内容<Input.TextArea aria-label="修改文字内容" value={editAssetContent} maxLength={50000} rows={3} disabled={busy} onChange={event => setEditAssetContent(event.target.value)} /></label> : null}<div className="team-member-actions"><Button disabled={busy || !editAssetTitle.trim() || (item.kind === "text" && !editAssetContent.trim())} onClick={saveAssetEdit}>保存修改</Button><Button disabled={busy} onClick={() => setEditingAsset(undefined)}>取消编辑</Button></div></div> : null}
                     </li>)}</ul> : <p className="team-member-muted">暂无团队素材</p>}
                     {editable ? <div className="team-member-form"><label>素材名称<Input aria-label="素材名称" value={assetTitle} maxLength={120} disabled={busy} onChange={event => setAssetTitle(event.target.value)} /></label><label>文字素材内容<Input.TextArea aria-label="文字素材内容" value={textContent} maxLength={50000} rows={3} disabled={busy} onChange={event => setTextContent(event.target.value)} /></label><Button disabled={busy || !assetTitle.trim() || !textContent.trim()} onClick={saveText}>保存文字素材</Button></div> : null}
                 </section>
-                <section className="team-member-card"><h2>团队文件</h2>
-                    {editable ? <div className="team-member-upload"><label>选择文件<input aria-label="选择文件" type="file" disabled={busy} onChange={event => { setFile(event.currentTarget.files?.[0]); uploadIntent.current = null; setUploadUncertain(false); event.currentTarget.value = ""; }} /></label><Button type="primary" disabled={!file || busy} loading={busy} onClick={upload}>{uploadUncertain ? "核对并重试" : "上传文件"}</Button>{file ? <span className="team-member-muted">{file.name}</span> : null}</div> : null}
-                    {media.length ? <ul className="team-member-list">{media.map(item => {
+                <section className="team-member-card team-member-file-card"><h2>团队文件</h2>
+                    {editable ? <div className="team-member-actions team-member-upload">
+                        <input ref={fileInputRef} aria-label="选择文件" type="file" hidden disabled={busy} onChange={event => { setFile(event.currentTarget.files?.[0]); uploadIntent.current = null; setUploadUncertain(false); event.currentTarget.value = ""; }} />
+                        <Button disabled={busy} onClick={() => fileInputRef.current?.click()}>选择文件</Button>
+                        <Button type="primary" disabled={!file || busy} loading={busy} onClick={upload}>{uploadUncertain ? "核对并重试" : "上传文件"}</Button>
+                        {file ? <span className="team-member-muted team-member-upload-name">{file.name}</span> : null}
+                    </div> : null}
+                    {media.length ? <ul className="team-member-list team-member-file-list">{media.map(item => {
                         const saved = assets.some(asset => asset.data?.storageKey === `resource:${item.id}`);
-                        return <li key={item.id}><span className="team-member-file">{item.kind} · {item.id}</span><div className="team-member-actions"><Button size="small" disabled={busy} onClick={() => showMedia(item)}>查看</Button>{editable && item.kind !== "file" && !saved ? <Button size="small" disabled={busy} onClick={() => saveMedia(item)}>保存为素材</Button> : null}</div></li>;
+                        return <li key={item.id}>
+                            <span className="team-member-file">{item.kind} · {item.id}</span>
+                            <div className="team-member-actions">
+                                {editable && item.kind !== "file" && !saved ? <Button size="small" disabled={busy} onClick={() => saveMedia(item)}>保存为素材</Button> : null}
+                                <Button size="small" disabled={busy} onClick={() => showMedia(item)}>查看</Button>
+                            </div>
+                        </li>;
                     })}</ul> : <p className="team-member-muted">暂无团队文件</p>}
                     {preview ? <div className="team-member-preview">{preview.type.startsWith("image/") ? <img src={preview.url} alt="团队文件预览" /> : preview.type.startsWith("video/") ? <video src={preview.url} controls /> : preview.type.startsWith("audio/") ? <audio src={preview.url} controls /> : null}<a href={preview.url} download={preview.id}>下载文件</a></div> : null}
                 </section>
