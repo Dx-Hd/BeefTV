@@ -1,6 +1,6 @@
 import nodeTest from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, cpSync, existsSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, cpSync, existsSync, rmSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -92,6 +92,7 @@ test('bundled runtime, locked dependencies, and paths with spaces', () => {
     expect(() => verifyRuntime(runtimeCopy, target === 'darwin/arm64' ? 'darwin/amd64' : 'darwin/arm64')).toThrow();
     const destination = path.join(scratch, 'release with spaces', 'agent-host');
     packageAgentHost({ runtime: runtimeCopy, target, destination });
+    if (target === 'linux/amd64') expect(statSync(destination).mode & 0o777).toBe(0o755);
     const bundled = path.join(destination, 'runtime', relative);
     const bundledNpmCli = path.join(destination, 'runtime', npmCliRelative);
     expect(existsSync(bundled)).toBe(true);

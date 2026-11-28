@@ -108,6 +108,8 @@ export function packageAgentHost({ runtime, target, destination, source = path.j
     run(bundledNode, ['--check', 'plugin-host.mjs'], stage);
     if (existsSync(destination)) throw new Error(`Refusing to overwrite existing agent-host: ${destination}`);
     cpSync(stage, destination, { recursive: true, dereference: true });
+    // cpSync preserves the private mkdtemp mode. The Linux service runs as a separate user.
+    if (target === 'linux/amd64') chmodSync(destination, 0o755);
     console.log(`Packaged agent-host with Node ${NODE_VERSION} for ${target}: ${destination}`);
   } finally {
     rmSync(stage, { recursive: true, force: true });
