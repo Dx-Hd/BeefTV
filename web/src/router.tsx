@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, type ComponentType, type ReactNode } from "react";
 import { Navigate, Outlet, useLocation, useParams } from "react-router";
 
 import { createWorkspaceRouter } from "@/lib/app-routing";
@@ -12,24 +12,25 @@ import RouteErrorPage from "@/pages/route-error";
 import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 
 const AgentsPage = lazy(loadAgentsPage);
-const AssetsPage = lazy(loadAssetsPage);
 const CanvasProjectPage = lazy(loadCanvasProjectPage);
 const CreatePage = lazy(loadCreatePage);
 const NotFound = lazy(() => import("@/pages/not-found"));
 const EagleLibraryPage = lazy(() => import("@/pages/plugins/eagle"));
 const PluginsPage = lazy(() => import("@/pages/plugins"));
 const ProjectDetailPage = lazy(loadProjectDetailPage);
-const SettingsPage = lazy(() => import("@/pages/settings"));
-const SkillsPage = lazy(() => import("@/pages/skills/marketplace"));
 const TeamsPage = lazy(loadTeamsPage);
 const TestVoiceRecording = lazy(() => import("@/pages/test-voice-recording"));
 const UserLayout = lazy(() => import("@/layouts/user-layout"));
 const RequireFeature = lazy(() => import("@/components/workspace/require-feature").then((module) => ({ default: module.RequireFeature })));
 
-const canvasLibraryRoute = {
-    lazy: { Component: async () => (await loadCanvasPage()).default },
-    HydrateFallback: WorkspaceRouteLoader,
-};
+function workspacePageRoute(loadPage: () => Promise<{ default: ComponentType }>) {
+    return {
+        lazy: { Component: async () => (await loadPage()).default },
+        HydrateFallback: WorkspaceRouteLoader,
+    };
+}
+
+const canvasLibraryRoute = workspacePageRoute(loadCanvasPage);
 
 function deferred(element: ReactNode) {
     return <Suspense fallback={<WorkspaceRouteLoader />}>{element}</Suspense>;
@@ -107,19 +108,15 @@ export const router = createWorkspaceRouter([
         element: <WorkspaceLayout />,
         errorElement: <RouteErrorPage />,
         children: [
-            {
-                path: "/",
-                lazy: { Component: async () => (await loadHomePage()).default },
-                HydrateFallback: WorkspaceRouteLoader,
-            },
+            { path: "/", ...workspacePageRoute(loadHomePage) },
             { path: "/create", element: deferred(<CreatePage />) },
             {
                 path: "/tasks",
                 // 任务页暂不开放，保留路由以避免旧链接进入半成品界面。
                 element: <Navigate to="/" replace />,
             },
-            { path: "/assets", element: deferred(<AssetsPage />) },
-            { path: "/skills", element: deferred(<SkillsPage />) },
+            { path: "/assets", ...workspacePageRoute(loadAssetsPage) },
+            { path: "/skills", ...workspacePageRoute(() => import("@/pages/skills/marketplace")) },
             { path: "/teams", element: deferred(<TeamsPage />) },
             { path: "/skill", element: <Navigate to="/skills" replace /> },
             { path: "/skills/reference", element: <Navigate to="/" replace /> },
@@ -139,7 +136,7 @@ export const router = createWorkspaceRouter([
                 path: "/p/:pluginId/*",
                 element: <RequireFeature feature="pluginCenterEnabled"><PluginHostPageRoute /></RequireFeature>,
             },
-            { path: "/settings", element: deferred(<SettingsPage />) },
+            { path: "/settings", ...workspacePageRoute(() => import("@/pages/settings")) },
             { path: "/agents", element: deferred(<AgentsPage />) },
             { path: "/test-voice-recording", element: deferred(<TestVoiceRecording />) },
             { path: "/projects", ...canvasLibraryRoute },
