@@ -10,6 +10,8 @@ import { useTeamCanvasCatalog } from "@/services/team-canvas-models";
 import type { TeamCanvasSession } from "@/services/team-canvas-session";
 import { prepareTeamStoryboardImport, submitTeamStoryboardImport, type TeamStoryboardImportPlan } from "@/services/team-storyboard-import";
 
+import "./team-storyboard-import-dialog.css";
+
 export type TeamStoryboardImportDialogProps = {
     session: TeamCanvasSession;
     projectId: string;
@@ -151,31 +153,41 @@ export function TeamStoryboardImportDialog({ session, projectId, defaults, acces
                         <strong className="text-sm font-medium">{plan.title}</strong>
                         <Button size="small" disabled={busy} onClick={() => { setPlan(undefined); setError(""); }}>返回修改</Button>
                     </div>
-                    <table className="w-full border-collapse text-left text-[13px] leading-5">
-                        <thead className="text-[var(--user-ink-muted)]">
-                            <tr><th scope="col">PART / 原镜号</th><th scope="col">分镜时长</th><th scope="col">视频输出</th><th scope="col">参考图</th></tr>
+                    <table className="team-storyboard-preview text-left text-[13px] leading-5" role="table">
+                        <thead className="text-muted-foreground" role="rowgroup">
+                            <tr role="row">
+                                <th scope="col" role="columnheader">PART / <span className="whitespace-nowrap">原镜号</span></th>
+                                <th scope="col" role="columnheader">分镜时长</th>
+                                <th scope="col" role="columnheader">视频输出</th>
+                                <th scope="col" role="columnheader" className="max-[540px]:sr-only">参考图</th>
+                            </tr>
                         </thead>
-                        <tbody>
+                        <tbody role="rowgroup">
                             {plan.parts.map(({ part, references }, index) => {
                                 const missing = references.filter(reference => "issue" in reference);
                                 const existing = references.filter(reference => "image" in reference).length;
                                 const upload = references.filter(reference => "file" in reference).length;
                                 const codes = references.filter(reference => !("issue" in reference)).map(reference => reference.code);
-                                return <tr key={part.part} className="border-t border-[var(--user-border)] align-top">
-                                    <td className="py-2 pr-3">
-                                        <div className="font-medium">{part.part}</div>
-                                        <div className="break-words text-[var(--user-ink-muted)]">{part.shots}</div>
+                                return <tr key={part.part} role="row">
+                                    <td role="cell">
+                                        <div className="font-medium leading-6">{part.part}</div>
+                                        <div className="text-muted-foreground">{part.shots}</div>
                                     </td>
-                                    <td className="py-2 pr-3 tabular-nums">{part.duration} 秒</td>
-                                    <td className="py-2 pr-3">
-                                        <InputNumber aria-label={part.part + " 视频输出时长"} size="small" className="w-20"
+                                    <td role="cell" className="whitespace-nowrap leading-6 tabular-nums">{part.duration} 秒</td>
+                                    <td role="cell">
+                                        <InputNumber aria-label={part.part + " 视频输出时长"} size="small" className="w-full"
                                             min={1} max={60} step={1} suffix="秒" disabled={busy}
                                             value={part.outputDuration ?? part.duration} onChange={value => updateOutput(index, value)} />
                                     </td>
-                                    <td className="py-2">
-                                        {existing} 张已匹配{upload ? "，" + upload + " 张待上传" : ""}
-                                        {codes.length ? <div className="break-words text-[var(--user-ink-muted)]">{codes.join("、")}</div> : null}
-                                        {missing.map(reference => "issue" in reference ? <div key={reference.code} className="text-[var(--user-ink-muted)]">{reference.code} · {reference.issue}</div> : null)}
+                                    <td role="cell" className="team-storyboard-preview-references">
+                                        <div className="flex flex-wrap items-baseline gap-x-2 leading-6">
+                                            <span className="hidden font-medium max-[540px]:inline" aria-hidden="true">参考图</span>
+                                            <span>{existing} 张已匹配{upload ? "，" + upload + " 张待上传" : ""}</span>
+                                        </div>
+                                        {codes.length ? <div className="flex flex-wrap gap-x-1 text-muted-foreground">
+                                            {codes.map((code, index) => <span key={code}>{code}{index < codes.length - 1 ? "、" : ""}</span>)}
+                                        </div> : null}
+                                        {missing.map(reference => "issue" in reference ? <div key={reference.code} className="text-muted-foreground">{reference.code} · {reference.issue}</div> : null)}
                                     </td>
                                 </tr>;
                             })}

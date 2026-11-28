@@ -1,4 +1,5 @@
 import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
+import { layoutGridSplitCells } from "@/lib/canvas/canvas-grid-split";
 import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
 import { createCanvasNode, createStoryboardRow } from "@/lib/canvas/canvas-project-domain";
 import { bindingForConnectedNode, reconcileStoryboardTargetConnections } from "@/lib/canvas/canvas-storyboard-materializer";
@@ -27,14 +28,24 @@ export type StoryboardImportDocument = {
     connections: CanvasConnection[];
 };
 
+function placeImportGrid(nodes: CanvasNodeData[], origin: { x: number; y: number }, columns: number, gap: number) {
+    const positions = layoutGridSplitCells(origin, nodes.map(({ width, height }, index) => ({
+        row: Math.floor(index / columns), column: index % columns, width, height,
+    })), gap);
+    let right = origin.x;
+    nodes.forEach((node, index) => {
+        node.position = positions[index];
+        right = Math.max(right, node.position.x + node.width);
+    });
+    return right;
+}
+
 export function buildStoryboardImportDocument(
     id: string,
     title: string,
     parts: StoryboardDocumentPart[],
     settings: StoryboardVideoSettings,
 ): StoryboardImportDocument {
-    const imageSpec = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
-    const videoSpec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
     const scriptSpec = NODE_DEFAULT_SIZE[CanvasNodeType.Script];
     const script = createCanvasNode(CanvasNodeType.Script, {
         x: 64 + scriptSpec.width / 2, y: 64 + scriptSpec.height / 2,
@@ -42,7 +53,6 @@ export function buildStoryboardImportDocument(
     script.id = id + "-script";
     script.title = "PART 分镜";
     script.height = storyboardNodeHeight(parts.length);
-    const startVideoX = script.position.x + script.width + 128;
     const images = new Map<string, CanvasNodeData>();
     const videos: CanvasNodeData[] = [];
     let connections: CanvasConnection[] = [];
@@ -51,28 +61,18 @@ export function buildStoryboardImportDocument(
             const existing = images.get(image.assetId);
             if (existing) return existing;
             const imageIndex = images.size;
-            const node = createCanvasNode(CanvasNodeType.Image, {
-                x: startVideoX + 3 * (videoSpec.width + 64) + 100 + (imageIndex % 4) * (imageSpec.width + 32) + imageSpec.width / 2,
-                y: 64 + Math.floor(imageIndex / 4) * (imageSpec.height + 60) + imageSpec.height / 2,
-            }, {
+            const node = createCanvasNode(CanvasNodeType.Image, { x: 0, y: 0 }, {
                 status: "success", assetId: image.assetId, content: teamResourceFileUrl(image.resourceId, apiBaseURL),
                 storageKey: "resource:" + image.resourceId, mimeType: image.mimeType,
                 naturalWidth: image.width, naturalHeight: image.height,
             });
             node.id = id + "-image-" + (imageIndex + 1);
             node.title = image.title;
-            const size = image.width && image.height ? fitNodeSize(
-                image.width, image.height, imageSpec.width, imageSpec.height,
-                Math.min(imageSpec.width, imageSpec.height) / 2, Math.min(imageSpec.width, imageSpec.height) / 2,
-            ) : null;
-            const sized = size ? { ...node, ...size } : node;
+            const sized = image.width && image.height ? { ...node, ...fitNodeSize(image.width, image.height) } : node;
             images.set(image.assetId, sized);
             return sized;
         });
-        const video = createCanvasNode(CanvasNodeType.Video, {
-            x: startVideoX + (index % 3) * (videoSpec.width + 64) + videoSpec.width / 2,
-            y: 64 + Math.floor(index / 3) * (videoSpec.height + 100) + videoSpec.height / 2,
-        }, {
+        const video = createCanvasNode(CanvasNodeType.Video, { x: 0, y: 0 }, {
             model: settings.model || undefined, size: settings.size, vquality: settings.resolution,
             status: "idle", generationMode: "video", workflowKind: "shot",
             seconds: String(part.outputDuration ?? part.duration), shotIndex: index + 1,
@@ -99,5 +99,9 @@ export function buildStoryboardImportDocument(
         ...script.metadata,
         storyboard: { rows, visibleColumns: ["shotNumber", "durationSeconds", "videoMotionPrompt", "dialogue", "assets"], referenceNodeIds: [] },
     };
-    return { id, title, revision: 0, nodes: [script, ...videos, ...images.values()], connections };
+    const references = Array.from(images.values());
+    const startVideoX = script.position.x + script.width + 128;
+    const videoRight = placeImportGrid(videos, { x: startVideoX, y: script.position.y }, 3, 96);
+    placeImportGrid(references, { x: videoRight + 100, y: script.position.y }, 4, 60);
+    return { id, title, revision: 0, nodes: [script, ...videos, ...references], connections };
 }

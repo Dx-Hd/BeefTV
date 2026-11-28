@@ -219,7 +219,7 @@ export function CanvasTopBar({
     return (
         <>
             <div className="canvas-topbar pointer-events-none absolute inset-x-0 top-0 z-[var(--z-toolbar)] flex h-[var(--canvas-topbar-h)] items-center justify-between px-2 sm:px-2">
-                <div className="pointer-events-none flex items-center gap-2">
+                <div className="pointer-events-none flex min-w-0 items-center gap-2">
                 <div className="canvas-topbar-cluster canvas-topbar-project-cluster pointer-events-auto flex min-w-0 items-center gap-2" style={dockStyle}>
                     <Dropdown
                             trigger={["click"]}
@@ -283,8 +283,8 @@ export function CanvasTopBar({
                             />
                         ) : (
                             <div className="canvas-topbar-title-row flex min-w-0 items-center gap-0.5">
-                                <button type="button" className="min-w-0 flex-1 truncate text-left text-base font-semibold tracking-normal transition-opacity hover:opacity-75" onClick={readOnly ? undefined : onStartTitleEditing} title={readOnly ? title : "点击修改画布名称"}>
-                                    {title}
+                                <button type="button" className="min-w-0 flex-1 text-left text-base font-semibold tracking-normal transition-opacity hover:opacity-75" onClick={readOnly ? undefined : onStartTitleEditing} title={readOnly ? title : "点击修改画布名称"}>
+                                    <span className="block truncate" title={title}>{title}</span>
                                 </button>
                                 {!readOnly ? <CanvasTopBarTooltip label="重命名画布">
                                     <button
@@ -399,7 +399,7 @@ export function CanvasTopBar({
                         )}
                     >
                         <button type="button" className="canvas-topbar-canvas-switch canvas-topbar-action inline-flex h-7 min-w-0 max-w-[120px] items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-sm opacity-75 hover:opacity-100" style={{ color: theme.node.text }} aria-label="切换画布" title={currentCanvasLabel}>
-                            <span className="min-w-0 truncate">{currentCanvasLabel}</span>{canvasMenuOpen ? <ChevronUp className="size-3.5 shrink-0" /> : <ChevronDown className="size-3.5 shrink-0" />}
+                            <span className="canvas-topbar-canvas-switch-label min-w-0 truncate">{currentCanvasLabel}</span>{canvasMenuOpen ? <ChevronUp className="size-3.5 shrink-0" /> : <ChevronDown className="size-3.5 shrink-0" />}
                         </button>
                     </Dropdown>
                     <span className="canvas-topbar-sync-status shrink-0 [&_svg]:size-4">{syncStatus}</span>

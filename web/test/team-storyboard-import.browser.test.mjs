@@ -13,6 +13,7 @@ const acceptanceFile = process.env.STORYBOARD_IMPORT_ACCEPTANCE;
 const acceptance = acceptanceFile ? JSON.parse(readFileSync(acceptanceFile, "utf8")) : undefined;
 const modelKey = acceptance?.modelKey || "fixture::video";
 const narrow = process.env.STORYBOARD_IMPORT_NARROW === "1";
+const ratio = narrow ? "9:16" : "16:9";
 
 function xmlText(value) {
     return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -174,6 +175,11 @@ test("团队画布从 Excel 创建一集分镜，按原顺序关联参考图并�
                 if (await exitFocus.isVisible()) await exitFocus.click();
                 const closeAssistant = frame.getByRole("button", { name: "关闭 Agent", exact: true });
                 if (await closeAssistant.isVisible()) await closeAssistant.click();
+                const toolbar = await frame.locator(".canvas-topbar").boundingBox();
+                for (const name of ["工作流", "Agent", "版本记录"]) {
+                    const button = await frame.locator(".canvas-topbar-tools-cluster").getByRole("button", { name, exact: true }).boundingBox();
+                    assert.ok(button && button.x >= toolbar.x && button.x + button.width <= toolbar.x + toolbar.width, name);
+                }
             }
             await frame.getByRole("button", { name: "打开画布菜单" }).click();
             await frame.getByRole("menuitem", { name: "导入分镜表" }).click();
@@ -185,6 +191,7 @@ test("团队画布从 Excel 创建一集分镜，按原顺序关联参考图并�
                 await dialog.locator('input[type="file"]').nth(2).setInputFiles({ name: "S001-00.png", mimeType: "image/png", buffer: imageBytes });
             }
             await dialog.getByRole("combobox", { name: "视频模型" }).selectOption(modelKey);
+            await dialog.getByRole("combobox", { name: "画幅" }).selectOption(ratio);
             await dialog.getByRole("combobox", { name: "分辨率" }).selectOption("720p");
             await dialog.getByRole("button", { name: "预览匹配" }).click();
             await dialog.getByText("第02集 · 分镜（9 个 PART）", { exact: true }).waitFor();
@@ -192,6 +199,19 @@ test("团队画布从 Excel 创建一集分镜，按原顺序关联参考图并�
             return dialog;
         };
         const dialog = await openPreview();
+        const rowGeometry = await dialog.getByRole("table").evaluate(table => {
+            const headers = [...table.querySelectorAll("thead th")].slice(0, 3);
+            const cells = [...table.querySelectorAll("tbody tr:first-child td")];
+            const bounds = cell => cell.getBoundingClientRect();
+            return {
+                columnOffsets: headers.map((header, index) => bounds(header).left - bounds(cells[index]).left),
+                headerHeights: headers.map(header => bounds(header).height),
+                referencesOnNextLine: bounds(cells[3]).top > bounds(cells[0]).top,
+            };
+        });
+        assert.deepEqual(rowGeometry.columnOffsets, [0, 0, 0]);
+        assert.equal(new Set(rowGeometry.headerHeights).size, 1);
+        assert.equal(rowGeometry.referencesOnNextLine, narrow);
         if (!acceptance) {
             await dialog.getByText("R001-00 · 待确认", { exact: true }).waitFor();
             await dialog.getByText("D009-00 · 素材 ID 与当前团队库不符或不唯一", { exact: true }).waitFor();
@@ -216,7 +236,16 @@ test("团队画布从 Excel 创建一集分镜，按原顺序关联参考图并�
         assert.deepEqual(rows.map(row => [row.sourceShotNumbers, row.videoMotionPrompt, row.durationSeconds, row.dialogue, row.plotDescription]),
             parts.map(part => [part.shots, part.prompt, part.duration, part.dialogue, part.plot]));
         assert.deepEqual(videos.map(node => node.metadata.composerContent), parts.map(part => part.prompt));
-        assert.deepEqual(videos.map(node => [node.metadata.model, node.metadata.size, node.metadata.vquality]), parts.map(() => [modelKey, "16:9", "720p"]));
+        assert.deepEqual(videos.map(node => [node.metadata.model, node.metadata.size, node.metadata.vquality]), parts.map(() => [modelKey, ratio, "720p"]));
+        assert.equal(videos[0].position.x, videos[3].position.x);
+        assert.equal(videos[0].position.y, videos[2].position.y);
+        for (const [index, a] of saved.nodes.entries()) {
+            for (const b of saved.nodes.slice(index + 1)) {
+                const separated = a.position.x + a.width <= b.position.x || b.position.x + b.width <= a.position.x
+                    || a.position.y + a.height <= b.position.y || b.position.y + b.height <= a.position.y;
+                assert.ok(separated, a.id + " 与 " + b.id + " 重叠");
+            }
+        }
         assert.equal(videos[8].metadata.seconds, "9");
         const referenceIds = videos.map(video => saved.connections.filter(edge => edge.toNodeId === video.id && edge.relation === "storyboard-asset-reference")
             .map(edge => saved.nodes.find(node => node.id === edge.fromNodeId).metadata.assetId));

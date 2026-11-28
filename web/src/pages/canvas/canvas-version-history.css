@@ -23,11 +23,11 @@
     }
 }
 @container (max-width: 650px) {
-    .canvas-topbar-project-picker {
-        display: none !important;
-    }
     .canvas-topbar-project-cluster {
-        max-width: calc(100% - 230px);
+        max-width: min(360px, 100%);
+    }
+    .canvas-topbar-tools-cluster {
+        flex-shrink: 0;
     }
     .canvas-topbar {
         gap: 8px;
@@ -37,6 +37,14 @@
         display: none;
     }
     .canvas-topbar-project-context {
+        display: none;
+    }
+}
+@container (max-width: 480px) {
+    .canvas-topbar-project-cluster {
+        gap: 4px;
+    }
+    .canvas-topbar-canvas-switch-label {
         display: none;
     }
 }
