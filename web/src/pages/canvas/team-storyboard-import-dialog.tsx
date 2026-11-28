@@ -1,4 +1,4 @@
-import { Alert, Button, InputNumber, Select } from "antd";
+import { Alert, Button, InputNumber } from "antd";
 import { useEffect, useRef, useState } from "react";
 
 import { AppModal } from "@/components/ui/product/app-modal";
@@ -20,6 +20,24 @@ export type TeamStoryboardImportDialogProps = {
 };
 
 const fieldClass = "flex min-w-0 flex-col gap-1.5 text-[13px] leading-5";
+
+function ImportChoice({ label, value, options, placeholder, disabled, onChange }: {
+    label: string;
+    value?: string;
+    options: { value: string; label?: string }[];
+    placeholder?: string;
+    disabled: boolean;
+    onChange: (value: string) => void;
+}) {
+    return <label className={fieldClass}>
+        {label}
+        <select aria-label={label} disabled={disabled} value={value ?? ""} onChange={event => onChange(event.target.value)}
+            className="h-8 w-full min-w-0 rounded-md border border-[var(--user-border)] bg-background px-2 text-foreground focus-visible:outline-2 focus-visible:outline-offset-1">
+            {placeholder ? <option value="">{placeholder}</option> : null}
+            {options.map(option => <option key={option.value} value={option.value}>{option.label ?? option.value}</option>)}
+        </select>
+    </label>;
+}
 
 export function TeamStoryboardImportDialog({ session, projectId, defaults, access, onClose, onComplete }: TeamStoryboardImportDialogProps) {
     const [workbook, setWorkbook] = useState<StoryboardSheet[]>([]);
@@ -170,17 +188,12 @@ export function TeamStoryboardImportDialog({ session, projectId, defaults, acces
                         <input type="file" accept=".xlsx" disabled={busy} onChange={event => selectWorkbook(event.target.files?.[0])} />
                         {workbookName ? <span className="break-words text-xs text-[var(--user-ink-muted)]">{workbookName}</span> : null}
                     </label>
-                    {sheets.length > 1 ? <label className={fieldClass}>
-                        工作表
-                        <Select aria-label="工作表" value={sheetName} disabled={busy}
-                            options={sheets.map(item => ({ label: item.name, value: item.name }))}
-                            onChange={name => selectSheet(sheets.find(item => item.name === name))} />
-                    </label> : null}
-                    {sheet && sheet.episodes.length > 1 ? <label className={fieldClass}>
-                        剧集
-                        <Select aria-label="剧集" placeholder="选择一集" value={episodeKey} disabled={busy}
-                            options={sheet.episodes.map(item => ({ label: item.label, value: item.key }))} onChange={setEpisodeKey} />
-                    </label> : null}
+                    {sheets.length > 1 ? <ImportChoice label="工作表" value={sheetName} disabled={busy}
+                        options={sheets.map(item => ({ value: item.name }))}
+                        onChange={name => selectSheet(sheets.find(item => item.name === name))} /> : null}
+                    {sheet && sheet.episodes.length > 1 ? <ImportChoice label="剧集" placeholder="选择一集" value={episodeKey} disabled={busy}
+                        options={sheet.episodes.map(item => ({ label: item.label, value: item.key }))}
+                        onChange={value => setEpisodeKey(value || undefined)} /> : null}
                     <label className={fieldClass}>
                         素材清单（可选 .xlsx）
                         <input type="file" accept=".xlsx" disabled={busy} onChange={event => setAssetFile(event.target.files?.[0])} />
@@ -192,22 +205,13 @@ export function TeamStoryboardImportDialog({ session, projectId, defaults, acces
                     </label>
                     {images.length ? <div className="flex items-center gap-2 text-xs"><span>已选择 {images.length} 张</span><Button size="small" type="text" disabled={busy} onClick={() => setImages([])}>移除参考图</Button></div> : null}
                     <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)] gap-3">
-                        <label className={fieldClass}>
-                            视频模型
-                            <Select aria-label="视频模型" placeholder="使用画布默认设置" allowClear disabled={busy}
-                                value={selectedModel?.modelKey} onChange={model => setSettings(old => ({ ...old, model: model || "" }))}
-                                options={models.map(model => ({ label: model.displayName, value: model.modelKey }))} />
-                        </label>
-                        <label className={fieldClass}>
-                            画幅
-                            <Select aria-label="画幅" value={size} disabled={busy} options={ratios.map(value => ({ value }))}
-                                onChange={next => setSettings(old => ({ ...old, size: next }))} />
-                        </label>
-                        <label className={fieldClass}>
-                            分辨率
-                            <Select aria-label="分辨率" value={resolution} disabled={busy} options={resolutions.map(value => ({ value }))}
-                                onChange={next => setSettings(old => ({ ...old, resolution: next }))} />
-                        </label>
+                        <ImportChoice label="视频模型" placeholder="使用画布默认设置" disabled={busy}
+                            value={selectedModel?.modelKey} onChange={model => setSettings(old => ({ ...old, model }))}
+                            options={models.map(model => ({ label: model.displayName, value: model.modelKey }))} />
+                        <ImportChoice label="画幅" value={size} disabled={busy} options={ratios.map(value => ({ value }))}
+                            onChange={next => setSettings(old => ({ ...old, size: next }))} />
+                        <ImportChoice label="分辨率" value={resolution} disabled={busy} options={resolutions.map(value => ({ value }))}
+                            onChange={next => setSettings(old => ({ ...old, resolution: next }))} />
                     </div>
                 </>}
             </div>

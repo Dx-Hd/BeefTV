@@ -12,6 +12,7 @@ const sourceId = "storyboard-source";
 const acceptanceFile = process.env.STORYBOARD_IMPORT_ACCEPTANCE;
 const acceptance = acceptanceFile ? JSON.parse(readFileSync(acceptanceFile, "utf8")) : undefined;
 const modelKey = acceptance?.modelKey || "fixture::video";
+const narrow = process.env.STORYBOARD_IMPORT_NARROW === "1";
 
 function xmlText(value) {
     return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -61,7 +62,11 @@ const assetFile = workbook("素材清单样表.xlsx", "按PART核对", [
 
 test("团队画布从 Excel 创建一集分镜，按原顺序关联参考图并去重", { skip: !origin, timeout: 150000 }, async () => {
     const browser = await chromium.launch({ headless: true });
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const context = await browser.newContext({
+        viewport: narrow ? { width: 390, height: 844 } : { width: 1280, height: 900 },
+        colorScheme: narrow ? "light" : "dark",
+    });
+    if (narrow) await context.addInitScript(() => localStorage.setItem("infinite-canvas:theme_store", JSON.stringify({ state: { theme: "light", preference: "light" }, version: 0 })));
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
     const member = { id: "editor", teamId: "storyboard-team", login: "fixture", displayName: "测试编辑", role: "editor", active: true };
@@ -164,20 +169,23 @@ test("团队画布从 Excel 创建一集分镜，按原顺序关联参考图并�
         const frame = page.frameLocator('iframe[title="团队画布"]');
         const openPreview = async () => {
             await frame.locator("[data-canvas-editor]").waitFor();
+            if (narrow) {
+                const exitFocus = frame.getByRole("button", { name: "退出专注模式", exact: true });
+                if (await exitFocus.isVisible()) await exitFocus.click();
+                const closeAssistant = frame.getByRole("button", { name: "关闭 Agent", exact: true });
+                if (await closeAssistant.isVisible()) await closeAssistant.click();
+            }
             await frame.getByRole("button", { name: "打开画布菜单" }).click();
             await frame.getByRole("menuitem", { name: "导入分镜表" }).click();
             const dialog = frame.getByRole("dialog", { name: "导入分镜表" });
             await dialog.locator('input[type="file"]').nth(0).setInputFiles(scriptFile);
             if (!acceptance) {
-                await dialog.getByRole("combobox", { name: "剧集" }).click();
-                await frame.getByText("第02集", { exact: true }).filter({ visible: true }).click();
+                await dialog.getByRole("combobox", { name: "剧集" }).selectOption({ label: "第02集" });
                 await dialog.locator('input[type="file"]').nth(1).setInputFiles(assetFile);
                 await dialog.locator('input[type="file"]').nth(2).setInputFiles({ name: "S001-00.png", mimeType: "image/png", buffer: imageBytes });
             }
-            await dialog.getByRole("combobox", { name: "视频模型" }).click();
-            await frame.locator(".ant-select-dropdown").getByText("试验视频模型", { exact: true }).filter({ visible: true }).click();
-            await dialog.getByRole("combobox", { name: "分辨率" }).click();
-            await frame.locator(".ant-select-dropdown").getByText("720p", { exact: true }).filter({ visible: true }).click();
+            await dialog.getByRole("combobox", { name: "视频模型" }).selectOption(modelKey);
+            await dialog.getByRole("combobox", { name: "分辨率" }).selectOption("720p");
             await dialog.getByRole("button", { name: "预览匹配" }).click();
             await dialog.getByText("第02集 · 分镜（9 个 PART）", { exact: true }).waitFor();
             if (!acceptance) await dialog.getByRole("spinbutton", { name: "PART09 视频输出时长" }).fill("9");
