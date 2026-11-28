@@ -6,6 +6,10 @@
 
 ## 1. 网络拓扑与安全边界
 
+Linux amd64 云端构建需在 Linux 上运行。将 `BEEFTV_NODE_RUNTIME` 指向解压后的官方 Linux x64 Node 发行目录，版本与 `scripts/package-agent-host.mjs` 中的 `NODE_VERSION` 一致，再运行 `deploy/cloud/build-linux-release.sh`。部署时保留与服务端可执行文件同目录的 `agent-host/`，其中包含助手入口、依赖和专用 Node 运行时。
+
+验收时进入团队画布打开助手，确认对话列表和历史可以读取。助手的模型下拉框使用团队文本模型目录，模型配置和文本积分定价必须包含同一个兼容文本模型。
+
 | 组件 | 绑定地址 | 公网是否开放 | 用途与说明 |
 | :--- | :--- | :--- | :--- |
 | Nginx HTTPS | `0.0.0.0:80 / 443` | **是**（80 跳转 443） | 唯一公网 Web/API 入口，配置见 [`nginx-beeftv.conf`](./nginx-beeftv.conf) |

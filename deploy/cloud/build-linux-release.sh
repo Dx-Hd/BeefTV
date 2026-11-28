@@ -28,6 +28,7 @@ fi
 
 command -v go >/dev/null 2>&1 || { echo "go compiler not found" >&2; exit 1; }
 command -v bun >/dev/null 2>&1 || { echo "bun not found" >&2; exit 1; }
+bun "${ROOT_DIR}/scripts/package-agent-host.mjs" linux/amd64 --verify-runtime
 
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}/bin" "${OUT_DIR}/web" "${OUT_DIR}/official-plugins" "${OUT_DIR}/deploy/cloud"
@@ -53,6 +54,7 @@ mkdir -p "${OUT_DIR}/bin" "${OUT_DIR}/web" "${OUT_DIR}/official-plugins" "${OUT_
 chmod 755 "${OUT_DIR}/bin/beeftv-server"
 
 cp -Rp "${ROOT_DIR}/deploy/cloud/." "${OUT_DIR}/deploy/cloud/"
+bun "${ROOT_DIR}/scripts/package-agent-host.mjs" linux/amd64 "${OUT_DIR}/bin/agent-host"
 printf '%s\n' "${COMMIT_SHA}" > "${OUT_DIR}/COMMIT.txt"
 
 (
