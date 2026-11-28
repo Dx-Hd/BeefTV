@@ -9,6 +9,7 @@ import { UpscalePointRatesSection } from "./upscale-point-rates-section";
 import { getAudioPointRates, getImagePointRates, getPointRates, getTextPointRates, saveAudioPointRates, saveImagePointRates, savePointRates, saveTextPointRates, type AudioPointRate, type ImagePointRate, type PointRate, type PointRates, type TextPointRate } from "@/services/api/point-rates";
 import { ApiError } from "@/services/api/request";
 import { channelModelProfile, decodeChannelModel, modelOptionLabel, useEffectiveConfig } from "@/stores/use-config-store";
+import "./point-rates-pane.css";
 
 function usePointRateConflict(busy: boolean) {
     const { modal } = App.useApp();
@@ -155,14 +156,14 @@ export function PointRatesPane() {
         }
     };
 
-    return <div className="settings-pane">
+    return <div className="settings-pane point-rates-pane">
         <PageHeader title="积分定价" />
         <div className="settings-section space-y-4">
             <Alert type="info" showIcon title="团队图片、视频和配音按已配置定价预留积分；个人画布显示积分预估。" />
             {error ? <Alert type="error" showIcon title={error} action={<Button disabled={loading || saving} onClick={reload}>重新加载</Button>} /> : null}
             {notice}
             <div className="flex flex-wrap items-end gap-3">
-                <label className="min-w-56 flex-1 space-y-2 text-sm">
+                <label className="flex-1 basis-56 space-y-2 text-sm">
                     <span>选择视频模型</span>
                     <Select aria-label="选择视频模型" className="w-full" showSearch optionFilterProp="label" value={referenceModel} options={models} placeholder="选择要配置的模型" disabled={loading || saving || !!error} onChange={setReferenceModel} />
                 </label>

@@ -279,7 +279,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenModels }: Channel
             <PageHeader
                 title={hosted ? "全局模型渠道" : localMode ? "本地模型渠道" : "个人渠道"}
                 actions={(
-                    <div className="settings-pane-header-actions flex w-full gap-2 sm:w-auto sm:shrink-0">
+                    <div className="settings-pane-header-actions flex w-full max-w-full flex-wrap gap-2 sm:w-auto sm:shrink-0">
                     {onOpenDiagnostics ? <Button className="h-10 flex-1 sm:h-8 sm:flex-none" icon={<Bug className="size-4" />} onClick={onOpenDiagnostics}>问题诊断</Button> : null}
                     <Button className="h-10 flex-1 sm:h-8 sm:flex-none" icon={<RefreshCw className="size-4" />} loading={loadingChannelIds.includes("all")} disabled={loadingChannelIds.some((id) => id !== "all") || !userChannels.some(channel => !isTopazUpscaleChannel(channel))} onClick={() => void refreshAllModels()}>
                         拉取全部渠道模型

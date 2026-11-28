@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { App, Button, Input, Switch } from "antd";
 import { FolderOpen } from "lucide-react";
 import { getAutoDownloadGeneratedMedia, setAutoDownloadGeneratedMedia } from "@/lib/auto-download-preference";
@@ -15,11 +15,13 @@ import { saveRemoteUserDataNow } from "@/services/local-workspace-sync";
 import { recordDiagnosticEvent } from "@/services/diagnostics/client-diagnostics";
 import { startOperation } from "@/stores/use-operation-progress";
 import { createTransferSampler } from "@/lib/operation-progress";
+import "./storage-settings-pane.css";
 
 const size = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 
 export function StorageSettingsPane() {
     const { message, modal } = App.useApp();
+    const canvasLimitId = useId();
     const binding = getDesktopAppBinding();
     const hasNativeStorage = Boolean(binding?.StorageSettings && binding.MigrateStorage);
     const [usage, setUsage] = useState<DesktopStorageUsage>();
@@ -185,7 +187,7 @@ export function StorageSettingsPane() {
                     />
                 </div>
             </section>
-            <section className="settings-section storage-settings-block space-y-4" aria-label="画布容量设置">
+            <section className="settings-section storage-settings-block storage-canvas-limit space-y-4" aria-label="画布容量设置">
                 <div className="settings-pane-header">
                     <div className="min-w-0">
                         <h2>画布容量设置</h2>
@@ -194,12 +196,12 @@ export function StorageSettingsPane() {
                 <p className="text-sm leading-6 text-foreground/60">
                     当前生效上限：{savedCanvasLimit === 0 ? "不限制" : `${savedCanvasLimit} MB`}（默认 {DEFAULT_CANVAS_DOCUMENT_LIMIT_MB} MB，填 0 表示不限制）。长剧多集或大图资产项目可按需自由调大，无需删节点腾空间。
                 </p>
-                <label className="flex min-w-0 flex-wrap items-center gap-2">
-                    <span className="shrink-0 text-sm">单画布容量上限（MB）：</span>
-                    <div className="flex min-w-0 flex-1 flex-wrap gap-2">
+                <div className="storage-canvas-limit-field">
+                    <label className="text-sm" htmlFor={canvasLimitId}>单画布容量上限（MB）</label>
+                    <div className="storage-canvas-limit-controls">
                         <Input
-                            className="min-w-0 flex-1"
-                            aria-label="单画布容量上限（MB）"
+                            id={canvasLimitId}
+                            className="min-w-0"
                             inputMode="numeric"
                             value={canvasLimitInput}
                             onChange={(event) => setCanvasLimitInput(event.target.value)}
@@ -213,7 +215,7 @@ export function StorageSettingsPane() {
                             不限制
                         </Button>
                     </div>
-                </label>
+                </div>
                 {canvasLimitError ? (
                     <p role="alert" className="text-sm text-destructive break-words">
                         {canvasLimitError}

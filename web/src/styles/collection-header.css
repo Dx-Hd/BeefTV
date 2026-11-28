@@ -42,13 +42,16 @@
 }
 
 .collection-header .assets-kind-tabs {
+    flex-wrap: wrap;
     gap: 8px;
+    overflow-x: visible;
 }
 
 .collection-header .assets-kind-row {
     display: flex;
     min-width: 0;
     min-height: 36px;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 16px;
@@ -100,16 +103,11 @@
         padding-block: 10px;
     }
 
-    .collection-header .app-page-header-main {
-        padding-inline-start: 32px;
-    }
-
     .collection-header .assets-header-action-buttons {
         height: auto;
     }
 
     .collection-header .assets-kind-row {
-        flex-wrap: wrap;
         gap: 12px;
     }
 }

@@ -1,0 +1,15 @@
+.point-rates-pane label:has(> :is(.ant-select, .ant-input, .ant-input-number)) {
+    display: grid;
+    min-inline-size: 0;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    color: var(--user-ink, var(--foreground));
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 18px;
+}
+
+.point-rates-pane label > :is(.ant-select, .ant-input, .ant-input-number) {
+    inline-size: 100%;
+    min-inline-size: 0;
+}

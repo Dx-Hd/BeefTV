@@ -1,0 +1,18 @@
+@media (max-width: 1023px) {
+    .app-workspace-stage[data-mobile-menu] .app-section-page .app-section-page-header .app-page-header-main {
+        padding-inline-start: 12px;
+    }
+}
+
+@media (max-width: 720px) {
+    .app-workspace-stage[data-mobile-menu] .app-section-page .app-section-page-header .app-page-header-main {
+        padding-inline-start: 32px;
+        min-block-size: 32px;
+    }
+}
+
+@media (max-width: 639px) {
+    .app-workspace-stage[data-mobile-menu] .app-section-page .app-section-page-header .app-page-header-main {
+        margin-inline-end: auto;
+    }
+}

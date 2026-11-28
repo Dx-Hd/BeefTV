@@ -107,7 +107,7 @@ export function AppWorkspaceShell({ children }: { children: ReactNode }) {
                         </aside>
                     ) : null}
 
-                    <div className="app-workspace-stage relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                    <div className="app-workspace-stage relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" data-mobile-menu={hideChrome ? undefined : ""}>
                         {!hideChrome && !mobileSidebarExpanded ? (
                             <button type="button" className="app-workspace-mobile-menu app-workspace-topbar-icon-button app-workspace-floating-menu" aria-label="展开侧栏" onClick={toggleSidebar}>
                                 <PanelLeftOpen className="size-4" strokeWidth={1.7} />

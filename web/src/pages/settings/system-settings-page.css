@@ -1,0 +1,11 @@
+.system-settings-page .system-settings-topbar .app-section-page-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max-content;
+    align-items: center;
+}
+
+@media (max-width: 720px) {
+    .system-settings-page .settings-pane .app-section-page-header {
+        align-items: flex-start;
+    }
+}

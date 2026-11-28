@@ -10,6 +10,7 @@ import { normalizeConfigSnapshot, useConfigStore } from "@/stores/use-config-sto
 import { ChannelSettingsPane } from "./channel-settings-pane";
 import { PointRatesPane } from "./point-rates-pane";
 import "@/styles/workspace-product.css";
+import "./system-settings-page.css";
 
 const workspaceTheme = getWorkspaceAntThemeConfig();
 
@@ -43,20 +44,26 @@ export default function SystemSettingsPage() {
 
     return <ConfigProvider theme={workspaceTheme}>
         <main className="app-user-workspace app-product-workspace flex h-dvh flex-col overflow-hidden text-foreground">
-            <PageHeader title="系统配置" actions={<Button href="/team">返回团队空间</Button>} />
-            <nav aria-label="系统配置" className="app-section-page-content flex shrink-0 flex-wrap gap-2 py-2">
-                {sections.map(item => (
-                    <Button key={item} href={systemSettingsHref(item)} aria-current={section === item ? "page" : undefined}>
-                        {systemSettingsTitles[item]}
-                    </Button>
-                ))}
-            </nav>
-            <div className="app-workspace-scroll app-section-page-content min-h-0 flex-1 overflow-y-auto">
-                {!allowed ? <Alert type="warning" showIcon title="当前账号无权访问此项系统配置" />
-                    : error ? <Alert type="error" showIcon title={error} action={<Button onClick={() => window.location.reload()}>重新加载</Button>} />
-                    : !ready ? <WorkspaceRouteLoader label="正在加载系统模型配置" />
-                    : section === "points" ? <PointRatesPane />
-                    : <div className="settings-pane"><ChannelSettingsPane /></div>}
+            <div className="app-section-page system-settings-page min-h-0 flex-1">
+                <div className="app-section-page-content flex h-full min-h-0 min-w-0 flex-col">
+                    <div className="system-settings-topbar shrink-0">
+                        <PageHeader title="系统配置" actions={<Button href="/team">返回团队空间</Button>} />
+                    </div>
+                    <nav aria-label="系统配置" className="flex shrink-0 flex-wrap gap-2 pb-2">
+                        {sections.map(item => (
+                            <Button key={item} href={systemSettingsHref(item)} aria-current={section === item ? "page" : undefined}>
+                                {systemSettingsTitles[item]}
+                            </Button>
+                        ))}
+                    </nav>
+                    <div className="app-workspace-scroll min-h-0 min-w-0 flex-1 overflow-y-auto">
+                        {!allowed ? <Alert type="warning" showIcon title="当前账号无权访问此项系统配置" />
+                            : error ? <Alert type="error" showIcon title={error} action={<Button onClick={() => window.location.reload()}>重新加载</Button>} />
+                            : !ready ? <WorkspaceRouteLoader label="正在加载系统模型配置" />
+                            : section === "points" ? <PointRatesPane />
+                            : <div className="settings-pane"><ChannelSettingsPane /></div>}
+                    </div>
+                </div>
             </div>
         </main>
     </ConfigProvider>;

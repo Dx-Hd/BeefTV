@@ -1,0 +1,36 @@
+.storage-settings-block.storage-canvas-limit {
+    container-name: storage-canvas-limit;
+    container-type: inline-size;
+}
+
+.storage-canvas-limit .storage-canvas-limit-field,
+.storage-canvas-limit .storage-canvas-limit-controls {
+    display: grid;
+    min-inline-size: 0;
+    align-items: center;
+    gap: 8px;
+}
+
+.storage-canvas-limit .storage-canvas-limit-field {
+    grid-template-columns: max-content minmax(0, 1fr);
+}
+
+.storage-canvas-limit .storage-canvas-limit-controls {
+    grid-template-columns: minmax(0, 1fr) max-content max-content;
+}
+
+@container storage-canvas-limit (max-width: 480px) {
+    .storage-canvas-limit .storage-canvas-limit-field {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+@container storage-canvas-limit (max-width: 300px) {
+    .storage-canvas-limit .storage-canvas-limit-controls {
+        grid-template-columns: max-content max-content minmax(0, 1fr);
+    }
+
+    .storage-canvas-limit .storage-canvas-limit-controls > input {
+        grid-column: 1 / -1;
+    }
+}

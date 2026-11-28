@@ -64,7 +64,6 @@
 .product-icon-button:focus-visible, .canvas-collection-open:focus-visible { outline: 2px solid var(--user-accent); }
 
 /* LibTV 项目库：工具栏与网格保持同一条内容基线，项目卡片优先于大段说明。 */
-.app-user-workspace .studio-collection-page.lib-tv-project-page > div { width: 100%; max-width: none; margin-inline: 0; padding: 0 40px 40px; }
 .libtv-project-actions, .libtv-project-subbar, .libtv-project-subbar-actions { display: flex; align-items: center; gap: 10px; }
 .libtv-project-back { display: inline-flex; height: 32px; flex-shrink: 0; align-items: center; justify-content: center; gap: 4px; border: 0; border-radius: 8px; padding: 0 12px; background: transparent; color: var(--user-ink); cursor: pointer; font-size: 13px; line-height: 20px; transition: background var(--user-motion); }
 .libtv-project-back:hover { background: color-mix(in srgb, var(--user-ink) 8%, transparent); }
@@ -1416,19 +1415,13 @@
     line-height: 18px;
 }
 
-.app-product-workspace .generation-history-page .app-section-page-content .assets-library-hero > .app-section-page-header {
-    min-height: 64px;
-    height: 64px;
-    padding: 0;
-}
-
 .app-product-workspace .app-section-page .app-section-page-header .app-page-header-main {
     min-width: 0;
     align-items: center;
     gap: 8px;
 }
 
-.app-product-workspace .app-section-page .app-section-page-header > div:last-child {
+.app-product-workspace .app-section-page .app-section-page-header .app-page-header-actions {
     min-width: 0;
     gap: 8px;
 }
@@ -1474,12 +1467,7 @@
         margin-left: 0;
     }
 
-    .app-product-workspace .generation-history-page .app-section-page-content .assets-library-hero > .app-section-page-header {
-        height: auto;
-        min-height: 64px;
-    }
-
-    .app-product-workspace .app-section-page .app-section-page-header > div:last-child {
+    .app-product-workspace .app-section-page .app-section-page-header .app-page-header-actions {
         width: 100%;
         justify-content: flex-start;
     }
