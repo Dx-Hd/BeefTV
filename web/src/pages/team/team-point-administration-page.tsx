@@ -1,4 +1,5 @@
 import { Alert, Button, InputNumber, Select } from "antd";
+import { ChevronRight } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { TeamPointLedger } from "./team-point-ledger";
@@ -37,9 +38,9 @@ export function TeamPointAdministrationPage({ account }: { account: TeamAccountS
         <header className="team-member-header"><h1>团队积分</h1><Button href="/team">返回团队空间</Button></header>
         <div className="team-member-content">
             {!account.user.isSuperAdmin ? <Alert type="warning" showIcon title="仅最高权限账号可以管理团队积分" /> : <>
-                <div className="team-member-actions">
+                <div className="team-points-team-controls">
                     <label htmlFor="point-admin-team">团队</label>
-                    <Select id="point-admin-team" aria-label="选择团队" className="min-w-48" loading={!teams && !error} disabled={busy || !teams?.length}
+                    <Select id="point-admin-team" aria-label="选择团队" loading={!teams && !error} disabled={busy || !teams?.length}
                         value={selected?.id} placeholder="选择团队" options={teams?.map(t => ({ value: t.id, label: t.name }))}
                         onChange={id => { setTeamId(id); const url = new URL(window.location.href); url.searchParams.set("team", id); window.history.replaceState(null, "", url); }} />
                     <Button disabled={busy} onClick={() => setRefresh(n => n + 1)}>刷新</Button>
@@ -120,7 +121,7 @@ function TeamPointDetails({ accountId, canOpenCanvas, team, refresh, reload, bus
             {!pending && amount !== null && Number.isSafeInteger(amount) && amount > 0 && <p aria-live="polite" aria-label="发放预览">{Number.isSafeInteger(view.account.balance + amount)
                 ? `向「${team.name}」发放 ${amount} 积分，团队余额从 ${view.account.balance} 变为 ${view.account.balance + amount}。`
                 : "发放后余额将超过允许的范围。"}</p>}
-            <form className="team-member-actions" onSubmit={event => { event.preventDefault(); grant(); }}>
+            <form className="team-points-grant-controls" onSubmit={event => { event.preventDefault(); grant(); }}>
                 <label htmlFor="team-grant-amount">发放数量</label>
                 <InputNumber id="team-grant-amount" aria-label="发放数量" min={1} max={Number.MAX_SAFE_INTEGER} precision={0} value={amount} disabled={disabled || !journalReady || !!pending} onChange={setAmount} />
                 <Button type="primary" htmlType="submit" disabled={disabled || !journalReady || !amount || !Number.isSafeInteger(amount) || amount < 1 || (!pending && !Number.isSafeInteger(view.account.balance + amount))}>{pending ? "核对并重试" : "发放积分"}</Button>
@@ -131,9 +132,15 @@ function TeamPointDetails({ accountId, canOpenCanvas, team, refresh, reload, bus
             <h2>成员使用上限</h2>
             {view.members.length ? <ul className="team-points-members">{view.members.map(member => {
                 const item = usage.get(member.id);
-                return <li key={member.id}><strong>{member.displayName}</strong><span className="team-member-muted">{member.login}</span>
-                    {item && <><span>{formatTeamPointUsage(item)}</span><MemberLimitEditor name={member.displayName} usage={item} busy={disabled} onSave={value => setLimit(item, value)} /></>}
-                </li>;
+                const identity = <><strong>{member.displayName}</strong><span className="team-member-muted">{member.login}</span></>;
+                return <li key={member.id}>{item ? (
+                    <MemberLimitEditor name={member.displayName} usage={item} busy={disabled} onSave={value => setLimit(item, value)}
+                        summary={<>
+                            {identity}
+                            <span>{formatTeamPointUsage(item)}</span>
+                            <span className="team-points-member-action"><ChevronRight size={14} aria-hidden="true" />管理积分上限</span>
+                        </>} />
+                ) : <div className="team-points-member-heading">{identity}</div>}</li>;
             })}</ul> : <p className="team-member-muted">这个团队还没有成员。</p>}
         </section>
         <TeamPointLedger accountId={accountId} team={team} members={view.members} canOpenCanvas={canOpenCanvas} busy={busy} setBusy={setBusy} refresh={refresh} onChanged={reload} />

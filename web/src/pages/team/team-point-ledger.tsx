@@ -124,11 +124,11 @@ export function TeamPointLedger({ accountId, team, members, canOpenCanvas, refre
         <section className="team-member-card team-member-form" aria-label="积分流水">
             <h2>积分流水</h2>
             <div className="team-points-filters">
-                <label>
+                <label className="team-points-date-filter">
                     开始日期
                     <Input type="date" aria-label="开始日期" value={filters.start} onChange={(e) => filter({ start: e.target.value })} />
                 </label>
-                <label>
+                <label className="team-points-date-filter">
                     结束日期
                     <Input type="date" aria-label="结束日期" value={filters.end} onChange={(e) => filter({ end: e.target.value })} />
                 </label>
@@ -182,8 +182,10 @@ export function TeamPointLedger({ accountId, team, members, canOpenCanvas, refre
                                     {e.note && <span>{e.note}</span>}
                                 </div>
                                 <time dateTime={e.createdAt}>{new Date(e.createdAt).toLocaleString()}</time>
-                                <span>操作人 {e.actorName}</span>
-                                <span>{e.memberName && `成员 ${e.memberName}`}</span>
+                                <div className="team-points-ledger-people">
+                                    <span>操作人 {e.actorName}</span>
+                                    <span>{e.memberName && `成员 ${e.memberName}`}</span>
+                                </div>
                                 <div className="team-points-ledger-actions">
                                     {e.kind === "grant" && (
                                         <Button size="small" disabled={busy || !!pending || !journalReady} onClick={() => startCorrection(e)}>
@@ -217,7 +219,7 @@ export function TeamPointLedger({ accountId, team, members, canOpenCanvas, refre
                 footer={null}
             >
                 {original && (
-                    <div className="team-member-form">
+                    <div className="team-member-form team-points-dialog-content">
                         <p>
                             团队「{team.name}」原单发放 {original.amount} 积分，当前计入 {original.effectiveTotal} 积分。
                         </p>
@@ -249,7 +251,7 @@ export function TeamPointLedger({ accountId, team, members, canOpenCanvas, refre
             </AppModal>
             <AppModal title="画布任务" open={!!task} footer={null} onCancel={() => setTask(undefined)}>
                 {task && (
-                    <div className="team-member-form">
+                    <div className="team-member-form team-points-dialog-content">
                         <p>画布 {task.canvasTitle || task.canvasId}</p>
                         <p>画布编号 {task.canvasId}</p>
                         <p>节点 {task.nodeId}</p>
