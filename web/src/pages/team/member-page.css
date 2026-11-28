@@ -126,11 +126,26 @@
     .team-canvas-board { height: 360px; }
 }
 .team-member-card--wide { grid-column: 1 / -1; }
-.team-member-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.team-member-page .team-member-section-head { container-type: inline-size; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .team-member-section-head h2 { display: inline-flex; align-items: center; gap: 8px; }
 .team-member-count { display: inline-flex; min-width: 22px; height: 22px; padding: 0 7px; align-items: center; justify-content: center; border-radius: 999px; background: color-mix(in srgb, var(--primary) 14%, transparent); color: var(--user-ink, var(--foreground)); font-size: 12px; font-variant-numeric: tabular-nums; }
-.team-member-section-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.team-member-search { width: min(100%, 200px); }
+.team-member-page .team-member-section-controls { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.team-member-page .team-member-search { width: 200px; min-width: 0; }
+.team-member-page .team-member-section-create {
+    display: grid;
+    grid-template-columns: 220px max-content;
+    align-items: center;
+    gap: 8px;
+}
+@container (max-width: 540px) {
+    .team-member-page .team-member-section-controls {
+        display: grid;
+        width: 100%;
+        grid-template-columns: minmax(0, 1fr);
+    }
+    .team-member-page .team-member-search { width: 100%; }
+    .team-member-page .team-member-section-create { grid-template-columns: minmax(0, 1fr) max-content; }
+}
 .team-member-filter-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .team-member-filter-pill { display: inline-flex; align-items: center; height: 28px; padding: 0 11px; border: 1px solid var(--user-border, var(--border)); border-radius: 999px; background: transparent; color: var(--user-ink-muted, var(--muted-foreground)); font-size: 12px; line-height: 1; cursor: pointer; transition: border-color 150ms ease, background 150ms ease, color 150ms ease; }
 .team-member-filter-pill:hover { color: var(--user-ink, var(--foreground)); border-color: color-mix(in srgb, var(--user-ink, var(--foreground)) 26%, transparent); }

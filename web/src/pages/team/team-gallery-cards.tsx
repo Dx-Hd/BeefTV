@@ -198,7 +198,6 @@ export function TeamProjectsGallery({
                 <div className="team-member-section-controls">
                     <Input
                         allowClear
-                        size="small"
                         className="team-member-search"
                         aria-label="搜索团队项目"
                         placeholder="搜索项目..."
@@ -207,10 +206,9 @@ export function TeamProjectsGallery({
                         onChange={(event) => onKeywordChange(event.target.value)}
                     />
                     {editable ? (
-                        <div className="team-member-actions">
+                        <div className="team-member-section-create">
                             <Input
                                 aria-label="新项目名称"
-                                className="team-member-group-name"
                                 placeholder="新项目名称"
                                 value={projectName}
                                 maxLength={80}
@@ -359,7 +357,6 @@ export function TeamCanvasesGallery({
                 <div className="team-member-section-controls">
                     <Input
                         allowClear
-                        size="small"
                         className="team-member-search"
                         aria-label="搜索团队画布"
                         placeholder="搜索画布..."
@@ -368,10 +365,9 @@ export function TeamCanvasesGallery({
                         onChange={(event) => onKeywordChange(event.target.value)}
                     />
                     {editable ? (
-                        <div className="team-member-actions">
+                        <div className="team-member-section-create">
                             <Input
                                 aria-label="新画布名称"
-                                className="team-member-group-name"
                                 placeholder="新画布名称"
                                 value={canvasName}
                                 maxLength={120}
