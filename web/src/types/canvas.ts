@@ -113,6 +113,8 @@ export type StoryboardCharacterReference = {
 export type StoryboardRow = {
     id: string;
     shotNumber: number;
+    sourcePart?: string;
+    sourceShotNumbers?: string;
     durationSeconds: number;
     plotDescription: string;
     dialogue: string;

@@ -4,6 +4,7 @@ import { acquireTeamDrawingExportGuard, type TeamDrawingExportGuard } from "@/li
 import { onStorageNamespaceChange } from "@/lib/user-scope";
 import { ApiError } from "@/services/api/request";
 import type { TeamCanvas } from "@/services/api/team-member";
+import type { StoryboardVideoSettings } from "@/lib/canvas/storyboard-import-document";
 import { acknowledgeTeamCanvasCopy, confirmTeamCanvasSaved, duplicateTeamCanvasProject, listTeamCanvasProjects, renameTeamCanvasProject, switchTeamCanvasProject, type TeamCanvasEditorAccess, type TeamCanvasMenuItem } from "@/services/team-canvas-management";
 import { clearTeamCanvasCreationIntent, createTeamCanvasRequest, teamCanvasCreationIntent } from "./use-team-canvas-creation";
 import { deleteOtherTeamCanvas, prepareTeamCanvasDelete, type TeamCanvasDeleteTarget } from "@/services/team-canvas-delete";
@@ -18,7 +19,7 @@ function requestHostSwitch(session: TeamCanvasSession, document: TeamCanvas) {
     window.parent.postMessage({ type: "dxtv-team-canvas-switch", fromCanvasId: session.canvasId, canvasId: document.id }, window.location.origin);
 }
 
-export function useTeamCanvasManagement(session: TeamCanvasSession | undefined, readOnly: boolean, access: TeamCanvasEditorAccess) {
+export function useTeamCanvasManagement(session: TeamCanvasSession | undefined, readOnly: boolean, access: TeamCanvasEditorAccess, projectId: string, defaults: StoryboardVideoSettings) {
     const [canvases, setCanvases] = useState<TeamCanvasMenuItem[]>([]);
     const [listLoading, setListLoading] = useState(false);
     const [listError, setListError] = useState("");
@@ -320,5 +321,15 @@ export function useTeamCanvasManagement(session: TeamCanvasSession | undefined, 
 
     const clearFeedback = useCallback(() => { setFeedback(undefined); setListError(""); }, []);
 
-    return { canvases, listLoading, listError, feedback, clearFeedback, busy, refresh, createCanvas, switchCanvas, duplicateCanvas, renameCanvas, requestDeleteCanvas, confirmDeleteCanvas, pendingDeletion, cancelDeleteCanvas: () => setPendingDeletion(undefined), exportCanvases, importCanvases, repeatImport, cancelRepeatImport: () => setRepeatImport(undefined) };
+    const importProps = session && !readOnly ? {
+        onImportTeamCanvases: importCanvases,
+        repeatTeamImport: Boolean(repeatImport),
+        onConfirmRepeatTeamImport: () => { if (repeatImport) void importCanvases(repeatImport.archive, repeatImport); },
+        onCancelRepeatTeamImport: () => setRepeatImport(undefined),
+        storyboardImport: {
+            session, projectId, defaults, access,
+            onComplete: ({ id }: { id: string }) => { if (id !== session.canvasId) void switchCanvas(id); },
+        },
+    } : {};
+    return { canvases, listLoading, listError, feedback, clearFeedback, busy, refresh, createCanvas, switchCanvas, duplicateCanvas, renameCanvas, requestDeleteCanvas, confirmDeleteCanvas, pendingDeletion, cancelDeleteCanvas: () => setPendingDeletion(undefined), exportCanvases, importProps };
 }

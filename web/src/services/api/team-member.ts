@@ -97,7 +97,7 @@ export const teamProjects = (session: string, signal?: AbortSignal) => http.get<
 export const createTeamProject = (session: string, name: string) => http.post<TeamProject>("/team/projects", { name }, config(session));
 export const renameTeamProject = (session: string, id: string, name: string, revision: number) => http.patch(`/team/projects/${encodeURIComponent(id)}`, { name, revision }, config(session));
 export const deleteTeamProject = (session: string, id: string, revision: number) => http.delete(`/team/projects/${encodeURIComponent(id)}`, { ...config(session), params: { revision } });
-export const assignTeamCanvasProject = (session: string, canvasId: string, projectId: string, revision: number) => http.put<TeamCanvas>(`/team/canvases/${encodeURIComponent(canvasId)}/project`, { projectId, revision }, config(session));
+export const assignTeamCanvasProject = (session: string, canvasId: string, projectId: string, revision: number, signal?: AbortSignal) => http.put<TeamCanvas>(`/team/canvases/${encodeURIComponent(canvasId)}/project`, { projectId, revision }, config(session, signal));
 export const teamCanvases = (session: string, signal?: AbortSignal) => http.get<TeamCanvas[]>("/team/canvases", config(session, signal));
 export const teamCanvas = (session: string, id: string, signal?: AbortSignal) => http.get<TeamCanvas>(`/team/canvases/${encodeURIComponent(id)}`, config(session, signal));
 export const teamCanvasRevision = (session: string, id: string, signal?: AbortSignal) => http.get<{ revision: number }>(`/team/canvases/${encodeURIComponent(id)}/revision`, config(session, signal));
@@ -105,9 +105,9 @@ export const deleteTeamCanvas = (session: string, id: string, revision: number) 
 export const createTeamCanvas = (session: string, id: string, title: string) => http.post("/team/canvases", { document: { id, title, revision: 0, nodes: [], connections: [] } }, config(session));
 export const saveTeamCanvas = (session: string, id: string, revision: number, document: { title: string; nodes: CanvasNodeData[]; connections: CanvasConnection[] }) => http.put<{ document: TeamCanvas }>(`/team/canvases/${encodeURIComponent(id)}`, { revision, document }, { ...config(session), timeout: 180_000 });
 export const teamAssets = (session: string, signal?: AbortSignal) => http.get<TeamAsset[]>("/team/assets", config(session, signal));
-export const teamAsset = (session: string, id: string) => http.get<TeamAsset>(`/team/assets/${encodeURIComponent(id)}`, config(session));
+export const teamAsset = (session: string, id: string, signal?: AbortSignal) => http.get<TeamAsset>(`/team/assets/${encodeURIComponent(id)}`, config(session, signal));
 export const teamMedia = (session: string, signal?: AbortSignal) => http.get<TeamMedia[]>("/team/resources", config(session, signal));
-export const createTeamAsset = (session: string, document: unknown) => http.post("/team/assets", { document }, config(session));
+export const createTeamAsset = (session: string, document: unknown, signal?: AbortSignal) => http.post("/team/assets", { document }, config(session, signal));
 export const editTeamAsset = (session: string, asset: TeamAsset, title: string, content?: string) => http.patch<TeamAsset>(`/team/assets/${encodeURIComponent(asset.id)}`, { revision: asset.teamRevision, title, ...(content === undefined ? {} : { content }) }, config(session));
 export const memberRoster = (session: string, signal?: AbortSignal) => http.get<TeamMember[]>("/team/members", config(session, signal));
 export const memberGroups = (session: string, signal?: AbortSignal) => http.get<{ groups: TeamGroup[]; members: TeamGroupLink[] }>("/team/groups", config(session, signal));
@@ -120,7 +120,7 @@ export const memberDeleteGroup = (session: string, groupId: string) => http.dele
 export const memberSetGroup = (session: string, groupId: string, memberId: string, present: boolean) => http.put(`/team/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`, { present }, config(session));
 export const memberUpdate = (session: string, id: string, change: { role?: TeamRole; active?: boolean }) => http.patch(`/team/members/${encodeURIComponent(id)}`, change, config(session));
 
-export async function uploadTeamMedia(session: string, file: File, operationId: string) {
+export async function uploadTeamMedia(session: string, file: File, operationId: string, signal?: AbortSignal) {
     const kind = file.type.startsWith("image/") ? "image" : file.type.startsWith("video/") ? "video" : file.type.startsWith("audio/") ? "audio" : "file";
     const metadata = await probeMediaMetadata(file);
     const data = new FormData();
@@ -129,7 +129,7 @@ export async function uploadTeamMedia(session: string, file: File, operationId: 
     if (metadata?.width) data.append("width", String(metadata.width));
     if (metadata?.height) data.append("height", String(metadata.height));
     if (metadata?.durationMs) data.append("durationMs", String(metadata.durationMs));
-    const options = config(session);
+    const options = config(session, signal);
     return http.post<TeamMedia>("/team/resources", data, { ...options, headers: { ...options.headers, "X-Idempotency-Key": operationId }, timeout: 180_000 });
 }
 

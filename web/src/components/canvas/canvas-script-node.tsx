@@ -139,6 +139,8 @@ export function CanvasScriptNodeContent({
     const firstFrameVideoSupported = firstFrameVideoSupportedProp ?? teamSelectedVideoSupportsFirstFrame(getTeamCanvasSession(), buildGenerationConfig(effectiveConfig, undefined, "video").model);
     const simpleMode = workspaceMode === "simple";
     const rows = node.metadata?.storyboard?.rows || [];
+    const hasOriginalShots = rows.some(row => row.sourceShotNumbers);
+    const gridTemplate = hasOriginalShots ? SCRIPT_GRID_TEMPLATE.replace("64px", "120px") : SCRIPT_GRID_TEMPLATE;
     const [selectedContent, setSelectedContent] = useState<{ nodeId: string; column: StoryboardContentColumn } | null>(null);
     const contentColumn = selectedContent?.nodeId === node.id ? selectedContent.column : storyboardContentColumn(rows);
     const [prompt, setPrompt] = useState(node.metadata?.composerContent || "");
@@ -335,9 +337,9 @@ export function CanvasScriptNodeContent({
                 </Modal>
             ) : null}
             <StoryboardMiniPipeline pipeline={pipeline} theme={theme} rows={rows} />
-            <div className="storyboard-header-gutter grid h-9 shrink-0 items-center border-b text-xs font-semibold" style={{ borderColor: theme.node.stroke, color: theme.node.muted, gridTemplateColumns: SCRIPT_GRID_TEMPLATE }}>
+            <div className="storyboard-header-gutter grid h-9 shrink-0 items-center border-b text-xs font-semibold" style={{ borderColor: theme.node.stroke, color: theme.node.muted, gridTemplateColumns: gridTemplate }}>
                 <HeaderCell borderColor={theme.node.stroke} align="center">
-                    序号
+                    {hasOriginalShots ? "PART / 原镜号" : "序号"}
                 </HeaderCell>
                 <HeaderCell borderColor={theme.node.stroke} align="center">时长</HeaderCell>
                 <HeaderCell borderColor={theme.node.stroke}>
@@ -371,10 +373,10 @@ export function CanvasScriptNodeContent({
             >
                 {rows.length ? (
                     rows.map((row) => (
-                        <div key={row.id} className="relative grid border-b" style={{ height: STORYBOARD_ROW_HEIGHT, borderColor: theme.node.stroke, gridTemplateColumns: SCRIPT_GRID_TEMPLATE }}>
+                        <div key={row.id} className="relative grid border-b" style={{ height: STORYBOARD_ROW_HEIGHT, borderColor: theme.node.stroke, gridTemplateColumns: gridTemplate }}>
                             <div className="flex flex-col items-center justify-center gap-0.5 border-r tabular-nums" style={{ color: theme.node.muted, borderColor: theme.node.stroke }}>
                                 <div className="flex items-center gap-0.5">
-                                    <span className="text-sm">{row.shotNumber}</span>
+                                    <span className="text-sm">{row.sourcePart || row.shotNumber}</span>
                                     {!readOnly ? <Dropdown
                                         trigger={["click"]}
                                         menu={{ items: [{ key: "delete", label: "删除镜头", icon: <Trash2 className="size-3.5" />, danger: true, disabled: rows.length <= 1, onClick: () => onRemoveRow(row.id) }] }}
@@ -391,7 +393,9 @@ export function CanvasScriptNodeContent({
                                         </button>
                                     </Dropdown> : null}
                                 </div>
-                                {batchItemByRowId.get(row.id) ? (
+                                {row.sourceShotNumbers ? (
+                                    <span className="block max-w-full truncate px-1 text-xs leading-[18px]" title={row.sourceShotNumbers}>{row.sourceShotNumbers}</span>
+                                ) : batchItemByRowId.get(row.id) ? (
                                     <span className="max-w-14 truncate text-[var(--fs-micro)] leading-3" title={generationBatchItemLabel(batchItemByRowId.get(row.id)!)}>
                                         {generationBatchItemLabel(batchItemByRowId.get(row.id)!)}
                                     </span>
@@ -740,14 +744,14 @@ export function CanvasScriptEditor({
     const columns: ColumnsType<StoryboardRow> = columnOptions
         .filter((option) => visibleColumns.includes(option.value))
         .map((option) => ({
-            title: option.label,
+            title: option.value === "shotNumber" && rows.some(row => row.sourceShotNumbers) ? "PART / 原镜号" : option.label,
             dataIndex: option.value,
             key: option.value,
-            width: option.value === "shotNumber" ? 72 : option.value === "durationSeconds" ? 100 : option.value === "assets" ? 220 : option.value === "plotDescription" || option.value === "dialogue" || option.value === "timeBeats" || option.value.endsWith("Prompt") ? 260 : 170,
+            width: option.value === "shotNumber" ? (rows.some(row => row.sourceShotNumbers) ? 156 : 72) : option.value === "durationSeconds" ? 100 : option.value === "assets" ? 220 : option.value === "plotDescription" || option.value === "dialogue" || option.value === "timeBeats" || option.value.endsWith("Prompt") ? 260 : 170,
             fixed: option.value === "shotNumber" ? ("left" as const) : undefined,
             render: (_: unknown, row: StoryboardRow) =>
                 option.value === "shotNumber" ? (
-                    <span className="font-semibold">{row.shotNumber}</span>
+                    <div><span className="font-medium">{row.sourcePart || row.shotNumber}</span>{row.sourceShotNumbers ? <div className="break-words">{row.sourceShotNumbers}</div> : null}</div>
                 ) : option.value === "durationSeconds" ? (
                     <InputNumber className="w-full" min={1} max={60} value={row.durationSeconds} suffix="s" onChange={(value) => updateRow(row.id, { durationSeconds: Number(value) || 1 })} />
                 ) : option.value === "assets" ? (

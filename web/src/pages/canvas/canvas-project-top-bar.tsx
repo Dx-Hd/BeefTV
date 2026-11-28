@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Check, ChevronDown, ChevronUp, Clapperboard, CloudUpload, Columns2, CopyPlus, Focus, FolderKanban, Gauge, History, Home, LayoutGrid, MoreHorizontal, Pencil, Plus, Redo2, Save, Search, Sparkles, Trash2, Undo2, Upload, Workflow, X } from "lucide-react";
 import { App, Button, Dropdown, Tooltip } from "antd";
@@ -17,6 +17,9 @@ import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useCanvasThemeStore } from "@/stores/canvas/use-canvas-theme-store";
 import type { CanvasMediaPerformanceMode } from "@/types/canvas";
+import type { TeamStoryboardImportDialogProps } from "./team-storyboard-import-dialog";
+
+const TeamStoryboardImportDialog = lazy(() => import("./team-storyboard-import-dialog").then(module => ({ default: module.TeamStoryboardImportDialog })));
 
 type CanvasTopBarProps = {
     workspaceView: "workflow" | "storyboard";
@@ -48,6 +51,7 @@ type CanvasTopBarProps = {
     onDeleteProject?: () => void;
     onExportTeamCanvases?: (scope: "all" | "current") => void | Promise<void>;
     onImportTeamCanvases?: (file: File) => void | Promise<void>;
+    storyboardImport?: Omit<TeamStoryboardImportDialogProps, "onClose">;
     repeatTeamImport?: boolean;
     onConfirmRepeatTeamImport?: () => void;
     onCancelRepeatTeamImport?: () => void;
@@ -102,6 +106,7 @@ export function CanvasTopBar({
     onDeleteProject,
     onExportTeamCanvases,
     onImportTeamCanvases,
+    storyboardImport,
     repeatTeamImport,
     onConfirmRepeatTeamImport,
     onCancelRepeatTeamImport,
@@ -134,6 +139,7 @@ export function CanvasTopBar({
     const renameCanvasInputRef = useRef<HTMLInputElement>(null);
     const teamImportInputRef = useRef<HTMLInputElement>(null);
     const [teamImportOpen, setTeamImportOpen] = useState(false);
+    const [storyboardImportOpen, setStoryboardImportOpen] = useState(false);
     const [renameCanvas, setRenameCanvas] = useState<{ id: string; title: string } | null>(null);
     const [canvasMenuOpen, setCanvasMenuOpen] = useState(false);
     const [canvasActionMenuId, setCanvasActionMenuId] = useState<string | null>(null);
@@ -235,6 +241,7 @@ export function CanvasTopBar({
                                     { type: "divider" },
                                     ...(!readOnly && !teamMode ? [{ key: "new", label: <Link to="/canvas?mode=new">创建新项目</Link> }] : []),
                                     ...(teamMode && !readOnly && onImportTeamCanvases ? [{ key: "import-team", label: "导入画布", onClick: () => setTeamImportOpen(true) }] : []),
+                                    ...(teamMode && !readOnly && storyboardImport ? [{ key: "import-storyboard", label: "导入分镜表", onClick: () => setStoryboardImportOpen(true) }] : []),
                                     ...(currentCanvasId ? teamMode ? [
                                         ...(onExportTeamCanvases ? [
                                             { key: "export-project", label: "导出全部画布", onClick: () => void onExportTeamCanvases("all") },
@@ -508,6 +515,15 @@ export function CanvasTopBar({
                     </CanvasTopBarTooltip>
                 </div>
             </div>
+            {storyboardImportOpen && storyboardImport && !readOnly ? <Suspense fallback={null}>
+                <TeamStoryboardImportDialog key={storyboardImport.session.canvasId} {...storyboardImport}
+                    onClose={() => setStoryboardImportOpen(false)}
+                    onComplete={(result) => {
+                        setStoryboardImportOpen(false);
+                        message.success(result.existed ? "已找到这份分镜对应的画布" : "分镜已导入");
+                        storyboardImport.onComplete(result);
+                    }} />
+            </Suspense> : null}
             {teamMode && !readOnly && onImportTeamCanvases ? <>
                 <input ref={teamImportInputRef} type="file" accept=".zip,application/zip" hidden onChange={(event) => {
                     const file = event.currentTarget.files?.[0];

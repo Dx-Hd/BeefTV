@@ -358,7 +358,7 @@ function InfiniteCanvasPage() {
         deleteCurrentProject,
     });
     const teamCanvasAccess = useMemo(() => ({ save: () => saveCanvasProject(), readLive: readLiveCanvasContent }), [readLiveCanvasContent, saveCanvasProject]);
-    const teamCanvases = useTeamCanvasManagement(teamSession, readOnly, teamCanvasAccess);
+    const teamCanvases = useTeamCanvasManagement(teamSession, readOnly, teamCanvasAccess, currentProject?.projectId || "", { model: effectiveConfig.videoModel, size: "16:9", resolution: effectiveConfig.vquality || "720p" });
     const versions = useCanvasVersionHistory(projectId, restoreCanvasProjectVersion, currentProject, readOnly);
     const internalAssistantEnabled = !isEmbeddedRuntime();
     // 画布右侧只有一个栏位：助手和版本记录互斥，谁被打开另一个就让位。
@@ -1375,7 +1375,7 @@ function InfiniteCanvasPage() {
                                 syncStatus={teamSession?.auth.member.role === "viewer" ? <span>团队只读 <Button type="link" size="small" disabled={!projectLoaded} onClick={() => setViewerTimelineOpen(true)}>查看时间线</Button></span> : teamSession && readOnly ? <span>团队只读</span> : <CanvasSyncStatus projectId={projectId} onLoadLatest={reloadLatestCanvasProject} onOpenVersions={openVersions} />}
                                 readOnly={readOnly}
                                 teamMode={Boolean(teamSession)} onExportTeamCanvases={teamSession ? teamCanvases.exportCanvases : undefined}
-                                {...(teamSession ? { onImportTeamCanvases: teamCanvases.importCanvases, repeatTeamImport: Boolean(teamCanvases.repeatImport), onConfirmRepeatTeamImport: () => { if (teamCanvases.repeatImport) void teamCanvases.importCanvases(teamCanvases.repeatImport.archive, teamCanvases.repeatImport); }, onCancelRepeatTeamImport: teamCanvases.cancelRepeatImport } : {})}
+                                {...teamCanvases.importProps}
                                 onDuplicateProject={teamSession ? undefined : projectMenu.duplicateCurrentProject}
                                 versionsOpen={versions.open}
                                 onToggleVersions={toggleVersions}
