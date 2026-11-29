@@ -301,6 +301,11 @@ func TestTeamGenerationAPIHidesCostsAndEnforcesScope(t *testing.T) {
 	} {
 		fixture.charge.MemberID, fixture.charge.OperationID, fixture.charge.RequestHash = receipt.Data.Charge.MemberID, "op-"+fixture.charge.ID, "fixture"
 		fixture.charge.CanvasID, fixture.charge.NodeID = "canvas", "node"
+		switch fixture.task.ID {
+		case "transport-unsent", "earlier-send", "refund-unverified", "new-route":
+			fixture.task.ProjectID = "refund-canvas"
+			fixture.charge.CanvasID, fixture.charge.NodeID = fixture.task.ProjectID, fixture.task.ID
+		}
 		if err := db.Create(&fixture.task).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -358,6 +363,65 @@ func TestTeamGenerationAPIHidesCostsAndEnforcesScope(t *testing.T) {
 			}
 		}
 	}
+	t.Run("refund projection keeps a historical canvas stable for quotes", func(t *testing.T) {
+		initial, err := workspace.CreateCanvas(editor, json.RawMessage(`{
+			"id":"refund-canvas","revision":0,"title":"历史失败","connections":[],
+			"nodes":[
+				{"id":"transport-unsent","type":"video","metadata":{
+					"model":"test::video","prompt":"scene","seconds":"15","vquality":"720p","generateAudio":false,
+					"taskId":"transport-unsent","status":"error",
+					"taskOutcome":{"phase":"failed","regenerate":"confirm","reason":"result_unrecoverable"}
+				}},
+				{"id":"earlier-send","type":"video","metadata":{"taskId":"earlier-send","status":"error"}},
+				{"id":"refund-unverified","type":"video","metadata":{"taskId":"refund-unverified","status":"error"}},
+				{"id":"new-route","type":"video","metadata":{"taskId":"new-route","status":"error"}}
+			]
+		}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := appService.RecoverIncompleteGenerationDeliveries(0); err != nil {
+			t.Fatal(err)
+		}
+		canvas := call("GET", "/api/team/canvases/refund-canvas", viewer, nil)
+		var saved struct {
+			Data struct {
+				Revision int64 `json:"revision"`
+				Nodes    []struct {
+					ID       string `json:"id"`
+					Metadata struct {
+						TaskOutcome *model.TaskOutcome `json:"taskOutcome"`
+					} `json:"metadata"`
+				} `json:"nodes"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(canvas.Body.Bytes(), &saved); err != nil || canvas.Code != http.StatusOK || saved.Data.Revision <= initial.Revision || len(saved.Data.Nodes) != 4 {
+			t.Fatalf("failure projection did not update the historical canvas: %d %s %v", canvas.Code, canvas.Body.String(), err)
+		}
+		for _, node := range saved.Data.Nodes {
+			outcome := node.Metadata.TaskOutcome
+			confirmed := node.ID == "transport-unsent"
+			if outcome == nil || (outcome.Reason == "request_not_sent_refunded") != confirmed || (confirmed && outcome.Regenerate != "confirm") {
+				t.Fatalf("unexpected proof or retry outcome on node %s: %+v", node.ID, outcome)
+			}
+		}
+		for range 2 {
+			if err := appService.RecoverIncompleteGenerationDeliveries(0); err != nil {
+				t.Fatal(err)
+			}
+			response := call("POST", "/api/team/generation/quote", editor, map[string]string{"canvasId": "refund-canvas", "nodeId": "transport-unsent"})
+			var quote struct {
+				Data team.GenerationQuote `json:"data"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &quote); err != nil || response.Code != http.StatusOK || quote.Data.CanvasRevision != saved.Data.Revision || quote.Data.Pricing.Points != 405 {
+				t.Fatalf("free quote or revision changed after background recovery: %d %s %v", response.Code, response.Body.String(), err)
+			}
+		}
+		account, err := service.PointAccount(group.ID, owner)
+		if err != nil || account.Account.Balance != balance.Account.Balance {
+			t.Fatalf("free quotes changed points: %+v %v", account, err)
+		}
+	})
 	png, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a90AAAAASUVORK5CYII=")
 	if err != nil {
 		t.Fatal(err)

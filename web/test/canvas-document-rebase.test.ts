@@ -434,6 +434,35 @@ describe("rebaseCanvasDocumentThreeWay node timestamps", () => {
         expect(rebased.project.nodes[0]?.metadata?.taskProgress).toBe(45);
     });
 
+    test("merging local failure details keeps the updated server outcome for the same task", () => {
+        const baseNode = node("video", "旧失败节点", {
+            taskId: "task-1",
+            status: "error",
+            taskStatus: "failed",
+            prompt: "原提示词",
+            taskOutcome: { phase: "failed", regenerate: "confirm", reason: "result_unrecoverable" },
+        });
+        const localNode = node("video", baseNode.title, {
+            ...baseNode.metadata,
+            nodeRole: "generator",
+            prompt: "新提示词",
+        });
+        const remoteNode = node("video", baseNode.title, {
+            ...baseNode.metadata,
+            taskOutcome: { phase: "failed", regenerate: "confirm", reason: "request_not_sent_refunded" },
+        });
+
+        const result = rebaseCanvasDocumentThreeWay({
+            base: project([baseNode], 10),
+            local: project([localNode], 10),
+            remote: project([remoteNode], 11),
+        });
+        expect(result.conflict).toBe(false);
+        expect(result.project.nodes[0]?.metadata?.taskOutcome).toEqual(remoteNode.metadata?.taskOutcome);
+        expect(result.project.nodes[0]?.metadata?.prompt).toBe("新提示词");
+        expect(result.project.nodes[0]?.metadata?.nodeRole).toBe("generator");
+    });
+
     test("canvasGenerationTaskNodes preserves array reference when running poll only changes updatedAt", () => {
         const initialTask: GenerationTask = {
             id: "task-poll-1",

@@ -72,6 +72,9 @@ func (scan *CanvasFailureScan) Run(deps CanvasFailureDeps, limit int) error {
 	var last error
 	for _, task := range tasks {
 		outcome, err := deps.Outcome(task)
+		if err == nil {
+			outcome, err = ProjectTeamRefundedOutcome(deps.Repo.DB(), task, outcome)
+		}
 		if err != nil {
 			last = err
 			continue

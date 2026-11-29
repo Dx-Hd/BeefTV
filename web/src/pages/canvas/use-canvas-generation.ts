@@ -301,11 +301,11 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                 assertCurrent();
                 const canEdit = team.auth.member.active && team.auth.member.role !== "viewer";
                 for (const result of statuses) {
-                    if (result.status !== "fulfilled") continue;
-                    const apply = (current: CanvasNodeData[]) => {
-                        const next = applyTeamUnsentRefundOutcome(current, result.value);
-                        return canEdit ? projectTeamTextNodeStatus(next, result.value) : next;
-                    };
+                    // 媒体失败结论由服务端写入画布，轮询只读取最新文档。
+                    if (result.status !== "fulfilled" || result.value.type !== "canvas_team_text") continue;
+                    const apply = (current: CanvasNodeData[]) => canEdit
+                        ? projectTeamTextNodeStatus(current, result.value)
+                        : applyTeamUnsentRefundOutcome(current, result.value);
                     const next = apply(nodesRef.current);
                     if (next !== nodesRef.current) {
                         nodesRef.current = next;

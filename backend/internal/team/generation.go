@@ -161,17 +161,12 @@ func (g *Generation) status(token, field, id string) (GenerationStatus, error) {
 	}
 	if task.RouteRun != result.Charge.RouteRun {
 		result.Outcome = &model.TaskOutcome{Phase: "retrievable", Regenerate: "blocked", Reason: "evidence_unavailable"}
-	} else if task.Status == model.TaskStatusFailed && result.Charge.Status == "refunded" && task.Outcome != nil &&
-		task.Outcome.Phase == "failed" && task.Outcome.Regenerate != "blocked" && task.Outcome.Reason != localtask.ReasonChargedResultUnrecoverable {
-		notSent, err := teamGenerationDefinitelyNotSent(g.db, result.Charge, task)
+	} else if result.Charge.Status == "refunded" && task.Outcome != nil {
+		outcome, err := localtask.ProjectTeamRefundedOutcome(g.db, *task, *task.Outcome)
 		if err != nil {
 			return result, err
 		}
-		if notSent {
-			outcome := *task.Outcome
-			outcome.Reason = "request_not_sent_refunded"
-			result.Outcome = &outcome
-		}
+		result.Outcome = &outcome
 	}
 	if task.Status == model.TaskStatusFailed {
 		result.Error = localtask.SafePersistedFailureMessage(task.Error, task.Stage)

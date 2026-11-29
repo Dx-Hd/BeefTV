@@ -273,15 +273,22 @@ function mergeCanvasNodeItem(
         (remoteItem.metadata?.status === "loading" || remoteItem.metadata?.status === "error")
     ) {
         const alignedMeta: Record<string, unknown> = { ...(remoteItem.metadata || {}) };
+        const sameTask = taskId !== "" && nodeTaskId(remoteItem) === taskId;
+        const keepRemoteOutcome = sameTask
+            && localItem.metadata?.status === "error"
+            && remoteItem.metadata?.status === "error"
+            && isPlainObject(alignedMeta.taskOutcome)
+            && equal(baseMeta.taskOutcome, localMeta.taskOutcome);
         const keysToAlign =
-            taskId &&
-            nodeTaskId(remoteItem) === taskId &&
+            sameTask &&
             localItem.metadata?.status === "loading" &&
             remoteItem.metadata?.status === "loading" &&
             localItem.metadata?.taskStatus === remoteItem.metadata?.taskStatus
                 ? IN_FLIGHT_POLL_TELEMETRY_KEYS
                 : TASK_LIFECYCLE_NON_MEDIA_KEYS;
         for (const key of keysToAlign) {
+            // 补齐本地失败详情时，同一任务未编辑的结论继续采用服务端新值。
+            if (keepRemoteOutcome && key === "taskOutcome") continue;
             if (hasDefinedProperty(localMeta, key)) {
                 alignedMeta[key] = localMeta[key];
             } else {
