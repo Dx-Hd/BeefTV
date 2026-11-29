@@ -426,6 +426,9 @@ func doBinaryWithAdmission(req *http.Request, onChunk func(string, []byte), admi
 		}()
 	}
 	observation.TransportRoute = outbound.RequestNetworkRoute(req, client.Transport)
+	if admit != nil && observation.TransportRoute == "direct" && req.URL.Scheme == "https" && req.Method == http.MethodPost && IsTeamDirectVideoPath(req.URL.Path) {
+		client.Transport = singleSendVideoTransport{next: client.Transport, trace: trace, retried: &observation.TLSHandshakeRetried}
+	}
 	resp, err := client.Do(req)
 	observation.Dispatched, observation.TransportPhase = trace.result(err)
 	if err != nil {

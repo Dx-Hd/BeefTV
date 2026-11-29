@@ -82,6 +82,7 @@ type TransportObservation struct {
 	Dispatched            bool
 	TransportPhase        string
 	TransportRoute        string
+	TLSHandshakeRetried   bool
 	HTTPStatus            int
 	DeclaredResponseBytes int64
 	ReceivedBytes         int64

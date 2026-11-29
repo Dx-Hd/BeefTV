@@ -66,6 +66,7 @@ func ObserveTransportReceipt(observation TransportObservation, repo *repository.
 		Dispatched:            observation.Dispatched,
 		TransportPhase:        observation.TransportPhase,
 		TransportRoute:        observation.TransportRoute,
+		TLSHandshakeRetried:   observation.TLSHandshakeRetried,
 		HTTPStatus:            observation.HTTPStatus,
 		DeclaredResponseBytes: observation.DeclaredResponseBytes,
 		ReceivedBytes:         observation.ReceivedBytes,

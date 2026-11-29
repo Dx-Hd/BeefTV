@@ -1,7 +1,6 @@
 package mediaattempt
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -61,7 +60,7 @@ func (s *Service) SendTeamDirectMedia(req *http.Request) (bool, []byte, string, 
 	if len(body) == 0 {
 		return true, nil, "", errTeamMediaAdmission
 	}
-	prepareTeamSingleSendBody(req, body)
+	generation.PrepareSingleSendBody(req, body)
 	current, err := s.repo.TaskForUser(task.UserID, task.ID)
 	if err != nil || current.RouteRun != task.RouteRun {
 		return true, nil, "", errTeamMediaAdmission
@@ -184,11 +183,4 @@ func isTeamDirectUnbilledRejection(err error) bool {
 	default:
 		return false
 	}
-}
-
-func prepareTeamSingleSendBody(req *http.Request, body []byte) {
-	req.Body = io.NopCloser(bytes.NewReader(body))
-	req.ContentLength = int64(len(body))
-	// A channel-supplied idempotency header does not establish a replay contract.
-	req.GetBody = nil
 }

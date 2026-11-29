@@ -474,6 +474,8 @@ BeefTV 官方算力素材上传失败时恢复原上传票据，或在生成提�
 
 请求诊断增加 `transportPhase`（`dns`、`connect`、`tls`、`request`、`response_wait`、`response`）和 `transportRoute`（`direct`、`proxy`），不记录代理地址或凭据。`dispatched` 表示已取得可发送 HTTP 请求的连接，不证明服务端已经收件；`requestBytes` 是请求体声明长度，不是实际发送量。诊断中的模型优先取任务执行快照，避免节点后来切换模型造成误判。
 
+团队视频直连提交时，若 TLS 握手被中断、尚未取得 HTTP 连接且请求体完全未读，服务端在原有时限内再握手一次。发生这次重连时，请求诊断包含 `tlsHandshakeRetried: true`。取得连接后发生的错误沿用原来的单次提交和对账流程。
+
 ## 明确不存在的端点
 
 `/auth/*`、`/admin/*`、`/payments/*`、`/wallet/*`、`/public/canvas-shares/*` 以及云存储配置端点不属于本地产品合同。

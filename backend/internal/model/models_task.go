@@ -115,6 +115,7 @@ type TaskRequestEvidence struct {
 	Dispatched            bool   `json:"dispatched"`
 	TransportPhase        string `json:"transportPhase,omitempty"`
 	TransportRoute        string `json:"transportRoute,omitempty"`
+	TLSHandshakeRetried   bool   `json:"tlsHandshakeRetried,omitempty"`
 	Attempt               int    `json:"attempt,omitempty"`
 	Outcome               string `json:"outcome"`
 	HTTPStatus            int    `json:"httpStatus,omitempty"`

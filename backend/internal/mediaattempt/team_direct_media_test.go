@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
+	"infinite-canvas/backend/internal/generation"
 )
 
 func TestTeamSingleSendBodyPreventsHTTP2TransportReplay(t *testing.T) {
@@ -99,7 +100,7 @@ func TestTeamSingleSendBodyPreventsHTTP2TransportReplay(t *testing.T) {
 			}
 			req.Header.Set("Idempotency-Key", "channel-fixture")
 			if protected {
-				prepareTeamSingleSendBody(req, body)
+				generation.PrepareSingleSendBody(req, body)
 			}
 			response, err := client.Do(req)
 			if response != nil {
