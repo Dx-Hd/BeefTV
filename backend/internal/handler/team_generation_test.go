@@ -279,19 +279,25 @@ func TestTeamGenerationAPIHidesCostsAndEnforcesScope(t *testing.T) {
 	if err != nil || balance.Account.Balance != 500 {
 		t.Fatalf("queued cancel refund: %+v %v", balance, err)
 	}
+	unrecoverable := "unrecoverable"
 	for _, fixture := range []struct {
 		task   model.Task
 		charge model.TeamGenerationCharge
 		phase  string
 		retry  string
+		reason string
 	}{
 		{model.Task{ID: "pending-result", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusFailed, Stage: "生成失败", Error: "401 unauthorized api_key=fixture-secret", ErrorCode: "auth", ProviderRequestID: "accepted-job", RouteRun: 1,
 			FailureDiagnostics: &model.TaskFailureDiagnostics{Source: "upstream_http", HTTPStatus: 401, ProviderCode: "invalid_api_key", RequestID: "fixture-request-123", Summary: "Unauthorized api_key=fixture-secret", Input: &model.TaskDiagnosticInput{PromptChars: 5}}},
-			model.TeamGenerationCharge{ID: "pending-charge", TeamID: group.ID, TaskID: "pending-result", Status: "settled", RouteRun: 1}, "retrievable", "blocked"},
-		{model.Task{ID: "unsent-result", UserID: group.ID, Type: "canvas_image", Status: model.TaskStatusFailed, Stage: "请求尚未提交", Error: "network error", RouteRun: 1}, model.TeamGenerationCharge{ID: "unsent-charge", TeamID: group.ID, TaskID: "unsent-result", Status: "refunded", RouteRun: 1}, "failed", "allowed"},
-		{model.Task{ID: "delivery-result", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusSucceeded, Stage: "delivery_timed_out", ResultJSON: `{"video":"resource:pending"}`, RouteRun: 1}, model.TeamGenerationCharge{ID: "delivery-charge", TeamID: group.ID, TaskID: "delivery-result", Status: "settled", RouteRun: 1}, "retrievable", "blocked"},
-		{model.Task{ID: "missing-result", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusSucceeded, RouteRun: 1}, model.TeamGenerationCharge{ID: "missing-charge", TeamID: group.ID, TaskID: "missing-result", Status: "settled", RouteRun: 1}, "retrievable", "blocked"},
-		{model.Task{ID: "new-route", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusFailed, Stage: "请求尚未提交", Error: "network error", RouteRun: 2}, model.TeamGenerationCharge{ID: "old-route-charge", TeamID: group.ID, TaskID: "new-route", Status: "refunded", RouteRun: 1}, "retrievable", "blocked"},
+			model.TeamGenerationCharge{ID: "pending-charge", TeamID: group.ID, TaskID: "pending-result", Status: "settled", RouteRun: 1}, "retrievable", "blocked", "provider_result_pending"},
+		{model.Task{ID: "unsent-result", UserID: group.ID, Type: "canvas_image", Status: model.TaskStatusFailed, Stage: "请求尚未提交", Error: "network error", RouteRun: 1}, model.TeamGenerationCharge{ID: "unsent-charge", TeamID: group.ID, TaskID: "unsent-result", Status: "refunded", RouteRun: 1}, "failed", "allowed", "request_not_sent_refunded"},
+		{model.Task{ID: "transport-unsent", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusFailed, Stage: "任务失败", Error: "EOF", ErrorCode: "request_not_sent", RecoveryOutcome: &unrecoverable, RouteRun: 1}, model.TeamGenerationCharge{ID: "transport-charge", TeamID: group.ID, TaskID: "transport-unsent", Kind: "video", Status: "refunded", Points: 405, RouteRun: 1}, "failed", "confirm", "request_not_sent_refunded"},
+		{model.Task{ID: "earlier-send", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusFailed, Stage: "任务失败", Error: "EOF", ErrorCode: "request_not_sent", RecoveryOutcome: &unrecoverable, RouteRun: 1}, model.TeamGenerationCharge{ID: "earlier-charge", TeamID: group.ID, TaskID: "earlier-send", Kind: "video", Status: "refunded", Points: 195, RouteRun: 1}, "failed", "confirm", "result_unrecoverable"},
+		{model.Task{ID: "refund-unverified", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusFailed, Stage: "任务失败", Error: "EOF", ErrorCode: "request_not_sent", RecoveryOutcome: &unrecoverable, RouteRun: 1}, model.TeamGenerationCharge{ID: "unverified-charge", TeamID: group.ID, TaskID: "refund-unverified", Status: "refunded", RouteRun: 1}, "failed", "confirm", "result_unrecoverable"},
+		{model.Task{ID: "charge-reserved", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusFailed, Stage: "submission_unknown", RouteRun: 1}, model.TeamGenerationCharge{ID: "reserved-charge", TeamID: group.ID, TaskID: "charge-reserved", Status: "reserved", RouteRun: 1}, "retrievable", "blocked", "provider_result_pending"},
+		{model.Task{ID: "delivery-result", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusSucceeded, Stage: "delivery_timed_out", ResultJSON: `{"video":"resource:pending"}`, RouteRun: 1}, model.TeamGenerationCharge{ID: "delivery-charge", TeamID: group.ID, TaskID: "delivery-result", Status: "settled", RouteRun: 1}, "retrievable", "blocked", ""},
+		{model.Task{ID: "missing-result", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusSucceeded, RouteRun: 1}, model.TeamGenerationCharge{ID: "missing-charge", TeamID: group.ID, TaskID: "missing-result", Status: "settled", RouteRun: 1}, "retrievable", "blocked", ""},
+		{model.Task{ID: "new-route", UserID: group.ID, Type: "canvas_video", Status: model.TaskStatusFailed, Stage: "请求尚未提交", Error: "network error", RouteRun: 2}, model.TeamGenerationCharge{ID: "old-route-charge", TeamID: group.ID, TaskID: "new-route", Status: "refunded", RouteRun: 1}, "retrievable", "blocked", "evidence_unavailable"},
 	} {
 		fixture.charge.MemberID, fixture.charge.OperationID, fixture.charge.RequestHash = receipt.Data.Charge.MemberID, "op-"+fixture.charge.ID, "fixture"
 		fixture.charge.CanvasID, fixture.charge.NodeID = "canvas", "node"
@@ -301,6 +307,20 @@ func TestTeamGenerationAPIHidesCostsAndEnforcesScope(t *testing.T) {
 		if err := db.Create(&fixture.charge).Error; err != nil {
 			t.Fatal(err)
 		}
+		if fixture.task.ID == "transport-unsent" || fixture.task.ID == "earlier-send" {
+			attempt := model.RouteAttempt{ID: fixture.task.ID + "-unsent", TaskID: fixture.task.ID, RouteRun: 1, AttemptNumber: 2, DispatchState: "submission_unknown"}
+			if err := db.Create(&attempt).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Create(&model.ImageSubmission{AttemptID: attempt.ID, TaskID: fixture.task.ID, UserID: group.ID, SendCount: 1, TeamSendState: model.TeamSendNotSent}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if fixture.task.ID == "earlier-send" {
+				if err := db.Create(&model.RouteAttempt{ID: "earlier-accepted", TaskID: fixture.task.ID, RouteRun: 1, AttemptNumber: 1, DispatchState: "accepted"}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 		for _, path := range []string{"/api/team/generation/" + fixture.charge.ID, "/api/team/generation/task/" + fixture.task.ID} {
 			response := call("GET", path, viewer, nil)
 			var decoded struct {
@@ -308,6 +328,9 @@ func TestTeamGenerationAPIHidesCostsAndEnforcesScope(t *testing.T) {
 			}
 			if err := json.Unmarshal(response.Body.Bytes(), &decoded); err != nil || response.Code != http.StatusOK || decoded.Data.Outcome == nil || decoded.Data.Outcome.Phase != fixture.phase || decoded.Data.Outcome.Regenerate != fixture.retry {
 				t.Fatalf("task outcome %s: %d %s %v", path, response.Code, response.Body.String(), err)
+			}
+			if (fixture.reason != "" && decoded.Data.Outcome.Reason != fixture.reason) || decoded.Data.Charge.Status != fixture.charge.Status {
+				t.Fatalf("task reason or points status %s: %s", path, response.Body.String())
 			}
 			if strings.Contains(response.Body.String(), "fixture-secret") || strings.Contains(response.Body.String(), "apiCost") {
 				t.Fatalf("private task data in member response: %s", response.Body.String())

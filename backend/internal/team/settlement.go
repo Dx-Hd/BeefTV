@@ -187,23 +187,9 @@ func reconcileCharge(tx *gorm.DB, charge model.TeamGenerationCharge) error {
 			}
 		case task.Status == model.TaskStatusSucceeded || billing == "settled" || usage == "completed":
 			status = "settled"
-		case task.Stage == taskruntime.StageRequestNotSent || (task.Status == model.TaskStatusCancelled && task.StartedAt == nil):
-			if task.ProviderRequestID == "" && task.ImageJobID == "" {
-				var attempts int64
-				if err := tx.Model(&model.RouteAttempt{}).Where("task_id = ? AND route_run = ? AND (dispatch_state IN ? OR provider_request_id <> '')", task.ID, task.RouteRun, []string{"accepted", "submission_unknown"}).Count(&attempts).Error; err != nil {
-					return err
-				}
-				var receipts int64
-				if err := tx.Model(&model.ApiCallLog{}).Where("task_id = ? AND user_id = ? AND request_kind = ? AND method = ?", task.ID, task.UserID, "create", "POST").Count(&receipts).Error; err != nil {
-					return err
-				}
-				if attempts == 0 && receipts == 0 {
-					status = "refunded"
-				}
-			}
 		}
-		if status == "" && task.ProviderRequestID == "" && task.ImageJobID == "" {
-			notSent, err := teamMediaDefinitelyNotSent(tx, charge)
+		if status == "" {
+			notSent, err := teamGenerationDefinitelyNotSent(tx, charge, &task)
 			if err != nil {
 				return err
 			}
@@ -225,6 +211,30 @@ func reconcileCharge(tx *gorm.DB, charge model.TeamGenerationCharge) error {
 		}
 	}
 	return finalizeCharge(tx, charge, status, "generation-"+status+":"+charge.ID, charge.MemberID, "")
+}
+
+func teamGenerationDefinitelyNotSent(tx *gorm.DB, charge model.TeamGenerationCharge, task *model.Task) (bool, error) {
+	if task.ProviderRequestID != "" || task.ImageJobID != "" {
+		return false, nil
+	}
+	if charge.Kind == "text" {
+		return generation.TeamTextDefinitelyNotSent(tx, charge)
+	}
+	if task.Status != model.TaskStatusSucceeded &&
+		(task.Stage == taskruntime.StageRequestNotSent || task.Status == model.TaskStatusCancelled && task.StartedAt == nil) {
+		var attempts int64
+		if err := tx.Model(&model.RouteAttempt{}).Where("task_id = ? AND route_run = ? AND (dispatch_state IN ? OR provider_request_id <> '')", task.ID, task.RouteRun, []string{"accepted", "submission_unknown"}).Count(&attempts).Error; err != nil {
+			return false, err
+		}
+		var receipts int64
+		if err := tx.Model(&model.ApiCallLog{}).Where("task_id = ? AND user_id = ? AND request_kind = ? AND method = ?", task.ID, task.UserID, "create", "POST").Count(&receipts).Error; err != nil {
+			return false, err
+		}
+		if attempts == 0 && receipts == 0 {
+			return true, nil
+		}
+	}
+	return teamMediaDefinitelyNotSent(tx, charge)
 }
 
 func mediaRefundBlocked(tx *gorm.DB, charge model.TeamGenerationCharge, task model.Task) (bool, error) {

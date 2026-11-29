@@ -1,5 +1,5 @@
 import { explainGenerationError, generationFailureMetadata } from "@/lib/generation-error";
-import { normalizeTaskOutcome, readTaskOutcome, taskOutcomeCopy } from "@/lib/task-outcome";
+import { normalizeTaskOutcome, readTaskOutcome, REQUEST_NOT_SENT_REFUNDED, taskOutcomeCopy } from "@/lib/task-outcome";
 import { CanvasGenerationDurableAckError } from "@/services/canvas-generation-errors";
 import type { GenerationTask } from "@/services/api/task-center";
 import type { CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
@@ -84,6 +84,7 @@ export function canvasNodeFailureExplanation(node: CanvasNodeData) {
             explicitOutcome.reason === "billing_pending" ||
             explicitOutcome.reason === "reconcile_pending";
         const useOutcomeCopy =
+            explicitOutcome.reason === REQUEST_NOT_SENT_REFUNDED ||
             isReconcileOutcome ||
             (explicitOutcome.phase === "retrievable" && explanation.category === "unknown") ||
             (explicitOutcome.regenerate === "confirm" && explanation.category === "unknown") ||

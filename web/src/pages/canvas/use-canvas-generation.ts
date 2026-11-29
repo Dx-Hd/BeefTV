@@ -18,7 +18,7 @@ import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-s
 import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { canvasNodeNeedsGenerationRecovery, consumeGenerationRecoveryRestore, isGenerationRecoveryRestored, MISSING_GENERATION_TASK_IDENTITY_DETAILS } from "@/lib/canvas/canvas-project-generation";
 import { generationFailureMetadata } from "@/lib/generation-error";
-import { canvasGenerationTaskNodes, canvasTaskFailureMetadata } from "./canvas-generation-failure";
+import { applyTeamUnsentRefundOutcome, canvasGenerationTaskNodes, canvasTaskFailureMetadata } from "./canvas-generation-failure";
 import { runGenerationConsumer } from "@/services/generation-consumer-lifecycle";
 import { consumeCanvasGenerationContinuation } from "./use-canvas-operation-history";
 import { getTeamCanvasSession, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
@@ -299,15 +299,20 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                 if (statuses.some((result) => result.status === "fulfilled")) void queryClient.invalidateQueries({ queryKey: ["canvas-active-tasks", projectId] });
                 await refreshLocalCanvasProjectIfChanged(projectId, assertCurrent);
                 assertCurrent();
-                if (team.auth.member.active && team.auth.member.role !== "viewer") {
-                    for (const result of statuses) {
-                        if (result.status !== "fulfilled") continue;
-                        const next = projectTeamTextNodeStatus(nodesRef.current, result.value);
-                        if (next !== nodesRef.current) {
-                            nodesRef.current = next;
-                            setNodes((current) => projectTeamTextNodeStatus(current, result.value));
-                        }
+                const canEdit = team.auth.member.active && team.auth.member.role !== "viewer";
+                for (const result of statuses) {
+                    if (result.status !== "fulfilled") continue;
+                    const apply = (current: CanvasNodeData[]) => {
+                        const next = applyTeamUnsentRefundOutcome(current, result.value);
+                        return canEdit ? projectTeamTextNodeStatus(next, result.value) : next;
+                    };
+                    const next = apply(nodesRef.current);
+                    if (next !== nodesRef.current) {
+                        nodesRef.current = next;
+                        setNodes(apply);
                     }
+                }
+                if (canEdit) {
                     for (const result of statuses) {
                         if (result.status !== "fulfilled" || result.value.type !== "canvas_team_text" || result.value.status !== "succeeded" || result.value.outcome?.phase !== "retrievable" || result.value.outcome.reason !== "delivery_pending") continue;
                         try {

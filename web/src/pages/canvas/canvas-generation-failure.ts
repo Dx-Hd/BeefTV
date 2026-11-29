@@ -1,5 +1,5 @@
 import { explainGenerationError, generationFailureMetadata } from "@/lib/generation-error";
-import { readNodeTaskOutcome, readTaskOutcome, taskOutcomeCopy, type TaskOutcome } from "@/lib/task-outcome";
+import { readNodeTaskOutcome, readTaskOutcome, REQUEST_NOT_SENT_REFUNDED, taskOutcomeCopy, type TaskOutcome } from "@/lib/task-outcome";
 import { CanvasNodeType, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
 import type { GenerationTask } from "@/services/api/task-center";
 import { CanvasGenerationTargetSaveError } from "@/services/canvas-generation-errors";
@@ -95,6 +95,18 @@ export function canvasImagePendingResultMessage(node: CanvasNodeData | undefined
 }
 
 const TRANSIENT_POLL_TIMESTAMP_KEYS = new Set(["taskUpdatedAt", "taskDurationMs"]);
+
+export function applyTeamUnsentRefundOutcome(nodes: CanvasNodeData[], task: GenerationTask) {
+    const outcome = task.outcome;
+    if (outcome?.reason !== REQUEST_NOT_SENT_REFUNDED || outcome.phase !== "failed") return nodes;
+    const node = nodes.find((item) => item.id === task.clientContext?.nodeId && item.metadata?.taskId === task.id);
+    if (!node || node.metadata?.status !== "error") return nodes;
+    const previous = node.metadata.taskOutcome;
+    if (previous?.reason === outcome.reason && previous.phase === outcome.phase && previous.regenerate === outcome.regenerate) return nodes;
+    return nodes.map((item) => item === node
+        ? { ...item, metadata: { ...item.metadata, taskOutcome: outcome, taskOutcomeSource: undefined } }
+        : item);
+}
 
 function isSameGenerationTaskNodeMetadata(prev: CanvasNodeMetadata | undefined, next: CanvasNodeMetadata): boolean {
     if (!prev) return false;

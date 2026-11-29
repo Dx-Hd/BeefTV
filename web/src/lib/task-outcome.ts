@@ -2,6 +2,8 @@ export type TaskOutcomePhase = "running" | "fetching" | "ready" | "retrievable" 
 
 export type TaskOutcomeRegenerate = "allowed" | "confirm" | "blocked";
 
+export const REQUEST_NOT_SENT_REFUNDED = "request_not_sent_refunded";
+
 export type TaskOutcome = {
     phase: TaskOutcomePhase;
     regenerate: TaskOutcomeRegenerate;
@@ -407,6 +409,16 @@ export function taskOutcomeCopy(outcome?: TaskOutcome | null, nowMs = Date.now()
             };
         }
         case "failed": {
+            if (outcome.reason === REQUEST_NOT_SENT_REFUNDED) {
+                const reason = "请求未提交，积分已退回";
+                return {
+                    badge: "生成失败",
+                    reason,
+                    action: "",
+                    message: reason,
+                    confirmContent: `${reason}。继续将创建新的生成任务。`,
+                };
+            }
             if (outcome.regenerate === "blocked") {
                 if (outcome.reason === "result_target_unavailable") {
                     const reason = "生成结果已保存在生成历史，当前目标节点已变更";
