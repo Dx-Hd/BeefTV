@@ -115,7 +115,7 @@ func (s *Service) retryAdmissionGuard(expected retryAdmission, original *model.T
 		if parent.Status != model.TaskStatusFailed && parent.Status != model.TaskStatusCancelled {
 			return kernel.NewAppError(kernel.CodeConflict, "原任务状态已变化，请重新核对后再生成")
 		}
-		outcome, err := retryOutcomeTx(repo, parent)
+		outcome, err := RetryOutcomeTx(repo, parent)
 		if err != nil {
 			return err
 		}
@@ -126,7 +126,8 @@ func (s *Service) retryAdmissionGuard(expected retryAdmission, original *model.T
 	}
 }
 
-func retryOutcomeTx(repo *repository.Repository, task *model.Task) (Outcome, error) {
+// RetryOutcomeTx projects the original task from persisted evidence in the caller's transaction.
+func RetryOutcomeTx(repo *repository.Repository, task *model.Task) (Outcome, error) {
 	if task.ProviderRequestID == "" {
 		id, err := repo.LatestProviderRequestIDForTask(task.ID)
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -171,7 +172,7 @@ func (s *Service) sameTaskRetryGuard(original model.Task) repository.TaskAdmissi
 		if current.Status != model.TaskStatusFailed && current.Status != model.TaskStatusCancelled {
 			return kernel.NewAppError(kernel.CodeConflict, "原任务状态已变化，请重新核对后重试")
 		}
-		outcome, err := retryOutcomeTx(repository.New(tx), current)
+		outcome, err := RetryOutcomeTx(repository.New(tx), current)
 		if err != nil {
 			return err
 		}

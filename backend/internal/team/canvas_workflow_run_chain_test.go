@@ -185,7 +185,8 @@ func TestTeamWorkflowChainConfirmsEachReferencedImage(t *testing.T) {
 	}
 }
 
-func TestTeamWorkflowChainThreeSequentialImages(t *testing.T) {
+func threeStepWorkflowFixture(t *testing.T) workflowRunFixture {
+	t.Helper()
 	f := newWorkflowChainFixture(t)
 	definition := f.template.Definition
 	definition.Nodes = append(definition.Nodes, cw.Node{ID: "third", Title: "第三张", Role: "operation", MediaType: "image", OperationID: "generate.image", OperationVersion: 1, Config: map[string]any{"modelOption": "fixture::image", "prompt": "参考第二张继续生成", "size": "1024x1024", "quality": "standard"}})
@@ -212,6 +213,12 @@ func TestTeamWorkflowChainThreeSequentialImages(t *testing.T) {
 	}
 	f.template = template
 	f.request = TeamWorkflowStart{CanvasID: canvas.ID, InstanceID: "instance", CanvasRevision: canvas.Revision, TemplateRevision: template.Revision, ClientOperationID: "three-intent"}
+	return f
+}
+
+func TestTeamWorkflowChainThreeSequentialImages(t *testing.T) {
+	f := threeStepWorkflowFixture(t)
+	var err error
 	run := f.start(t)
 	for i, previous := range []string{"", "slot-first", "slot-second"} {
 		if run.StepIndex != i || run.StepCount != 3 {

@@ -3,7 +3,7 @@
 // 预览/导出从 directMedia 解析媒体，不回画布查节点。
 
 import type { ProjectAsset } from "@/services/api/projects";
-import type { TimelineClip, TimelineClipKind } from "@/types/timeline";
+import type { TimelineClip, TimelineClipKind, TimelineDirectMedia } from "@/types/timeline";
 
 const MEDIA_TYPE_TO_KIND: Record<string, TimelineClipKind | undefined> = {
     video: "video",
@@ -46,4 +46,30 @@ export function makeClipFromAsset(asset: ProjectAsset, options: MakeClipFromAsse
             storageKey: asset.storageKey,
         },
     };
+}
+
+/** 同一批选择从最新草稿找空位，保证同轨片段按选择顺序落在播放头右侧。 */
+export function insertDirectTimelineClip(clips: TimelineClip[], media: TimelineDirectMedia, id: string, trackId: string, playheadMs: number): TimelineClip[] {
+    if (media.kind === "text") return clips;
+    const durationMs = media.durationMs && media.durationMs > 0 ? Math.round(media.durationMs) : 4000;
+    let startMs = playheadMs;
+    for (const other of clips.filter(item => item.trackId === trackId).sort((a, b) => a.startMs - b.startMs)) {
+        if (startMs + durationMs <= other.startMs) break;
+        startMs = Math.max(startMs, other.startMs + other.durationMs);
+    }
+    return [...clips, { id, nodeId: id, kind: media.kind, trackId, title: media.title, startMs, durationMs, directMedia: media,
+        ...(media.kind !== "image" ? { sourceStartMs: 0, sourceDurationMs: durationMs } : {}),
+        ...(media.kind === "audio" ? { volume: 1, fadeInMs: 0, fadeOutMs: 0 } : {}) }];
+}
+
+/** 延长静帧只挪动实际被压到的同轨后续镜头。 */
+export function resizeTimelineStill(clips: TimelineClip[], image: TimelineClip, durationMs: number): TimelineClip[] {
+    let end = image.startMs + durationMs;
+    const offsets = new Map<string, number>();
+    for (const clip of clips.filter(item => item.trackId === image.trackId && item.id !== image.id && item.startMs >= image.startMs).sort((a, b) => a.startMs - b.startMs)) {
+        if (clip.startMs >= end) break;
+        offsets.set(clip.id, end);
+        end += clip.durationMs;
+    }
+    return clips.map(clip => clip.id === image.id ? { ...clip, durationMs } : offsets.has(clip.id) ? { ...clip, startMs: offsets.get(clip.id)! } : clip);
 }

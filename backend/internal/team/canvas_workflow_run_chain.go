@@ -241,7 +241,7 @@ func workflowChainSteps(tx *gorm.DB, row model.TeamCanvasWorkflowRun) ([]model.T
 	}
 	for i := range steps {
 		digest, err := workflowDigest([]string{row.TeamID, row.ID, steps[i].NodeID})
-		if err != nil || steps[i].Sequence != i || steps[i].StepOperationID != teamWorkflowChainPrefix+digest {
+		if err != nil || steps[i].Sequence != i || !validWorkflowAttempt(steps[i].StepOperationID, teamWorkflowChainPrefix+digest) {
 			return nil, ErrGenerationReview
 		}
 	}

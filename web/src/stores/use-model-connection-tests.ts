@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { channelConnectionSignature, type ModelChannel } from "./use-config-store";
 
-export type ModelConnectionReceipt = { signature: string; success: boolean; detail: string };
+export type ModelConnectionReceipt = { signature: string; success: boolean; detail: string; taskId?: string };
 
 // Session-only evidence: changing credentials, protocol or capabilities makes
 // an old test inapplicable. Neither credentials nor receipts enter browser storage.

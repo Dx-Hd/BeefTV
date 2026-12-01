@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { testChannelModelConnection } from "@/lib/model-connection-test";
+import type { GenerationTask } from "@/services/api/task-center";
 import { createModelChannel } from "@/stores/use-config-store";
 import { defaultModelCapabilityConfig } from "@/lib/model-capabilities";
 
@@ -60,4 +61,13 @@ test("reference_to_video-only video models attach a reference test video automat
         modelProfiles: [{ ...configured.modelProfiles[0], model: "custom-ref-video", protocol: "openai-videos" as const, defaultOptions: undefined }],
     };
     await expect(testChannelModelConnection(missingVideoUrl, "custom-ref-video", "video", "openai-videos", async () => ({}))).rejects.toThrow("defaultOptions.testVideoUrl");
+});
+
+test("the receipt keeps the admitted task identity when its generation later fails", async () => {
+    let identified = "";
+    await expect(testChannelModelConnection(channel, "test-model", "image", "openai-image", async ({ onTaskUpdate }) => {
+        onTaskUpdate?.({ id: "original", status: "queued" } as GenerationTask);
+        throw new Error("fixture failure");
+    }, id => { identified = id; })).rejects.toThrow("fixture failure");
+    expect(identified).toBe("original");
 });

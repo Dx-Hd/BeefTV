@@ -21,6 +21,7 @@ beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), "beeftv-browser-worker-"));
     for (const [index, color] of ["red", "green", "blue"].entries()) run(["-f", "lavfi", "-i", `color=${color}:s=320x180:r=30:d=2`, "-f", "lavfi", "-i", "sine=frequency=220:duration=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", `v${index}.mp4`]);
     for (const [name, frequency] of [["voice", 440], ["bgm", 880]] as const) run(["-f", "lavfi", "-i", `sine=frequency=${frequency}:duration=6`, `${name}.wav`]);
+    for (const [i,color] of ["red","blue"].entries()) run(["-f","lavfi","-i",`color=${color}:s=160x90`,"-frames:v","1",`still${i}.png`]);
     writeFileSync(join(dir, "broken.mp4"), "deliberately invalid local media");
     const dist = join(dir, "dist");
     await build({ configFile: false, root: resolve(import.meta.dir, ".."), cacheDir: join(dir, "vite-cache"), publicDir: false, logLevel: "error",
@@ -33,6 +34,12 @@ beforeAll(async () => {
         const path = new URL(request.url).pathname;
         if (request.method === "POST" && path === "/api/timeline/render-plan") {
             const body = await request.json().catch(() => ({})) as { timeline?: { clips?: { kind?: string; text?: string }[] }; options?: { width?: number; height?: number; fps?: number; burnSubtitles?: boolean } };
+            if (body.timeline?.clips?.some(clip => clip.kind === "image")) {
+                const stills = JSON.parse(readFileSync(resolve(import.meta.dir, "../../fixtures/editing/image-gap-sub.plan.json"), "utf8"));
+                stills.segments[1] = { ...stills.segments[0], clipId:"next", sourceId:"next", startMs:2000, durationMs:1000 };
+                stills.subtitles = []; stills.subtitleSrt = "";
+                return Response.json({ code:0, data:stills, msg:"ok" });
+            }
             const plan = structuredClone(goldenPlan);
             const sub = body.timeline?.clips?.find((clip) => clip.kind === "subtitle");
             if (sub?.text && plan.subtitles?.[0]) {
@@ -49,7 +56,7 @@ beforeAll(async () => {
             }
             return Response.json({ code: 0, data: plan, msg: "ok" });
         }
-        if (/^\/fixtures\/(?:v[012]\.mp4|voice\.wav|bgm\.wav|broken\.mp4)$/.test(path)) return new Response(Bun.file(join(dir, path.split("/").pop()!)));
+        if (/^\/fixtures\/(?:v[012]\.mp4|still[01]\.png|voice\.wav|bgm\.wav|broken\.mp4)$/.test(path)) return new Response(Bun.file(join(dir, path.split("/").pop()!)));
         const file = path === "/" ? join(dist, "test/fixtures/timeline-worker-harness.html") : resolve(dist, "." + path);
         return file.startsWith(dist + sep) ? new Response(Bun.file(file)) : new Response("Not found", { status: 404 });
     } });
@@ -177,3 +184,23 @@ test.skipIf(!enabled)("actual FFmpeg output failure rejects without download and
         expect(downloads).toBe(0); expect((await receipt(page)).terminated).toBe(1);
     } finally { await page.close(); }
 }, 120_000);
+
+test.skipIf(!enabled)("直接入轨的两张分镜图和配音经真实浏览器编码后顺序正确", async () => {
+    const page = await pageFor("?mode=canvas&stills=1");
+    try {
+        const download = page.waitForEvent("download",{timeout:90000});
+        await page.getByRole("button",{name:"导出成片",exact:true}).click();
+        const output = join(dir,"stills-output.mp4");
+        await (await download).saveAs(output);
+        const probe = spawnSync("ffprobe",["-v","error","-show_entries","format=duration:stream=codec_type","-of","json",output]);
+        const info = JSON.parse(probe.stdout.toString());
+        expect(Math.abs(Number(info.format.duration)-3)).toBeLessThan(0.15);
+        expect(info.streams.map((stream: {codec_type:string})=>stream.codec_type)).toContain("audio");
+        for (const [second, dominant] of [[0.5,0],[2.5,2]]) {
+            const pixel = run(["-ss",String(second),"-i",output,"-frames:v","1","-vf","scale=2:2","-pix_fmt","rgb24","-f","rawvideo","pipe:1"]);
+            expect(pixel[dominant]).toBeGreaterThan(pixel[dominant===0?2:0]+80);
+        }
+        const samples = run(["-i",output,"-t","1","-vn","-ac","1","-ar","8000","-f","s16le","pipe:1"]);
+        expect(samples.some(value=>value!==0)).toBe(true);
+    } finally { await page.close(); }
+},120000);

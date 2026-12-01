@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -62,6 +63,30 @@ func WriteOwnedArtifact(dest string, data []byte) error {
 		return err
 	}
 	return writeOwnedFileAtomically(dest, bytes.NewReader(data), nil)
+}
+
+// WriteVideoExport commits only a complete renderer-owned video to a dialog-selected destination.
+func WriteVideoExport(ctx context.Context, dest string, body io.Reader, size int64) error {
+	dest, err := sanitizeSaveDestination(dest)
+	if err != nil {
+		return err
+	}
+	if size <= 0 || body == nil {
+		return errors.New("成片内容无效")
+	}
+	return writeOwnedFileWith(dest, nil, func(w io.Writer) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := io.CopyN(w, body, size); err != nil {
+			return err
+		}
+		var extra [1]byte
+		if _, err := io.ReadFull(body, extra[:]); err != io.EOF {
+			return errors.New("成片长度不一致")
+		}
+		return ctx.Err()
+	})
 }
 
 func openLocalOwnedResourceFile(resource *model.Resource, dataDir string) (*os.File, error) {

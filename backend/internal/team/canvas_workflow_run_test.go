@@ -22,6 +22,7 @@ import (
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/points"
 	"infinite-canvas/backend/internal/repository"
+	localtask "infinite-canvas/backend/internal/task"
 
 	"gorm.io/gorm"
 )
@@ -64,6 +65,12 @@ func (f *workflowRunTasks) Get(teamID, taskID string) (*model.Task, error) {
 			task.Outcome.Phase, task.Outcome.Reason = "retrievable", "delivery_pending"
 		}
 		task.Outputs = append([]model.TaskOutput(nil), f.outputs...)
+	} else if task.Status == model.TaskStatusFailed {
+		outcome, err := localtask.RetryOutcomeTx(repository.New(f.db), &task)
+		if err != nil {
+			return nil, err
+		}
+		task.Outcome = &outcome
 	} else if task.Status == model.TaskStatusCancelled {
 		task.Outcome.Phase = "cancelled"
 	}

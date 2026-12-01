@@ -3,7 +3,7 @@ import { useEffect, useRef, type MutableRefObject } from "react";
 import { App } from "antd";
 import { nanoid } from "nanoid";
 import { teamCanvas } from "@/services/api/team-member";
-import { cancelTeamWorkflowRun, confirmTeamWorkflowStep, findTeamWorkflowRun, getTeamWorkflowRun, prepareNextTeamWorkflowStep, recoverTeamWorkflowDelivery, startTeamWorkflowRun, type TeamWorkflowRun } from "@/services/api/team-canvas-workflow-runs";
+import { cancelTeamWorkflowRun, confirmTeamWorkflowStep, findTeamWorkflowRun, getTeamWorkflowRun, prepareNextTeamWorkflowStep, prepareRetryTeamWorkflowStep, recoverTeamWorkflowDelivery, startTeamWorkflowRun, type TeamWorkflowRun } from "@/services/api/team-canvas-workflow-runs";
 import { getTeamCanvasSession, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 import { getUnconfirmedCanvasDiagnostic, hasUnconfirmedCanvasEdits, refreshLocalCanvasProjectIfChanged, syncLocalCanvasProjectToBackend } from "@/services/local-workspace-repository";
 import { readTeamWorkflowJournal, removeTeamWorkflowJournal, withTeamWorkflowLock, writeTeamWorkflowJournal, type TeamWorkflowJournal } from "@/services/team-canvas-workflow-journal";
@@ -280,8 +280,9 @@ export function useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, node
                     if (run.taskId) await syncCanvas(session, run);
                     return;
                 }
-                if (kind === "confirm") {
-                    if (!state.run || !["waiting_confirmation", "waiting_next"].includes(state.run.status) || state.review) throw new Error("请先核对原工作流操作");
+                if (kind === "confirm" || kind === "retry") {
+                    const eligible = kind === "retry" ? state.run?.canRetryStep : state.run && ["waiting_confirmation", "waiting_next"].includes(state.run.status);
+                    if (!state.run || !eligible || state.review) throw new Error("请先核对原工作流操作");
                     if (!journal) {
                         journal = journalFromRun(state.run);
                         await writeTeamWorkflowJournal(session, id, journal);
@@ -289,7 +290,15 @@ export function useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, node
                     if (!journalMatches(journal, state.run)) throw new Error("原工作流操作记录不一致，请继续核对");
                     let run = state.run;
                     publish(session, id, { phase: "working", run });
-                    if (run.status === "waiting_next") {
+                    if (kind === "retry") {
+                        await syncCanvas(session, run);
+                        guard(session, true);
+                        run = await prepareRetryTeamWorkflowStep(run);
+                        guard(session, true);
+                        journal = journalFromRun(run);
+                        await writeTeamWorkflowJournal(session, id, journal);
+                        publish(session, id, { phase: "working", run });
+                    } else if (run.status === "waiting_next") {
                         await syncCanvas(session, run);
                         guard(session, true);
                         run = await prepareNextTeamWorkflowStep(run);
@@ -299,7 +308,7 @@ export function useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, node
                     await confirm(session, id, run, journal);
                     return;
                 }
-                if (kind !== "start") throw new Error("团队工作流暂不支持重试此步骤");
+                if (kind !== "start") throw new Error("无法执行此工作流操作");
                 if (state.phase === "loading" || state.phase === "error" || state.review || (state.run && ["waiting_confirmation", "waiting_next", "checking", "running"].includes(state.run.status))) throw new Error("请先核对原工作流操作");
                 if (state.run?.taskId) throw new Error("原节点已有任务，请从模板重新添加工作流");
                 if (journal) {

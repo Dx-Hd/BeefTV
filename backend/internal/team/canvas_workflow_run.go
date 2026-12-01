@@ -15,6 +15,7 @@ import (
 )
 
 type TeamWorkflowRun struct {
+	CanRetryStep         bool        `json:"canRetryStep,omitempty"`
 	ID                   string      `json:"id"`
 	TeamID               string      `json:"teamId"`
 	MemberID             string      `json:"memberId"`
@@ -70,10 +71,14 @@ func teamWorkflowRunView(row model.TeamCanvasWorkflowRun) TeamWorkflowRun {
 	if row.Status == "succeeded" && row.ResourceID != "" {
 		outputs = append(outputs, cw.Output{NodeID: row.NodeID, MediaType: "image", ResourceID: row.ResourceID})
 	}
-	return TeamWorkflowRun{ID: row.ID, TeamID: row.TeamID, MemberID: row.MemberID, ClientOperationID: row.ClientOperationID, CanvasID: row.CanvasID, InstanceID: row.InstanceID, CanvasNodeID: row.CanvasNodeID,
+	view := TeamWorkflowRun{ID: row.ID, TeamID: row.TeamID, MemberID: row.MemberID, ClientOperationID: row.ClientOperationID, CanvasID: row.CanvasID, InstanceID: row.InstanceID, CanvasNodeID: row.CanvasNodeID,
 		SourceCanvasRevision: row.SourceCanvasRevision, CanvasRevision: row.CanvasRevision, TemplateID: row.TemplateID, TemplateName: row.TemplateName,
 		TemplateRevision: row.TemplateRevision, Status: status, Error: row.Error, ChargeID: row.ChargeID, TaskID: row.TaskID,
 		Points: row.ConfirmedPoints, Steps: []cw.Step{step}, Outputs: outputs, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt}
+	if _, retry := workflowRetryParent(row.StepOperationID); retry {
+		view.StepOperationID = row.StepOperationID
+	}
+	return view
 }
 
 func (s *CanvasWorkspace) teamWorkflowRunRow(token, id string, write bool) (model.TeamCanvasWorkflowRun, model.TeamMember, error) {
@@ -130,6 +135,9 @@ func (s *CanvasWorkspace) ConfirmTeamWorkflowRun(token, id string, confirmation 
 	if isTeamWorkflowChain(row) {
 		return s.confirmTeamWorkflowChain(token, row, confirmation, generation)
 	}
+	if _, retry := workflowRetryParent(row.StepOperationID); (retry || confirmation.StepOperationID != "") && confirmation.StepOperationID != row.StepOperationID {
+		return TeamWorkflowRun{}, ErrGenerationChanged
+	}
 	if row.Status != "waiting_confirmation" {
 		return s.GetTeamWorkflowRun(token, id, generation)
 	}
@@ -184,6 +192,22 @@ func (s *CanvasWorkspace) FindTeamWorkflowRun(token, canvasID, instanceID string
 }
 
 func (s *CanvasWorkspace) GetTeamWorkflowRun(token, id string, generation *Generation) (TeamWorkflowRun, error) {
+	view, err := s.readTeamWorkflowRun(token, id, generation)
+	if err != nil || view.Status != "failed" || view.TaskID == "" {
+		return view, err
+	}
+	err = s.scopedDB(token, false, func(tx *gorm.DB, member model.TeamMember) error {
+		if member.ID != view.MemberID || member.Role == RoleViewer {
+			return nil
+		}
+		can, err := workflowRetryAllowed(tx, view.TeamID, view.MemberID, view.CanvasID, view.CanvasNodeID, view.TaskID)
+		view.CanRetryStep = can
+		return err
+	})
+	return view, err
+}
+
+func (s *CanvasWorkspace) readTeamWorkflowRun(token, id string, generation *Generation) (TeamWorkflowRun, error) {
 	row, _, err := s.teamWorkflowRunRow(token, id, false)
 	if err != nil {
 		return TeamWorkflowRun{}, err
@@ -210,7 +234,7 @@ func (s *CanvasWorkspace) GetTeamWorkflowRun(token, id string, generation *Gener
 	if !workflowChargeMatches(row, charge) || (row.ChargeID != "" && row.ChargeID != charge.ID) || (row.TaskID != "" && row.TaskID != charge.TaskID) {
 		return TeamWorkflowRun{}, ErrGenerationReview
 	}
-	updated := s.db.Model(&model.TeamCanvasWorkflowRun{}).Where("id = ? AND team_id = ? AND status IN ?", row.ID, row.TeamID, []string{"submitting", "running"}).Updates(map[string]any{"status": "running", "charge_id": charge.ID, "task_id": charge.TaskID})
+	updated := s.db.Model(&model.TeamCanvasWorkflowRun{}).Where("id = ? AND team_id = ? AND step_operation_id = ? AND status IN ?", row.ID, row.TeamID, row.StepOperationID, []string{"submitting", "running"}).Updates(map[string]any{"status": "running", "charge_id": charge.ID, "task_id": charge.TaskID})
 	if updated.Error != nil {
 		return TeamWorkflowRun{}, updated.Error
 	}

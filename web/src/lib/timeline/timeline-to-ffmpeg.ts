@@ -12,6 +12,7 @@ import {
 
 export type TimelineRenderSource = {
     nodeId: string;
+    kind?: TimelineClip["kind"];
     /** 已写入 ffmpeg 工作区的文件名（如 input-0.mp4） */
     fileName: string;
     durationMs: number;

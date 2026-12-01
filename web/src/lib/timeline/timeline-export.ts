@@ -2,11 +2,13 @@
 // returned canonical plan. This module must not re-select content from the
 // raw timeline if the endpoint fails.
 import { compileTimelineRenderPlan } from "@/services/api/timeline-tasks";
+import { getImageBlob } from "@/services/image-storage";
 import { getMediaBlob } from "@/services/file-storage";
 import { ownedResourceIdFromMediaRef } from "@/services/api/resources";
-import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
+import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession, teamCanvasLifetimeSignal, type TeamCanvasSession } from "@/services/team-canvas-session";
 import { readTeamResource } from "@/services/team-resource";
 import { isWailsNativeShell, MAX_OWNED_ARTIFACT_BYTES, saveOwnedOrBrowserBlob, saveOwnedOrBrowserVideoBlob, type OwnedMediaSaveResult } from "@/services/desktop-media-save";
+import { streamDesktopVideo } from "@/services/desktop-video-export";
 import { sanitizeDownloadFileName } from "@/lib/canvas/canvas-media-download";
 import { applySourceFacts, canonicalSourceIds, type CanonicalSourceFacts, type CanonicalSourceMeta } from "./timeline-canonical-plan";
 import { rasterizeTimelineSubtitle } from "./timeline-subtitle-image";
@@ -36,7 +38,7 @@ export function collectCanvasTimelineRenderSources(timeline: TimelineProject, no
         const media = clip.directMedia;
         if (sources.some((item) => item.nodeId === clip.nodeId)) continue;
         if (!source && !media) throw new Error("找不到素材：" + (clip.title || clip.nodeId));
-        sources.push({ nodeId: clip.nodeId, fileName: `input-${sources.length}.mp4`, durationMs: clip.sourceDurationMs || clip.durationMs,
+        sources.push({ nodeId: clip.nodeId, kind: clip.kind, fileName: `input-${sources.length}.mp4`, durationMs: clip.sourceDurationMs || clip.durationMs,
             storageKey: media ? media.storageKey : source?.metadata?.storageKey,
             url: media ? media.url || media.dataUrl || media.content : source?.metadata?.content || undefined });
     }
@@ -71,10 +73,12 @@ export function requireTimelineExportSession(session: TeamCanvasSession | undefi
 export async function saveTimelineExportBlob(fileName: string, blob: Blob, session: TeamCanvasSession | undefined, signal?: AbortSignal): Promise<OwnedMediaSaveResult> {
     requireTimelineExportSession(session, signal);
     if (!session) return saveOwnedOrBrowserVideoBlob(fileName, blob);
-    if (!isWailsNativeShell()) return saveOwnedOrBrowserBlob(fileName, blob);
-    if (blob.size > MAX_OWNED_ARTIFACT_BYTES) throw new Error("桌面端团队成片超过 32 MB，请在浏览器中导出");
+    if (!isWailsNativeShell() && !hasDesktopTeamHost()) return saveOwnedOrBrowserBlob(fileName, blob);
     const save = window.go?.main?.DesktopApp?.SaveOwnedArtifact;
-    if (!save) throw new Error("当前应用还不能把文件存到所选位置");
+    if (blob.size > MAX_OWNED_ARTIFACT_BYTES || !save) {
+        const lifetime = teamCanvasLifetimeSignal(session);
+        return streamDesktopVideo(fileName, blob, signal ? AbortSignal.any([signal, lifetime]) : lifetime);
+    }
     const bytes = new Uint8Array(await blob.arrayBuffer());
     requireTimelineExportSession(session, signal);
     let binary = "";
@@ -84,6 +88,11 @@ export async function saveTimelineExportBlob(fileName: string, blob: Blob, sessi
     return saved ? "saved" : "cancelled";
 }
 
+function hasDesktopTeamHost() {
+    if (typeof window === "undefined" || window.parent === window) return false;
+    try { return Boolean(window.parent?.go?.main?.DesktopApp?.SaveOwnedArtifact); } catch { return false; }
+}
+
 async function fetchSourceBlob(source: TimelineRenderSource, session: TeamCanvasSession | undefined, signal?: AbortSignal): Promise<Blob> {
     if (session) {
         const resourceId = ownedResourceIdFromMediaRef(source.storageKey, source.url);
@@ -91,7 +100,7 @@ async function fetchSourceBlob(source: TimelineRenderSource, session: TeamCanvas
         return readTeamResource(session, resourceId, { signal });
     }
     if (source.storageKey) {
-        const stored = await getMediaBlob(source.storageKey);
+        const stored = await (source.kind === "image" ? getImageBlob(source.storageKey) : getMediaBlob(source.storageKey));
         if (stored) return stored;
     }
     if (source.url) {
@@ -136,6 +145,7 @@ function createWasmEngine(ffmpeg: import("@ffmpeg/ffmpeg").FFmpeg, assertCurrent
 function toCompileSources(sources: TimelineRenderSource[]): CanonicalSourceMeta[] {
     return sources.map((source) => ({
         id: source.nodeId,
+        kind: source.kind,
         hasAudio: source.hasAudio,
         durationMs: source.durationMs,
     }));

@@ -103,6 +103,17 @@ async function openFixture(role = "editor", workflowDefinition = definition) {
             return reply(run);
         }
         if (url.pathname === "/api/team/canvas-workflow-runs/run" && request.method() === "GET") return reply(run);
+        if (url.pathname === "/api/team/canvas-workflow-runs/run/retry-step") {
+            assert.equal(run.status, "failed");
+            assert.deepEqual(request.postDataJSON(), { failedTaskId: run.taskId });
+            const index = run.stepIndex || 0;
+            canvas = { ...canvas, revision: canvas.revision + 1, nodes: canvas.nodes.map(node => node.id === run.canvasNodeId
+                ? { ...node, metadata: { ...node.metadata, taskId: undefined, taskStatus: undefined, status: "idle" } } : node) };
+            run = { ...run, status: "waiting_confirmation", canRetryStep: false, taskId: undefined, chargeId: undefined, error: undefined, points: 0,
+                stepOperationId: run.stepOperationId + ":retry", canvasRevision: canvas.revision,
+                steps: run.steps.map((step,i) => i === index ? { ...step, status: "pending", taskId: undefined } : step) };
+            return reply(run);
+        }
         if (url.pathname === "/api/team/canvas-workflow-runs/run/next") {
             assert.equal(chain, true);
             assert.deepEqual(request.postDataJSON(), { afterStepOperationId: run.stepOperationId });
@@ -121,7 +132,7 @@ async function openFixture(role = "editor", workflowDefinition = definition) {
             assert.deepEqual(body, { canvasRevision: run.canvasRevision, configRevision: 4, rateRevision: 5, points: textInput && run.referenceNodeIds?.length === 2 ? 12 : 8, ...(chain ? { stepOperationId: run.stepOperationId } : {}) });
             confirmed.push(body);
             if (dropBeforeConfirm) { dropBeforeConfirm = false; return route.abort("failed"); }
-            const index = run.stepIndex || 0, taskId = chain ? `task-${index + 1}` : "task", chargeId = chain ? `charge-${index + 1}` : "charge";
+            const index = run.stepIndex || 0, taskId = chain ? `task-${index + 1}${run.stepOperationId?.endsWith(":retry") ? "-retry" : ""}` : "task", chargeId = chain ? `charge-${index + 1}` : "charge";
             run = { ...run, status: "running", points: body.points, taskId, chargeId, steps: run.steps.map((step, i) => i === index ? { ...step, status: "running", taskId } : step) };
             canvas = { ...canvas, revision: canvas.revision + 1, nodes: canvas.nodes.map(node => node.id === run.canvasNodeId ? { ...node, metadata: { ...node.metadata, taskId, taskStatus: "running", status: "loading" } } : node) };
             if (dropConfirm) { dropConfirm = false; return route.abort("failed"); }
@@ -152,7 +163,10 @@ async function openFixture(role = "editor", workflowDefinition = definition) {
         await page.getByRole("listitem").filter({ hasText: "合成工作流画布" }).getByRole("button", { name: "打开", exact: true }).click();
         const frame = page.frameLocator('iframe[title="团队画布"]');
         await frame.locator("[data-canvas-editor]").waitFor({ timeout: 60000 });
-        return { browser, context, page, frame, errors, calls, confirmed, getRun: () => run, dropNextConfirmation: () => { dropConfirm = true; }, dropBeforeConfirmation: () => { dropBeforeConfirm = true; }, dropBeforeStart: () => { dropBeforeStart = true; }, changeCanvasAfterStart: () => { changeAfterStart = true; }, makeRetrievable: () => { run = { ...run, error: "原任务仍需核对或取回，请勿重新生成" }; }, completeChainStep: () => {
+        return { browser, context, page, frame, errors, calls, confirmed, getRun: () => run, failCurrentStep: () => {
+            const index = run.stepIndex || 0;
+            run = { ...run, status: "failed", canRetryStep: true, error: "模拟首次生成失败", steps: run.steps.map((step,i) => i === index ? { ...step, status:"failed" } : step) };
+        }, dropNextConfirmation: () => { dropConfirm = true; }, dropBeforeConfirmation: () => { dropBeforeConfirm = true; }, dropBeforeStart: () => { dropBeforeStart = true; }, changeCanvasAfterStart: () => { changeAfterStart = true; }, makeRetrievable: () => { run = { ...run, error: "原任务仍需核对或取回，请勿重新生成" }; }, completeChainStep: () => {
             assert.equal(chain, true);
             assert.equal(run.status, "running");
             const index = run.stepIndex || 0, resourceId = `result-${index + 1}`;
@@ -591,4 +605,34 @@ test("团队查看者不能运行或确认工作流", { skip: !origin, timeout: 
         assert.ok(!calls.some(call => call.startsWith("POST /api/team/canvas-workflow")));
         assert.deepEqual(errors, []);
     } finally { await context.close(); await browser.close(); }
+});
+
+test("团队画布只重新确认失败步骤的积分", { skip: !origin, timeout: 150000 }, async () => {
+    const fixture = await openFixture("editor", chainDefinition);
+    const { frame, confirmed, calls } = fixture;
+    try {
+        const control = frame.locator('[data-node-id="instance"]');
+        await control.locator(".canvas-node-shell").click({position:{x:10,y:10}});
+        const dialog = frame.getByRole("dialog").filter({hasText:"确认团队积分生成"});
+        await control.getByRole("button",{name:"运行工作流"}).click();
+        await dialog.getByRole("button",{name:"确认生成"}).click();
+        await control.getByText("进行中").waitFor();
+        fixture.completeChainStep();
+        await control.getByRole("button",{name:"确认积分"}).click();
+        await dialog.getByRole("button",{name:"确认生成"}).click();
+        await control.getByText("进行中").waitFor();
+        const first = fixture.getRun().steps[0];
+        fixture.failCurrentStep();
+        await control.getByRole("button",{name:"重试失败步骤"}).click();
+        await dialog.getByText(/第 2\/2 步.*8 积分/).waitFor();
+        await dialog.getByRole("button",{name:"取消",exact:true}).click();
+        assert.equal(confirmed.length,2);
+        await control.getByRole("button",{name:"确认积分"}).click();
+        await dialog.getByRole("button",{name:"确认生成"}).click();
+        await control.getByText("进行中").waitFor();
+        assert.equal(confirmed.length,3);
+        assert.deepEqual(fixture.getRun().steps[0],first);
+        assert.equal(fixture.getRun().taskId,"task-2-retry");
+        assert.equal(calls.filter(call=>call.endsWith("/retry-step")).length,1);
+    } finally { await fixture.context.close(); await fixture.browser.close(); }
 });

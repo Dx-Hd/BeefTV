@@ -13,6 +13,8 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import { buildTimelineFromNodes, isNodeInTimeline, syncTimelineSubtitleClips } from "@/lib/timeline/timeline-build";
 import { canPlaceAt, clampClipDurationByNeighbors, findNearestAvailablePlacement, planClipMove } from "@/lib/timeline/timeline-placement";
+import { createClientId } from "@/lib/client-id";
+import { insertDirectTimelineClip, resizeTimelineStill } from "@/lib/timeline/asset-ingest";
 import { computeSnap } from "@/lib/timeline/timeline-snap";
 import { DEFAULT_AUDIO_TRACK_ID, DEFAULT_VIDEO_TRACK_ID, normalizeTimelineProject } from "@/lib/timeline/timeline-tracks";
 import { formatTimelineTime, getTimelineTrackWidth, getFitTimelineZoom, zoomIn, zoomOut } from "@/lib/timeline/timeline-view";
@@ -198,7 +200,11 @@ export function CanvasTimelineDialog({
 
     const updateSelectedMediaNumbers = (patch: Partial<TimelineClip>) => {
         if (!selectedClipId) return;
-        updateClip(selectedClipId, patch);
+        const clip = draft.clips.find(item => item.id === selectedClipId);
+        if (clip?.kind === "image" && patch.durationMs !== undefined) {
+            const durationMs = patch.durationMs;
+            applyDraft(current => ({ ...current, clips: resizeTimelineStill(current.clips, clip, durationMs) }));
+        } else updateClip(selectedClipId, patch);
     };
 
     // 拖动落位：被压到的同轨片段沿拖动方向让位。首尾紧贴时前一个片段的右侧没有任何空隙，
@@ -405,40 +411,14 @@ export function CanvasTimelineDialog({
 
     // 直连媒体（仅时间线作用域，不落画布）：素材库/项目资产/本地上传直接入轨。
     const addDirectMediaToTimeline = (media: TimelineDirectMedia) => {
-        const kind = media.kind === "video" ? "video" : media.kind === "audio" ? "audio" : null;
-        if (!kind) {
-            message.info("图片/文本素材暂不支持直接入轨，请先在画布中添加节点");
-            return;
-        }
-        const trackId = draft.tracks.find((track) => track.kind === kind)?.id ?? (kind === "video" ? DEFAULT_VIDEO_TRACK_ID : DEFAULT_AUDIO_TRACK_ID);
-        const targetTrack = draft.tracks.find((track) => track.id === trackId);
-        if (!targetTrack || targetTrack.locked) {
-            message.warning(kind === "video" ? "视频轨已锁定或不存在" : "音频轨已锁定或不存在");
-            return;
-        }
-        const durationMs = media.durationMs && media.durationMs > 0 ? Math.round(media.durationMs) : 4_000;
-        const placement = findNearestAvailablePlacement({
-            targetStartMs: playheadMs,
-            durationMs,
-            trackId,
-            clips: draft.clips,
-        });
-        const clip: TimelineClip = {
-            id: `clip-media-${media.id}-${Date.now()}`,
-            kind,
-            nodeId: `timeline-media-${media.id}-${Date.now()}`,
-            trackId,
-            startMs: placement.startMs,
-            durationMs,
-            title: media.title || (kind === "video" ? "视频片段" : "音频片段"),
-            sourceStartMs: 0,
-            sourceDurationMs: durationMs,
-            directMedia: media,
-            ...(kind === "audio" ? { volume: 1, fadeInMs: 0, fadeOutMs: 0 } : {}),
-        };
-        applyDraft((current) => ({ ...current, clips: [...current.clips, clip] }));
-        setSelectedClipId(clip.id);
-        message.success(`已添加「${clip.title}」到时间线`);
+        if (media.kind === "text") { message.info("请使用字幕编辑添加文字"); return; }
+        const trackKind = media.kind === "audio" ? "audio" : "video";
+        const track = draft.tracks.find(item => item.kind === trackKind);
+        if (!track || track.locked) { message.warning(trackKind === "audio" ? "音频轨已锁定或不存在" : "视频轨已锁定或不存在"); return; }
+        const id = "timeline-media-" + createClientId();
+        applyDraft(current => ({ ...current, clips: insertDirectTimelineClip(current.clips, media, id, track.id, playheadMs) }));
+        setSelectedClipId(id);
+        message.success(`已添加「${media.title}」到时间线`);
     };
 
     // 把“直连媒体入轨”能力暴露给页面层（时间线作用域插入不重复落画布）。
@@ -452,7 +432,7 @@ export function CanvasTimelineDialog({
 
     // 播放头处分割：把视频/音频片段切成两段，右段源内起点整体后移，保持源文件内容连续。
     const splitClipAtPlayhead = () => {
-        const clip = draft.clips.find((item) => (item.kind === "video" || item.kind === "audio") && playheadMs > item.startMs && playheadMs < item.startMs + item.durationMs);
+        const clip = draft.clips.find((item) => (item.kind === "video" || item.kind === "image" || item.kind === "audio") && playheadMs > item.startMs && playheadMs < item.startMs + item.durationMs);
         if (!clip) {
             message.info("请先将播放头移动到片段内部，再执行分割");
             return;
@@ -468,8 +448,8 @@ export function CanvasTimelineDialog({
             id: `${clip.id}-right-${Date.now()}`,
             startMs: playheadMs,
             durationMs: Math.round(clip.durationMs - cutMs),
-            sourceStartMs: (clip.sourceStartMs || 0) + Math.round(cutMs),
-            sourceDurationMs: clip.sourceDurationMs !== undefined ? Math.max(0, Math.round(clip.sourceDurationMs - cutMs)) : Math.round(clip.durationMs - cutMs),
+            sourceStartMs: clip.kind === "image" ? undefined : (clip.sourceStartMs || 0) + Math.round(cutMs),
+            sourceDurationMs: clip.kind === "image" ? undefined : clip.sourceDurationMs !== undefined ? Math.max(0, Math.round(clip.sourceDurationMs - cutMs)) : Math.round(clip.durationMs - cutMs),
         };
         applyDraft((current) => ({ ...current, clips: [...current.clips.filter((item) => item.id !== clip.id), left, right] }));
         setSelectedClipId(left.id);
@@ -590,14 +570,14 @@ export function CanvasTimelineDialog({
     const addableNodes = nodes.filter((item) => (item.type === "video" || item.type === "audio") && Boolean(item.metadata?.content || item.metadata?.storageKey) && !isNodeInTimeline(item.id, draft));
 
     const selectedSubtitleClip = selectedClipId ? draft.clips.find((clip) => clip.id === selectedClipId && clip.kind === "subtitle") || null : null;
-    const selectedMediaClip = selectedClipId ? draft.clips.find((clip) => clip.id === selectedClipId && (clip.kind === "video" || clip.kind === "audio")) || null : null;
+    const selectedMediaClip = selectedClipId ? draft.clips.find((clip) => clip.id === selectedClipId && (clip.kind === "video" || clip.kind === "image" || clip.kind === "audio")) || null : null;
     const selectedMediaRightEdgeMs = selectedMediaClip ? selectedMediaClip.startMs + selectedMediaClip.durationMs : 0;
     const selectedMediaMinStartMs = selectedMediaClip ? (selectedMediaClip.sourceStartMs ? Math.max(0, selectedMediaClip.startMs - selectedMediaClip.sourceStartMs) : 0) : 0;
     const selectedMediaMaxStartMs = selectedMediaClip ? Math.max(selectedMediaMinStartMs, selectedMediaRightEdgeMs - MIN_CLIP_DURATION_MS) : 0;
     const selectedMediaSourceDurationMs = selectedMediaClip?.sourceDurationMs;
     const selectedMediaMaxDurationMs = selectedMediaSourceDurationMs !== undefined ? Math.max(MIN_CLIP_DURATION_MS, selectedMediaSourceDurationMs) : 3_600_000;
     const selectedMediaMaxSourceStartMs = selectedMediaSourceDurationMs !== undefined ? Math.max(0, selectedMediaSourceDurationMs - (selectedMediaClip?.durationMs || 0)) : 3_600_000;
-    const hasVideoClips = draft.clips.some((clip) => clip.kind === "video");
+    const hasVideoClips = draft.clips.some((clip) => clip.kind === "video" || clip.kind === "image");
     const previewMedia = useMemo(() => teamTimelinePreviewSources(draft.clips, nodes), [draft.clips, nodes, getTeamCanvasSession()]);
 
     // 时间线全局时间 → 视频节点本地时间：以该节点视频片段起点为 0 基准重建 SrtEntry。
@@ -941,6 +921,7 @@ export function CanvasTimelineDialog({
                             <span className="opacity-50">时长</span>
                             <InputNumber
                                 size="small"
+                                aria-label="片段时长（毫秒）"
                                 min={MIN_CLIP_DURATION_MS}
                                 max={selectedMediaMaxDurationMs}
                                 step={100}
@@ -948,7 +929,7 @@ export function CanvasTimelineDialog({
                                 value={selectedMediaClip.durationMs}
                                 onChange={(value) => updateSelectedMediaNumbers({ durationMs: Math.max(MIN_CLIP_DURATION_MS, Math.min(selectedMediaMaxDurationMs, value ?? selectedMediaClip.durationMs)) })}
                             />
-                            <span className="opacity-50">源内起点</span>
+                            {selectedMediaClip.kind !== "image" && <><span className="opacity-50">源内起点</span>
                             <InputNumber
                                 size="small"
                                 min={0}
@@ -961,7 +942,7 @@ export function CanvasTimelineDialog({
                             <span className="opacity-50">源内结束</span>
                             <span className="tabular-nums" style={{ color: theme.accent.primary }}>
                                 {formatTimelineTime((selectedMediaClip.sourceStartMs || 0) + selectedMediaClip.durationMs)}
-                            </span>
+                            </span></>}
                             <span className="ml-auto hidden opacity-45 sm:inline">数值微调精确裁剪，播放头处可分割；拖拽手柄快速裁剪</span>
                         </div>
                     </div>

@@ -112,8 +112,13 @@ export const router = createWorkspaceRouter([
             { path: "/create", element: deferred(<CreatePage />) },
             {
                 path: "/tasks",
-                // 任务页暂不开放，保留路由以避免旧链接进入半成品界面。
-                element: <Navigate to="/" replace />,
+                ...workspacePageRoute(async () => {
+                    const [{ default: TasksPage }, { RequireFeature: TaskFeature }] = await Promise.all([
+                        import("@/pages/tasks"),
+                        import("@/components/workspace/require-feature"),
+                    ]);
+                    return { default: () => <TaskFeature feature="taskCenterEnabled"><TasksPage /></TaskFeature> };
+                }),
             },
             { path: "/assets", ...workspacePageRoute(loadAssetsPage) },
             { path: "/skills", ...workspacePageRoute(() => import("@/pages/skills/marketplace")) },

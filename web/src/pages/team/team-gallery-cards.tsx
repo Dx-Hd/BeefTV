@@ -309,6 +309,7 @@ export function TeamCanvasesGallery({
     isAdmin,
     busy,
     loading,
+    projectsReady = true,
     canvasName,
     canvasUncertain,
     keyword,
@@ -328,6 +329,7 @@ export function TeamCanvasesGallery({
     isAdmin: boolean;
     busy: boolean;
     loading: boolean;
+    projectsReady?: boolean;
     canvasName: string;
     canvasUncertain: boolean;
     keyword: string;
@@ -419,7 +421,7 @@ export function TeamCanvasesGallery({
                 <ul className="team-member-card-grid" aria-label="团队画布列表">
                     {filtered.map((item) => {
                         const title = item.title || "未命名画布";
-                        const projectLabel = projects.find((project) => project.id === item.projectId)?.name || "未归入项目";
+                        const projectLabel = item.projectId ? projects.find((project) => project.id === item.projectId)?.name || "所属项目待读取" : "未归入项目";
                         return (
                             <li key={item.id} className="team-member-gallery-card">
                                 <button
@@ -448,7 +450,7 @@ export function TeamCanvasesGallery({
                                             aria-label={`${title}所属项目`}
                                             className="team-member-project-select"
                                             value={item.projectId || ""}
-                                            disabled={busy || loading}
+                                            disabled={busy || loading || !projectsReady}
                                             options={[
                                                 { value: "", label: "未归入项目" },
                                                 ...projects.map((project) => ({

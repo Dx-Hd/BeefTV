@@ -17,6 +17,15 @@ const project: TimelineProject = {
 project.clips.push({ id: "voice", nodeId: "voice", trackId: "voice", kind: "audio", startMs: 1000, durationMs: 2000, sourceStartMs: 500, directMedia: { id: "voice", title: "voice", kind: "audio", url: "/fixtures/voice.wav" } });
 project.clips.push({ id: "bgm", nodeId: "bgm", trackId: "bgm", kind: "audio", startMs: 0, durationMs: 6000, volume: 0.2, directMedia: { id: "bgm", title: "bgm", kind: "audio", url: "/fixtures/bgm.wav" } });
 project.clips.push({ id: "sub", nodeId: "sub", trackId: "subtitle", kind: "subtitle", startMs: 500, durationMs: 5000, text: params.has("longSubtitle") ? "中文字幕".repeat(1000) : "中文字幕完整性验证" });
+if (params.has("stills")) {
+    project.durationMs = 3000;
+    project.clips = [0, 1].map(i => ({
+        id: i ? "next" : "still", nodeId: i ? "next" : "still", trackId: "video", kind: "image",
+        startMs: i ? 2000 : 0, durationMs: i ? 1000 : 2000,
+        directMedia: { id: "image-" + i, title: "分镜" + i, kind: "image", url: "/fixtures/still" + i + ".png" },
+    }));
+    project.clips.push({ id:"voice",nodeId:"voice",trackId:"voice",kind:"audio",startMs:0,durationMs:2000,directMedia:{id:"voice",title:"配音",kind:"audio",url:"/fixtures/voice.wav"} });
+}
 const node = { id: "v0", type: "video", title: "Worker真实成片", metadata: {}, x: 0, y: 0, width: 320, height: 180 } as CanvasNodeData;
 const store = createEditorStore();
 store.getState().load(project);

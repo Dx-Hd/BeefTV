@@ -24,6 +24,7 @@ import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { resolveModelRequestConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
 import { listProjects, type ProjectSummary } from "@/services/api/projects";
+import { TaskResultMedia } from "@/components/generation/task-result-media";
 import { TaskGridCard } from "./task-grid-card";
 import { TaskGroupHeader, type TaskGroup } from "./task-group-header";
 import { TaskListRow } from "./task-list-row";
@@ -96,7 +97,8 @@ export default function TasksPage() {
     const [retryingGroup, setRetryingGroup] = useState("");
     const [detailTask, setDetailTask] = useState<GenerationTask | null>(null);
     const detailRequestRef = useRef(0);
-    useEffect(() => () => { detailRequestRef.current += 1; }, []);
+    const detailAbort = useRef<AbortController | null>(null);
+    useEffect(() => () => { detailRequestRef.current += 1; detailAbort.current?.abort(); }, []);
     const [detailLoading, setDetailLoading] = useState(false);
     const [taskLogs, setTaskLogs] = useState<TaskLog[]>([]);
     const [logsLoading, setLogsLoading] = useState(false);
@@ -183,7 +185,7 @@ export default function TasksPage() {
             projectNameById={domainProjectNameById}
             effectiveConfig={effectiveConfig}
             actingId={actingId}
-            onOpen={() => void openTaskDetail(task)}
+            onOpen={() => selectTask(task)}
             onRetry={() => void runAction(task.id)}
             onPreview={() => task.previewUrl && setMediaPreview({ url: task.previewUrl, kind: task.previewKind === "video" ? "video" : "image", title: task.prompt || formatTaskKind(task) })}
         />
@@ -194,7 +196,7 @@ export default function TasksPage() {
             key={task.id}
             task={task}
             actingId={actingId}
-            onOpen={() => void openTaskDetail(task)}
+            onOpen={() => selectTask(task)}
             onRetry={() => void runAction(task.id)}
         />
     );
@@ -270,40 +272,75 @@ export default function TasksPage() {
         }
     }, [localMode, message, syncCompletedCanvasTasks]);
 
+    const linkedTaskId = searchParams.get("taskId");
+    const [linkedTaskError, setLinkedTaskError] = useState("");
+
     const openTaskDetail = useCallback(
-        async (task: GenerationTask) => {
+        async (task: GenerationTask | string) => {
+            const id = typeof task === "string" ? task : task.id;
             const request = ++detailRequestRef.current;
-            setDetailTask(task);
+            detailAbort.current?.abort();
+            setDetailTask(typeof task === "string" ? null : task);
+            setLinkedTaskError("");
             setTaskLogs([]);
             setDetailIncomplete(false);
-            if (task.id.startsWith("local:")) {
+            if (typeof task !== "string" && id.startsWith("local:")) {
                 setDetailLoading(false);
                 setLogsLoading(false);
                 return;
             }
             setDetailLoading(true);
             setLogsLoading(true);
-            try {
-                const [detail, logs] = await Promise.allSettled([queryGenerationTask(task.id), listTaskLogs(task.id)]);
-                if (request !== detailRequestRef.current) return;
-                if (detail.status === "fulfilled") setDetailTask(detail.value);
-                if (logs.status === "fulfilled") setTaskLogs(logs.value);
-                setDetailIncomplete(detail.status === "rejected" || logs.status === "rejected");
-            } finally {
-                if (request === detailRequestRef.current) {
-                    setDetailLoading(false);
-                    setLogsLoading(false);
-                }
-            }
+            const controller = new AbortController();
+            detailAbort.current = controller;
+            const current = () => !controller.signal.aborted && request === detailRequestRef.current;
+            const options = { signal: controller.signal };
+            await Promise.all([
+                queryGenerationTask(id, options).then(detail => {
+                    if (current()) setDetailTask(detail);
+                }).catch((cause: unknown) => {
+                    if (!current()) return;
+                    setDetailIncomplete(true);
+                    if (typeof task === "string") setLinkedTaskError(cause instanceof Error ? cause.message : "任务详情读取失败");
+                }).finally(() => { if (current()) setDetailLoading(false); }),
+                listTaskLogs(id, options).then(logs => { if (current()) setTaskLogs(logs); })
+                    .catch(() => { if (current()) setDetailIncomplete(true); })
+                    .finally(() => { if (current()) setLogsLoading(false); }),
+            ]);
         },
         [],
     );
+
+    useEffect(() => {
+        if (!linkedTaskId) return;
+        void openTaskDetail(linkedTaskId);
+        return () => { detailRequestRef.current += 1; detailAbort.current?.abort(); setDetailTask(null); setLinkedTaskError(""); };
+    }, [linkedTaskId, openTaskDetail]);
+
+    const selectTask = (task: GenerationTask) => {
+        if (task.id.startsWith("local:")) { void openTaskDetail(task); return; }
+        const next = new URLSearchParams(searchParams);
+        next.set("taskId", task.id);
+        setSearchParams(next);
+    };
+    const closeDetail = () => {
+        detailRequestRef.current += 1;
+        detailAbort.current?.abort();
+        setDetailTask(null);
+        setLinkedTaskError("");
+        if (linkedTaskId) {
+            const next = new URLSearchParams(searchParams);
+            next.delete("taskId");
+            setSearchParams(next, { replace: true });
+        }
+    };
 
     useEffect(() => {
         tasksRef.current = tasks;
     }, [tasks]);
 
     useEffect(() => {
+        if (linkedTaskId) return;
         let stopped = false;
         let timer = 0;
         const poll = async (initial = false) => {
@@ -325,7 +362,7 @@ export default function TasksPage() {
             window.clearTimeout(timer);
             document.removeEventListener("visibilitychange", handleVisibility);
         };
-    }, [loadTasks]);
+    }, [loadTasks, linkedTaskId]);
 
     const runAction = async (id: string) => {
         if (localMode) {
@@ -559,7 +596,8 @@ export default function TasksPage() {
                     </Form.Item>
                 </Form>
             </Modal>
-            <Drawer className="library-drawer" title="任务详情" open={Boolean(detailTask)} onClose={() => { detailRequestRef.current += 1; setDetailTask(null); }} size="large" destroyOnHidden>
+            <Drawer className="library-drawer" title="任务详情" open={Boolean(detailTask || linkedTaskId)} onClose={closeDetail} size="large" destroyOnHidden>
+                {linkedTaskId && !detailTask ? (linkedTaskError ? <Alert type="error" title={linkedTaskError} action={<Button onClick={() => void openTaskDetail(linkedTaskId)}>重试</Button>} /> : <p role="status">正在读取任务…</p>) : null}
                 {detailTask ? (
                     <div className="space-y-5">
                         {detailIncomplete ? <Alert type="warning" showIcon title="部分详情或日志读取失败" description="保留已读取的记录，当前状态可能未更新。请关闭详情后重新打开重试。" /> : null}
@@ -586,7 +624,7 @@ export default function TasksPage() {
                                 context={{ taskId: detailTask.id, traceId: detailTask.traceId, canvasId: detailTask.projectId, nodeId: detailTask.clientContext?.nodeId, clientOperationId: detailTask.clientOperationId, providerRequestId: detailTask.providerRequestId, model: detailTask.model, createdAt: detailTask.createdAt, stage: detailTask.stage, failureDiagnostics: detailTask.failureDiagnostics, completedAt: detailTask.completedAt, updatedAt: detailTask.updatedAt }}
                             />
                         ) : null}
-                        <TaskResultMedia value={detailTask.resultJson} taskType={detailTask.type} />
+                        <TaskResultMedia task={detailTask} />
                         <DetailBlock title="提示词" value={detailLoading ? "详情加载中..." : detailTask.prompt || "无"} tall />
                         <TaskParameters inputJson={detailLoading ? undefined : detailTask.inputJson} />
                         <DetailBlock title="结果" value={detailLoading ? "详情加载中..." : formatTaskJson(detailTask.resultJson)} />
@@ -627,60 +665,6 @@ export default function TasksPage() {
 function canQueryProviderTask(task: GenerationTask) {
     if (task.outcome) return canRecoverTaskOutcome(readTaskOutcome(task));
     return canRecoverTaskOutcome(readTaskOutcome(task)) || (task.status === "failed" && (task.type.startsWith("canvas_video") || task.type.startsWith("video_")) && Boolean(task.providerRequestId));
-}
-
-function TaskResultMedia({ value, taskType }: { value?: string; taskType: string }) {
-    const urls = resultMediaUrls(value);
-    if (!urls.length) return null;
-    return (
-        <div>
-            <Typography.Text strong>生成结果</Typography.Text>
-            <div className="mt-2 grid max-h-[360px] grid-cols-2 gap-2 overflow-auto rounded-lg bg-stone-950 p-2 md:grid-cols-3">
-                {urls.map((url, index) => {
-                    const isVideo = isVideoResult(url, taskType);
-                    return (
-                        <MediaPreview
-                            key={`${url}-${index}`}
-                            src={url}
-                            kind={isVideo ? "video" : "image"}
-                            alt={`生成结果 ${index + 1}`}
-                            controls={isVideo}
-                            className={isVideo ? "task-result-media is-video" : "task-result-media"}
-                            fallbackClassName={isVideo ? "task-result-media is-video" : "task-result-media"}
-                        />
-                    );
-                })}
-            </div>
-        </div>
-    );
-}
-
-function resultMediaUrls(value?: string) {
-    if (!value) return [];
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(value);
-    } catch {
-        parsed = value;
-    }
-    const urls: string[] = [];
-    const visit = (item: unknown, key = "") => {
-        if (typeof item === "string") {
-            const isInlineMedia = /^(data:image\/|data:video\/)/.test(item);
-            const isMediaPath = /\.(png|jpe?g|webp|gif|avif|mp4|webm|mov)(?:$|\?)/i.test(item);
-            const isNamedMediaUrl = /^(https?:|blob:)/.test(item) && /(url|image|video|result|output|media)/i.test(key);
-            if ((isInlineMedia || isMediaPath || isNamedMediaUrl) && !urls.includes(item)) urls.push(item);
-            return;
-        }
-        if (Array.isArray(item)) return item.forEach((value) => visit(value, key));
-        if (item && typeof item === "object") Object.entries(item).forEach(([field, value]) => visit(value, field));
-    };
-    visit(parsed);
-    return urls.slice(0, 12);
-}
-
-function isVideoResult(value: string, taskType: string) {
-    return value.startsWith("data:video/") || /\.(mp4|webm|mov)(?:$|\?)/i.test(value) || taskType.includes("video");
 }
 
 function groupTasksByCanvas(tasks: GenerationTask[], canvasById: Map<string, { title: string; projectId?: string }>, projectNameById: Map<string, string>): TaskGroup[] {

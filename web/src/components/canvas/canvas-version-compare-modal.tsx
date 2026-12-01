@@ -2,6 +2,7 @@ import { Button, Modal } from "antd";
 import { Check, Star } from "lucide-react";
 
 import { CanvasResourceImage } from "@/components/cached-resource-image";
+import { CanvasVideoVersionCompare } from "./canvas-video-version-compare";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { canvasNodeVideoPreviewUrl } from "@/lib/canvas/canvas-media-preview";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
@@ -9,11 +10,14 @@ import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 export function CanvasVersionCompareModal({ open, versions, onClose, onSetPrimary, onFocus }: { open: boolean; versions: CanvasNodeData[]; onClose: () => void; onSetPrimary: (nodeId: string) => void; onFocus: (nodeId: string) => void }) {
     const theme = canvasThemes[useActiveTheme()];
+    const videos = versions.filter(node => node.type === CanvasNodeType.Video && Boolean(node.metadata?.storageKey || node.metadata?.content));
+    const cards = videos.length >= 2 ? versions.filter(node => !videos.includes(node)) : versions;
     const modalWidth = Math.min(1180, Math.max(440, 112 + versions.length * 340));
     return (
-        <Modal title="版本对比" open={open} footer={null} width={modalWidth} centered onCancel={onClose} styles={{ body: { overflow: "hidden" } }}>
-            <div className="thin-scrollbar grid max-h-[70vh] grid-flow-col auto-cols-[328px] gap-3 overflow-x-auto pb-2">
-                {versions.map((node) => {
+        <Modal title="版本对比" open={open} footer={null} width={modalWidth} centered onCancel={onClose} styles={{ body: { maxHeight: "78dvh", overflowY: "auto" } }}>
+            {open && videos.length >= 2 && <CanvasVideoVersionCompare videos={videos} onFocus={onFocus} onSetPrimary={onSetPrimary} />}
+            <div className="thin-scrollbar grid grid-flow-col auto-cols-[328px] gap-3 overflow-x-auto pb-2">
+                {cards.map((node) => {
                     const videoPreview = canvasNodeVideoPreviewUrl(node);
                     return (
                     <article key={node.id} className="overflow-hidden rounded-[var(--r-lg)] border" style={{ borderColor: node.metadata?.versionPrimary ? theme.accent.primary : theme.node.stroke, background: theme.node.panel, boxShadow: node.metadata?.versionPrimary ? "0 0 0 2px " + theme.accent.primarySoft : undefined }}>

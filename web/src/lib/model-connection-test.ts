@@ -4,7 +4,7 @@ import { channelHasGenerationCredential, defaultConfig, encodeChannelModel, isBu
 import type { ModelProtocol } from "@/lib/model-protocols";
 import { upgradeBuiltinModelProfile } from "@/lib/builtin-service-presets";
 
-export async function testChannelModelConnection(channel: ModelChannel, model: string, capability: ModelCapability, protocol: ModelProtocol, runTask = runBackendGenerationTask) {
+export async function testChannelModelConnection(channel: ModelChannel, model: string, capability: ModelCapability, protocol: ModelProtocol, runTask = runBackendGenerationTask, onTaskId?: (id: string) => void) {
     if (!channel.baseUrl.trim()) throw new Error("请先填写 Base URL");
     if (!channelHasGenerationCredential(channel, model)) {
         throw new Error(isBuiltinBeefTVChannel(channel) ? "请先连接 BeefTV" : "请先填写 API Key");
@@ -75,16 +75,16 @@ export async function testChannelModelConnection(channel: ModelChannel, model: s
         : undefined;
 
     const prompt = capability === "text" ? "Reply with OK." : capability === "audio" ? "Model test." : "A static gray circle on a white background.";
-    const result = await runTask({ mode: capability, config, prompt, ...(referenceVideos ? { referenceVideos } : {}), streamText: false, metadata: { source: "model-connection-test" } });
+    const result = await runTask({ mode: capability, config, prompt, ...(referenceVideos ? { referenceVideos } : {}), streamText: false, onTaskUpdate: task => onTaskId?.(task.id), metadata: { source: "model-connection-test" } });
     return modelConnectionResultDetail(result, capability);
 }
 
 export function modelConnectionResultDetail(result: BackendGenerationResult, capability: ModelCapability) {
     const media = capability === "image" ? result.images?.[0] : capability === "video" ? result.video : result.audio;
     if (capability === "text" ? !result.text?.trim() : !(media?.storageKey || media?.dataUrl || media?.url)) {
-        throw new Error("任务已结束，但没有返回可用结果。请在任务中心查看详情。");
+        throw new Error("任务已结束，但没有返回可用结果。");
     }
-    return capability === "text" ? "已收到文本响应" : `已完成${{ image: "图片", video: "视频", audio: "音频" }[capability]}生成，可在任务中心查看结果`;
+    return capability === "text" ? "已收到文本响应" : `已完成${{ image: "图片", video: "视频", audio: "音频" }[capability]}生成`;
 }
 
 function resolutionRank(value: string) {

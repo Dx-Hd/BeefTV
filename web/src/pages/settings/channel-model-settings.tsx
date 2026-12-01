@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router";
 import { Alert, App, Button, Popconfirm, Segmented, Tag, Tooltip } from "antd";
 import { ReferenceMediaTransportFields } from "./reference-media-transport-fields";
 import { ChevronRight, FlaskConical, Settings2 } from "lucide-react";
@@ -19,6 +20,7 @@ import { normalizeModelCapabilityDraft } from "@/services/api/workspace";
 import { isBuiltinBeefTVChannel, modelOptionName, type ModelChannel } from "@/stores/use-config-store";
 import { channelTextProtocols, effectiveTextProtocol, useChannelRequestUrls } from "./use-channel-request-urls";
 import { UrlText } from "./channel-request-addresses";
+import { ModelTestTaskPreview } from "./model-test-task-preview";
 import { TextProtocolDetection } from "./text-protocol-detection";
 import { currentModelConnectionReceipt, useModelConnectionTests } from "@/stores/use-model-connection-tests";
 
@@ -37,6 +39,7 @@ export function ChannelModelSettings({
 }) {
     const { message } = App.useApp();
     const [testingModel, setTestingModel] = useState("");
+    const [previewTaskId, setPreviewTaskId] = useState("");
     const [detecting, setDetecting] = useState(false);
     const [editorTab, setEditorTab] = useState("protocol");
     const [protocolLoading, setProtocolLoading] = useState(true);
@@ -160,13 +163,14 @@ export function ChannelModelSettings({
 
     const testModel = async (model: string, capability: ModelProfile["capability"], protocol: ModelProtocol) => {
         setTestingModel(model);
+        let taskId: string | undefined;
         try {
-            const detail = await testChannelModelConnection(channel, model, capability, protocol);
-            record(channel, model, { success: true, detail });
+            const detail = await testChannelModelConnection(channel, model, capability, protocol, undefined, id => { taskId = id; });
+            record(channel, model, { success: true, detail, taskId });
             message.success(`模型测试通过：${detail}`);
         } catch (error) {
             const detail = error instanceof Error ? error.message : "模型测试失败";
-            record(channel, model, { success: false, detail });
+            record(channel, model, { success: false, detail, taskId });
             message.error(detail);
         } finally {
             setTestingModel("");
@@ -205,7 +209,7 @@ export function ChannelModelSettings({
                     <div className="text-xs font-medium">模型能力</div>
                     {!hosted && <div className="mt-0.5 text-[var(--fs-tiny)] text-foreground/42">按服务商要求调整参数，也可以生成一次来验证连接。</div>}
                 </div>
-                <span className="text-[var(--fs-tiny)] text-foreground/35">{channel.models.length} 个模型</span>
+                <div className="flex items-center gap-3">{!draft && <Link to="/tasks">创作历史</Link>}<span className="text-[var(--fs-tiny)] text-foreground/35">{channel.models.length} 个模型</span></div>
             </div>
             <div className="space-y-2">
                 {rows.map(({ model, protocol, capability, displayName }) => {
@@ -248,7 +252,7 @@ export function ChannelModelSettings({
                     <div className="model-editor-footer">
                         <span className="text-xs text-foreground/50">{draft ? "完成后，点击「保存并使用」保存更改" : "更改实时保存到本地工作区"}</span>
                         <div className="model-editor-footer-actions">
-                            {!hosted && <Popconfirm title="生成一次测试结果？" description="会向当前服务商提交真实生成任务，费用由服务商收取。结果可在任务中心查看。" okText="开始生成" cancelText="取消" disabled={Boolean(testDisabledReason) || detecting} onConfirm={() => { if (activeModel && activeProtocol) void testModel(activeModel, activeCapability, activeProtocol); }}>
+                            {!hosted && <Popconfirm title="生成一次测试结果？" description="会向当前服务商提交真实生成任务，费用由服务商收取。测试完成后可查看本次任务。" okText="开始生成" cancelText="取消" disabled={Boolean(testDisabledReason) || detecting} onConfirm={() => { if (activeModel && activeProtocol) void testModel(activeModel, activeCapability, activeProtocol); }}>
                             <Tooltip title={testDisabledReason}>
                                 <Button
                                     icon={<FlaskConical className="size-4" />}
@@ -366,8 +370,14 @@ export function ChannelModelSettings({
                     },
                 ] : []}
             >
-                {(tabs) => <>{!testingModel && testResult ? <Alert className="mx-6 mt-4 shrink-0" type={testResult.success ? "success" : "error"} title={testResult.detail} showIcon /> : null}{tabs}</>}
+                {(tabs) => <>{!testingModel && testResult ? <Alert className="mx-6 mt-4 shrink-0" type={testResult.success ? "success" : "error"} title={testResult.detail} action={testResult.taskId ? <Link to={`/tasks?taskId=${encodeURIComponent(testResult.taskId)}`} onClick={event => {
+                    if (draft && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+                        event.preventDefault();
+                        setPreviewTaskId(testResult.taskId!);
+                    }
+                }}>查看本次任务</Link> : undefined} showIcon /> : null}{tabs}</>}
             </ModelEditorModal>
+            {previewTaskId && <ModelTestTaskPreview taskId={previewTaskId} onClose={() => setPreviewTaskId("")} />}
         </div>
     );
 }

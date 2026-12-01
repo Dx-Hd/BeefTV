@@ -16,6 +16,9 @@ func acceptWorkflowConfirmation(tx *gorm.DB, row model.TeamCanvasWorkflowRun, co
 		return ErrGenerationChanged
 	}
 	if current.Status == "waiting_confirmation" {
+		if err := checkWorkflowRetryAdmission(tx, current); err != nil {
+			return err
+		}
 		expected := current
 		expected.ConfirmedPoints = confirmation.Points
 		expected.ConfigRevision = confirmation.ConfigRevision
@@ -41,6 +44,9 @@ func acceptWorkflowConfirmation(tx *gorm.DB, row model.TeamCanvasWorkflowRun, co
 }
 
 func acceptWorkflowChainConfirmation(tx *gorm.DB, row model.TeamCanvasWorkflowRun, step model.TeamCanvasWorkflowRunStep, confirmation TeamWorkflowConfirmation, charge model.TeamGenerationCharge, references []workflowImageReference) error {
+	if err := checkWorkflowRetryAdmission(tx, row); err != nil {
+		return err
+	}
 	expected := row
 	expected.ConfirmedPoints = confirmation.Points
 	expected.ConfigRevision = confirmation.ConfigRevision

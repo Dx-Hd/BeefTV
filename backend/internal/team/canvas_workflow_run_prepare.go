@@ -1,7 +1,6 @@
 package team
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -154,119 +153,13 @@ func (s *CanvasWorkspace) StartTeamWorkflowRun(token, templateID string, request
 		if err != nil {
 			return err
 		}
-		var doc struct {
-			Nodes       []map[string]any `json:"nodes"`
-			Connections []map[string]any `json:"connections"`
-		}
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		if err := decoder.Decode(&doc); err != nil {
+		doc, err := readWorkflowChainCanvas(raw)
+		if err != nil {
 			return err
 		}
-		var control, slot, textSlot map[string]any
-		ids := map[string]bool{}
-		for _, item := range doc.Nodes {
-			id, _ := item["id"].(string)
-			if id == "" || ids[id] {
-				return cw.BadRequest("画布节点重复或缺失，请重新添加工作流")
-			}
-			ids[id] = true
-			if id == request.InstanceID {
-				control = item
-			}
-			metadata, _ := item["metadata"].(map[string]any)
-			binding, _ := metadata["workflowSlot"].(map[string]any)
-			if binding["instanceId"] == request.InstanceID {
-				switch {
-				case binding["nodeId"] == node.ID && slot == nil:
-					slot = item
-				case textWorkflow && binding["nodeId"] == textInput.ID && textSlot == nil:
-					textSlot = item
-				default:
-					return cw.BadRequest("工作流槽位重复或不匹配，请重新添加工作流")
-				}
-			}
-		}
-		if control == nil || slot == nil || control["type"] != "workflow-control" || slot["type"] != "image" {
-			return cw.BadRequest("工作流实例或图片槽位不存在")
-		}
-		controlParent, _ := control["parentId"].(string)
-		slotParent, _ := slot["parentId"].(string)
-		if controlParent == "" || controlParent != slotParent {
-			return cw.BadRequest("工作流实例或图片槽位不存在")
-		}
-		frameFound := false
-		for _, item := range doc.Nodes {
-			if item["id"] == controlParent && item["type"] == "reusable-workflow" {
-				frameFound = true
-			}
-		}
-		if !frameFound {
-			return cw.BadRequest("工作流容器不存在，请重新添加工作流")
-		}
-		metadata, _ := control["metadata"].(map[string]any)
-		state, _ := metadata["reusableWorkflow"].(map[string]any)
-		stateRaw, _ := json.Marshal(state)
-		var saved struct {
-			TemplateID       string        `json:"templateId"`
-			TemplateRevision int           `json:"templateRevision"`
-			Definition       cw.Definition `json:"definition"`
-		}
-		if json.Unmarshal(stateRaw, &saved) != nil || saved.TemplateID != templateID || saved.TemplateRevision != request.TemplateRevision || !reflect.DeepEqual(saved.Definition, definition) {
-			return cw.BadRequest("画布实例与模板修订不一致，请重新添加工作流")
-		}
-		slotID, _ := slot["id"].(string)
-		if !workflowIdentifier(slotID, 80) {
-			return ErrInvalid
-		}
-		old, _ := slot["metadata"].(map[string]any)
-		binding, _ := old["workflowSlot"].(map[string]any)
-		if binding["role"] != "operation" || binding["mediaType"] != "image" {
-			return cw.BadRequest("图片槽位与模板不一致，请重新添加工作流")
-		}
-		for key := range old {
-			switch key {
-			case "workflowSlot", "nodeRole", "status", "model", "prompt", "composerContent", "size", "quality", "count":
-			default:
-				return cw.BadRequest("图片槽位包含已有数据，请重新添加工作流")
-			}
-		}
-		textSlotID := ""
-		if textWorkflow {
-			textSlotID, _ = textSlot["id"].(string)
-			if !workflowIdentifier(textSlotID, 80) {
-				return cw.BadRequest("工作流文本输入槽不存在，请重新添加工作流")
-			}
-			text, err := teamWorkflowTextValue(textSlot, textInput, request.InstanceID, controlParent)
-			if err != nil {
-				return err
-			}
-			templatePrompt, _ := node.Config["prompt"].(string)
-			prompt, err := teamWorkflowTextPrompt(templatePrompt, textInput.ID, text)
-			if err != nil {
-				return err
-			}
-			node.Config["prompt"] = prompt
-		}
-		matched := 0
-		for _, edge := range doc.Connections {
-			if textWorkflow && edge["toNodeId"] == textSlotID {
-				return cw.BadRequest("文本输入槽不能连接其他上游节点")
-			}
-			if edge["toNodeId"] == slotID {
-				if !textWorkflow || edge["fromNodeId"] != textSlotID {
-					return cw.BadRequest("图片步骤的输入连线与模板不一致")
-				}
-				matched++
-			}
-		}
-		if textWorkflow && matched != 1 {
-			return cw.BadRequest("图片步骤的输入连线与模板不一致")
-		}
-		slot["metadata"] = map[string]any{
-			"workflowSlot": binding, "nodeRole": "result", "status": "idle",
-			"model": node.Config["modelOption"], "prompt": node.Config["prompt"], "composerContent": node.Config["prompt"],
-			"size": node.Config["size"], "quality": node.Config["quality"], "count": "1",
+		slotID, err := prepareSingleWorkflowSlot(doc, request.InstanceID, templateID, request.TemplateRevision, definition, node, textInput, textWorkflow, "")
+		if err != nil {
+			return err
 		}
 		patch, err := json.Marshal(map[string]any{"nodes": doc.Nodes})
 		if err != nil {
@@ -304,4 +197,110 @@ func (s *CanvasWorkspace) StartTeamWorkflowRun(token, templateID string, request
 		return nil
 	})
 	return result, err
+}
+
+func prepareSingleWorkflowSlot(doc workflowChainCanvas, instanceID, templateID string, revision int, definition cw.Definition, node, textInput cw.Node, textWorkflow bool, failedTaskID string) (string, error) {
+	var control, slot, textSlot map[string]any
+	ids := map[string]bool{}
+	for _, item := range doc.Nodes {
+		id, _ := item["id"].(string)
+		if id == "" || ids[id] {
+			return "", cw.BadRequest("画布节点重复或缺失，请重新添加工作流")
+		}
+		ids[id] = true
+		if id == instanceID {
+			control = item
+		}
+		metadata, _ := item["metadata"].(map[string]any)
+		binding, _ := metadata["workflowSlot"].(map[string]any)
+		if binding["instanceId"] == instanceID {
+			switch {
+			case binding["nodeId"] == node.ID && slot == nil:
+				slot = item
+			case textWorkflow && binding["nodeId"] == textInput.ID && textSlot == nil:
+				textSlot = item
+			default:
+				return "", cw.BadRequest("工作流槽位重复或不匹配，请重新添加工作流")
+			}
+		}
+	}
+	if control == nil || slot == nil || control["type"] != "workflow-control" || slot["type"] != "image" {
+		return "", cw.BadRequest("工作流实例或图片槽位不存在")
+	}
+	controlParent, _ := control["parentId"].(string)
+	slotParent, _ := slot["parentId"].(string)
+	if controlParent == "" || controlParent != slotParent {
+		return "", cw.BadRequest("工作流实例或图片槽位不存在")
+	}
+	frameFound := false
+	for _, item := range doc.Nodes {
+		if item["id"] == controlParent && item["type"] == "reusable-workflow" {
+			frameFound = true
+		}
+	}
+	if !frameFound {
+		return "", cw.BadRequest("工作流容器不存在，请重新添加工作流")
+	}
+	metadata, _ := control["metadata"].(map[string]any)
+	state, _ := metadata["reusableWorkflow"].(map[string]any)
+	stateRaw, _ := json.Marshal(state)
+	var saved struct {
+		TemplateID       string        `json:"templateId"`
+		TemplateRevision int           `json:"templateRevision"`
+		Definition       cw.Definition `json:"definition"`
+	}
+	if json.Unmarshal(stateRaw, &saved) != nil || saved.TemplateID != templateID || saved.TemplateRevision != revision || !reflect.DeepEqual(saved.Definition, definition) {
+		return "", cw.BadRequest("画布实例与模板修订不一致，请重新添加工作流")
+	}
+	slotID, _ := slot["id"].(string)
+	if !workflowIdentifier(slotID, 80) {
+		return "", ErrInvalid
+	}
+	old, _ := slot["metadata"].(map[string]any)
+	binding, _ := old["workflowSlot"].(map[string]any)
+	if binding["role"] != "operation" || binding["mediaType"] != "image" {
+		return "", cw.BadRequest("图片槽位与模板不一致，请重新添加工作流")
+	}
+	textSlotID := ""
+	if textWorkflow {
+		textSlotID, _ = textSlot["id"].(string)
+		if !workflowIdentifier(textSlotID, 80) {
+			return "", cw.BadRequest("工作流文本输入槽不存在，请重新添加工作流")
+		}
+		text, err := teamWorkflowTextValue(textSlot, textInput, instanceID, controlParent)
+		if err != nil {
+			return "", err
+		}
+		templatePrompt, _ := node.Config["prompt"].(string)
+		prompt, err := teamWorkflowTextPrompt(templatePrompt, textInput.ID, text)
+		if err != nil {
+			return "", err
+		}
+		node.Config["prompt"] = prompt
+	}
+	matched := 0
+	for _, edge := range doc.Connections {
+		if textWorkflow && edge["toNodeId"] == textSlotID {
+			return "", cw.BadRequest("文本输入槽不能连接其他上游节点")
+		}
+		if edge["toNodeId"] == slotID {
+			if !textWorkflow || edge["fromNodeId"] != textSlotID {
+				return "", cw.BadRequest("图片步骤的输入连线与模板不一致")
+			}
+			matched++
+		}
+	}
+	if textWorkflow && matched != 1 {
+		return "", cw.BadRequest("图片步骤的输入连线与模板不一致")
+	}
+	prompt, _ := node.Config["prompt"].(string)
+	if failedTaskID != "" {
+		if err := clearFailedWorkflowSlot(slot, node, prompt, failedTaskID); err != nil {
+			return "", err
+		}
+	}
+	if err := prepareWorkflowImageSlot(slot, node, prompt); err != nil {
+		return "", err
+	}
+	return slotID, nil
 }

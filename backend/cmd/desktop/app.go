@@ -27,6 +27,7 @@ type DesktopRuntimeConfig struct {
 }
 
 type DesktopApp struct {
+	videoExports            sync.Map // renderer save ID -> context.CancelFunc
 	mu                      sync.RWMutex
 	migrationMu             sync.Mutex
 	migrating               bool
@@ -300,6 +301,10 @@ func (a *DesktopApp) shutdown(_ context.Context) {
 // the loopback HTTP listener. Keeping it separate from DesktopApp prevents
 // Wails from trying to expose net/http internals as frontend bindings.
 func (h desktopAssetHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/__desktop/save-video" || r.URL.Path == "/__desktop/cancel-video-save" {
+		h.saveVideo(w, r)
+		return
+	}
 	// Canvas snapshots created before the desktop API prefix was introduced may
 	// still point media elements at `/resources/...`. Keep those snapshots
 	// playable by routing the legacy path through the authenticated local API.

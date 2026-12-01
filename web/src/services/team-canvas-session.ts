@@ -10,6 +10,7 @@ export type TeamCanvasSession = {
 };
 
 let activeSession: TeamCanvasSession | undefined;
+let sessionLifetime: AbortController | undefined;
 let restoreFetch: (() => void) | undefined;
 let pendingOpen: { auth: TeamSession; document: TeamCanvas } | undefined;
 
@@ -53,6 +54,7 @@ export function startTeamCanvasSession(auth: TeamSession, canvasId: string): Tea
         session.openingDocument = pending.document;
     }
     activeSession = session;
+    sessionLifetime = new AbortController();
     if (typeof window !== "undefined") {
         const previous = globalThis.fetch;
         const guarded: typeof fetch = (input, init) => {
@@ -81,9 +83,16 @@ export function requireCurrentTeamCanvasSession(session: TeamCanvasSession) {
     if (activeSession !== session) throw new Error("团队已切换，请重新打开画布");
 }
 
+export function teamCanvasLifetimeSignal(session: TeamCanvasSession): AbortSignal {
+    requireCurrentTeamCanvasSession(session);
+    return sessionLifetime!.signal;
+}
+
 export function endTeamCanvasSession(session: TeamCanvasSession) {
     if (activeSession !== session) return;
     activeSession = undefined;
+    sessionLifetime?.abort();
+    sessionLifetime = undefined;
     restoreFetch?.();
     restoreFetch = undefined;
 }

@@ -88,6 +88,22 @@ func registerTeamWorkflowRunRoutes(group *gin.RouterGroup, workspace *team.Canva
 		}
 		ok(c, result)
 	})
+	group.POST("/canvas-workflow-runs/:id/retry-step", func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
+		var input struct {
+			FailedTaskID string `json:"failedTaskId"`
+		}
+		if c.ShouldBindJSON(&input) != nil {
+			failTeam(c, team.ErrInvalid)
+			return
+		}
+		run, err := workspace.PrepareRetryTeamWorkflowStep(token(c), c.Param("id"), input.FailedTaskID, generation)
+		if err != nil {
+			failTeam(c, err)
+			return
+		}
+		ok(c, run)
+	})
 	group.POST("/canvas-workflow-runs/:id/recover-delivery", func(c *gin.Context) {
 		result, err := workspace.RecoverTeamWorkflowDelivery(c.Request.Context(), token(c), c.Param("id"), generation)
 		if err != nil {

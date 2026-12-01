@@ -29,6 +29,38 @@ tags:
   - name: assistant
   - name: creation-conversations
 paths:
+  /team/canvas-workflow-runs/{id}/retry-step:
+    post:
+      tags: [team-generation]
+      summary: 为本次运行的失败步骤准备新报价
+      description: 由原发起成员提交失败任务编号。保留已完成步骤，同一失败任务重复准备返回原尝试。积分的预留和新任务的创建仍发生在单独的确认请求中。
+      security:
+        - teamBearer: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [failedTaskId]
+              properties:
+                failedTaskId: { type: string }
+      responses:
+        "200":
+          $ref: "#/components/responses/Envelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
   /team/generation/task/{taskId}/recover-original:
     post:
       tags: [team-generation]

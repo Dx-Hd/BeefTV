@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import { App } from "antd";
+import { createClientId } from "@/lib/client-id";
 
 import type { InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import type { CanvasNodeData, Position } from "@/types/canvas";
@@ -14,26 +15,8 @@ type UseCanvasTimelineAssetInsertOptions = {
 };
 
 function payloadToTimelineMedia(payload: InsertAssetPayload): TimelineDirectMedia | null {
-    const randomSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    if (payload.kind === "video") {
-        return {
-            id: payload.assetId || `asset-${randomSuffix}`,
-            kind: "video",
-            title: payload.title,
-            assetId: payload.assetId,
-            storageKey: payload.storageKey,
-            url: payload.url,
-            width: payload.width,
-            height: payload.height,
-            durationMs: payload.durationMs,
-            bytes: payload.bytes,
-            mimeType: payload.mimeType,
-        };
-    }
-    if (payload.kind === "audio") {
-        return { id: payload.assetId || `asset-${randomSuffix}`, kind: "audio", title: payload.title, assetId: payload.assetId, storageKey: payload.storageKey, url: payload.url, durationMs: payload.durationMs, bytes: payload.bytes, mimeType: payload.mimeType };
-    }
-    return null;
+    if (payload.kind === "text" || payload.kind === "character") return null;
+    return { ...payload, id: payload.assetId || createClientId() };
 }
 
 export function useCanvasTimelineAssetInsert({
@@ -60,7 +43,7 @@ export function useCanvasTimelineAssetInsert({
         async (payloads: InsertAssetPayload[]) => {
             if (assetInsertScope === "timeline") {
                 const media = payloads.map(payloadToTimelineMedia).filter((item): item is TimelineDirectMedia => Boolean(item));
-                if (media.length !== payloads.length) throw new Error("图片和文本素材暂不支持直接入轨，请先插入画布");
+                if (media.length !== payloads.length) throw new Error("文本和角色素材请先插入画布");
                 media.forEach((item) => timelineMediaAddRef.current?.(item));
                 return;
             }
@@ -81,7 +64,7 @@ export function useCanvasTimelineAssetInsert({
                         inserted += 1;
                     }
                 }
-                if (inserted < payloads.length) message.info("图片/文本/角色素材暂不支持直接入轨，仅音视频素材已加入时间线");
+                if (inserted < payloads.length) message.info("文本和角色素材请先插入画布");
                 return;
             }
             const created = await handleProjectAssetsInsert(payloads, projectAssetInsertPosition);

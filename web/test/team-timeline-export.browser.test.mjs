@@ -26,6 +26,24 @@ test("团队时间线导出使用认证资源并在会话切换时停止", { tim
         browser = await chromium.launch({ headless: true });
         async function scenario(query, action, pausedPath) {
             const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: "block", acceptDownloads: true });
+            if (query.includes("native-large")) await context.addInitScript(() => {
+                const fetchOriginal = globalThis.fetch;
+                globalThis.fetch = async (input, init) => {
+                    const request = new Request(input, init);
+                    if (new URL(request.url).pathname !== "/__desktop/save-video") return fetchOriginal(request);
+                    if (request.method !== "POST" || request.headers.get("content-type") !== "video/mp4" || request.headers.get("x-beeftv-video-name") !== "large.mp4") throw new Error("unexpected save request");
+                    let total = 0;
+                    const reader = request.body.getReader();
+                    for (;;) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        total += value.byteLength;
+                    }
+                    if (total !== Number(request.headers.get("x-beeftv-video-size"))) throw new Error("incomplete body");
+                    window.nativeVideoBytes = total;
+                    return Response.json({ saved: true });
+                };
+            });
             const page = await context.newPage();
             page.setDefaultTimeout(30000);
             const calls = [], errors = [];
@@ -152,9 +170,10 @@ test("团队时间线导出使用认证资源并在会话切换时停止", { tim
             const result = await frame.evaluate(() => window.teamTimeline.receipt);
             assert.match(result.error, /团队已切换/); assert.equal(result.output, 0); assert.equal(result.workers, result.terminated);
         });
-        await scenario("role=viewer", async ({ frame, calls }) => {
-            await frame.evaluate(() => { window.teamTimeline.native(); void window.teamTimeline.saveLarge(); });
-            await frame.waitForFunction(() => window.teamTimeline.receipt.error.includes("32 MB"));
+        await scenario("role=viewer&native-large", async ({ frame, calls }) => {
+            await frame.evaluate(async () => { window.teamTimeline.native(); await window.teamTimeline.saveLarge(); });
+            assert.equal(await frame.evaluate(() => window.nativeVideoBytes), 100 * 1024 * 1024);
+            await frame.waitForFunction(() => window.teamTimeline.receipt.output === 1);
             assert.equal((await frame.evaluate(() => window.teamTimeline.receipt)).nativeSaved, 0);
             await frame.evaluate(() => { void window.teamTimeline.saveSwitch(); });
             await frame.waitForFunction(() => window.teamTimeline.receipt.reached);

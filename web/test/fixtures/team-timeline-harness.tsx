@@ -25,7 +25,7 @@ Object.assign(window, { teamTimeline: {
     gate: (phase: string) => { receipt.gate = phase; receipt.reached = false; },
     release: () => { receipt.release?.(); receipt.release = undefined; receipt.gate = ""; },
     native: () => { (window as any).go = { main: { DesktopApp: { SaveOwnedArtifact: async () => { receipt.nativeSaved++; return true; } } } }; },
-    saveLarge: async () => { try { await saveTimelineExportBlob("large.mp4", new Blob([new Uint8Array(32 * 1024 * 1024 + 1)]), getTeamCanvasSession()); } catch (error) { receipt.error = (error as Error).message; } },
+    saveLarge: async () => { receipt.error = ""; try { const saved = await saveTimelineExportBlob("large.mp4", new Blob([new Uint8Array(100 * 1024 * 1024)]), getTeamCanvasSession()); if (saved === "saved") receipt.output++; } catch (error) { receipt.error = (error as Error).message; } },
     saveSwitch: async () => {
         const original = getTeamCanvasSession();
         const blob = new Blob(["fake"]);

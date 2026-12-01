@@ -89,6 +89,7 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
         const activeTeamRun = Boolean(teamRun && ["waiting_confirmation", "waiting_next", "checking", "running"].includes(teamRun.status));
         const canManage = Boolean(team && !readOnly && (team.auth.member.role === "admin" || !teamRun || teamRun.memberId === team.auth.member.id));
         const canConfirm = Boolean(team && !readOnly && teamRun?.memberId === team.auth.member.id && ["waiting_confirmation", "waiting_next"].includes(teamRun.status) && !teamState.review);
+        const canRetryTeam = Boolean(team && !readOnly && teamRun?.canRetryStep && teamRun.memberId === team.auth.member.id);
         const checkTeamRun = teamMode && (teamState.phase === "error" || teamState.review || teamRun?.status === "checking");
         const ready = state.definition.nodes.filter(item => item.role === "input").filter(item => nodes.some(candidate => candidate.metadata?.workflowSlot?.instanceId === node.id && candidate.metadata.workflowSlot.nodeId === item.id && (item.mediaType === "text" || canvasNodeResourceId(candidate)))).length;
         const total = state.definition.nodes.filter(item => item.role === "input").length;
@@ -99,10 +100,10 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
             : state.inputsChanged && run ? "输入已更新" : waitingSelection ? "等待选择图片" : run ? labels[run.status] : ready === total ? "素材已就绪" : "准备素材";
         const error = teamMode ? teamState.error || teamRun?.error : state.error || personalRun?.error;
         const primaryLabel = teamMode
-            ? canConfirm ? "确认积分" : activeTeamRun ? running ? "运行中" : "等待确认" : teamRun ? "重新运行" : "运行工作流"
+            ? canRetryTeam ? "重试失败步骤" : canConfirm ? "确认积分" : activeTeamRun ? running ? "运行中" : "等待确认" : teamRun ? "重新运行" : "运行工作流"
             : state.intent ? "确认上次提交" : running ? "运行中" : recoverOriginal ? "继续原任务" : run ? "重新运行" : "运行工作流";
         const primaryDisabled = teamMode
-            ? !team || readOnly || busy || pending || Boolean(checkTeamRun) || (activeTeamRun && !canConfirm) || Boolean(!activeTeamRun && teamRun?.taskId)
+            ? !team || readOnly || busy || pending || Boolean(checkTeamRun) || (activeTeamRun && !canConfirm) || Boolean(!activeTeamRun && teamRun?.taskId && !canRetryTeam)
             : readOnly || busy || running || ready < total && !state.intent;
         const invoke = (kind: WorkflowInstanceAction) => { setBusy(true); void onAction(node.id, kind).finally(() => { if (active.current) setBusy(false); }); };
         return <div className="flex h-full w-full flex-col justify-between gap-3 rounded-[inherit] bg-[var(--surface-card)] p-5 text-foreground" data-canvas-no-drag data-canvas-no-zoom onMouseDown={stop} onPointerDown={stop} onDoubleClick={stop}>
@@ -113,7 +114,7 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
             <div className="flex flex-wrap items-center justify-end gap-2" data-workflow-actions>
                 {onUpdate ? <Button type="text" className="mr-auto" disabled={readOnly || busy || (teamMode ? locked : running || Boolean(state.intent))} onClick={() => void onUpdate(node.id)}>版本 {state.templateRevision || 1} · 更新实例</Button> : null}
                 {checkTeamRun ? <Button disabled={busy || pending} onClick={() => invoke("check")}>核对原操作</Button> : null}
-                <Button size="large" style={{ fontSize: 20 }} type="primary" icon={running ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />} disabled={primaryDisabled} loading={busy} onClick={() => invoke(teamMode && canConfirm ? "confirm" : recoverOriginal ? "retry" : "start")}>{primaryLabel}</Button>
+                <Button size="large" style={{ fontSize: 20 }} type="primary" icon={running ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />} disabled={primaryDisabled} loading={busy} onClick={() => invoke(teamMode && canConfirm ? "confirm" : canRetryTeam || recoverOriginal ? "retry" : "start")}>{primaryLabel}</Button>
                 {teamMode ? <>
                     {teamRun?.status === "running" && teamRun.error && canManage ? <Button disabled={busy || pending} onClick={() => invoke("recover")}>取回原结果</Button> : null}
                     {(activeTeamRun || teamState.review) && canManage ? <Button icon={<Square className="size-3" />} disabled={busy || pending} onClick={() => invoke("cancel")}>停止</Button> : null}

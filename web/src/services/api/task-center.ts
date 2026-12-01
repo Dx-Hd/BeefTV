@@ -21,6 +21,7 @@ export type GenerationTaskOutput = {
     outputIndex: number;
     mediaType: "image" | "video" | "audio";
     providerArtifactRef?: string;
+    resourceId?: string;
     materializedAssetId?: string;
     materializationErrorCode?: string;
 };

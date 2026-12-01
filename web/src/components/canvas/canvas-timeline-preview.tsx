@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Pause, Play } from "lucide-react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
+import { CachedResourceImage } from "@/components/cached-resource-image";
 import { acquireCanvasVideoSource } from "@/services/canvas-video-source";
 import { formatTimelineTime, getTimelineClipTitle, getTimelinePreviewPlaceholder } from "@/lib/timeline/timeline-view";
 import { rasterizeTimelineSubtitle } from "@/lib/timeline/timeline-subtitle-image";
@@ -41,10 +42,11 @@ export function CanvasTimelinePreview({ clips, tracks = EMPTY_TRACKS, output, no
     const outputWidth = output?.width || 1920;
     const outputHeight = output?.height || 1080;
     const visibleTracks = useMemo(() => new Map(tracks.map(track => [track.id, track.visible !== false])), [tracks]);
-    const videoClips = useMemo(() => clips.filter((clip) => clip.kind === "video" && visibleTracks.get(clip.trackId) !== false).sort((a, b) => a.startMs - b.startMs), [clips, visibleTracks]);
+    const videoClips = useMemo(() => clips.filter((clip) => (clip.kind === "video" || clip.kind === "image") && visibleTracks.get(clip.trackId) !== false).sort((a, b) => a.startMs - b.startMs), [clips, visibleTracks]);
     const activeVideoClip = useMemo(() => videoClips.find((clip) => playheadMs >= clip.startMs && playheadMs < clip.startMs + clip.durationMs) || null, [playheadMs, videoClips]);
     const activeSubtitleClip = useMemo(() => clips.find((clip) => clip.kind === "subtitle" && visibleTracks.get(clip.trackId) !== false && playheadMs >= clip.startMs && playheadMs < clip.startMs + clip.durationMs && Boolean(clip.text?.trim())) || null, [clips, playheadMs, visibleTracks]);
     const activeNode = useMemo(() => (activeVideoClip ? nodes.find((node) => node.id === activeVideoClip.nodeId) || null : null), [activeVideoClip, nodes]);
+    const still = activeVideoClip?.kind === "image";
     const media = activeVideoClip?.directMedia;
     const storageKey = media ? media.storageKey || "" : activeNode?.metadata?.storageKey || "";
     const fallback = media ? media.url || media.dataUrl || media.content || "" : activeNode?.metadata?.content || "";
@@ -78,7 +80,7 @@ export function CanvasTimelinePreview({ clips, tracks = EMPTY_TRACKS, output, no
 
     // 与画布共用当前源及兼容副本，避免剪辑单独读取旧的持久化视频缓存。
     useEffect(() => {
-        if (!storageKey && !fallback) return;
+        if (still || (!storageKey && !fallback)) return;
         const controller = new AbortController();
         let release: (() => void) | undefined;
         setPlaybackError("");
@@ -96,9 +98,9 @@ export function CanvasTimelinePreview({ clips, tracks = EMPTY_TRACKS, output, no
             controller.abort();
             release?.();
         };
-    }, [storageKey, fallback, videoSourceKey]);
+    }, [still, storageKey, fallback, videoSourceKey]);
     const { syncVideoMetadata } = useTimelinePreviewPlayback({ clips, tracks, nodes, playheadMs, playing, videoRef,
-        activeVideoClipId: activeVideoClip?.id || null, onPlayheadChange, onRequestPause, onPlaybackError: setPlaybackError });
+        activeVideoClipId: still ? null : activeVideoClip?.id || null, onPlayheadChange, onRequestPause, onPlaybackError: setPlaybackError });
 
     const previewDisplay = useMemo(() => {
         const ratio = outputWidth / outputHeight;
@@ -114,9 +116,9 @@ export function CanvasTimelinePreview({ clips, tracks = EMPTY_TRACKS, output, no
     return (
         <div className="canvas-timeline-preview flex items-center gap-3 border-b px-4 py-2.5" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
             <div className="relative grid shrink-0 place-items-center overflow-hidden rounded-lg bg-black" style={{ width: PREVIEW_WIDTH, height: PREVIEW_HEIGHT }} data-canvas-no-zoom>
-                {videoUrl && activeVideoClip ? (
+                {(still || videoUrl) && activeVideoClip ? (
                     <div className="relative bg-black" data-timeline-output-frame style={previewDisplay}>
-                        <video key={videoSourceKey} ref={videoRef} className="block h-full w-full object-contain" src={videoUrl} playsInline preload="auto" onLoadedMetadata={syncVideoMetadata} />
+                        {still ? <CachedResourceImage key={videoSourceKey} className="block h-full w-full object-contain" src={fallback} storageKey={storageKey} alt={activeVideoClip.title || "分镜图"} eager flattenShell fallback={<span role="alert">图片预览未能载入</span>} /> : <video key={videoSourceKey} ref={videoRef} className="block h-full w-full object-contain" src={videoUrl} playsInline preload="auto" onLoadedMetadata={syncVideoMetadata} />}
                         {currentSubtitleImage?.url ? <img className="pointer-events-none absolute inset-0 h-full w-full" src={currentSubtitleImage.url} alt="" data-timeline-subtitle-preview /> : null}
                     </div>
                 ) : (
@@ -140,7 +142,7 @@ export function CanvasTimelinePreview({ clips, tracks = EMPTY_TRACKS, output, no
             <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 text-xs">
                     <span className="truncate font-semibold" style={{ color: theme.accent.primary }}>
-                        {activeVideoClip ? getTimelineClipTitle(activeVideoClip, nodes) : "无视频片段"}
+                        {activeVideoClip ? getTimelineClipTitle(activeVideoClip, nodes) : "无画面片段"}
                     </span>
                     <span className="opacity-45 tabular-nums">{activeVideoClip ? `${formatTimelineTime(activeVideoClip.startMs)} ~ ${formatTimelineTime(activeVideoClip.startMs + activeVideoClip.durationMs)}` : ""}</span>
                 </div>

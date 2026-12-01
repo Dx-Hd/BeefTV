@@ -35,7 +35,7 @@ export function CanvasTimelineReadOnlyDialog({ open, title, nodes, timeline, onC
         return () => controllerRef.current?.abort();
     }, [open]);
     const duration = Math.max(1, project.durationMs);
-    const canExport = getVisibleMediaClips(project).some((clip) => clip.kind === "video");
+    const canExport = getVisibleMediaClips(project).some((clip) => clip.kind === "video" || clip.kind === "image");
     const close = () => { controllerRef.current?.abort(); onClose(); };
     const exportVideo = async () => {
         if (controllerRef.current) return;

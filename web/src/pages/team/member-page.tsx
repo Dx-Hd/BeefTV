@@ -7,11 +7,12 @@ import { systemSettingsPath, teamPointManagementPath } from "@/lib/hosted-system
 import { TeamLedgerCanvas } from "./team-ledger-canvas";
 import { TeamPointAdministrationPage } from "./team-point-administration-page";
 import { assignTeamCanvasProject, createAccountTeam, createTeamAsset, createTeamCanvas, createTeamProject, deleteTeamCanvas, deleteTeamProject, editTeamAsset, enterAccountTeam, joinAccountTeam, joinTeam, loginTeam, loginTeamAccount, logoutTeam, logoutTeamAccount, readTeamMedia, registerTeamAccount, renameTeamProject, teamAccountMe, teamAsset, teamAssets, teamCanvas, teamCanvases, teamMedia, teamPoints, teamPointUsage, teamProjects, uploadTeamMedia, type TeamAccountSession, type TeamAccountTeam, type TeamAsset, type TeamCanvas, type TeamMedia, type TeamProject, type TeamSession } from "@/services/api/team-member";
-import { formatTeamPointUsage, teamPointEventLabel, type TeamPoints, type TeamPointUsage } from "@/services/api/team";
+import { formatTeamPointUsage, teamPointEventLabel } from "@/services/api/team";
 import { canManageAccountTeams, hasAccountSession, hasSystemConfigPermission, markAccountSession, setTeamAccountSession, useTeamAccountSession } from "@/services/team-account-session";
 import { AdminCreateUserModal } from "@/components/team/admin-create-user-modal";
 import { SystemAccountPermissions } from "@/components/team/system-account-permissions";
 import { AppModal } from "@/components/ui/product/app-modal";
+import { TeamSectionStatus, useTeamDashboardSection } from "./team-dashboard-section";
 import { TeamMemberAdmin } from "./member-admin";
 import { TeamCanvasHost } from "./team-canvas-host";
 import { TeamCanvasesGallery, TeamProjectsGallery } from "./team-gallery-cards";
@@ -253,10 +254,19 @@ function TeamAccountHome({ account, standalone, onEntered, onLeave, onExpired }:
 
 function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamSession; pointManager: boolean; onLeave: () => void; onExpired: () => void }) {
     const { modal } = App.useApp();
-    const [points, setPoints] = useState<TeamPoints>();
-    const [usage, setUsage] = useState<TeamPointUsage[]>([]);
-    const [canvases, setCanvases] = useState<TeamCanvas[]>([]);
-    const [projects, setProjects] = useState<TeamProject[]>([]);
+    const [refresh, setRefresh] = useState(0);
+    const pointsSection = useTeamDashboardSection(auth.session, refresh, onExpired, teamPoints);
+    const usageSection = useTeamDashboardSection(auth.session, refresh, onExpired, teamPointUsage);
+    const projectSection = useTeamDashboardSection(auth.session, refresh, onExpired, teamProjects);
+    const canvasSection = useTeamDashboardSection(auth.session, refresh, onExpired, teamCanvases);
+    const assetSection = useTeamDashboardSection(auth.session, refresh, onExpired, teamAssets);
+    const fileSection = useTeamDashboardSection(auth.session, refresh, onExpired, teamMedia);
+    const points = pointsSection.data;
+    const usage = usageSection.data ?? [];
+    const projects = projectSection.data ?? [];
+    const canvases = canvasSection.data ?? [];
+    const assets = assetSection.data ?? [];
+    const media = fileSection.data ?? [];
     const [projectName, setProjectName] = useState("");
     const [projectKeyword, setProjectKeyword] = useState("");
     const [editingProject, setEditingProject] = useState("");
@@ -267,11 +277,9 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
     const [projectFilter, setProjectFilter] = useState("all");
     const [canvasUncertain, setCanvasUncertain] = useState(false);
     const canvasIntent = useRef<{ id: string; title: string } | null>(null);
-    const [assets, setAssets] = useState<TeamAsset[]>([]);
     const [editingAsset, setEditingAsset] = useState<TeamAsset>();
     const [editAssetTitle, setEditAssetTitle] = useState("");
     const [editAssetContent, setEditAssetContent] = useState("");
-    const [media, setMedia] = useState<TeamMedia[]>([]);
     const [file, setFile] = useState<File>();
     const fileInputRef = useRef<HTMLInputElement>(null);
     const [uploadUncertain, setUploadUncertain] = useState(false);
@@ -279,36 +287,19 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
     const [assetTitle, setAssetTitle] = useState("");
     const [textContent, setTextContent] = useState("");
     const [busy, setBusy] = useState(false);
-    const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
-    const [refresh, setRefresh] = useState(0);
     const [preview, setPreview] = useState<{ url: string; type: string; id: string }>();
     const action = useRef(false);
     const editable = auth.member.role !== "viewer";
 
-    useEffect(() => {
-        const controller = new AbortController();
-        setLoading(true); setError("");
-        void Promise.all([teamPoints(auth.session, controller.signal).then(async account => ({ account, usage: await teamPointUsage(auth.session, controller.signal) })), teamCanvases(auth.session, controller.signal), teamProjects(auth.session, controller.signal), teamAssets(auth.session, controller.signal), teamMedia(auth.session, controller.signal)])
-            .then(([accounting, nextCanvases, nextProjects, nextAssets, nextMedia]) => {
-                if (controller.signal.aborted) return;
-                setPoints(accounting.account); setUsage(accounting.usage); setCanvases(nextCanvases); setProjects(nextProjects); setAssets(nextAssets); setMedia(nextMedia);
-            })
-            .catch((cause: unknown) => {
-                if (controller.signal.aborted) return;
-                if (cause instanceof ApiError && cause.status === 401) { onExpired(); return; }
-                setError(cause instanceof Error ? cause.message : "团队内容读取失败");
-            })
-            .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-        return () => controller.abort();
-    }, [auth.session, onExpired, refresh]);
     useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
 
-    const run = async (operation: () => Promise<void>, success: string) => {
+    const refreshProjectCanvases = () => { projectSection.retry(); canvasSection.retry(); };
+    const run = async (operation: () => Promise<void>, success: string, refreshSection?: () => void) => {
         if (action.current) return;
         action.current = true; setBusy(true); setError(""); setNotice("");
-        try { await operation(); setNotice(success); setRefresh(value => value + 1); }
+        try { await operation(); setNotice(success); refreshSection?.(); }
         catch (cause) {
             if (cause instanceof ApiError && cause.status === 401) onExpired();
             else setError(cause instanceof Error ? cause.message : "操作结果未确认，请刷新后核对");
@@ -325,7 +316,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                 throw new Error("项目创建结果未确认，请刷新项目列表后核对。");
             }
             setProjectName("");
-        }, "项目已创建。");
+        }, "项目已创建。", projectSection.retry);
     };
     const renameProject = (item: TeamProject) => {
         const name = renameProjectName.trim();
@@ -347,7 +338,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                 throw new Error("项目改名结果未确认，请刷新列表后核对。");
             }
             setEditingProject("");
-        }, "项目名称已更新。");
+        }, "项目名称已更新。", projectSection.retry);
     };
     const removeProject = (item: TeamProject) => modal.confirm({
         title: `删除项目“${item.name}”？`,
@@ -369,7 +360,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                 setRefresh(value => value + 1);
                 throw new Error("项目删除结果未确认，请刷新列表后核对。");
             }
-        }, "项目已删除，关联画布和素材已保留。"),
+        }, "项目已删除，关联画布和素材已保留。", refreshProjectCanvases),
     });
     const assignCanvas = (item: TeamCanvas, projectId: string) => {
         if (!Number.isSafeInteger(item.revision) || !item.revision) { setError("画布版本无效，请刷新后重试。"); return; }
@@ -389,7 +380,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                 setRefresh(value => value + 1);
                 throw new Error("画布项目归属未确认，请刷新列表后核对。");
             }
-        }, "画布项目归属已更新。");
+        }, "画布项目归属已更新。", refreshProjectCanvases);
     };
     const removeCanvas = (item: TeamCanvas) => {
         if (!Number.isSafeInteger(item.revision) || !item.revision) { setError("画布版本无效，请刷新后重试。"); return; }
@@ -402,7 +393,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                 catch (cause) {
                     if (cause instanceof ApiError && cause.status && cause.status < 500 && cause.status !== 408) {
                         if (cause.status === 409) {
-                            try { setCanvases(await teamCanvases(auth.session)); }
+                            try { canvasSection.setData(await teamCanvases(auth.session)); }
                             catch (readError) { if (readError instanceof ApiError && readError.status === 401) throw readError; }
                         }
                         throw cause;
@@ -414,7 +405,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                     }
                     throw new Error("画布删除结果未确认，请刷新列表后核对。");
                 }
-            }, "画布已删除，团队素材和任务记录已保留。"),
+            }, "画布已删除，团队素材和任务记录已保留。", refreshProjectCanvases),
         });
     };
     const createCanvas = () => {
@@ -435,7 +426,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                 }
             }
             canvasIntent.current = null; setCanvasUncertain(false); setCanvasName(""); setActiveCanvasId(intent.id);
-        }, "画布已创建。");
+        }, "画布已创建。", refreshProjectCanvases);
     };
     const upload = () => {
         if (!file) return;
@@ -449,7 +440,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                 throw new Error("文件上传结果未确认，请使用“核对并重试”继续原上传。");
             }
             uploadIntent.current = null; setUploadUncertain(false); setFile(undefined);
-        }, "文件已上传，可在下方保存为素材。");
+        }, "文件已上传，可在下方保存为素材。", fileSection.retry);
     };
     const saveMedia = (item: TeamMedia) => {
         const title = assetTitle.trim();
@@ -458,7 +449,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
         void run(async () => {
             await createTeamAsset(auth.session, { id: `team-${item.id}`, kind: item.kind, title, coverUrl: "", tags: [], data: { storageKey: `resource:${item.id}`, width: item.width, height: item.height, bytes: item.size, mimeType: item.mimeType } });
             setAssetTitle("");
-        }, "素材已保存。");
+        }, "素材已保存。", assetSection.retry);
     };
     const saveText = () => {
         const title = assetTitle.trim();
@@ -466,7 +457,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
         void run(async () => {
             await createTeamAsset(auth.session, { id: crypto.randomUUID(), kind: "text", title, coverUrl: "", tags: [], data: { content: textContent } });
             setAssetTitle(""); setTextContent("");
-        }, "文字素材已保存。");
+        }, "文字素材已保存。", assetSection.retry);
     };
     const saveAssetEdit = () => {
         if (!editingAsset) return;
@@ -478,7 +469,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
             catch (cause) {
                 if (cause instanceof ApiError && cause.status && cause.status < 500 && cause.status !== 408) {
                     if (cause.status === 409) {
-                        try { setAssets(await teamAssets(auth.session)); }
+                        try { assetSection.setData(await teamAssets(auth.session)); }
                         catch (readError) {
                             if (readError instanceof ApiError && readError.status === 401) throw readError;
                             throw new Error("素材已被其他成员修改，请刷新列表后重新编辑。");
@@ -488,7 +479,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                 }
                 try {
                     const current = await teamAsset(auth.session, editingAsset.id);
-                    setAssets(items => items.map(item => item.id === current.id ? current : item));
+                    assetSection.setData(items => items?.map(item => item.id === current.id ? current : item));
                     if (current.title === title && (content === undefined || current.data?.content === content)) { setEditingAsset(undefined); return; }
                 } catch (readError) {
                     if (readError instanceof ApiError && readError.status === 401) throw readError;
@@ -496,7 +487,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                 throw new Error("素材修改结果未确认，请刷新后核对。");
             }
             setEditingAsset(undefined);
-        }, "素材已更新。");
+        }, "素材已更新。", assetSection.retry);
     };
     const showMedia = (item: TeamMedia) => {
         void run(async () => {
@@ -510,7 +501,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
     return <main className="team-member-page">
         <header className="team-member-header">
             <div><div className="team-member-brand">DXTV <span>团队空间</span></div><p className="team-member-muted">{auth.member.displayName} · {roles[auth.member.role]}</p></div>
-            <div className="team-member-actions"><Button disabled={loading || busy} onClick={() => setRefresh(value => value + 1)}>刷新</Button><Button disabled={busy} onClick={onLeave}>退出</Button></div>
+            <div className="team-member-actions"><Button disabled={busy} onClick={() => setRefresh(value => value + 1)}>刷新</Button><Button disabled={busy} onClick={onLeave}>退出</Button></div>
         </header>
         <div className="team-member-content">
             <Alert type="info" showIcon title="团队画布支持文字、图片和音视频素材，并可生成图片、视频和配音；视频参考素材需要管理员配置对应积分。" />
@@ -523,6 +514,8 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                         <h2>团队积分</h2>
                         {pointManager && <Button size="small" href={`${teamPointManagementPath}&team=${encodeURIComponent(auth.member.teamId)}`}>管理团队积分</Button>}
                     </div>
+                    <TeamSectionStatus title="团队积分" section={pointsSection} />
+                    <TeamSectionStatus title="成员用量" section={usageSection} />
                     <div className="team-member-points-content">
                         <div className="team-member-points-summary">
                             <strong className="team-member-balance">{points?.account.balance ?? "—"} <small>积分</small></strong>
@@ -537,17 +530,18 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                                     <time className="team-member-muted" dateTime={event.createdAt}>{new Date(event.createdAt).toLocaleString()}</time>
                                 </li>)}
                             </ul>
-                        ) : <p className="team-member-muted">暂无积分记录</p>}
+                        ) : points && <p className="team-member-muted">暂无积分记录</p>}
                     </div>
                 </section>
-                <TeamProjectsGallery
+                <TeamSectionStatus title="团队项目" section={projectSection} />
+                {projectSection.data && <TeamProjectsGallery
                     session={auth.session}
                     projects={projects}
                     canvases={canvases}
                     editable={editable}
                     isAdmin={auth.member.role === "admin"}
                     busy={busy}
-                    loading={loading}
+                    loading={projectSection.loading}
                     projectName={projectName}
                     keyword={projectKeyword}
                     selectedFilter={projectFilter}
@@ -562,15 +556,17 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                     onSaveRename={renameProject}
                     onCancelRename={() => setEditingProject("")}
                     onRemoveProject={removeProject}
-                />
-                <TeamCanvasesGallery
+                />}
+                <TeamSectionStatus title="团队画布" section={canvasSection} />
+                {canvasSection.data && <TeamCanvasesGallery
                     session={auth.session}
                     canvases={canvases}
                     projects={projects}
                     editable={editable}
                     isAdmin={auth.member.role === "admin"}
                     busy={busy}
-                    loading={loading}
+                    loading={canvasSection.loading}
+                    projectsReady={Boolean(projectSection.data) && !projectSection.error}
                     canvasName={canvasName}
                     canvasUncertain={canvasUncertain}
                     keyword={canvasKeyword}
@@ -582,16 +578,18 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                     onAssignProject={assignCanvas}
                     onOpenCanvas={setActiveCanvasId}
                     onRemoveCanvas={removeCanvas}
-                />
+                />}
                 <section className="team-member-card"><h2>团队素材</h2>
+                    <TeamSectionStatus title="团队素材" section={assetSection} />
                     {assets.length ? <ul className="team-member-list team-member-asset-list">{assets.map(item => <li key={item.id}>
                         {item.kind === "text" && item.data?.content ? <details><summary>{item.title || "未命名素材"}</summary><p className="team-member-text">{item.data.content}</p></details> : <strong>{item.title || "未命名素材"}</strong>}
-                        <div className="team-member-actions"><span className="team-member-muted">{item.kind}</span>{editable && editingAsset?.id !== item.id ? <Button size="small" disabled={busy || loading || !!editingAsset} onClick={() => { setEditingAsset(item); setEditAssetTitle(item.title); setEditAssetContent(item.data?.content || ""); }}>编辑素材</Button> : null}</div>
+                        <div className="team-member-actions"><span className="team-member-muted">{item.kind}</span>{editable && editingAsset?.id !== item.id ? <Button size="small" disabled={busy || assetSection.loading || !!editingAsset} onClick={() => { setEditingAsset(item); setEditAssetTitle(item.title); setEditAssetContent(item.data?.content || ""); }}>编辑素材</Button> : null}</div>
                         {editable && editingAsset?.id === item.id ? <div className="team-member-form team-member-asset-edit"><label>素材新名称<Input aria-label="素材新名称" value={editAssetTitle} maxLength={120} disabled={busy} onChange={event => setEditAssetTitle(event.target.value)} /></label>{item.kind === "text" ? <label>修改文字内容<Input.TextArea aria-label="修改文字内容" value={editAssetContent} maxLength={50000} rows={3} disabled={busy} onChange={event => setEditAssetContent(event.target.value)} /></label> : null}<div className="team-member-actions"><Button disabled={busy || !editAssetTitle.trim() || (item.kind === "text" && !editAssetContent.trim())} onClick={saveAssetEdit}>保存修改</Button><Button disabled={busy} onClick={() => setEditingAsset(undefined)}>取消编辑</Button></div></div> : null}
-                    </li>)}</ul> : <p className="team-member-muted">暂无团队素材</p>}
+                    </li>)}</ul> : assetSection.data && <p className="team-member-muted">暂无团队素材</p>}
                     {editable ? <div className="team-member-form"><label>素材名称<Input aria-label="素材名称" value={assetTitle} maxLength={120} disabled={busy} onChange={event => setAssetTitle(event.target.value)} /></label><label>文字素材内容<Input.TextArea aria-label="文字素材内容" value={textContent} maxLength={50000} rows={3} disabled={busy} onChange={event => setTextContent(event.target.value)} /></label><Button disabled={busy || !assetTitle.trim() || !textContent.trim()} onClick={saveText}>保存文字素材</Button></div> : null}
                 </section>
                 <section className="team-member-card team-member-file-card"><h2>团队文件</h2>
+                    <TeamSectionStatus title="团队文件" section={fileSection} />
                     {editable ? <div className="team-member-actions team-member-upload">
                         <input ref={fileInputRef} aria-label="选择文件" type="file" hidden disabled={busy} onChange={event => { setFile(event.currentTarget.files?.[0]); uploadIntent.current = null; setUploadUncertain(false); event.currentTarget.value = ""; }} />
                         <Button disabled={busy} onClick={() => fileInputRef.current?.click()}>选择文件</Button>
@@ -603,11 +601,11 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                         return <li key={item.id}>
                             <span className="team-member-file">{item.kind} · {item.id}</span>
                             <div className="team-member-actions">
-                                {editable && item.kind !== "file" && !saved ? <Button size="small" disabled={busy} onClick={() => saveMedia(item)}>保存为素材</Button> : null}
+                                {editable && item.kind !== "file" && !saved ? <Button size="small" disabled={busy || !assetSection.data || Boolean(assetSection.error)} onClick={() => saveMedia(item)}>保存为素材</Button> : null}
                                 <Button size="small" disabled={busy} onClick={() => showMedia(item)}>查看</Button>
                             </div>
                         </li>;
-                    })}</ul> : <p className="team-member-muted">暂无团队文件</p>}
+                    })}</ul> : fileSection.data && <p className="team-member-muted">暂无团队文件</p>}
                     {preview ? <div className="team-member-preview">{preview.type.startsWith("image/") ? <img src={preview.url} alt="团队文件预览" /> : preview.type.startsWith("video/") ? <video src={preview.url} controls /> : preview.type.startsWith("audio/") ? <audio src={preview.url} controls /> : null}<a href={preview.url} download={preview.id}>下载文件</a></div> : null}
                 </section>
             </div>

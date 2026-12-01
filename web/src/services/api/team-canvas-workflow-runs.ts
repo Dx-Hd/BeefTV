@@ -8,7 +8,7 @@ export type TeamWorkflowRun = {
     sourceCanvasRevision: number; canvasRevision: number; templateId: string; templateName: string; templateRevision: number;
     stepOperationId?: string; stepIndex?: number; stepCount?: number; referenceNodeId?: string; referenceResourceId?: string; referenceNodeIds?: string[]; referenceResourceIds?: string[];
     status: "waiting_confirmation" | "waiting_next" | "checking" | "running" | "succeeded" | "failed" | "cancelled";
-    error?: string; chargeId?: string; taskId?: string; points: number;
+    canRetryStep?: boolean; error?: string; chargeId?: string; taskId?: string; points: number;
     steps: Array<WorkflowValue & { nodeId: string; title: string; status: string; taskId?: string; error?: string }>;
     outputs: WorkflowOutput[]; createdAt: string; updatedAt: string;
 };
@@ -40,7 +40,7 @@ function checkedRun(session: TeamCanvasSession, run: TeamWorkflowRun, expectedId
         if (run.referenceNodeIds !== undefined || run.referenceResourceIds !== undefined) {
             if (!Array.isArray(run.referenceNodeIds) || !Array.isArray(run.referenceResourceIds) || run.referenceNodeIds.length !== run.referenceResourceIds.length || run.referenceNodeIds.length === 0 || run.referenceNodeIds[0] !== run.referenceNodeId || run.referenceResourceIds[0] !== run.referenceResourceId || new Set(run.referenceNodeIds).size !== run.referenceNodeIds.length || run.referenceNodeIds.some(id => typeof id !== "string" || !id) || run.referenceResourceIds.some(id => typeof id !== "string" || !id)) throw new Error("工作流参考素材回执不完整，请核对原操作");
         }
-    } else if (run.status === "waiting_next" || run.stepOperationId || run.referenceNodeId || run.referenceResourceId || run.referenceNodeIds || run.referenceResourceIds) {
+    } else if (run.status === "waiting_next" || run.referenceNodeId || run.referenceResourceId || run.referenceNodeIds || run.referenceResourceIds) {
         throw new Error("工作流步骤回执不完整，请核对原操作");
     }
     return run;
@@ -77,6 +77,15 @@ export async function prepareNextTeamWorkflowStep(run: TeamWorkflowRun) {
     if (run.memberId !== session.auth.member.id || run.status !== "waiting_next" || !run.stepOperationId || !run.stepCount) throw new Error("请先核对原工作流步骤");
     const result = checkedRun(session, await http.post<TeamWorkflowRun>(`${runPath(run.id)}/next`, { afterStepOperationId: run.stepOperationId }, config(session)), run.id);
     if (result.memberId !== run.memberId || result.templateId !== run.templateId || result.templateRevision !== run.templateRevision || result.instanceId !== run.instanceId || result.stepCount !== run.stepCount || result.status !== "waiting_confirmation" || result.stepIndex !== (run.stepIndex ?? 0) + 1 || result.stepOperationId === run.stepOperationId) throw new Error("下一步骤状态已变化，请重新核对");
+    return result;
+}
+
+export async function prepareRetryTeamWorkflowStep(run: TeamWorkflowRun) {
+    const session = sessionForRun(true);
+    checkedRun(session, run);
+    if (run.memberId !== session.auth.member.id || run.status !== "failed" || !run.taskId || !run.canRetryStep) throw new Error("请先核对原任务");
+    const result = checkedRun(session, await http.post<TeamWorkflowRun>(`${runPath(run.id)}/retry-step`, { failedTaskId: run.taskId }, config(session)), run.id);
+    if (result.memberId !== run.memberId || result.instanceId !== run.instanceId || result.templateRevision !== run.templateRevision || result.stepIndex !== run.stepIndex || result.canvasNodeId !== run.canvasNodeId || result.status !== "waiting_confirmation" || !result.stepOperationId || result.stepOperationId === run.stepOperationId) throw new Error("重试步骤状态已变化，请核对原运行");
     return result;
 }
 
