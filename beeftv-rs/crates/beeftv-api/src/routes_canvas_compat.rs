@@ -6,6 +6,7 @@
 use crate::{ok, ApiResult, AppState, ListQuery};
 use axum::{
     extract::{Path, Query, State},
+    response::sse::{Event, KeepAlive, Sse},
     routing::{get, post},
     Json, Router,
 };
@@ -14,9 +15,39 @@ use beeftv_db::{
     models::{CanvasProjectRow, CanvasSnapshotRow},
     repo,
 };
+use chrono::{DateTime, Utc};
+use futures::stream::Stream;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::convert::Infallible;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt as _;
 use uuid::Uuid;
+
+fn canvas_events_bus() -> &'static broadcast::Sender<String> {
+    static BUS: OnceLock<broadcast::Sender<String>> = OnceLock::new();
+    BUS.get_or_init(|| broadcast::channel(128).0)
+}
+
+pub(crate) fn notify_canvas_updated(canvas_id: &str) {
+    let _ = canvas_events_bus().send(canvas_id.to_string());
+}
+
+fn snapshot_counts(payload_json: &str) -> (i64, i64) {
+    let parsed: Value = serde_json::from_str(payload_json).unwrap_or_else(|_| json!({}));
+    let nodes = parsed
+        .get("nodes")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len) as i64;
+    let conns = parsed
+        .get("connections")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len) as i64;
+    (nodes, conns)
+}
 
 pub(crate) fn canvas_row_to_frontend_project(row: &CanvasProjectRow) -> Value {
     let parsed: Value = serde_json::from_str(&row.payload_json).unwrap_or_else(|_| json!({}));
@@ -67,6 +98,11 @@ fn canvas_row_to_summary(row: &CanvasProjectRow) -> Value {
 }
 
 fn snapshot_row_to_summary(row: &CanvasSnapshotRow) -> Value {
+    let content_updated_at = if row.content_updated_at.trim().is_empty() {
+        row.created_at.as_str()
+    } else {
+        row.content_updated_at.as_str()
+    };
     json!({
         "id": row.id,
         "canvasId": row.canvas_id,
@@ -78,6 +114,7 @@ fn snapshot_row_to_summary(row: &CanvasSnapshotRow) -> Value {
         "connectionCount": row.connection_count,
         "payloadBytes": row.payload_bytes,
         "createdAt": row.created_at,
+        "contentUpdatedAt": content_updated_at,
     })
 }
 
@@ -86,6 +123,31 @@ pub(crate) async fn record_canvas_snapshot_best_effort(
     row: &CanvasProjectRow,
     reason: &str,
 ) {
+    let is_auto = matches!(reason, "save" | "commit" | "node.update");
+    if is_auto
+        && let Ok(existing) =
+            repo::list_canvas_snapshots(state.db.pool(), &state.workspace_id, &row.id, 1).await
+        && let Some(latest) = existing.first()
+    {
+        if latest.payload_json == row.payload_json && latest.title == row.title {
+            return;
+        }
+        let latest_is_auto = matches!(
+            latest.reason.as_str(),
+            "save" | "commit" | "auto" | "automatic" | "node.update"
+        );
+        if latest_is_auto {
+            let (node_count, conn_count) = snapshot_counts(&row.payload_json);
+            if latest.node_count == node_count
+                && latest.connection_count == conn_count
+                && let Ok(ts) = DateTime::parse_from_rfc3339(&latest.created_at)
+                && Utc::now().signed_duration_since(ts.with_timezone(&Utc))
+                    < chrono::Duration::seconds(60)
+            {
+                return;
+            }
+        }
+    }
     let _ = repo::create_canvas_snapshot(
         state.db.pool(),
         &state.workspace_id,
@@ -234,6 +296,7 @@ async fn put_canvas_project_compat(
     };
 
     record_canvas_snapshot_best_effort(&state, &row, "save").await;
+    notify_canvas_updated(&row.id);
     Ok(ok(json!({
         "project": canvas_row_to_frontend_project(&row)
     })))
@@ -311,8 +374,28 @@ async fn get_canvas_history_snapshot(
         .await?
         .ok_or_else(|| AppError::not_found("历史快照不存在"))?;
     let document: Value = serde_json::from_str(&snap.payload_json).unwrap_or_else(|_| json!({}));
+    let updated_at = if snap.content_updated_at.trim().is_empty() {
+        snap.created_at.as_str()
+    } else {
+        snap.content_updated_at.as_str()
+    };
+    let mut obj = match document.clone() {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    obj.insert("id".to_string(), json!(snap.canvas_id));
+    obj.insert("title".to_string(), json!(snap.title));
+    obj.insert("revision".to_string(), json!(snap.revision));
+    obj.insert("createdAt".to_string(), json!(snap.created_at));
+    obj.insert("updatedAt".to_string(), json!(updated_at));
+    obj.entry("nodes".to_string()).or_insert_with(|| json!([]));
+    obj.entry("connections".to_string())
+        .or_insert_with(|| json!([]));
+    obj.entry("chatSessions".to_string())
+        .or_insert_with(|| json!([]));
     Ok(ok(json!({
         "snapshot": snapshot_row_to_summary(&snap),
+        "project": Value::Object(obj),
         "document": document
     })))
 }
@@ -325,10 +408,35 @@ async fn restore_canvas_history_snapshot(
         repo::restore_canvas_snapshot(state.db.pool(), &state.workspace_id, &id, &snapshot_id)
             .await?
             .ok_or_else(|| AppError::not_found("画布或历史快照不存在"))?;
+    notify_canvas_updated(&restored.id);
     Ok(ok(json!({
         "project": canvas_row_to_frontend_project(&restored),
         "restoredFromSnapshotId": snapshot_id
     })))
+}
+
+async fn canvas_project_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, crate::ApiError> {
+    repo::get_canvas_project(state.db.pool(), &state.workspace_id, &id)
+        .await?
+        .ok_or_else(|| AppError::not_found("画布工程不存在"))?;
+
+    let rx = canvas_events_bus().subscribe();
+    let target_id = id.clone();
+    let initial = futures::stream::iter(vec![Ok(Event::default().comment("connected"))]);
+    let live = BroadcastStream::new(rx).filter_map(move |msg| match msg {
+        Ok(changed_id) if changed_id == target_id => Some(Ok(Event::default()
+            .event("canvas.updated")
+            .data(json!({ "canvasId": target_id }).to_string()))),
+        _ => None,
+    });
+    Ok(Sse::new(initial.chain(live)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(25))
+            .text("keep-alive"),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -435,6 +543,7 @@ async fn execute_workspace_op(
             };
 
             record_canvas_snapshot_best_effort(&state, &saved, "commit").await;
+            notify_canvas_updated(&saved.id);
 
             Ok(ok(json!({
                 "op": op,
@@ -500,6 +609,7 @@ async fn execute_workspace_op(
             .await?
             .ok_or_else(|| AppError::not_found("画布工程不存在"))?;
             record_canvas_snapshot_best_effort(&state, &saved, "node.create").await;
+            notify_canvas_updated(&saved.id);
             Ok(ok(json!({
                 "op": op,
                 "opId": op_id,
@@ -561,6 +671,7 @@ async fn execute_workspace_op(
             .await?
             .ok_or_else(|| AppError::not_found("画布工程不存在"))?;
             record_canvas_snapshot_best_effort(&state, &saved, "node.update").await;
+            notify_canvas_updated(&saved.id);
             Ok(ok(json!({
                 "op": op,
                 "opId": op_id,
@@ -615,6 +726,7 @@ async fn execute_workspace_op(
             .await?
             .ok_or_else(|| AppError::not_found("画布工程不存在"))?;
             record_canvas_snapshot_best_effort(&state, &saved, "node.delete").await;
+            notify_canvas_updated(&saved.id);
             Ok(ok(json!({
                 "op": op,
                 "opId": op_id,
@@ -643,6 +755,10 @@ pub fn routes() -> Router<AppState> {
             get(get_canvas_project_compat)
                 .put(put_canvas_project_compat)
                 .delete(delete_canvas_project_compat),
+        )
+        .route(
+            "/canvas-projects/{id}/events",
+            get(canvas_project_events),
         )
         .route(
             "/canvas-projects/{id}/history",

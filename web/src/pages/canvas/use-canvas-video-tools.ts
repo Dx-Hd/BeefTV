@@ -53,6 +53,38 @@ export type UseCanvasVideoToolsOptions = {
     modal: useAppProps["modal"];
 };
 
+function buildContinueShotVideoNode(sourceVideo: CanvasNodeData, frameNode: CanvasNodeData, existingNodes: CanvasNodeData[]): CanvasNodeData {
+    const baseTitle = (sourceVideo.title || "视频").replace(/\s*·\s*续拍.*$/u, "");
+    const width = sourceVideo.width;
+    const height = sourceVideo.height;
+    const x = frameNode.position.x + frameNode.width + 120;
+    let y = frameNode.position.y;
+    for (let i = 0; i < 12; i += 1) {
+        const collides = existingNodes.some((n) => Math.abs(n.position.x - x) < width * 0.6 && Math.abs(n.position.y - y) < height * 0.6);
+        if (!collides) break;
+        y += height + 64;
+    }
+    const meta = sourceVideo.metadata || {};
+    return {
+        id: nanoid(),
+        type: CanvasNodeType.Video,
+        title: `${baseTitle} · 续拍`,
+        position: { x, y },
+        width,
+        height,
+        metadata: {
+            ...(meta.model ? { model: meta.model } : {}),
+            ...(meta.size ? { size: meta.size } : {}),
+            ...(meta.vquality ? { vquality: meta.vquality } : {}),
+            ...(meta.seconds ? { seconds: meta.seconds } : {}),
+            ...(meta.draft !== undefined ? { draft: meta.draft } : {}),
+            ...(meta.generateAudio !== undefined ? { generateAudio: meta.generateAudio } : {}),
+            ...(meta.videoH3Options ? { videoH3Options: meta.videoH3Options } : {}),
+            prompt: "",
+        },
+    };
+}
+
 export function useCanvasVideoTools({
     pageUi, projectId, projectIdRef, depthObserversRef, nodesRef, connectionsRef, selectedNodeIdsRef,
     setNodes, setConnections, startUploadStatus, beginMediaOperation, persistMediaNodes, message, modal,
@@ -279,7 +311,7 @@ export function useCanvasVideoTools({
         setFrameDialogNodeId(null);
     }, []);
 
-    const extractVideoFrames = useCallback(async (node: CanvasNodeData, params: CanvasVideoFrameParams) => {
+    const extractVideoFrames = useCallback(async (node: CanvasNodeData, params: CanvasVideoFrameParams & { chainNextVideo?: boolean }) => {
         const operation = beginMediaOperation();
         if (!operation.isCurrent()) return;
         const content = node.metadata?.content;
@@ -318,9 +350,12 @@ export function useCanvasVideoTools({
             const frameNodes = buildVideoFrameNodes(node, uploadedFrames, nodesRef.current);
             if (!frameNodes.length) throw new Error(uploadFailures[0] || "画面图片保存失败");
             const links = frameNodes.map((frameNode) => ({ id: nanoid(), fromNodeId: node.id, toNodeId: frameNode.id }));
-            const nextNodes = [...nodesRef.current, ...frameNodes];
+            const nextVideoNode = params.chainNextVideo ? buildContinueShotVideoNode(node, frameNodes[0], [...nodesRef.current, ...frameNodes]) : null;
+            if (nextVideoNode) links.push({ id: nanoid(), fromNodeId: frameNodes[0].id, toNodeId: nextVideoNode.id });
+            const createdNodes = nextVideoNode ? [...frameNodes, nextVideoNode] : frameNodes;
+            const nextNodes = [...nodesRef.current, ...createdNodes];
             const nextConnections = [...connectionsRef.current, ...links];
-            const selection = new Set(frameNodes.map((frameNode) => frameNode.id));
+            const selection = new Set(nextVideoNode ? [nextVideoNode.id] : frameNodes.map((frameNode) => frameNode.id));
             nodesRef.current = nextNodes;
             connectionsRef.current = nextConnections;
             selectedNodeIdsRef.current = selection;
@@ -328,10 +363,12 @@ export function useCanvasVideoTools({
             setConnections(nextConnections);
             pageUi.getState().setSelectedNodeIds(selection);
             pageUi.getState().setSelectedConnectionId(null);
-            await operation.wait(persistMediaNodes(frameNodes, links, {}));
+            await operation.wait(persistMediaNodes(createdNodes, links, {}));
             const failedCount = captured.failures.length + uploadFailures.length;
-            operation.run(() => progress.done(failedCount ? `已截取 ${frameNodes.length} 个关键帧，${failedCount} 个失败` : `已截取 ${frameNodes.length} 个关键帧并创建独立图片节点`));
+            const doneText = nextVideoNode ? "已提取尾帧并新建下一镜视频节点" : failedCount ? `已截取 ${frameNodes.length} 个关键帧，${failedCount} 个失败` : `已截取 ${frameNodes.length} 个关键帧并创建独立图片节点`;
+            operation.run(() => progress.done(doneText));
             if (failedCount) message.warning(`${failedCount} 个时间点提取失败，其余画面已创建`);
+            else if (nextVideoNode) message.success("已提取尾帧并新建下一镜视频节点，可直接输入续拍提示词");
             else message.success(`已截取 ${frameNodes.length} 个关键帧，新图片节点已生成在视频右侧`);
         } catch (error) {
             if (!operation.isCurrent()) return;
@@ -347,22 +384,24 @@ export function useCanvasVideoTools({
     }, [beginMediaOperation, pageUi, projectId, connectionsRef, message, nodesRef, persistMediaNodes, selectedNodeIdsRef, setConnections, setNodes, startUploadStatus]);
 
     // 视频节点工具栏的三个快捷取帧动作直接执行，不再打开批量选帧弹窗。
-    const extractVideoFrameAt = useCallback((node: CanvasNodeData, preset: "current" | "first" | "last" = "current") => {
+    const extractVideoFrameAt = useCallback((node: CanvasNodeData, preset: "current" | "first" | "last" | "continue" = "current") => {
         if (!node.metadata?.content && !node.metadata?.storageKey) {
             message.warning("视频节点为空，无法进行关键帧截取");
             return;
         }
+        const chainNextVideo = preset === "continue";
+        const timePreset: "current" | "first" | "last" = chainNextVideo ? "last" : preset;
         const video = document.querySelector<HTMLVideoElement>(`[data-node-id="${CSS.escape(node.id)}"] video`);
         const durationMs = resolveCanvasVideoDurationMs(node.metadata?.durationMs, video?.duration);
         const currentMs = video && Number.isFinite(video.currentTime) ? Math.round(video.currentTime * 1000) : 0;
-        const timeMs = resolveVideoFramePresetTimeMs(preset, durationMs, currentMs);
+        const timeMs = resolveVideoFramePresetTimeMs(timePreset, durationMs, currentMs);
         pageUi.getState().setHoveredNodeId(null);
         pageUi.getState().setToolbarNodeId(null);
-        if (preset === "last" && (node.metadata?.lastFrameStorageKey || node.metadata?.lastFrameUrl)) {
+        if (timePreset === "last" && (node.metadata?.lastFrameStorageKey || node.metadata?.lastFrameUrl)) {
             void (async () => {
                 const operation = beginMediaOperation();
                 if (!operation.isCurrent() || extractingVideoFramesNodeIdRef.current) return;
-                const progress = startUploadStatus("截取无损尾帧", "读取上游尾帧", 3);
+                const progress = startUploadStatus(chainNextVideo ? "尾帧续拍下一镜" : "截取无损尾帧", "读取上游尾帧", 3);
                 extractingVideoFramesNodeIdRef.current = node.id;
                 setExtractingVideoFramesNodeId(node.id);
                 try {
@@ -377,7 +416,7 @@ export function useCanvasVideoTools({
                         operation.run(() => progress.done("改用视频画面解码提取尾帧"));
                         extractingVideoFramesNodeIdRef.current = null;
                         setExtractingVideoFramesNodeId(null);
-                        await extractVideoFrames(node, { timesMs: [timeMs] });
+                        await extractVideoFrames(node, { timesMs: [timeMs], chainNextVideo });
                         return;
                     }
                     const fallbackDurationMs = Number(node.metadata?.seconds) > 0 ? Math.round(Number(node.metadata?.seconds) * 1000) : 0;
@@ -385,9 +424,12 @@ export function useCanvasVideoTools({
                     const frameNodes = buildVideoFrameNodes(node, [{ timeMs: displayTimeMs, image: uploaded }], nodesRef.current);
                     if (!frameNodes.length) throw new Error("无损尾帧节点创建失败");
                     const links = frameNodes.map((frameNode) => ({ id: nanoid(), fromNodeId: node.id, toNodeId: frameNode.id }));
-                    const nextNodes = [...nodesRef.current, ...frameNodes];
+                    const nextVideoNode = chainNextVideo ? buildContinueShotVideoNode(node, frameNodes[0], [...nodesRef.current, ...frameNodes]) : null;
+                    if (nextVideoNode) links.push({ id: nanoid(), fromNodeId: frameNodes[0].id, toNodeId: nextVideoNode.id });
+                    const createdNodes = nextVideoNode ? [...frameNodes, nextVideoNode] : frameNodes;
+                    const nextNodes = [...nodesRef.current, ...createdNodes];
                     const nextConnections = [...connectionsRef.current, ...links];
-                    const selection = new Set(frameNodes.map((frameNode) => frameNode.id));
+                    const selection = new Set(nextVideoNode ? [nextVideoNode.id] : frameNodes.map((frameNode) => frameNode.id));
                     nodesRef.current = nextNodes;
                     connectionsRef.current = nextConnections;
                     selectedNodeIdsRef.current = selection;
@@ -395,9 +437,9 @@ export function useCanvasVideoTools({
                     setConnections(nextConnections);
                     pageUi.getState().setSelectedNodeIds(selection);
                     pageUi.getState().setSelectedConnectionId(null);
-                    await operation.wait(persistMediaNodes(frameNodes, links, {}));
-                    operation.run(() => progress.done("已提取上游无损尾帧并创建独立图片节点"));
-                    message.success("已提取上游无损尾帧，新图片节点已生成在视频右侧");
+                    await operation.wait(persistMediaNodes(createdNodes, links, {}));
+                    operation.run(() => progress.done(nextVideoNode ? "已提取尾帧并新建下一镜视频节点" : "已提取上游无损尾帧并创建独立图片节点"));
+                    message.success(nextVideoNode ? "已提取尾帧并新建下一镜视频节点，可直接输入续拍提示词" : "已提取上游无损尾帧，新图片节点已生成在视频右侧");
                 } catch (error) {
                     if (!operation.isCurrent()) return;
                     const details = error instanceof Error ? error.message : "无损尾帧提取失败";
@@ -412,7 +454,7 @@ export function useCanvasVideoTools({
             })();
             return;
         }
-        void extractVideoFrames(node, { timesMs: [timeMs] });
+        void extractVideoFrames(node, { timesMs: [timeMs], chainNextVideo });
     }, [beginMediaOperation, connectionsRef, extractVideoFrames, message, nodesRef, pageUi, persistMediaNodes, selectedNodeIdsRef, setConnections, setNodes, startUploadStatus]);
 
     const openInlineVideoTrim = useCallback((node: CanvasNodeData) => {

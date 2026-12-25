@@ -466,6 +466,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                         onToggleBatch={readOnly ? undefined : () => onToggleBatch?.(data.id)}
                         reduceMediaEffects={reduceMediaEffects}
                         mediaActive={mediaActive}
+                        isSelected={isSelected}
                         scale={scale}
                         onMediaPlayRequest={onMediaPlayRequest}
                     />

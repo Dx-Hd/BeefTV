@@ -685,6 +685,7 @@ async fn start_workflow_run(
         }
     };
 
+    crate::workflow_executor::spawn_workflow_run(state.clone(), run.id.clone());
     Ok(ok(run_row_to_dto(&run)))
 }
 
@@ -732,6 +733,7 @@ async fn retry_workflow_run(
     )
     .await?
     .ok_or_else(|| AppError::not_found("工作流或运行记录不存在"))?;
+    crate::workflow_executor::spawn_workflow_run(state.clone(), updated.id.clone());
     Ok(ok(run_row_to_dto(&updated)))
 }
 

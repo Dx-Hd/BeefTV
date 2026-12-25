@@ -186,6 +186,18 @@
     padding-bottom: 0;
 }
 
+.canvas-zoom-cluster .aceternity-dock-command > span:first-child svg.canvas-zoom-chevron {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+}
+
+@media (min-width: 768px) {
+    .canvas-asset-tray-panel {
+        left: 68px;
+    }
+}
+
 .canvas-zoom-menu-toggle {
     display: flex;
     width: 100%;

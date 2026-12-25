@@ -89,14 +89,29 @@ export function useCanvasDocumentState(projectId: string) {
         // Both event and timer refresh the repository. The lifecycle's single
         // revision-aware subscription merges it into the editor document.
         const sync = () => {
-            if (!disposed) void refreshLocalCanvasProjectIfChanged(projectId);
+            if (!disposed && (typeof document === "undefined" || document.visibilityState !== "hidden")) {
+                void refreshLocalCanvasProjectIfChanged(projectId);
+            }
         };
-        const timer = window.setInterval(sync, 4000);
+        const timer = window.setInterval(sync, 30_000);
+        const onVisibilityChange = () => {
+            if (document.visibilityState === "visible") sync();
+        };
+        if (typeof document !== "undefined") {
+            document.addEventListener("visibilitychange", onVisibilityChange);
+        }
         const unsubscribeStream = subscribeCanvasEventsStream(projectId, () => {
-            sync();
+            if (!disposed) void refreshLocalCanvasProjectIfChanged(projectId);
             if (!disposed) notifyExternalCanvasEvent(projectId);
         });
-        return () => { disposed = true; window.clearInterval(timer); unsubscribeStream(); };
+        return () => {
+            disposed = true;
+            window.clearInterval(timer);
+            if (typeof document !== "undefined") {
+                document.removeEventListener("visibilitychange", onVisibilityChange);
+            }
+            unsubscribeStream();
+        };
     }, [projectId]);
     return { nodes, nodesRef, setNodes, setNodesState, adoptNodes, connections, connectionsRef, setConnections, chatSessions, chatSessionsRef, setChatSessions, activeChatId, activeChatIdRef, setActiveChatId, nodeStackOrder, bringNodeToFront, ...content };
 }

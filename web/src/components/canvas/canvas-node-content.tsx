@@ -109,6 +109,7 @@ export type CanvasNodeContentProps = {
     reduceMediaEffects?: boolean;
     mediaActive?: boolean;
     scale?: number;
+    isSelected?: boolean;
     onMediaPlayRequest?: (nodeId: string) => void;
 };
 
@@ -495,9 +496,9 @@ function EmptyImageContent({ node, theme, isBatchRoot, batchCount, batchPreviewN
     return content;
 }
 
-function VideoNodeContent({ node, theme, readOnly = false, mediaActive = false, onMediaPlayRequest }: CanvasNodeContentProps) {
+function VideoNodeContent({ node, theme, readOnly = false, mediaActive = false, isSelected = false, onMediaPlayRequest }: CanvasNodeContentProps) {
     if (node.metadata?.workflowKind === "video_retake") {
-        return <VideoRetakeNodeContent node={node} theme={theme} readOnly={readOnly} mediaActive={mediaActive} onMediaPlayRequest={onMediaPlayRequest} />;
+        return <VideoRetakeNodeContent node={node} theme={theme} readOnly={readOnly} mediaActive={mediaActive} isSelected={isSelected} onMediaPlayRequest={onMediaPlayRequest} />;
     }
     const playerBoxRef = useRef<HTMLDivElement>(null);
     const { updateMediaNode } = useCanvasNodeActions();
@@ -582,7 +583,7 @@ function VideoNodeContent({ node, theme, readOnly = false, mediaActive = false, 
         }}>
             {node.metadata?.outputParameterWarning ? <div role="status" className="absolute left-2 right-2 top-2 z-[var(--node-z-overlay)] rounded-md px-3 py-2 text-xs leading-relaxed" style={{ background: theme.node.panel, color: theme.node.text }}>{node.metadata.outputParameterWarning}</div> : null}
             <div className={`absolute inset-0 ${presentation.showPoster ? "opacity-100" : "opacity-0"}`}>
-                <InactiveVideoPreview node={node} theme={theme} onPlay={() => onMediaPlayRequest?.(node.id)} hoverEnabled={!mediaActive} showPlayButton={!mediaActive} />
+                <InactiveVideoPreview node={node} theme={theme} isSelected={isSelected} onPlay={() => onMediaPlayRequest?.(node.id)} hoverEnabled={!mediaActive} showPlayButton={!mediaActive} />
             </div>
             {presentation.showLoading ? <div role="status" className="pointer-events-none absolute inset-0 z-[var(--node-z-overlay)] flex flex-col items-center justify-center gap-2 bg-black/15 text-white/75"><LoaderCircle className="size-5 animate-spin" /><span className="text-xs">{loading ? "正在准备视频预览" : "正在加载视频"}</span></div> : null}
             {previewError ? <div role="status" className="absolute inset-0 z-[var(--node-z-overlay)] flex flex-col items-center justify-center gap-3 bg-black/80 px-4 text-center text-xs text-white/80"><span>{previewError}</span><button type="button" data-canvas-no-zoom className="rounded border px-3 py-1 focus-visible:outline" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setPlaybackError(false); retry(); }}>重新加载</button></div> : null}
@@ -596,7 +597,7 @@ function VideoNodeContent({ node, theme, readOnly = false, mediaActive = false, 
     );
 }
 
-function VideoRetakeNodeContent({ node, theme, readOnly = false, mediaActive = false, onMediaPlayRequest }: Pick<CanvasNodeContentProps, "node" | "theme" | "readOnly" | "mediaActive" | "onMediaPlayRequest">) {
+function VideoRetakeNodeContent({ node, theme, readOnly = false, mediaActive = false, isSelected = false, onMediaPlayRequest }: Pick<CanvasNodeContentProps, "node" | "theme" | "readOnly" | "mediaActive" | "isSelected" | "onMediaPlayRequest">) {
     const [progress, setProgress] = useState(0);
     const { updateMetadata } = useCanvasNodeActions();
     const count = Math.min(5, Math.max(0, node.metadata?.videoRetakeCount || 0));
@@ -609,7 +610,7 @@ function VideoRetakeNodeContent({ node, theme, readOnly = false, mediaActive = f
     return (
         <div className="flex h-full w-full flex-col overflow-hidden rounded-[var(--node-radius)] bg-black text-white">
             <div className="relative min-h-0 flex-[0.78] overflow-hidden">
-                <VideoNodeContent {...({ node: playbackNode, theme, readOnly, mediaActive, onMediaPlayRequest } as CanvasNodeContentProps)} />
+                <VideoNodeContent {...({ node: playbackNode, theme, readOnly, mediaActive, isSelected, onMediaPlayRequest } as CanvasNodeContentProps)} />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[var(--node-z-overlay)] space-y-1 bg-gradient-to-t from-black/85 to-transparent px-3 pb-2 pt-8 text-[var(--fs-tiny)]">
                     <div className="flex items-center justify-between"><span>回放进度</span><span>{Math.round(progress)}s</span></div>
                     <input aria-label="回放进度" className="pointer-events-auto h-1 w-full accent-white" type="range" min={0} max={Math.max(1, Math.round((node.metadata?.durationMs || 1000) / 1000))} value={Math.min(progress, Math.max(1, Math.round((node.metadata?.durationMs || 1000) / 1000)))} onChange={(event) => setProgress(Number(event.target.value))} />
@@ -645,7 +646,7 @@ function AudioNodeContent({ node, theme }: CanvasNodeContentProps) {
     return <CanvasAudioPlayer node={node} theme={theme} />;
 }
 
-export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true, showPlayButton = true }: Pick<CanvasNodeContentProps, "node" | "theme"> & { onPlay: () => void; hoverEnabled?: boolean; showPlayButton?: boolean }) {
+export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true, showPlayButton = true, isSelected = false }: Pick<CanvasNodeContentProps, "node" | "theme"> & { onPlay: () => void; hoverEnabled?: boolean; showPlayButton?: boolean; isSelected?: boolean }) {
     const previewRef = useRef<HTMLDivElement>(null);
     const nearViewport = useNearViewport(previewRef);
     const sourceKey = canvasDerivedPreviewSourceKey(node);
@@ -693,17 +694,17 @@ export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true,
     if (previewUrl) {
         return <div ref={previewRef} className="group/video-preview relative size-full overflow-hidden rounded-[var(--node-radius)] bg-black">
             <CachedResourceImage storageKey={derivedPreviewUrl === previewUrl ? undefined : node.metadata?.videoPreview?.storageKey} src={previewUrl} alt={`${node.title || "视频"} 静态预览`} loading="lazy" decoding="async" draggable={false} className="pointer-events-none size-full select-none object-contain" fallback={<InactiveMediaCard icon={<Video className="size-7" />} title={node.title || "视频"} hint="首帧暂不可用，点击播放视频" theme={theme} />} loadingFallback={<InactiveMediaCard icon={<Video className="size-7" />} title={node.title || "视频"} hint="正在读取首帧" theme={theme} />} />
-            {showPlayButton ? <VideoPreviewPlayButton title={node.title || "视频"} onPlay={onPlay} /> : null}
+            {showPlayButton ? <VideoPreviewPlayButton title={node.title || "视频"} isSelected={isSelected} onPlay={onPlay} /> : null}
         </div>;
     }
     return <div ref={previewRef} className="group/video-preview relative size-full">
         <InactiveMediaCard icon={<Video className="size-7" />} title={node.title || "视频"} hint={hydrating ? "正在生成首帧" : nearViewport ? "点击播放视频" : "进入视口后加载首帧"} theme={theme} />
-        {showPlayButton ? <VideoPreviewPlayButton title={node.title || "视频"} onPlay={onPlay} /> : null}
+        {showPlayButton ? <VideoPreviewPlayButton title={node.title || "视频"} isSelected={isSelected} onPlay={onPlay} /> : null}
     </div>;
 }
 
-function VideoPreviewPlayButton({ title, onPlay }: { title: string; onPlay: () => void }) {
-    return <button type="button" className="absolute left-1/2 top-1/2 z-[var(--node-z-overlay)] grid size-11 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-black/62 text-white shadow-lg backdrop-blur transition-[transform,background-color,opacity] hover:scale-105 hover:bg-black/78 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white" aria-label={`播放 ${title}`} title="播放视频" onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); onPlay(); }}><Play className="ml-0.5 size-5 fill-current" /></button>;
+function VideoPreviewPlayButton({ title, isSelected = false, onPlay }: { title: string; isSelected?: boolean; onPlay: () => void }) {
+    return <button type="button" className="absolute left-1/2 top-1/2 z-[var(--node-z-overlay)] grid size-11 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-black/62 text-white shadow-lg backdrop-blur transition-[transform,background-color,opacity] hover:scale-105 hover:bg-black/78 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white" aria-label={`播放 ${title}`} title="播放视频" onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => { if (isSelected) event.stopPropagation(); }} onClick={(event) => { event.stopPropagation(); onPlay(); }}><Play className="ml-0.5 size-5 fill-current" /></button>;
 }
 
 function useVideoPlaybackUrl(node: CanvasNodeData, active: boolean) {

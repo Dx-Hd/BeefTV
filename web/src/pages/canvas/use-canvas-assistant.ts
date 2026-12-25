@@ -41,7 +41,7 @@ import {
 } from "@/services/api/agent-assistant";
 import { assistantChangedNodeIds, assistantLifecycleText } from "./canvas-assistant-copy";
 import { waitForAssistant } from "./assistant-readiness";
-import { findRecoveredAssistantTurn, type PendingAssistantRecovery } from "./canvas-assistant-recovery";
+import { findRecoveredAssistantTurn, isAssistantRequestAborted, readStoredAssistantProposals, type PendingAssistantRecovery } from "./canvas-assistant-recovery";
 import { recordAssistantInterruption } from "@/services/diagnostics/assistant-diagnostics";
 import { recordDiagnosticEvent } from "@/services/diagnostics/client-diagnostics";
 import { decideTeamAssistantQuote, matchesTeamAssistantQuote, teamAssistantSession, type TeamAssistantQuote } from "@/services/api/team-assistant";
@@ -95,6 +95,7 @@ type CanvasRun = {
     turns: AssistantTurn[];
     plan: AssistantPlan | null;
     historyLoaded: boolean;
+    historyLoading: boolean;
     historyError: string | null;
     historyHostUnavailable: boolean;
     historyRequest: number;
@@ -158,6 +159,7 @@ const createRun = (): CanvasRun => ({
     turns: [],
     plan: null,
     historyLoaded: false,
+    historyLoading: false,
     historyError: null,
     historyHostUnavailable: false,
     historyRequest: 0,
@@ -193,15 +195,7 @@ type Options = {
     onCanvasChanged?: (canvasId: string, changedNodeIds: string[]) => void;
 };
 
-function readStoredProposals(): Set<string> {
-    try {
-        const raw = scopedLocalStorage.getItem(PROPOSAL_STORAGE_KEY);
-        const parsed = raw ? (JSON.parse(raw) as unknown) : null;
-        return new Set(Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : []);
-    } catch {
-        return new Set();
-    }
-}
+const readStoredProposals = () => readStoredAssistantProposals((key) => scopedLocalStorage.getItem(key), PROPOSAL_STORAGE_KEY);
 
 /**
  * 画布内助手的全部状态。
@@ -289,6 +283,7 @@ export function useCanvasAssistant({ canvasId, onCanvasChanged, enabled: enabled
         if (!enabled) return false;
         const run = runFor(targetCanvas);
         const request = ++run.historyRequest;
+        run.historyLoading = true;
         const planAtRequest = run.plan;
         try {
             const [sessionList, history] = await Promise.all([
@@ -362,6 +357,7 @@ export function useCanvasAssistant({ canvasId, onCanvasChanged, enabled: enabled
             run.historyHostUnavailable = false;
             return true;
         } catch (error) {
+            if (isAssistantRequestAborted(error)) return false;
             if (request === run.historyRequest) {
                 run.historyHostUnavailable = error instanceof ApiError && (error.reason === "host_unreachable" || error.reason === "model_not_configured");
                 run.historyError = run.turns.length || run.pendingUserText || run.pendingAttachments.length || run.streamed || run.reasoning.length
@@ -369,6 +365,7 @@ export function useCanvasAssistant({ canvasId, onCanvasChanged, enabled: enabled
             }
             return false;
         } finally {
+            if (request === run.historyRequest) run.historyLoading = false;
             rerenderIfActive(targetCanvas);
         }
     }, [enabled, rerenderIfActive, runFor]);
@@ -387,9 +384,9 @@ export function useCanvasAssistant({ canvasId, onCanvasChanged, enabled: enabled
     }, [canvasId, enabled, loadHistory, open, runFor]);
 
     useEffect(() => {
-        if (!enabled || !open) return;
+        if (!enabled || !open || status?.available === false) return;
         const run = runFor(canvasId);
-        if (run.historyLoaded || run.streaming || run.sessionBusy) return;
+        if (run.historyLoaded || run.historyLoading || run.streaming || run.sessionBusy) return;
         void loadHistory(canvasId);
     }, [canvasId, enabled, loadHistory, open, runFor, status?.available]);
 

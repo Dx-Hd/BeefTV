@@ -14,7 +14,8 @@ export function useCanvasActiveTasks(projectId: string, enabled: boolean) {
         // 保留这页中的全部生成任务，面板支持滚动，数量与实际任务一致。
         queryFn: () => listGenerationTasks(30, { projectId, activeOnly: true }).then((tasks) => tasks.filter((task) => !isRetiredAgentTask(task))),
         enabled: shouldEnableCanvasActiveTaskQuery(enabled, projectId),
-        refetchInterval: (current) => (current.state.data?.length ? 2_000 : 10_000),
+        refetchInterval: (current) => (current.state.data?.length ? 2_500 : 30_000),
+        refetchIntervalInBackground: false,
         refetchOnWindowFocus: true,
     });
 

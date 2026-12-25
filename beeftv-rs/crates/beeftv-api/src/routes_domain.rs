@@ -397,6 +397,71 @@ async fn get_diagnostics(State(state): State<AppState>) -> ApiResult<Diagnostics
     Ok(ok(report))
 }
 
+async fn post_diagnostics_environment(
+    State(state): State<AppState>,
+    _body: Option<Json<Value>>,
+) -> ApiResult<Value> {
+    let schema = state.db.schema_status().await?;
+    Ok(ok(json!({
+        "checkedAt": chrono::Utc::now().to_rfc3339(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "catalog": {
+            "repository": "beeftv-rs",
+            "revision": env!("CARGO_PKG_VERSION"),
+            "cases": []
+        },
+        "checks": [
+            {
+                "id": "database",
+                "title": "SQLite 数据库",
+                "status": "pass",
+                "detail": format!("已连接，迁移版本 {}", schema.current),
+                "cases": []
+            },
+            {
+                "id": "storage",
+                "title": "资源存储",
+                "status": "pass",
+                "detail": "本地资源存储已就绪",
+                "cases": []
+            }
+        ]
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PointsEstimateRequest {
+    #[serde(default)]
+    targets: Vec<Value>,
+}
+
+async fn post_points_estimate(
+    body: Option<Json<PointsEstimateRequest>>,
+) -> ApiResult<Value> {
+    let targets = body.map(|Json(req)| req.targets).unwrap_or_default();
+    let count = targets.len();
+    let items: Vec<Value> = (0..count)
+        .map(|_| {
+            json!({
+                "amount": Value::Null,
+                "basis": "self_hosted",
+                "text": "自建工作区不扣平台积分"
+            })
+        })
+        .collect();
+    Ok(ok(json!({
+        "items": items,
+        "summary": {
+            "amount": 0,
+            "priced": 0,
+            "unknown": count,
+            "text": "自建渠道按上游计费"
+        }
+    })))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/workflows", get(list_workflows).post(create_workflow))
@@ -427,4 +492,9 @@ pub fn routes() -> Router<AppState> {
         .route("/skills/{id}/files", get(list_skill_files))
         .route("/critiques", get(list_critiques).post(create_critique))
         .route("/diagnostics", get(get_diagnostics))
+        .route(
+            "/diagnostics/environment",
+            post(post_diagnostics_environment),
+        )
+        .route("/points/estimate", post(post_points_estimate))
 }

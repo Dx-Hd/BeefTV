@@ -5,15 +5,17 @@
 //! - 预算守卫（`spent_budget_cents < max_budget_cents`）
 //! - 只读画布摘要上下文注入 + 提案审批闸门（`pending -> applied / rejected`），绝不未经审批破坏画布
 
+mod canvas_ops_exec;
 mod compat_chat;
 mod model_config;
 mod tools;
 
+pub use canvas_ops_exec::{build_rich_system_prompt, extract_and_apply_canvas_ops};
 pub use compat_chat::{
     AssistantChatInput, AssistantHistoryView, AssistantTurnView, CanvasSessionList,
     CanvasSessionSummary, DeleteSessionResult,
 };
-pub use model_config::AssistantModelStatus;
+pub use model_config::{resolve_text_model, AssistantModelStatus, ResolvedTextModel};
 pub use tools::public_tool_catalog;
 
 use beeftv_core::{crypto, AppError};

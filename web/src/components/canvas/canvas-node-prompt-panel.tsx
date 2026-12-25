@@ -628,7 +628,7 @@ export function CanvasNodePromptPanel({ projectId, node, isRunning, onPromptChan
                                 onCameraControlChange={(cameraControl) => onConfigChange(node.id, { cameraControl })}
                                 theme={theme}
                                 compact={!expanded}
-                                label="运镜"
+                                label="镜头"
                             />
                             <div className="canvas-node-composer-video-settings"><CanvasVideoSettingsPopover
                                 config={config}
@@ -851,9 +851,10 @@ export function CanvasNodePromptPanel({ projectId, node, isRunning, onPromptChan
                     <button type="button" className="canvas-node-composer-header-action inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5" onClick={() => setMentionRequest((current) => ({ offset: promptSelectionRef.current?.start ?? prompt.length, key: Math.max(Date.now(), (current?.key ?? 0) + 1), characterOnly: true }))}>
                         <UserRound className="size-3" aria-hidden /> <span className="text-xs">角色库</span>
                     </button>
+                    <CanvasPresetPicker mode={mode} skillReferences={skillReferences} open={presetOpen} onOpenChange={setPresetOpen} onSelect={applyPreset} currentPrompt={prompt} appearance="quiet" dense />
                 </> : null}
                 {mode === "video" ? (
-                    <Popover trigger="click" placement="topLeft" content={<div className="flex items-center gap-2"><CanvasPresetPicker mode={mode} skillReferences={skillReferences} open={presetOpen} onOpenChange={setPresetOpen} onSelect={applyPreset} currentPrompt={prompt} appearance="quiet" dense /><CanvasPromptFontControl /></div>}>
+                    <Popover trigger="click" placement="topLeft" content={<CanvasPromptFontControl />}>
                         <button type="button" className="canvas-node-composer-header-action inline-flex h-6 shrink-0 items-center rounded-md px-1.5 text-xs" aria-label="更多提示词工具">··· 更多</button>
                     </Popover>
                 ) : <CanvasPromptFontControl />}

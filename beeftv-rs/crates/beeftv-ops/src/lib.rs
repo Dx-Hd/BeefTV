@@ -32,6 +32,23 @@ pub struct CanvasNodeBrief {
     pub node_type: String,
     pub label: String,
     pub task_status: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub content_excerpt: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub size: String,
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    format!("{prefix}…")
 }
 
 #[derive(Clone)]
@@ -85,29 +102,66 @@ impl WorkspaceOps {
 
         let nodes = raw_nodes
             .iter()
-            .map(|n| CanvasNodeBrief {
-                id: n
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                node_type: n
+            .map(|n| {
+                let meta = n.get("metadata");
+                let data = n.get("data");
+                let node_type = n
                     .get("type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown")
-                    .to_string(),
-                label: n
-                    .get("data")
-                    .and_then(|d| d.get("label").or_else(|| d.get("title")))
+                    .to_string();
+                let label = n
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| meta.and_then(|m| m.get("workflowTitle")).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
+                    .or_else(|| data.and_then(|d| d.get("label").or_else(|| d.get("title"))).and_then(|v| v.as_str()))
+                    .unwrap_or_default()
+                    .to_string();
+                let task_status = meta
+                    .and_then(|m| m.get("taskStatus").or_else(|| m.get("status")))
+                    .or_else(|| data.and_then(|d| d.get("taskStatus")))
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
-                    .to_string(),
-                task_status: n
-                    .get("data")
-                    .and_then(|d| d.get("taskStatus"))
+                    .to_string();
+                let prompt = meta
+                    .and_then(|m| m.get("prompt"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| truncate_chars(s, 240))
+                    .unwrap_or_default();
+                let content_excerpt = if matches!(node_type.as_str(), "text" | "script" | "markdown") {
+                    meta.and_then(|m| m.get("content"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim_start().starts_with("data:"))
+                        .map(|s| truncate_chars(s, 320))
+                        .unwrap_or_default()
+                } else {
+                    meta.and_then(|m| m.get("storageKey"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| format!("[media:{s}]"))
+                        .unwrap_or_default()
+                };
+                let model = meta
+                    .and_then(|m| m.get("model"))
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
-                    .to_string(),
+                    .to_string();
+                let size = meta
+                    .and_then(|m| m.get("size"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                CanvasNodeBrief {
+                    id: n.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    node_type,
+                    label,
+                    task_status,
+                    prompt,
+                    content_excerpt,
+                    model,
+                    size,
+                }
             })
             .collect::<Vec<_>>();
 
@@ -118,6 +172,13 @@ impl WorkspaceOps {
             node_count: nodes.len(),
             nodes,
         })
+    }
+
+    pub async fn get_canvas_raw_json(&self, canvas_id: &str) -> Result<CanvasProjectRow, AppError> {
+        repo::get_canvas_project(self.db.pool(), &self.workspace_id, canvas_id)
+            .await
+            .map_err(AppError::internal)?
+            .ok_or_else(|| AppError::not_found("画布工程不存在"))
     }
 
     /// 向画布安全追加或合并一个节点（经乐观锁 `expected_revision` 校验）。

@@ -129,7 +129,7 @@ export function CanvasZoomControls({ scale, onScaleChange, onFitContent, onAutoA
             wide: true,
             quiet: true,
             expands: true,
-            icon: <span className="inline-flex h-full items-center justify-center whitespace-nowrap text-[12px] font-medium leading-none tabular-nums"><span ref={dockLabelRef}>{Math.round(scale * 100)}</span><span className="ml-px text-[10px] font-normal leading-none opacity-50">%</span><ChevronDown className="ml-0.5 size-3 shrink-0 opacity-60" aria-hidden="true" /></span>,
+            icon: <span className="inline-flex h-full items-center justify-center whitespace-nowrap text-[12px] font-medium leading-none tabular-nums"><span ref={dockLabelRef}>{Math.round(scale * 100)}</span><span className="ml-px text-[10px] font-normal leading-none opacity-50">%</span><ChevronDown className="canvas-zoom-chevron ml-0.5 size-3 shrink-0 opacity-60" aria-hidden="true" /></span>,
             active: precisionOpen,
             onClick: () => setPrecisionOpen((value) => !value),
         },

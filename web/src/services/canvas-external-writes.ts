@@ -87,7 +87,7 @@ export function subscribeCanvasEventsStream(projectId: string, onUpdate: () => v
 
     const streamUrl = `${apiBaseURL.replace(/\/+$/u, "")}/canvas-projects/${encodeURIComponent(projectId)}/events`;
     const personalHeaders = personalAccountHeadersFor(streamUrl);
-    if (window.location.protocol === "http:" && !hasDesktopToken && !Object.keys(personalHeaders).length && typeof EventSource !== "undefined") {
+    if ((window.location.protocol === "http:" || window.location.protocol === "https:") && !hasDesktopToken && !Object.keys(personalHeaders).length && typeof EventSource !== "undefined") {
         const source = new EventSource(`${apiBaseURL.replace(/\/+$/u, "")}/canvas-projects/${encodeURIComponent(projectId)}/events`, { withCredentials: true });
         source.addEventListener("canvas.updated", onUpdate);
         return () => {
@@ -118,7 +118,7 @@ export function subscribeCanvasEventsStream(projectId: string, onUpdate: () => v
                 signal: controller.signal,
                 credentials: "include",
             });
-            if (response.status === 401 || response.status === 403) {
+            if (response.status === 401 || response.status === 403 || response.status === 404 || response.status === 405 || response.status === 501) {
                 return;
             }
             if (!response.ok || !response.body) {

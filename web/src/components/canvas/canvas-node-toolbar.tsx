@@ -50,7 +50,7 @@ type CanvasNodeToolbarProps = {
     onLighting: (node: CanvasNodeData) => void;
     onPanorama: (node: CanvasNodeData) => void;
     onViewImage: (node: CanvasNodeData) => void;
-    onExtractVideoFrames: (node: CanvasNodeData, preset?: "current" | "first" | "last") => void;
+    onExtractVideoFrames: (node: CanvasNodeData, preset?: "current" | "first" | "last" | "continue") => void;
     onExtractAudioFromVideo: (node: CanvasNodeData) => void;
     onTrimVideoSegments: (node: CanvasNodeData) => void;
     onDepthCapture: (node: CanvasNodeData) => void;
@@ -367,6 +367,7 @@ export function CanvasNodeToolbar({
               { ...videoKeyframeTool, id: "keyframe-current", label: "截取当前帧", onClick: () => onExtractVideoFrames(node, "current") },
               { ...videoKeyframeTool, id: "keyframe-first", label: "截取首帧", onClick: () => onExtractVideoFrames(node, "first") },
               { ...videoKeyframeTool, id: "keyframe-last", label: "截取尾帧", onClick: () => onExtractVideoFrames(node, "last") },
+              { ...videoKeyframeTool, id: "keyframe-continue", label: "尾帧续拍", onClick: () => onExtractVideoFrames(node, "continue") },
           ]
         : [];
     const videoGlobalTools: ToolbarTool[] = isVideo
@@ -455,6 +456,9 @@ export function CanvasNodeToolbar({
                         ) : null}
                         {videoKeyframeTools.length ? (
                             <NodeDockMenuButton menuId="video-keyframes" label="关键帧" icon={<Images className="size-3.5" />} tools={videoKeyframeTools} openMenuId={openMenuId} onOpenChange={handleMenuOpenChange} placement="bottomLeft" />
+                        ) : null}
+                        {videoKeyframeTool && !simpleMode ? (
+                            <NodeDockToolButton tool={{ id: "continue-shot", label: "尾帧续拍", icon: <Sparkles className="size-3.5" />, group: "primary", order: 2, disabled: !node.metadata?.content || extractingVideoFrames, onClick: () => onExtractVideoFrames(node, "continue") }} showTooltip={false} />
                         ) : null}
                         {videoMoreTools.length ? <NodeDockMenuButton menuId="video-processing" label="更多处理" icon={<SlidersHorizontal className="size-3.5" />} tools={videoMoreTools} openMenuId={openMenuId} onOpenChange={handleMenuOpenChange} placement="bottomLeft" /> : null}
                         {videoGlobalTools.length ? <span aria-hidden className="aceternity-dock-separator mx-1 h-5 w-px shrink-0" /> : null}

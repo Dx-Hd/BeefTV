@@ -314,6 +314,96 @@ pub async fn delete_asset(pool: &SqlitePool, user_id: &str, id: &str) -> Result<
     Ok(res.rows_affected() > 0)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_asset(
+    pool: &SqlitePool,
+    user_id: &str,
+    id: &str,
+    kind: String,
+    category: String,
+    status: String,
+    title: String,
+    folder_id: String,
+    primary_version_id: String,
+    payload_json: String,
+) -> Result<AssetRow, DbError> {
+    let now = now_rfc3339();
+    let category = if category.trim().is_empty() {
+        "other".to_string()
+    } else {
+        category
+    };
+    let status = if status.trim().is_empty() {
+        "confirmed".to_string()
+    } else {
+        status
+    };
+
+    sqlx::query(
+        "INSERT INTO assets \
+         (id, user_id, folder_id, kind, category, status, primary_version_id, title, payload_json, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET \
+         folder_id = excluded.folder_id, \
+         kind = excluded.kind, \
+         category = excluded.category, \
+         status = excluded.status, \
+         primary_version_id = excluded.primary_version_id, \
+         title = excluded.title, \
+         payload_json = excluded.payload_json, \
+         updated_at = excluded.updated_at \
+         WHERE assets.user_id = excluded.user_id",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(&folder_id)
+    .bind(&kind)
+    .bind(&category)
+    .bind(&status)
+    .bind(&primary_version_id)
+    .bind(&title)
+    .bind(&payload_json)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    get_asset(pool, user_id, id)
+        .await?
+        .ok_or_else(|| DbError::Conflict("素材 ID 已被其他工作区占用".to_string()))
+}
+
+pub async fn move_assets_folder(
+    pool: &SqlitePool,
+    user_id: &str,
+    asset_ids: &[String],
+    folder_id: &str,
+) -> Result<Vec<String>, DbError> {
+    let now = now_rfc3339();
+    let mut tx = pool.begin().await?;
+    let mut moved = Vec::new();
+    for raw_id in asset_ids {
+        let id = raw_id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let res = sqlx::query(
+            "UPDATE assets SET folder_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+        )
+        .bind(folder_id)
+        .bind(&now)
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() > 0 {
+            moved.push(id.to_string());
+        }
+    }
+    tx.commit().await?;
+    Ok(moved)
+}
+
 const TASK_SELECT: &str = "SELECT id, user_id, COALESCE(project_id, '') AS project_id, client_operation_id, \
     COALESCE(type, '') AS task_type, COALESCE(status, '') AS status, \
     COALESCE(stage, '') AS stage, COALESCE(progress, 0) AS progress, \

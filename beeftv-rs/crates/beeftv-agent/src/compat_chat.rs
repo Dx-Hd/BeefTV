@@ -8,7 +8,6 @@ use crate::AgentRuntime;
 use beeftv_core::{AppError, ErrorReason};
 use beeftv_db::models::{AgentMessageRow, AgentSessionRow};
 use beeftv_db::repo;
-use beeftv_ops::CanvasSummaryView;
 use beeftv_providers::client::{
     stream_openai_chat_completions, ChatMessage, ProviderClientError, SafeHttpClient,
     TextGenerationRequest,
@@ -112,6 +111,10 @@ pub struct AssistantChatInput {
     pub request_id: Option<String>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<Value>,
+    #[serde(default)]
+    pub references: Vec<Value>,
 }
 
 fn current_session_setting_key(workspace_id: &str, canvas_id: &str) -> String {
@@ -200,39 +203,10 @@ pub fn messages_to_turns(messages: Vec<AgentMessageRow>) -> Vec<AssistantTurnVie
 }
 
 fn build_chat_messages(
-    canvas_ctx: Option<&CanvasSummaryView>,
-    selected_node_ids: &[String],
+    sys_prompt: String,
     history: &[AgentMessageRow],
     user_message: &str,
 ) -> Vec<ChatMessage> {
-    let mut sys_prompt = String::from("你是 BeefTV 影视与短剧创作助手，擅长分镜拆解、剧本润色、画面提示词与画布创作指导。请用简洁清晰的中文回答。");
-    if let Some(c) = canvas_ctx {
-        sys_prompt.push_str(&format!(
-            "\n\n当前画布：「{}」(revision={}, 共 {} 个节点)",
-            c.title, c.revision, c.node_count
-        ));
-        if !c.nodes.is_empty() {
-            sys_prompt.push_str("\n节点概览：");
-            for node in c.nodes.iter().take(30) {
-                let label = if node.label.trim().is_empty() {
-                    "(未命名)"
-                } else {
-                    node.label.trim()
-                };
-                sys_prompt.push_str(&format!("\n- [{}] ({}) {}", node.id, node.node_type, label));
-            }
-            if c.nodes.len() > 30 {
-                sys_prompt.push_str(&format!("\n- ... 其余 {} 个节点省略", c.nodes.len() - 30));
-            }
-        }
-    }
-    if !selected_node_ids.is_empty() {
-        sys_prompt.push_str(&format!(
-            "\n当前选中节点 ID：{}",
-            selected_node_ids.join(", ")
-        ));
-    }
-
     let mut out = vec![ChatMessage {
         role: "system".to_string(),
         content: sys_prompt,
@@ -647,6 +621,7 @@ impl AgentRuntime {
         let runtime = self.clone();
         let selected_node_ids = input.selected_node_ids;
         let permission_mode = input.permission_mode;
+        let skills = input.skills;
 
         tokio::spawn(async move {
             let _guard = ActiveChatGuard {
@@ -694,12 +669,31 @@ impl AgentRuntime {
                 }
             };
 
-            // 3. 拼装画布摘要 + 最近对话历史 + 本轮用户消息
+            // 3. 拼装富画布上下文（真实节点详情 + 已启用技能）+ 最近对话历史 + 本轮用户消息
             let canvas_ctx = if !canvas_id.is_empty() {
                 runtime.ops.get_canvas_summary(&canvas_id).await.ok()
             } else {
                 None
             };
+            let raw_canvas_doc = if !canvas_id.is_empty() {
+                runtime
+                    .ops
+                    .get_canvas_raw_json(&canvas_id)
+                    .await
+                    .ok()
+                    .and_then(|r| serde_json::from_str::<Value>(&r.payload_json).ok())
+            } else {
+                None
+            };
+            let sys_prompt = crate::canvas_ops_exec::build_rich_system_prompt(
+                &runtime.ops,
+                canvas_ctx.as_ref(),
+                raw_canvas_doc.as_ref(),
+                &selected_node_ids,
+                &skills,
+                permission_mode.as_deref(),
+            )
+            .await;
             let history_msgs = repo::list_agent_messages_after(
                 runtime.ops.db().pool(),
                 &session_id,
@@ -708,12 +702,7 @@ impl AgentRuntime {
             .await
             .unwrap_or_default();
 
-            let chat_messages = build_chat_messages(
-                canvas_ctx.as_ref(),
-                &selected_node_ids,
-                &history_msgs,
-                &message,
-            );
+            let chat_messages = build_chat_messages(sys_prompt, &history_msgs, &message);
 
             let client = match SafeHttpClient::from_env() {
                 Ok(c) => c,
@@ -777,7 +766,15 @@ impl AgentRuntime {
             };
 
             match outcome {
-                Ok(reply_text) => {
+                Ok(raw_reply) => {
+                    let (reply_text, canvas_change) =
+                        crate::canvas_ops_exec::extract_and_apply_canvas_ops(
+                            &runtime.ops,
+                            &canvas_id,
+                            permission_mode.as_deref(),
+                            raw_reply,
+                        )
+                        .await;
                     // 持久化 user 与 assistant 消息，并用 user_msg.id 作为稳定 turnId，保证 history 回读无重复回合
                     let user_msg = repo::append_agent_message(
                         runtime.ops.db().pool(),
@@ -849,7 +846,7 @@ impl AgentRuntime {
                             "reply": reply_text,
                             "toolCalls": [],
                             "reasoning": [],
-                            "change": null,
+                            "change": canvas_change,
                             "proposals": [],
                             "error": null,
                             "cancelled": false

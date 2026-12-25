@@ -19,6 +19,7 @@ mod routes_task_bind;
 mod routes_team_collab;
 mod routes_team_workspace;
 mod routes_workspace;
+mod workflow_executor;
 pub mod security;
 
 use axum::{
@@ -28,7 +29,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, post},
+    routing::{get, patch, post},
     Json, Router,
 };
 use beeftv_agent::AgentRuntime;
@@ -352,11 +353,52 @@ async fn lookup_assets_batch(
 async fn get_asset(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> ApiResult<AssetRow> {
+) -> ApiResult<serde_json::Value> {
     let item = repo::get_asset(state.db.pool(), &state.workspace_id, &id)
         .await?
         .ok_or_else(|| AppError::not_found("素材不存在"))?;
-    Ok(ok(item))
+    Ok(ok(serde_json::json!({ "asset": asset_row_to_view(&item) })))
+}
+
+async fn put_asset(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<serde_json::Value> {
+    let asset_val = body.get("asset").cloned().unwrap_or(body);
+    let mut obj = asset_val
+        .as_object()
+        .cloned()
+        .ok_or_else(|| AppError::bad_request("素材数据格式无效"))?;
+    obj.insert("id".to_string(), serde_json::json!(id));
+    let kind = obj.get("kind").and_then(serde_json::Value::as_str).unwrap_or("image").to_string();
+    let category = obj.get("category").and_then(serde_json::Value::as_str).unwrap_or("other").to_string();
+    let status = obj.get("status").and_then(serde_json::Value::as_str).unwrap_or("confirmed").to_string();
+    let title = obj.get("title").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+    let folder_id = obj.get("folderId").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+    let primary_version_id = obj.get("primaryVersionId").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+    let payload_json = serde_json::to_string(&serde_json::Value::Object(obj)).map_err(AppError::internal)?;
+    let row = repo::upsert_asset(
+        state.db.pool(), &state.workspace_id, &id, kind, category, status, title, folder_id, primary_version_id, payload_json,
+    ).await?;
+    Ok(ok(serde_json::json!({ "asset": asset_row_to_view(&row) })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveAssetsFolderRequest {
+    #[serde(default)]
+    asset_ids: Vec<String>,
+    #[serde(default)]
+    folder_id: String,
+}
+
+async fn move_assets_folder(
+    State(state): State<AppState>,
+    Json(req): Json<MoveAssetsFolderRequest>,
+) -> ApiResult<serde_json::Value> {
+    let moved = repo::move_assets_folder(state.db.pool(), &state.workspace_id, &req.asset_ids, &req.folder_id).await?;
+    Ok(ok(serde_json::json!({ "assetIds": moved, "folderId": req.folder_id })))
 }
 
 async fn create_asset(
@@ -720,7 +762,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/assets", get(list_assets).post(create_asset))
         .route("/assets/batch", post(lookup_assets_batch))
-        .route("/assets/{id}", get(get_asset).delete(delete_asset))
+        .route("/assets/folder", patch(move_assets_folder))
+        .route("/assets/{id}", get(get_asset).put(put_asset).delete(delete_asset))
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task))
         .route("/tasks/{id}/cancel", post(cancel_task))

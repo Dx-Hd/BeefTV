@@ -186,7 +186,7 @@ export function CanvasAssetTray({ libraryAssets, canvasImages, showLibrary = tru
     ];
 
     return (
-        <div ref={rootRef} data-canvas-no-zoom className="relative w-max shrink-0" style={{ zIndex }} onPointerDownCapture={bringToFront} onFocusCapture={bringToFront} onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()}>
+        <div ref={rootRef} data-canvas-no-zoom className="relative w-max shrink-0" style={{ zIndex: open ? "calc(var(--z-modal-overlay) + 15)" : zIndex }} onPointerDownCapture={bringToFront} onFocusCapture={bringToFront} onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()}>
             <AnimatePresence>
                 {open ? (
                     <motion.aside

@@ -2,7 +2,7 @@
 //! 对齐 `backend/internal/operations/task_bind.go` 与 `backend/internal/canvas/task_bind.go`。
 
 use crate::routes_canvas_compat::{
-    canvas_row_to_frontend_project, record_canvas_snapshot_best_effort,
+    canvas_row_to_frontend_project, notify_canvas_updated, record_canvas_snapshot_best_effort,
 };
 use crate::{ok, ApiResult, AppState};
 use beeftv_core::{AppError, ErrorReason};
@@ -484,6 +484,7 @@ pub(crate) async fn op_canvas_task_bind(
         {
             Ok(Some(saved)) => {
                 record_canvas_snapshot_best_effort(state, &saved, "task.bind").await;
+                notify_canvas_updated(&saved.id);
                 let canvas_proj = canvas_row_to_frontend_project(&saved);
                 return Ok(ok(json!({
                     "op": "canvas.task.bind",

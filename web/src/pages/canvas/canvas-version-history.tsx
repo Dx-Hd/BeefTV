@@ -119,7 +119,7 @@ export function useCanvasVersionHistory(projectId: string, onRestore: (snapshotI
         previewRequest.current?.abort();
         const controller = new AbortController();
         previewRequest.current = controller;
-        const selection: CanvasVersionPreviewState = { key: entry.id, label: canvasHistoryDisplayLabel(entries, entry.id), date: entry.contentUpdatedAt, kind: "cloud", snapshot: entry };
+        const selection: CanvasVersionPreviewState = { key: entry.id, label: canvasHistoryDisplayLabel(entries, entry.id), date: snapshotTimestamp(entry), kind: "cloud", snapshot: entry };
         setPreview(selection);
         setListOpen(false);
         void getCanvasHistoryEntry(projectId, entry.id, controller.signal)
@@ -249,7 +249,7 @@ export function CanvasVersionHistory({ history }: { history: CanvasVersionHistor
     if (!open) return null;
     const groups = new Map<string, CanvasHistoryEntry[]>();
     for (const entry of entries) {
-        const day = new Date(entry.contentUpdatedAt).toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" });
+        const day = formatDateLabel(snapshotTimestamp(entry));
         groups.set(day, [...(groups.get(day) || []), entry]);
     }
     const content = (
@@ -305,7 +305,7 @@ export function CanvasVersionHistory({ history }: { history: CanvasVersionHistor
                             {items.map((entry) => (
                                 <button type="button" key={entry.id} className="canvas-version-item" disabled={restoring} aria-pressed={preview?.key === entry.id} onClick={() => history.selectVersion(entry)}>
                                     <span className="canvas-version-item-title">
-                                        <time dateTime={entry.contentUpdatedAt}>{formatTime(entry.contentUpdatedAt)}</time>
+                                        <time dateTime={snapshotTimestamp(entry)}>{formatTime(snapshotTimestamp(entry))}</time>
                                         <span className="canvas-version-tag">{canvasHistoryDisplayLabel(entries, entry.id)}</span>
                                     </span>
                                     {entry.reason === "before_restore" ? <span className="canvas-version-reason">恢复前备份</span> : null}
@@ -336,7 +336,7 @@ export function CanvasVersionHistory({ history }: { history: CanvasVersionHistor
                             <strong>{preview.label}</strong>
                             <span className="canvas-version-tag">只读预览</span>
                         </div>
-                        <small>{new Date(preview.date).toLocaleString("zh-CN")}</small>
+                        <small>{formatDateTime(preview.date)}</small>
                         {preview.project ? (
                             <small>
                                 {(preview.project.nodes || []).length} 个节点 · {(preview.project.connections || []).length} 条连线
@@ -380,8 +380,26 @@ export function CanvasVersionHistory({ history }: { history: CanvasVersionHistor
     );
 }
 
+function snapshotTimestamp(entry: CanvasHistoryEntry) {
+    return entry.contentUpdatedAt || entry.createdAt || "";
+}
+
+function formatDateLabel(date: string) {
+    const parsed = new Date(date);
+    if (Number.isNaN(parsed.getTime())) return "未知日期";
+    return parsed.toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" });
+}
+
+function formatDateTime(date: string) {
+    const parsed = new Date(date);
+    if (Number.isNaN(parsed.getTime())) return "未知时间";
+    return parsed.toLocaleString("zh-CN");
+}
+
 function formatTime(date: string) {
-    return new Date(date).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+    const parsed = new Date(date);
+    if (Number.isNaN(parsed.getTime())) return "--:--";
+    return parsed.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 // Number the retained history chronologically; revisions remain internal save preconditions.
