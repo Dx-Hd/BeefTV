@@ -16,10 +16,9 @@ use serde_json::{json, Value};
 
 fn map_r2_err(err: r2::R2Error) -> AppError {
     match err {
-        r2::R2Error::Disabled | r2::R2Error::InvalidConfig(_) => {
-            AppError::bad_request(err.to_string())
-        }
-        r2::R2Error::Upstream(_) => AppError::new(502, err.to_string()),
+        r2::R2Error::Disabled
+        | r2::R2Error::InvalidConfig(_)
+        | r2::R2Error::Upstream(_) => AppError::bad_request(err.to_string()),
         other => AppError::internal(other),
     }
 }
@@ -42,9 +41,10 @@ async fn save_reference_storage(
 async fn test_reference_storage(State(state): State<AppState>) -> ApiResult<Value> {
     let cfg = r2::load_config(state.db.data_dir()).map_err(map_r2_err)?;
     let client = SafeHttpClient::from_env().map_err(AppError::internal)?;
-    r2::test_connectivity(&client, &cfg)
-        .await
-        .map_err(map_r2_err)?;
+    r2::test_connectivity(&client, &cfg).await.map_err(|err| {
+        tracing::warn!(reason = %err, "reference storage connectivity test failed");
+        map_r2_err(err)
+    })?;
     Ok(ok(json!({ "tested": true })))
 }
 

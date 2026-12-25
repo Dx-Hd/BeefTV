@@ -409,6 +409,21 @@ pub fn resolve_read_url(cfg: &ReferenceStorageConfig, key: &str) -> Result<Strin
     presign_s3_get_url(cfg, &clean_key, PRESIGN_EXPIRES_SECS, Utc::now())
 }
 
+fn extract_s3_error_code(body: &str) -> Option<String> {
+    let start = body.find("<Code>")? + "<Code>".len();
+    let end = start + body[start..].find("</Code>")?;
+    let code = body[start..end].trim();
+    if code.is_empty()
+        || code.len() > 64
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(code.to_string())
+}
+
 /// 上传字节至 Cloudflare R2 / S3；返回 `(object_url, public_url_if_public_base_configured)`。
 pub async fn upload_bytes(
     client: &SafeHttpClient,
@@ -440,10 +455,17 @@ pub async fn upload_bytes(
         .map_err(|e| R2Error::Upstream(format!("上传对象存储失败: {e}")))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(R2Error::Upstream(format!(
-            "对象存储拒绝上传（HTTP {}），请检查区域、密钥与桶权限",
-            status.as_u16()
-        )));
+        let err_body = resp.text().await.unwrap_or_default();
+        return match extract_s3_error_code(&err_body) {
+            Some(code) => Err(R2Error::Upstream(format!(
+                "对象存储拒绝上传（HTTP {}，{code}），请检查存储桶名称、区域、密钥与读写权限",
+                status.as_u16()
+            ))),
+            None => Err(R2Error::Upstream(format!(
+                "对象存储拒绝上传（HTTP {}），请检查存储桶名称、区域、密钥与读写权限",
+                status.as_u16()
+            ))),
+        };
     }
     let clean_key = normalize_object_key(key)?;
     let public_url = if !cfg.public_base_url.trim().is_empty() {
@@ -485,7 +507,7 @@ pub async fn delete_object(
     Ok(true)
 }
 
-/// 连通性自检：上传探测对象 -> Range GET 读取比对字节 -> 清理探测对象。
+/// 连通性自检：上传探测对象 -> Range GET 读取比对字节 -> 公开桶模式清理探测对象。
 pub async fn test_connectivity(
     client: &SafeHttpClient,
     cfg: &ReferenceStorageConfig,
@@ -494,7 +516,12 @@ pub async fn test_connectivity(
         return Err(R2Error::Disabled);
     }
     cfg.validate()?;
-    let probe_key = format!("beeftv/probes/{}.txt", uuid::Uuid::new_v4());
+    let is_private = cfg.public_base_url.trim().is_empty();
+    let probe_key = if is_private {
+        "beeftv/probes/connectivity-probe.txt".to_string()
+    } else {
+        format!("beeftv/probes/{}.txt", uuid::Uuid::new_v4())
+    };
     let probe_bytes = b"beeftv-r2-connectivity-probe-ok!".to_vec();
     let _ = upload_bytes(client, cfg, &probe_key, probe_bytes.clone(), "text/plain").await?;
 
@@ -507,13 +534,22 @@ pub async fn test_connectivity(
         .map_err(|e| R2Error::Upstream(format!("探针上传成功，但读取链接失败: {e}")))?;
     let status = get_resp.status();
     let body = get_resp.bytes().await.unwrap_or_default();
-    let _ = delete_object(client, cfg, &probe_key).await;
+    if !is_private {
+        let _ = delete_object(client, cfg, &probe_key).await;
+    }
 
     if !matches!(status.as_u16(), 200 | 206) {
-        return Err(R2Error::Upstream(format!(
-            "探针读取返回 HTTP {}，请检查公开访问域名或桶权限",
-            status.as_u16()
-        )));
+        let code = extract_s3_error_code(&String::from_utf8_lossy(&body));
+        return match code {
+            Some(c) => Err(R2Error::Upstream(format!(
+                "探针读取返回 HTTP {}（{c}），请检查公开访问域名或桶权限",
+                status.as_u16()
+            ))),
+            None => Err(R2Error::Upstream(format!(
+                "探针读取返回 HTTP {}，请检查公开访问域名或桶权限",
+                status.as_u16()
+            ))),
+        };
     }
     if body.as_ref() != probe_bytes.as_slice() {
         return Err(R2Error::Upstream(
@@ -601,6 +637,17 @@ mod tests {
         assert_eq!(
             object_endpoint_url(&suffix_cfg, "beeftv/test.png").unwrap().as_str(),
             "https://acct.r2.cloudflarestorage.com/my-bucket/beeftv/test.png"
+        );
+    }
+
+    #[test]
+    fn extract_s3_error_code_parses_r2_xml() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"#;
+        assert_eq!(extract_s3_error_code(xml).as_deref(), Some("AccessDenied"));
+        assert_eq!(extract_s3_error_code("<html>bad</html>"), None);
+        assert_eq!(
+            extract_s3_error_code("<Error><Code>bad code with spaces</Code></Error>"),
+            None
         );
     }
 
