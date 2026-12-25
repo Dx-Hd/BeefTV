@@ -1,0 +1,56 @@
+name: BeefTV Rust Linux Bundle
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/beeftv-rs-vps
+    paths:
+      - "beeftv-rs/**"
+      - "web/**"
+      - "plugin-packages/**"
+      - ".github/workflows/beeftv-rs-linux-bundle.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-amd64:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: beeftv-rs
+
+      - name: Run Rust workspace tests and clippy
+        working-directory: beeftv-rs
+        run: |
+          cargo test --workspace --no-fail-fast
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build Linux amd64 release bundle
+        run: |
+          sed -i 's/\r$//' beeftv-rs/deploy/build-linux-bundle.sh
+          bash beeftv-rs/deploy/build-linux-bundle.sh
+          sha256sum beeftv-rs/beeftv-rs-linux-amd64.tar.gz > beeftv-rs/beeftv-rs-linux-amd64.tar.gz.sha256
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: beeftv-rs-linux-amd64
+          path: |
+            beeftv-rs/beeftv-rs-linux-amd64.tar.gz
+            beeftv-rs/beeftv-rs-linux-amd64.tar.gz.sha256
+          retention-days: 30

@@ -2,7 +2,9 @@
 
 针对 **1核 1G 内存** 的美国 VPS（Ubuntu 22.04 / 24.04 或 Debian 12），直接采用 **裸机 `beeftv-server` + `systemd` + `Caddy` 自动 HTTPS + 2GB Swap**，常驻内存仅约 30～60 MB，零 Docker/Node 额外开销。
 
-> **重要**：不要在 1核1G VPS 上直接跑 `cargo build`（容易内存溢出）。请在电脑/WSL/GitHub Actions 上运行 `bash beeftv-rs/deploy/build-linux-bundle.sh` 打包出 `beeftv-rs-linux-amd64.tar.gz`，再上传到 VPS。
+> **重要**：不要在 1核1G VPS 上直接跑 `cargo build`（容易内存溢出）。
+> - **方式一（最省心，推荐）**：打开 GitHub 仓库 → **Actions** → **BeefTV Rust Linux Bundle** → 点开最新一次绿色运行记录 → 在底部 **Artifacts** 下载 `beeftv-rs-linux-amd64` 压缩包，解压得到 `beeftv-rs-linux-amd64.tar.gz` 与 `.sha256` 校验文件，再上传到 VPS。
+> - **方式二（本地/WSL 手动打包）**：在 Linux/WSL 环境运行 `bash beeftv-rs/deploy/build-linux-bundle.sh` 生成 `beeftv-rs-linux-amd64.tar.gz` 后上传到 VPS。
 
 ---
 
