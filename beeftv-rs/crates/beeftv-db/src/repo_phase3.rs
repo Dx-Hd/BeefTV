@@ -285,6 +285,351 @@ pub async fn list_workflow_runs(
     Ok(rows)
 }
 
+pub async fn create_workflow_with_definition(
+    pool: &SqlitePool,
+    user_id: &str,
+    name: String,
+    description: String,
+    definition_json: String,
+) -> Result<CanvasWorkflowRow, DbError> {
+    let now = now_rfc3339();
+    let row = CanvasWorkflowRow {
+        id: Uuid::new_v4().to_string(),
+        user_id: user_id.to_string(),
+        revision: 1,
+        name,
+        description,
+        definition_json,
+        recipe_cipher: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO canvas_workflows \
+         (id, user_id, revision, name, description, definition_json, recipe_cipher, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&row.id)
+    .bind(&row.user_id)
+    .bind(row.revision)
+    .bind(&row.name)
+    .bind(&row.description)
+    .bind(&row.definition_json)
+    .bind(&row.recipe_cipher)
+    .bind(&row.created_at)
+    .bind(&row.updated_at)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO canvas_workflow_revisions \
+         (template_id, revision, user_id, name, description, definition_json, recipe_cipher) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&row.id)
+    .bind(row.revision)
+    .bind(&row.user_id)
+    .bind(&row.name)
+    .bind(&row.description)
+    .bind(&row.definition_json)
+    .bind(&row.recipe_cipher)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub async fn get_workflow_revision(
+    pool: &SqlitePool,
+    user_id: &str,
+    workflow_id: &str,
+    revision: i64,
+) -> Result<Option<CanvasWorkflowRevisionRow>, DbError> {
+    let row = sqlx::query_as::<_, CanvasWorkflowRevisionRow>(
+        "SELECT template_id, revision, user_id, COALESCE(name, '') AS name, \
+         COALESCE(description, '') AS description, \
+         COALESCE(definition_json, '{}') AS definition_json, \
+         COALESCE(recipe_cipher, '') AS recipe_cipher \
+         FROM canvas_workflow_revisions \
+         WHERE user_id = ? AND template_id = ? AND revision = ?",
+    )
+    .bind(user_id)
+    .bind(workflow_id)
+    .bind(revision)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// 在单一事务中按 `expected_revision` 原子更新工作流并追加新版本快照。
+pub async fn update_workflow_with_revision(
+    pool: &SqlitePool,
+    user_id: &str,
+    id: &str,
+    name: String,
+    description: String,
+    definition_json: String,
+    expected_revision: i64,
+) -> Result<Option<CanvasWorkflowRow>, DbError> {
+    let mut tx = pool.begin().await?;
+    let existing = sqlx::query_as::<_, CanvasWorkflowRow>(
+        "SELECT id, user_id, COALESCE(revision, 1) AS revision, \
+         COALESCE(name, '') AS name, COALESCE(description, '') AS description, \
+         COALESCE(definition_json, '{}') AS definition_json, \
+         COALESCE(recipe_cipher, '') AS recipe_cipher, \
+         CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at \
+         FROM canvas_workflows WHERE id = ? AND user_id = ?",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(old) = existing else {
+        return Ok(None);
+    };
+    let actual_rev = old.revision.max(1);
+    if expected_revision != actual_rev {
+        return Err(DbError::RevisionConflict {
+            expected: expected_revision,
+            actual: actual_rev,
+        });
+    }
+
+    // 保底补写旧版本快照（兼容历史未落 revision 表的工作流）。
+    sqlx::query(
+        "INSERT OR IGNORE INTO canvas_workflow_revisions \
+         (template_id, revision, user_id, name, description, definition_json, recipe_cipher) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&old.id)
+    .bind(actual_rev)
+    .bind(&old.user_id)
+    .bind(&old.name)
+    .bind(&old.description)
+    .bind(&old.definition_json)
+    .bind(&old.recipe_cipher)
+    .execute(&mut *tx)
+    .await?;
+
+    let next_rev = actual_rev + 1;
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE canvas_workflows \
+         SET revision = ?, name = ?, description = ?, definition_json = ?, updated_at = ? \
+         WHERE id = ? AND user_id = ? AND COALESCE(revision, 1) = ?",
+    )
+    .bind(next_rev)
+    .bind(&name)
+    .bind(&description)
+    .bind(&definition_json)
+    .bind(&now)
+    .bind(id)
+    .bind(user_id)
+    .bind(old.revision)
+    .execute(&mut *tx)
+    .await?;
+    if res.rows_affected() != 1 {
+        return Err(DbError::RevisionConflict {
+            expected: expected_revision,
+            actual: actual_rev,
+        });
+    }
+
+    sqlx::query(
+        "INSERT INTO canvas_workflow_revisions \
+         (template_id, revision, user_id, name, description, definition_json, recipe_cipher) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&old.id)
+    .bind(next_rev)
+    .bind(&old.user_id)
+    .bind(&name)
+    .bind(&description)
+    .bind(&definition_json)
+    .bind(&old.recipe_cipher)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(Some(CanvasWorkflowRow {
+        id: old.id,
+        user_id: old.user_id,
+        revision: next_rev,
+        name,
+        description,
+        definition_json,
+        recipe_cipher: old.recipe_cipher,
+        created_at: old.created_at,
+        updated_at: now,
+    }))
+}
+
+pub async fn delete_workflow(
+    pool: &SqlitePool,
+    user_id: &str,
+    id: &str,
+) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    let exists = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(1) FROM canvas_workflows WHERE id = ? AND user_id = ?",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if exists == 0 {
+        return Ok(false);
+    }
+
+    sqlx::query("DELETE FROM canvas_workflow_runs WHERE template_id = ? AND user_id = ?")
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM canvas_workflow_revisions WHERE template_id = ? AND user_id = ?")
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    let res = sqlx::query("DELETE FROM canvas_workflows WHERE id = ? AND user_id = ?")
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn get_workflow_run(
+    pool: &SqlitePool,
+    user_id: &str,
+    id: &str,
+) -> Result<Option<CanvasWorkflowRunRow>, DbError> {
+    let row = sqlx::query_as::<_, CanvasWorkflowRunRow>(
+        "SELECT id, user_id, client_operation_id, template_id, \
+         COALESCE(template_revision, 1) AS template_revision, \
+         COALESCE(template_name, '') AS template_name, \
+         COALESCE(definition_json, '{}') AS definition_json, \
+         COALESCE(state_json, '{}') AS state_json, \
+         COALESCE(status, '') AS status, \
+         CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at \
+         FROM canvas_workflow_runs WHERE id = ? AND user_id = ?",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn get_workflow_run_by_operation(
+    pool: &SqlitePool,
+    user_id: &str,
+    client_operation_id: &str,
+) -> Result<Option<CanvasWorkflowRunRow>, DbError> {
+    let row = sqlx::query_as::<_, CanvasWorkflowRunRow>(
+        "SELECT id, user_id, client_operation_id, template_id, \
+         COALESCE(template_revision, 1) AS template_revision, \
+         COALESCE(template_name, '') AS template_name, \
+         COALESCE(definition_json, '{}') AS definition_json, \
+         COALESCE(state_json, '{}') AS state_json, \
+         COALESCE(status, '') AS status, \
+         CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at \
+         FROM canvas_workflow_runs WHERE user_id = ? AND client_operation_id = ?",
+    )
+    .bind(user_id)
+    .bind(client_operation_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_workflow_run_with_op(
+    pool: &SqlitePool,
+    user_id: &str,
+    client_operation_id: Option<String>,
+    template_id: &str,
+    template_revision: i64,
+    template_name: String,
+    definition_json: String,
+    state_json: String,
+    status: String,
+) -> Result<CanvasWorkflowRunRow, DbError> {
+    let now = now_rfc3339();
+    let op = client_operation_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let row = CanvasWorkflowRunRow {
+        id: Uuid::new_v4().to_string(),
+        user_id: user_id.to_string(),
+        client_operation_id: op,
+        template_id: template_id.to_string(),
+        template_revision,
+        template_name,
+        definition_json: if definition_json.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            definition_json
+        },
+        state_json: if state_json.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            state_json
+        },
+        status,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    sqlx::query(
+        "INSERT INTO canvas_workflow_runs \
+         (id, user_id, client_operation_id, request_hash, template_id, template_revision, \
+          template_name, definition_json, recipe_cipher, state_json, status, created_at, updated_at) \
+         VALUES (?, ?, ?, '', ?, ?, ?, ?, '', ?, ?, ?, ?)",
+    )
+    .bind(&row.id)
+    .bind(&row.user_id)
+    .bind(&row.client_operation_id)
+    .bind(&row.template_id)
+    .bind(row.template_revision)
+    .bind(&row.template_name)
+    .bind(&row.definition_json)
+    .bind(&row.state_json)
+    .bind(&row.status)
+    .bind(&row.created_at)
+    .bind(&row.updated_at)
+    .execute(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn update_workflow_run_state(
+    pool: &SqlitePool,
+    user_id: &str,
+    id: &str,
+    status: &str,
+    state_json: &str,
+) -> Result<Option<CanvasWorkflowRunRow>, DbError> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE canvas_workflow_runs SET status = ?, state_json = ?, updated_at = ? \
+         WHERE id = ? AND user_id = ?",
+    )
+    .bind(status)
+    .bind(state_json)
+    .bind(&now)
+    .bind(id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Ok(None);
+    }
+    get_workflow_run(pool, user_id, id).await
+}
+
 // ---------- Skills (Go `skills`: owner_id / name / instruction / version_label) ----------
 
 pub async fn list_skills(pool: &SqlitePool, owner_id: &str) -> Result<Vec<SkillRow>, DbError> {

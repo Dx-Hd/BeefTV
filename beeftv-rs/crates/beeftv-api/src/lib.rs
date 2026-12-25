@@ -5,6 +5,7 @@
 mod routes_agent;
 mod routes_ai_relay;
 mod routes_canvas_compat;
+mod routes_canvas_workflows;
 mod routes_chunked_upload;
 mod routes_domain;
 mod routes_folders;
@@ -735,6 +736,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes_agent::routes())
         .merge(routes_workspace::routes())
         .merge(routes_canvas_compat::routes())
+        .merge(routes_canvas_workflows::routes())
         .merge(routes_folders::routes())
         .merge(routes_settings_compat::routes())
         .merge(routes_team_collab::routes())
