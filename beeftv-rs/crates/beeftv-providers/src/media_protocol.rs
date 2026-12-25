@@ -48,6 +48,7 @@ pub struct MediaGenerateRequest {
     pub prompt: String,
     pub input: Value,
     pub plugin_id: Option<String>,
+    pub extra_headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +109,7 @@ where
             plugin.auth_spec(),
             &submit_http,
             expect_binary,
+            &req.extra_headers,
         ) => res?,
         _ = cancel_rx.changed() => {
             return Err(MediaProtocolError::Cancelled);
@@ -139,9 +141,20 @@ where
 
     match submit_outcome.status.as_str() {
         "succeeded" => {
+            let mut outputs = submit_outcome.outputs;
+            if outputs.is_empty() && !submit_outcome.provider_request_id.is_empty() {
+                outputs = maybe_fetch_result_endpoint(
+                    client,
+                    &plugin,
+                    req,
+                    &submit_outcome.provider_request_id,
+                    cancel_rx,
+                )
+                .await?;
+            }
             return Ok(MediaGenerationResult {
                 provider_request_id: submit_outcome.provider_request_id,
-                outputs: submit_outcome.outputs,
+                outputs,
             });
         }
         "failed" => {
@@ -190,6 +203,7 @@ where
                 plugin.auth_spec(),
                 &poll_http,
                 false,
+                &req.extra_headers,
             ) => res?,
             _ = cancel_rx.changed() => {
                 return Err(MediaProtocolError::Cancelled);
@@ -217,9 +231,20 @@ where
 
         match poll_outcome.status.as_str() {
             "succeeded" => {
+                let mut outputs = poll_outcome.outputs;
+                if outputs.is_empty() && !provider_request_id.is_empty() {
+                    outputs = maybe_fetch_result_endpoint(
+                        client,
+                        &plugin,
+                        req,
+                        &provider_request_id,
+                        cancel_rx,
+                    )
+                    .await?;
+                }
                 return Ok(MediaGenerationResult {
                     provider_request_id,
-                    outputs: poll_outcome.outputs,
+                    outputs,
                 });
             }
             "failed" => {
@@ -287,6 +312,86 @@ async fn resolve_file_part_bytes(
     Ok((bytes, mime))
 }
 
+async fn maybe_fetch_result_endpoint(
+    client: &SafeHttpClient,
+    plugin: &crate::plugin_runtime::ProtocolPlugin,
+    req: &MediaGenerateRequest,
+    provider_request_id: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Vec<MediaOutput>, MediaProtocolError> {
+    let result_ctx = json!({
+        "kind": req.kind,
+        "model": req.model,
+        "providerRequestId": provider_request_id,
+        "taskId": provider_request_id,
+        "input": req.input,
+    });
+    let Some(result_req_res) = plugin.build_result_request(&result_ctx) else {
+        return Ok(Vec::new());
+    };
+    let result_http = result_req_res?;
+    let payload = tokio::select! {
+        res = send_plugin_request(
+            client,
+            &req.base_url,
+            &req.api_key,
+            &req.secret_key,
+            plugin.auth_spec(),
+            &result_http,
+            true,
+            &req.extra_headers,
+        ) => res?,
+        _ = cancel_rx.changed() => {
+            return Err(MediaProtocolError::Cancelled);
+        }
+    };
+    match payload {
+        PluginHttpPayload::Binary { bytes, mime_type } => Ok(vec![MediaOutput {
+            kind: req.kind.clone(),
+            url: String::new(),
+            b64_json: BASE64_STD.encode(&bytes),
+            mime_type,
+            width: 0,
+            height: 0,
+            duration_ms: 0,
+        }]),
+        PluginHttpPayload::Json(val) => {
+            let parsed = plugin.parse_poll_response(&val)?;
+            if !parsed.outputs.is_empty() {
+                return Ok(parsed.outputs);
+            }
+            let fallback_url = val
+                .get("url")
+                .or_else(|| val.get("video_url"))
+                .or_else(|| val.pointer("/data/0/url"))
+                .or_else(|| val.pointer("/output/url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(u) = fallback_url {
+                Ok(vec![MediaOutput {
+                    kind: req.kind.clone(),
+                    url: u.to_string(),
+                    b64_json: String::new(),
+                    mime_type: if req.kind == "video" {
+                        "video/mp4".to_string()
+                    } else if req.kind == "audio" {
+                        "audio/mpeg".to_string()
+                    } else {
+                        "image/png".to_string()
+                    },
+                    width: 0,
+                    height: 0,
+                    duration_ms: 0,
+                }])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn send_plugin_request(
     client: &SafeHttpClient,
     base_url: &str,
@@ -295,6 +400,7 @@ async fn send_plugin_request(
     auth_spec: Option<&V2AuthSpec>,
     spec: &PluginHttpRequest,
     expect_binary: bool,
+    extra_headers: &[(String, String)],
 ) -> Result<PluginHttpPayload, MediaProtocolError> {
     let mut auth_headers = BTreeMap::new();
     let mut auth_query = Vec::new();
@@ -335,6 +441,24 @@ async fn send_plugin_request(
             HeaderValue::from_str(&v),
         ) {
             headers.insert(name, val);
+        }
+    }
+    for (k, v) in extra_headers {
+        let lower = k.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "host" | "content-length" | "transfer-encoding") {
+            continue;
+        }
+        if spec.multipart && lower == "content-type" {
+            continue;
+        }
+        if lower == "authorization" && headers.contains_key(reqwest::header::AUTHORIZATION) {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.trim().as_bytes()),
+            HeaderValue::from_str(v.trim()),
+        ) {
+            headers.entry(name).or_insert(val);
         }
     }
 

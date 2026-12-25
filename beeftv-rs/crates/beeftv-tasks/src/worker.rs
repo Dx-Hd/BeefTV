@@ -11,7 +11,7 @@ use crate::text_replay::TextReplayHub;
 use base64::Engine as _;
 use beeftv_core::crypto;
 use beeftv_db::{models::TaskRow, repo, Database};
-use beeftv_media::storage::LocalResourceStore;
+use beeftv_media::{r2, storage::LocalResourceStore};
 use beeftv_providers::client::{
     stream_openai_chat_completions, ChatMessage, ProviderClientError, SafeHttpClient,
     TextGenerationRequest,
@@ -171,6 +171,393 @@ enum TaskRunError {
     Failed { code: String, message: String },
 }
 
+struct ResolvedTaskProvider {
+    provider_label: String,
+    base_url: String,
+    api_key: String,
+    secret_key: String,
+    model: String,
+    plugin_id: Option<String>,
+    extra_headers: Vec<(String, String)>,
+}
+
+fn normalize_task_mode(task_type: &str, input_val: &Value) -> String {
+    if let Some(m) = input_val
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "text" | "image" | "video" | "audio"))
+    {
+        return m;
+    }
+    let lower = task_type.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("canvas_").unwrap_or(&lower);
+    if matches!(stripped, "video" | "image" | "audio" | "text") {
+        return stripped.to_string();
+    }
+    if stripped.contains("video") {
+        "video".to_string()
+    } else if stripped.contains("image") {
+        "image".to_string()
+    } else if stripped.contains("audio") {
+        "audio".to_string()
+    } else {
+        "text".to_string()
+    }
+}
+
+fn split_channel_and_model(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some((ch, model)) = trimmed.split_once("::") {
+        let ch_trim = ch.trim();
+        let m_trim = model.trim();
+        (
+            (!ch_trim.is_empty()).then(|| ch_trim.to_string()),
+            m_trim.to_string(),
+        )
+    } else {
+        (None, trimmed.to_string())
+    }
+}
+
+fn extract_headers_list(val: Option<&Value>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return out;
+    };
+    for item in arr {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let value = item
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !name.is_empty() && !value.is_empty() {
+            out.push((name.to_string(), value.to_string()));
+        }
+    }
+    out
+}
+
+fn decrypt_optional_field(
+    db: &Database,
+    obj: Option<&serde_json::Map<String, Value>>,
+    encrypted_key: &str,
+    plain_key: &str,
+) -> Result<String, TaskRunError> {
+    if let Some(enc) = obj
+        .and_then(|o| o.get(encrypted_key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return crypto::decrypt(db.data_dir(), enc).map_err(|_| TaskRunError::Failed {
+            code: "KEY_DECRYPT_FAILED".to_string(),
+            message: "工作区渠道密钥解密失败，请检查 .settings-key".to_string(),
+        });
+    }
+    if let Some(plain) = obj
+        .and_then(|o| o.get(plain_key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(plain.to_string());
+    }
+    Ok(String::new())
+}
+
+fn load_saved_channels(db: &Database) -> Vec<Value> {
+    let path = db.data_dir().join("model-config.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    val.pointer("/config/channels")
+        .or_else(|| val.get("channels"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn find_saved_channel<'a>(
+    channels: &'a [Value],
+    channel_id: Option<&str>,
+    model_name: &str,
+) -> Option<&'a Value> {
+    if let Some(cid) = channel_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(found) = channels
+            .iter()
+            .find(|ch| ch.get("id").and_then(Value::as_str) == Some(cid))
+    {
+        return Some(found);
+    }
+    if !model_name.trim().is_empty() {
+        let target = model_name.trim();
+        return channels.iter().find(|ch| {
+            let enabled = ch.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            if !enabled {
+                return false;
+            }
+            ch.get("models")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|m| m.as_str() == Some(target)))
+        });
+    }
+    None
+}
+
+async fn resolve_task_provider(
+    db: &Database,
+    task: &TaskRow,
+    input_val: &Value,
+    _kind: &str,
+) -> Result<Option<ResolvedTaskProvider>, TaskRunError> {
+    let cfg_obj = input_val.get("config").and_then(Value::as_object);
+    let raw_model_from_cfg = cfg_obj
+        .and_then(|c| c.get("model"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (ch_from_task_model, clean_task_model) = split_channel_and_model(&task.model);
+    let (ch_from_cfg_model, clean_cfg_model) = split_channel_and_model(raw_model_from_cfg);
+
+    let clean_model = if !clean_cfg_model.is_empty() {
+        clean_cfg_model
+    } else {
+        clean_task_model
+    };
+    let explicit_channel_id = cfg_obj
+        .and_then(|c| c.get("channelId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(ch_from_cfg_model)
+        .or(ch_from_task_model);
+
+    let saved_channels = load_saved_channels(db);
+    let saved_ch = find_saved_channel(
+        &saved_channels,
+        explicit_channel_id.as_deref(),
+        &clean_model,
+    );
+    let saved_obj = saved_ch.and_then(Value::as_object);
+
+    let base_url = cfg_obj
+        .and_then(|c| c.get("baseUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            saved_obj
+                .and_then(|c| c.get("baseUrl"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+
+    if !base_url.is_empty() {
+        let mut api_key = decrypt_optional_field(db, cfg_obj, "apiKeyEncrypted", "apiKey")?;
+        if api_key.is_empty() {
+            api_key = decrypt_optional_field(db, saved_obj, "apiKeyEncrypted", "apiKey")?;
+        }
+        let mut secret_key =
+            decrypt_optional_field(db, cfg_obj, "secretKeyEncrypted", "secretKey")?;
+        if secret_key.is_empty() {
+            secret_key = decrypt_optional_field(db, saved_obj, "secretKeyEncrypted", "secretKey")?;
+        }
+
+        let mut extra_headers = extract_headers_list(cfg_obj.and_then(|c| c.get("headers")));
+        if extra_headers.is_empty() {
+            extra_headers = extract_headers_list(saved_obj.and_then(|c| c.get("headers")));
+        }
+
+        let profile_protocol = saved_obj
+            .and_then(|c| c.get("modelProfiles"))
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|p| p.get("model").and_then(Value::as_str) == Some(clean_model.as_str()))
+            })
+            .and_then(|p| p.get("protocol"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let plugin_id = input_val
+            .get("pluginId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cfg_obj
+                    .and_then(|c| c.get("interfaceType"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or(profile_protocol)
+            .or_else(|| {
+                saved_obj
+                    .and_then(|c| c.get("interfaceType"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(ToOwned::to_owned);
+
+        let provider_label = explicit_channel_id
+            .or_else(|| {
+                saved_obj
+                    .and_then(|c| c.get("id"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| task.provider.clone());
+
+        return Ok(Some(ResolvedTaskProvider {
+            provider_label,
+            base_url,
+            api_key,
+            secret_key,
+            model: clean_model,
+            plugin_id,
+            extra_headers,
+        }));
+    }
+
+    let provider_lower = task.provider.trim().to_ascii_lowercase();
+    if provider_lower.is_empty() || provider_lower == "mock" {
+        return Ok(None);
+    }
+
+    let setting = repo::find_provider_setting_by_provider(db.pool(), &task.user_id, &task.provider)
+        .await
+        .map_err(|e| TaskRunError::Failed {
+            code: "DB_ERROR".to_string(),
+            message: format!("读取渠道配置失败: {e}"),
+        })?
+        .ok_or_else(|| TaskRunError::Failed {
+            code: "PROVIDER_NOT_CONFIGURED".to_string(),
+            message: format!("未找到已启用的模型渠道配置: {}", task.provider),
+        })?;
+
+    let api_key = if setting.api_key_encrypted.is_empty() {
+        String::new()
+    } else {
+        crypto::decrypt(db.data_dir(), &setting.api_key_encrypted).map_err(|_| {
+            TaskRunError::Failed {
+                code: "KEY_DECRYPT_FAILED".to_string(),
+                message: "工作区渠道密钥解密失败，请检查 .settings-key".to_string(),
+            }
+        })?
+    };
+
+    let secret_key = if setting.secret_key_encrypted.is_empty() {
+        String::new()
+    } else {
+        crypto::decrypt(db.data_dir(), &setting.secret_key_encrypted).map_err(|_| {
+            TaskRunError::Failed {
+                code: "KEY_DECRYPT_FAILED".to_string(),
+                message: "工作区渠道 SecretKey 解密失败，请检查 .settings-key".to_string(),
+            }
+        })?
+    };
+
+    let model = if !clean_model.is_empty() {
+        clean_model
+    } else {
+        setting.default_model.trim().to_string()
+    };
+
+    let extra_val: Value = serde_json::from_str(&setting.extra_json).unwrap_or_else(|_| json!({}));
+    let plugin_id = input_val
+        .get("pluginId")
+        .and_then(Value::as_str)
+        .or_else(|| extra_val.get("pluginId").and_then(Value::as_str))
+        .map(ToOwned::to_owned);
+
+    Ok(Some(ResolvedTaskProvider {
+        provider_label: task.provider.clone(),
+        base_url: setting.base_url,
+        api_key,
+        secret_key,
+        model,
+        plugin_id,
+        extra_headers: Vec::new(),
+    }))
+}
+
+async fn hydrate_reference_media_urls(
+    db: &Database,
+    storage: &LocalResourceStore,
+    user_id: &str,
+    input_val: &mut Value,
+) {
+    let r2_cfg = r2::load_config(db.data_dir()).ok().filter(|c| c.enabled);
+    for key in ["referenceImages", "referenceVideos", "referenceAudios"] {
+        let Some(items) = input_val.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in items.iter_mut() {
+            let has_http_url = item
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("data:"));
+            if has_http_url {
+                continue;
+            }
+            let Some(storage_key) = item
+                .get("storageKey")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                continue;
+            };
+            let resource_id = storage_key.strip_prefix("resource:").unwrap_or(&storage_key);
+            let Ok(Some(res)) = repo::get_resource(db.pool(), user_id, resource_id).await else {
+                continue;
+            };
+            let resolved_url = if res.provider == "s3" {
+                if !res.public_url.trim().is_empty() && res.public_url.starts_with("http") {
+                    Some(res.public_url.clone())
+                } else if let Some(ref cfg) = r2_cfg {
+                    r2::resolve_read_url(cfg, &res.object_key).ok()
+                } else {
+                    None
+                }
+            } else {
+                storage.read_bytes(&res.object_key).await.ok().map(|bytes| {
+                    let mime = if res.mime_type.trim().is_empty() {
+                        "application/octet-stream"
+                    } else {
+                        res.mime_type.trim()
+                    };
+                    format!(
+                        "data:{mime};base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    )
+                })
+            };
+            if let Some(u) = resolved_url
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("url".to_string(), json!(u));
+            }
+        }
+    }
+}
+
 async fn execute_task(
     db: Database,
     text_replay: TextReplayHub,
@@ -180,15 +567,15 @@ async fn execute_task(
     task: TaskRow,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let provider_lower = task.provider.trim().to_ascii_lowercase();
-    let kind_lower = task.task_type.trim().to_ascii_lowercase();
-    let is_media = matches!(kind_lower.as_str(), "image" | "video");
+    let mut input_val: Value = serde_json::from_str(&task.input_json).unwrap_or_else(|_| json!({}));
+    let kind_lower = normalize_task_mode(&task.task_type, &input_val);
+    let is_media = matches!(kind_lower.as_str(), "image" | "video" | "audio");
 
-    let outcome = if is_media {
-        if provider_lower.is_empty() || provider_lower == "mock" {
-            run_mock_media_task(&db, &storage, &http_client, &task, &kind_lower, &mut cancel_rx)
-                .await
-        } else {
+    let resolved = resolve_task_provider(&db, &task, &input_val, &kind_lower).await;
+    let outcome = match resolved {
+        Err(err) => Err(err),
+        Ok(Some(provider)) if is_media => {
+            hydrate_reference_media_urls(&db, &storage, &task.user_id, &mut input_val).await;
             run_provider_media_task(
                 &db,
                 &storage,
@@ -196,23 +583,37 @@ async fn execute_task(
                 &http_client,
                 &task,
                 &kind_lower,
+                provider,
+                input_val,
                 &mut cancel_rx,
             )
             .await
         }
-    } else if provider_lower.is_empty() || provider_lower == "mock" {
-        run_mock_text_task(&db, &text_replay, &task, &mut cancel_rx)
+        Ok(None) if is_media => {
+            run_mock_media_task(&db, &storage, &http_client, &task, &kind_lower, &mut cancel_rx)
+                .await
+        }
+        Ok(Some(provider)) => {
+            run_provider_text_task(
+                &db,
+                &text_replay,
+                &http_client,
+                &task,
+                provider,
+                &mut cancel_rx,
+            )
             .await
             .map(TaskOutcome::Text)
-    } else {
-        run_provider_text_task(&db, &text_replay, &http_client, &task, &mut cancel_rx)
+        }
+        Ok(None) => run_mock_text_task(&db, &text_replay, &task, &mut cancel_rx)
             .await
-            .map(TaskOutcome::Text)
+            .map(TaskOutcome::Text),
     };
 
     match outcome {
         Ok(TaskOutcome::Text(full_text)) => {
             let result_json = json!({
+                "mode": "text",
                 "text": full_text,
                 "provider": task.provider,
                 "model": task.model,
@@ -236,13 +637,74 @@ async fn execute_task(
             provider_request_id,
             items,
         }) => {
-            let result_json = json!({
+            if items.is_empty() {
+                let message = "任务已结束，但未能下载或保存可用媒体文件".to_string();
+                let updated =
+                    repo::complete_task_failed(db.pool(), &task.id, &message, "MEDIA_OUTPUT_EMPTY")
+                        .await
+                        .unwrap_or(false);
+                let status = if updated { "failed" } else { "cancelled" };
+                text_replay
+                    .close(
+                        &task.id,
+                        json!({ "status": status, "errorCode": "MEDIA_OUTPUT_EMPTY", "error": message })
+                            .to_string(),
+                    )
+                    .await;
+                return;
+            }
+            let mut result_obj = json!({
+                "mode": kind_lower,
                 "provider": task.provider,
                 "model": task.model,
                 "providerRequestId": provider_request_id,
                 "outputs": items,
-            })
-            .to_string();
+            });
+            if let Some(map) = result_obj.as_object_mut() {
+                let first = &items[0];
+                let first_key = format!("resource:{}", first.resource_id);
+                if kind_lower == "video" {
+                    map.insert(
+                        "video".to_string(),
+                        json!({
+                            "storageKey": first_key,
+                            "url": first.url,
+                            "dataUrl": "",
+                            "mimeType": first.mime_type,
+                            "width": first.width,
+                            "height": first.height,
+                            "durationMs": first.duration_ms
+                        }),
+                    );
+                } else if kind_lower == "audio" {
+                    map.insert(
+                        "audio".to_string(),
+                        json!({
+                            "storageKey": first_key,
+                            "url": first.url,
+                            "dataUrl": "",
+                            "mimeType": first.mime_type,
+                            "durationMs": first.duration_ms
+                        }),
+                    );
+                } else {
+                    let images: Vec<Value> = items
+                        .iter()
+                        .map(|i| {
+                            json!({
+                                "storageKey": format!("resource:{}", i.resource_id),
+                                "url": i.url,
+                                "dataUrl": "",
+                                "mimeType": i.mime_type,
+                                "width": i.width,
+                                "height": i.height
+                            })
+                        })
+                        .collect();
+                    map.insert("images".to_string(), Value::Array(images));
+                }
+            }
+            let result_json = result_obj.to_string();
             let updated = repo::complete_task_succeeded(db.pool(), &task.id, &result_json, "")
                 .await
                 .unwrap_or(false);
@@ -342,6 +804,7 @@ async fn run_mock_media_task(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_provider_media_task(
     db: &Database,
     storage: &LocalResourceStore,
@@ -349,64 +812,36 @@ async fn run_provider_media_task(
     http_client: &SafeHttpClient,
     task: &TaskRow,
     kind: &str,
+    provider: ResolvedTaskProvider,
+    input_val: Value,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<TaskOutcome, TaskRunError> {
-    let setting = repo::find_provider_setting_by_provider(db.pool(), &task.user_id, &task.provider)
-        .await
-        .map_err(|e| TaskRunError::Failed {
-            code: "DB_ERROR".to_string(),
-            message: format!("读取渠道配置失败: {e}"),
-        })?
-        .ok_or_else(|| TaskRunError::Failed {
-            code: "PROVIDER_NOT_CONFIGURED".to_string(),
-            message: format!("未找到已启用的模型渠道配置: {}", task.provider),
-        })?;
-
-    let api_key = if setting.api_key_encrypted.is_empty() {
-        String::new()
-    } else {
-        crypto::decrypt(db.data_dir(), &setting.api_key_encrypted).map_err(|_| {
-            TaskRunError::Failed {
-                code: "KEY_DECRYPT_FAILED".to_string(),
-                message: "工作区渠道密钥解密失败，请检查 .settings-key".to_string(),
+    let plugin_id = match provider.plugin_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some("openai-image") if plugin_registry.get("openai-image").is_none() => {
+            Some("openai-images".to_string())
+        }
+        Some(id) => {
+            if plugin_registry.get(id).is_none() {
+                return Err(TaskRunError::Failed {
+                    code: "PLUGIN_NOT_FOUND".to_string(),
+                    message: format!("未找到对应的协议插件: {id}（渠道 {}）", provider.provider_label),
+                });
             }
-        })?
+            Some(id.to_string())
+        }
+        None => None,
     };
-
-    let secret_key = if setting.secret_key_encrypted.is_empty() {
-        String::new()
-    } else {
-        crypto::decrypt(db.data_dir(), &setting.secret_key_encrypted).map_err(|_| {
-            TaskRunError::Failed {
-                code: "KEY_DECRYPT_FAILED".to_string(),
-                message: "工作区渠道 SecretKey 解密失败，请检查 .settings-key".to_string(),
-            }
-        })?
-    };
-
-    let model = if !task.model.trim().is_empty() {
-        task.model.trim().to_string()
-    } else {
-        setting.default_model.trim().to_string()
-    };
-
-    let input_val: Value = serde_json::from_str(&task.input_json).unwrap_or_else(|_| json!({}));
-    let extra_val: Value = serde_json::from_str(&setting.extra_json).unwrap_or_else(|_| json!({}));
-    let plugin_id = input_val
-        .get("pluginId")
-        .and_then(|v| v.as_str())
-        .or_else(|| extra_val.get("pluginId").and_then(|v| v.as_str()))
-        .map(ToOwned::to_owned);
 
     let req = MediaGenerateRequest {
         kind: kind.to_string(),
-        base_url: setting.base_url,
-        api_key,
-        secret_key,
-        model,
+        base_url: provider.base_url,
+        api_key: provider.api_key,
+        secret_key: provider.secret_key,
+        model: provider.model,
         prompt: task.prompt.clone(),
         input: input_val,
         plugin_id,
+        extra_headers: provider.extra_headers,
     };
 
     let db_sub = db.clone();
@@ -513,46 +948,21 @@ async fn run_provider_text_task(
     text_replay: &TextReplayHub,
     http_client: &SafeHttpClient,
     task: &TaskRow,
+    provider: ResolvedTaskProvider,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<String, TaskRunError> {
-    let setting = repo::find_provider_setting_by_provider(db.pool(), &task.user_id, &task.provider)
-        .await
-        .map_err(|e| TaskRunError::Failed {
-            code: "DB_ERROR".to_string(),
-            message: format!("读取渠道配置失败: {e}"),
-        })?
-        .ok_or_else(|| TaskRunError::Failed {
-            code: "PROVIDER_NOT_CONFIGURED".to_string(),
-            message: format!("未找到已启用的模型渠道配置: {}", task.provider),
-        })?;
-
-    let api_key = if setting.api_key_encrypted.is_empty() {
-        String::new()
-    } else {
-        crypto::decrypt(db.data_dir(), &setting.api_key_encrypted).map_err(|_| {
-            TaskRunError::Failed {
-                code: "KEY_DECRYPT_FAILED".to_string(),
-                message: "工作区渠道密钥解密失败，请检查 .settings-key".to_string(),
-            }
-        })?
-    };
-
-    let model = if !task.model.trim().is_empty() {
-        task.model.trim().to_string()
-    } else if !setting.default_model.trim().is_empty() {
-        setting.default_model.trim().to_string()
-    } else {
+    if provider.model.trim().is_empty() {
         return Err(TaskRunError::Failed {
             code: "MODEL_REQUIRED".to_string(),
             message: "未指定模型名称且渠道无默认模型".to_string(),
         });
-    };
+    }
 
     let (messages, temperature) = build_chat_messages(task);
     let req = TextGenerationRequest {
-        base_url: setting.base_url,
-        api_key,
-        model,
+        base_url: provider.base_url,
+        api_key: provider.api_key,
+        model: provider.model,
         messages,
         temperature,
     };

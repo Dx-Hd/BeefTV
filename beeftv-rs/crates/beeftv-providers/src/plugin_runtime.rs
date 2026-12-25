@@ -3,8 +3,9 @@
 //! - 原版 `plugin-packages/` 声明式 `beeftv.plugin/v2` 清单通过纯 Rust `plugin_v2` 引擎原生求值
 
 use crate::plugin_v2::{
-    build_v2_poll_request, build_v2_submit_request, parse_v2_manifest_providers,
-    parse_v2_poll_response, parse_v2_submit_response, V2AuthSpec, V2ProviderSpec,
+    build_v2_poll_request, build_v2_result_request, build_v2_submit_request,
+    parse_v2_manifest_providers, parse_v2_poll_response, parse_v2_submit_response, V2AuthSpec,
+    V2ProviderSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -115,6 +116,16 @@ impl ProtocolPlugin {
         match &self.engine {
             ProtocolEngine::QuickJs(script) => JsProtocolSandbox::build_poll_request(script, ctx),
             ProtocolEngine::DeclarativeV2(spec) => build_v2_poll_request(spec, ctx),
+        }
+    }
+
+    pub fn build_result_request(
+        &self,
+        ctx: &Value,
+    ) -> Option<Result<PluginHttpRequest, PluginRuntimeError>> {
+        match &self.engine {
+            ProtocolEngine::QuickJs(_) => None,
+            ProtocolEngine::DeclarativeV2(spec) => build_v2_result_request(spec, ctx),
         }
     }
 

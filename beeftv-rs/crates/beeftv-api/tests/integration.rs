@@ -1776,3 +1776,224 @@ async fn frontend_pages_response_shapes_contract() {
     worker.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn frontend_canvas_video_and_text_tasks_call_real_upstream_and_encrypt_keys() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = sock.read(&mut tmp).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let Ok(n) = sock.read(&mut tmp).await else { return };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let first_line = head.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("/");
+                let authed = head
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer sk-super-secret-test");
+
+                let resp = if !authed {
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"no\"}}".to_vec()
+                } else if method == "POST" && path == "/v1/videos" {
+                    let body = r#"{"id":"vid-e2e-1","status":"queued"}"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+                } else if method == "GET" && path == "/v1/videos/vid-e2e-1" {
+                    let body = r#"{"id":"vid-e2e-1","status":"completed"}"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+                } else if method == "GET" && path == "/v1/videos/vid-e2e-1/content" {
+                    let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", mp4.len());
+                    [hdr.as_bytes(), mp4.as_slice()].concat()
+                } else if method == "POST" && path == "/v1/chat/completions" {
+                    let body = r#"{"choices":[{"message":{"content":"REAL_OK"}}]}"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                };
+                let _ = sock.write_all(&resp).await;
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("beeftv-e2e-real-{}", Uuid::new_v4()));
+    let db = Database::open(&beeftv_db::DbConfig::from_data_dir(&dir)).await.unwrap();
+    db.ensure_core_tables().await.unwrap();
+    let ws = beeftv_db::repo::ensure_default_workspace(db.pool()).await.unwrap();
+    let registry = PluginRegistry::with_builtins();
+    let loaded = registry.load_from_dir("../../../plugin-packages");
+    assert!(loaded > 0, "should load real plugin-packages manifests");
+    let text_replay = TextReplayHub::new();
+    let storage = LocalResourceStore::from_data_dir(&dir);
+    let worker = spawn_task_worker(
+        db.clone(),
+        text_replay.clone(),
+        storage.clone(),
+        registry.clone(),
+        2,
+    );
+    let agent = AgentRuntime::new(WorkspaceOps::new(db.clone(), ws.id.clone(), Some(worker.clone())));
+    let app = build_router(AppState {
+        db: db.clone(),
+        workspace_id: ws.id.clone(),
+        text_replay,
+        storage,
+        plugin_registry: registry,
+        worker: worker.clone(),
+        agent,
+        security: beeftv_api::security::SecurityConfig::default(),
+        rate_limiter: beeftv_api::security::RateLimiter::new(),
+    });
+
+    let vid_create = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/tasks")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "type": "canvas_video",
+                            "operation": "text_to_video",
+                            "prompt": "A static gray circle",
+                            "model": "ch1::seedance-2.0-gz",
+                            "input": {
+                                "mode": "video",
+                                "config": {
+                                    "channelId": "ch1",
+                                    "interfaceType": "newapi",
+                                    "baseUrl": format!("http://{addr}/v1"),
+                                    "apiKey": "sk-super-secret-test",
+                                    "model": "seedance-2.0-gz",
+                                    "videoSeconds": "4",
+                                    "size": "16:9",
+                                    "vquality": "720",
+                                    "videoGenerateAudio": "false"
+                                },
+                                "referenceImages": [],
+                                "referenceVideos": [],
+                                "referenceAudios": []
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let vid_id = vid_create["data"]["id"].as_str().unwrap().to_string();
+    let stored_input = vid_create["data"]["inputJson"].as_str().unwrap_or("");
+    assert!(
+        !stored_input.contains("sk-super-secret-test"),
+        "plaintext apiKey must never be persisted in SQLite"
+    );
+    assert!(stored_input.contains("apiKeyEncrypted"));
+
+    let txt_create = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/tasks")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "type": "canvas_text",
+                            "operation": "text",
+                            "prompt": "Reply with REAL_OK.",
+                            "model": "ch1::gpt-6.1-sol",
+                            "input": {
+                                "mode": "text",
+                                "config": {
+                                    "channelId": "ch1",
+                                    "baseUrl": format!("http://{addr}/v1"),
+                                    "apiKey": "sk-super-secret-test",
+                                    "model": "gpt-6.1-sol"
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let txt_id = txt_create["data"]["id"].as_str().unwrap().to_string();
+
+    let mut vid_done = None;
+    let mut txt_done = None;
+    for _ in 0..80 {
+        if vid_done.is_none() {
+            let t = beeftv_db::repo::get_task(db.pool(), &ws.id, &vid_id).await.unwrap().unwrap();
+            if t.status == "succeeded" || t.status == "failed" {
+                vid_done = Some(t);
+            }
+        }
+        if txt_done.is_none() {
+            let t = beeftv_db::repo::get_task(db.pool(), &ws.id, &txt_id).await.unwrap().unwrap();
+            if t.status == "succeeded" || t.status == "failed" {
+                txt_done = Some(t);
+            }
+        }
+        if vid_done.is_some() && txt_done.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let vid_task = vid_done.expect("video task should finish");
+    assert_eq!(vid_task.status, "succeeded", "video error: {}", vid_task.error);
+    let vid_res: Value = serde_json::from_str(&vid_task.result_json).unwrap();
+    assert_eq!(vid_res["mode"], "video");
+    assert!(vid_res["video"]["storageKey"].as_str().unwrap().starts_with("resource:"));
+
+    let txt_task = txt_done.expect("text task should finish");
+    assert_eq!(txt_task.status, "succeeded", "text error: {}", txt_task.error);
+    let txt_res: Value = serde_json::from_str(&txt_task.result_json).unwrap();
+    assert_eq!(txt_res["mode"], "text");
+    assert_eq!(txt_res["text"], "REAL_OK");
+
+    server.abort();
+    worker.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

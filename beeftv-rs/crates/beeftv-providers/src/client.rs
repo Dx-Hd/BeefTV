@@ -410,6 +410,33 @@ where
         });
     }
 
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if content_type.contains("application/json") {
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| ProviderClientError::Parse(format!("解析文本响应 JSON 失败: {e}")))?;
+        let text = match val.pointer("/choices/0/message/content") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join(""),
+            _ => String::new(),
+        };
+        if !text.is_empty() {
+            let mut cb = on_delta;
+            cb(text.clone()).await?;
+        }
+        return Ok(text);
+    }
+
     let byte_stream = resp
         .bytes_stream()
         .map(|item| item.map(|b| b.to_vec()));

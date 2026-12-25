@@ -440,8 +440,10 @@ struct CreateTaskRequest {
     provider: String,
     #[serde(default)]
     model: String,
-    #[serde(default = "default_empty_json")]
-    input_json: String,
+    #[serde(default)]
+    input: Option<serde_json::Value>,
+    #[serde(default)]
+    input_json: Option<String>,
     #[serde(default)]
     canvas_project_id: String,
     #[serde(default)]
@@ -456,6 +458,34 @@ struct TextEventsQuery {
     after: Option<u64>,
 }
 
+fn encrypt_task_input_secrets(data_dir: &std::path::Path, raw_input: &mut serde_json::Value) -> Result<(), AppError> {
+    let Some(cfg) = raw_input
+        .get_mut("config")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    if let Some(plain_key) = cfg.remove("apiKey").and_then(|v| v.as_str().map(str::to_string)) {
+        let trimmed = plain_key.trim();
+        if !trimmed.is_empty() {
+            let enc = beeftv_core::crypto::encrypt(data_dir, trimmed).map_err(AppError::internal)?;
+            cfg.insert("apiKeyEncrypted".to_string(), serde_json::Value::String(enc));
+        }
+    }
+    if let Some(plain_secret) = cfg.remove("secretKey").and_then(|v| v.as_str().map(str::to_string)) {
+        let trimmed = plain_secret.trim();
+        if !trimmed.is_empty() {
+            let enc =
+                beeftv_core::crypto::encrypt(data_dir, trimmed).map_err(AppError::internal)?;
+            cfg.insert(
+                "secretKeyEncrypted".to_string(),
+                serde_json::Value::String(enc),
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn create_task(
     State(state): State<AppState>,
     Json(req): Json<CreateTaskRequest>,
@@ -466,6 +496,12 @@ async fn create_task(
     ) {
         return Err(AppError::bad_request("旧版内置 Agent 任务类型已停用").into());
     }
+    let input_json = if let Some(mut val) = req.input {
+        encrypt_task_input_secrets(state.db.data_dir(), &mut val)?;
+        serde_json::to_string(&val).map_err(AppError::internal)?
+    } else {
+        req.input_json.unwrap_or_else(default_empty_json)
+    };
     let task = repo::create_task(
         state.db.pool(),
         &state.workspace_id,
@@ -477,7 +513,7 @@ async fn create_task(
             operation: req.operation,
             provider: req.provider,
             model: req.model,
-            input_json: req.input_json,
+            input_json,
         },
     )
     .await?;

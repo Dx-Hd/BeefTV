@@ -160,6 +160,8 @@ pub struct V2ProviderSpec {
     #[serde(default)]
     pub poll: Option<V2OperationSpec>,
     #[serde(default)]
+    pub result: Option<V2OperationSpec>,
+    #[serde(default)]
     pub response: Option<V2ResponseSpec>,
 }
 
@@ -411,6 +413,135 @@ pub fn sign_hs256_jwt(access_key: &str, secret_key: &str) -> Result<String, Plug
     Ok(format!("{signing_input}.{s_b64}"))
 }
 
+fn parse_json_i64(val: &Value) -> Option<i64> {
+    match val {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok().or_else(|| s.trim().parse::<f64>().ok().map(|f| f as i64)),
+        _ => None,
+    }
+}
+
+fn parse_json_f64(val: &Value) -> Option<f64> {
+    match val {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_json_bool(val: &Value) -> Option<bool> {
+    match val {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn project_frontend_config_into_request(request: &mut Map<String, Value>, input_obj: &Map<String, Value>) {
+    if let Some(cfg) = input_obj.get("config").and_then(Value::as_object) {
+        if !request.contains_key("duration")
+            && let Some(secs) = cfg.get("videoSeconds").and_then(parse_json_i64)
+        {
+            request.insert("duration".to_string(), json!(secs));
+        }
+        if !request.contains_key("aspectRatio")
+            && let Some(size) = cfg.get("size").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        {
+            request.insert("aspectRatio".to_string(), json!(size));
+        }
+        if !request.contains_key("resolution")
+            && let Some(res) = cfg.get("vquality").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        {
+            request.insert("resolution".to_string(), json!(res));
+        }
+        if !request.contains_key("quality")
+            && let Some(q) = cfg.get("quality").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        {
+            request.insert("quality".to_string(), json!(q));
+        }
+        if !request.contains_key("count")
+            && let Some(cnt) = cfg.get("count").and_then(parse_json_i64)
+        {
+            request.insert("count".to_string(), json!(cnt));
+            request.entry("n".to_string()).or_insert_with(|| json!(cnt));
+        }
+        let gen_audio = cfg.get("videoGenerateAudio").and_then(parse_json_bool);
+        if !request.contains_key("generateAudio")
+            && let Some(ga) = gen_audio
+        {
+            request.insert("generateAudio".to_string(), json!(ga));
+        }
+        let watermark = cfg.get("videoWatermark").and_then(parse_json_bool);
+        if !request.contains_key("watermark")
+            && let Some(wm) = watermark
+        {
+            request.insert("watermark".to_string(), json!(wm));
+        }
+        if !request.contains_key("voice")
+            && let Some(v) = cfg.get("audioVoice").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        {
+            request.insert("voice".to_string(), json!(v));
+        }
+        if !request.contains_key("format")
+            && let Some(f) = cfg.get("audioFormat").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        {
+            request.insert("format".to_string(), json!(f));
+        }
+        if !request.contains_key("speed")
+            && let Some(sp) = cfg.get("audioSpeed").and_then(parse_json_f64)
+        {
+            request.insert("speed".to_string(), json!(sp));
+        }
+        let extra = request
+            .entry("extra".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(extra_map) = extra.as_object_mut() {
+            if !extra_map.contains_key("aspectRatio")
+                && let Some(size) = cfg.get("size").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            {
+                extra_map.insert("aspectRatio".to_string(), json!(size));
+            }
+            if !extra_map.contains_key("generateAudio")
+                && let Some(ga) = gen_audio
+            {
+                extra_map.insert("generateAudio".to_string(), json!(ga));
+            }
+            if !extra_map.contains_key("watermark")
+                && let Some(wm) = watermark
+            {
+                extra_map.insert("watermark".to_string(), json!(wm));
+            }
+        }
+    }
+
+    if !request.contains_key("providerOptions")
+        && let Some(po) = input_obj
+            .get("metadata")
+            .and_then(|m| m.get("providerOptions"))
+    {
+        request.insert("providerOptions".to_string(), po.clone());
+    }
+    if !request.contains_key("images")
+        && let Some(arr) = input_obj.get("referenceImages").and_then(Value::as_array)
+    {
+        request.insert("images".to_string(), Value::Array(arr.clone()));
+    }
+    if !request.contains_key("videos")
+        && let Some(arr) = input_obj.get("referenceVideos").and_then(Value::as_array)
+    {
+        request.insert("videos".to_string(), Value::Array(arr.clone()));
+    }
+    if !request.contains_key("audios")
+        && let Some(arr) = input_obj.get("referenceAudios").and_then(Value::as_array)
+    {
+        request.insert("audios".to_string(), Value::Array(arr.clone()));
+    }
+}
+
 fn build_env_from_ctx(ctx: &Value) -> Map<String, Value> {
     let mut env = Map::new();
     let mut request = Map::new();
@@ -421,6 +552,7 @@ fn build_env_from_ctx(ctx: &Value) -> Map<String, Value> {
             for (k, v) in input_obj {
                 request.insert(k.clone(), v.clone());
             }
+            project_frontend_config_into_request(&mut request, input_obj);
         }
         if let Some(req_obj) = obj.get("request").and_then(Value::as_object) {
             for (k, v) in req_obj {
@@ -705,6 +837,18 @@ pub fn build_v2_poll_request(
     let mut env = build_env_from_ctx(ctx);
     apply_v2_variables(spec, &mut env)?;
     build_operation_request(op, &env)
+}
+
+pub fn build_v2_result_request(
+    spec: &V2ProviderSpec,
+    ctx: &Value,
+) -> Option<Result<PluginHttpRequest, PluginRuntimeError>> {
+    let op = spec.result.as_ref()?;
+    let mut env = build_env_from_ctx(ctx);
+    if let Err(e) = apply_v2_variables(spec, &mut env) {
+        return Some(Err(e));
+    }
+    Some(build_operation_request(op, &env))
 }
 
 pub fn parse_v2_submit_response(
@@ -1663,5 +1807,65 @@ mod tests {
         .unwrap();
         assert_eq!(err_sub.status, "failed");
         assert_eq!(err_sub.error.as_deref(), Some("图片不可访问"));
+    }
+
+    #[test]
+    fn executes_openai_videos_manifest_from_frontend_input_config() {
+        let raw = std::fs::read_to_string(
+            "../../../plugin-packages/openai-videos/manifest.json",
+        )
+        .expect("openai-videos manifest should exist");
+        let parsed = parse_v2_manifest_providers(&raw).unwrap();
+        let (_, _, spec) = &parsed[0];
+        assert_eq!(spec.id, "newapi");
+
+        let submit_req = build_v2_submit_request(
+            spec,
+            &json!({
+                "kind": "video",
+                "model": "seedance-2.0-gz",
+                "prompt": "A static gray circle",
+                "input": {
+                    "mode": "video",
+                    "config": {
+                        "videoSeconds": "6",
+                        "size": "16:9",
+                        "vquality": "720",
+                        "videoGenerateAudio": "false"
+                    },
+                    "referenceImages": [],
+                    "referenceVideos": [],
+                    "referenceAudios": []
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(submit_req.method, "POST");
+        assert_eq!(submit_req.path, "/v1/videos");
+        assert!(submit_req.multipart);
+        let body = submit_req.body.unwrap();
+        assert_eq!(body["model"], "seedance-2.0-gz");
+        assert_eq!(body["seconds"], "6");
+        assert_eq!(body["size"], "16:9");
+        assert_eq!(body["aspect_ratio"], "16:9");
+        assert_eq!(body["resolution_name"], "720");
+        assert_eq!(body["generate_audio"], false);
+
+        let poll_req = build_v2_poll_request(
+            spec,
+            &json!({ "providerRequestId": "vid-999", "taskId": "vid-999" }),
+        )
+        .unwrap();
+        assert_eq!(poll_req.method, "GET");
+        assert_eq!(poll_req.path, "/v1/videos/vid-999");
+
+        let result_req = build_v2_result_request(
+            spec,
+            &json!({ "providerRequestId": "vid-999", "taskId": "vid-999" }),
+        )
+        .expect("openai-videos defines result endpoint")
+        .unwrap();
+        assert_eq!(result_req.method, "GET");
+        assert_eq!(result_req.path, "/v1/videos/vid-999/content");
     }
 }
