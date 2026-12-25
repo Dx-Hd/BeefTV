@@ -1,0 +1,24 @@
+[package]
+name = "beeftv-providers"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["js-sandbox"]
+js-sandbox = ["dep:rquickjs"]
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+futures.workspace = true
+hex.workspace = true
+hmac.workspace = true
+reqwest.workspace = true
+rquickjs = { version = "0.9", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true

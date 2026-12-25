@@ -1,0 +1,9 @@
+//! 模型供应商与协议适配层：对应原 `provider`、`protocol`、`outbound`、`channelurl`、`modelcatalog`、`pricing`。
+
+pub mod channelurl;
+pub mod client;
+pub mod cloud_sign;
+pub mod media_protocol;
+pub mod outbound;
+pub mod plugin_runtime;
+pub mod plugin_v2;

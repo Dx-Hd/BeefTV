@@ -1,0 +1,21 @@
+[package]
+name = "beeftv-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+beeftv-agent.workspace = true
+beeftv-api.workspace = true
+beeftv-db.workspace = true
+beeftv-media.workspace = true
+beeftv-ops.workspace = true
+beeftv-providers.workspace = true
+beeftv-tasks.workspace = true
+beeftv-web.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

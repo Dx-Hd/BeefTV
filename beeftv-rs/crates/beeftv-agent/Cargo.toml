@@ -1,0 +1,15 @@
+[package]
+name = "beeftv-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+beeftv-core.workspace = true
+beeftv-db.workspace = true
+beeftv-ops.workspace = true
+beeftv-providers.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

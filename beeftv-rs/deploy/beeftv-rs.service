@@ -1,0 +1,35 @@
+[Unit]
+Description=BeefTV Rust Server (1C1G Production)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=beeftv
+Group=beeftv
+WorkingDirectory=/opt/beeftv
+Environment=RUST_LOG=info
+Environment=CANVAS_BACKEND_HOST=127.0.0.1
+Environment=CANVAS_BACKEND_PORT=8080
+Environment=CANVAS_BACKEND_DATA_DIR=/opt/beeftv/data
+Environment=CANVAS_WEB_DIST_DIR=/opt/beeftv/web/dist
+Environment=CANVAS_OFFICIAL_PLUGIN_DIR=/opt/beeftv/plugin-packages
+Environment=CANVAS_TASK_CONCURRENCY=2
+Environment=CANVAS_REQUIRE_AUTH=true
+Environment=CANVAS_REGISTRATION_ENABLED=false
+Environment=CANVAS_ALLOW_PRIVATE_UPSTREAMS=false
+# Set your exact HTTPS origin before starting:
+Environment=CANVAS_CORS_ORIGINS=https://canvas.example.com
+ExecStart=/opt/beeftv/bin/beeftv-server
+Restart=always
+RestartSec=3
+MemoryHigh=384M
+MemoryMax=512M
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/beeftv/data
+
+[Install]
+WantedBy=multi-user.target

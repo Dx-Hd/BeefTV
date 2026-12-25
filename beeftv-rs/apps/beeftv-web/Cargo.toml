@@ -1,0 +1,8 @@
+[package]
+name = "beeftv-web"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+beeftv-core.workspace = true
+serde.workspace = true

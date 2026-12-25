@@ -1,0 +1,19 @@
+[package]
+name = "beeftv-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+beeftv-core.workspace = true
+beeftv-providers.workspace = true
+chrono.workspace = true
+hmac.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true

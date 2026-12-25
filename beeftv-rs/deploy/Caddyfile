@@ -1,0 +1,36 @@
+# Replace canvas.example.com with your real domain pointed to your US VPS IP.
+canvas.example.com {
+    encode zstd gzip
+
+    request_body {
+        max_size 1GB
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+    }
+
+    @sse {
+        path /api/tasks/*/text-events /api/ai/custom /api/ai/custom/* /api/assistant/sessions/*/events
+    }
+    handle @sse {
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+            transport http {
+                response_header_timeout 3600s
+                read_timeout 3600s
+            }
+        }
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:8080 {
+            transport http {
+                read_timeout 600s
+                write_timeout 600s
+            }
+        }
+    }
+}

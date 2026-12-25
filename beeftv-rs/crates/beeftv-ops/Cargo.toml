@@ -1,0 +1,14 @@
+[package]
+name = "beeftv-ops"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+beeftv-core.workspace = true
+beeftv-db.workspace = true
+beeftv-domain.workspace = true
+beeftv-tasks.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

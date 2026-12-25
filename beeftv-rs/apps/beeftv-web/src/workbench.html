@@ -1,0 +1,778 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BeefTV Rust Workbench</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #121a2f;
+      --panel-2: #17223d;
+      --border: #263455;
+      --text: #e6edf7;
+      --muted: #93a4c3;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: grid;
+      grid-template-columns: 228px 1fr;
+      overflow: hidden;
+    }
+    aside {
+      background: #0e1528;
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 16px 12px;
+      gap: 6px;
+    }
+    .brand { padding: 8px 10px 14px; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+    .brand h1 { margin: 0; font-size: 16px; }
+    .brand small { color: var(--muted); font-size: 11px; display: block; margin-top: 4px; overflow-wrap: anywhere; }
+    .nav-btn {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      padding: 9px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .nav-btn:hover { background: var(--panel); color: var(--text); }
+    .nav-btn.active { background: rgba(56, 189, 248, 0.14); color: var(--accent); border-color: rgba(56, 189, 248, 0.35); font-weight: 600; }
+    main { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+    header {
+      height: 52px;
+      padding: 0 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: #0e1528;
+      flex-shrink: 0;
+    }
+    .status-pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(52, 211, 153, 0.14);
+      color: var(--ok);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+    }
+    .view { display: none; flex: 1; overflow: auto; padding: 20px; }
+    .view.active { display: block; }
+    .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+    .card h2, .card h3 { margin: 0 0 10px; font-size: 15px; }
+    .kpi { font-size: 26px; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input, select, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    button.btn {
+      background: var(--accent);
+      color: #071320;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.btn.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+    button.btn.danger { background: rgba(248, 113, 113, 0.18); color: var(--err); border: 1px solid rgba(248, 113, 113, 0.4); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    pre {
+      background: #070b16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow: auto;
+      font-size: 12px;
+      color: #cbd5e1;
+      max-height: 280px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .canvas-layout { display: grid; grid-template-columns: 260px 1fr; gap: 14px; height: calc(100vh - 104px); }
+    .canvas-stage-wrap { display: flex; flex-direction: column; background: #070b16; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+    .canvas-toolbar { padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    canvas#board { flex: 1; width: 100%; height: 100%; cursor: grab; display: block; }
+    canvas#board:active { cursor: grabbing; }
+    .list-item { padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 8px; cursor: pointer; background: var(--panel-2); }
+    .list-item.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.12); }
+    .toast { position: fixed; right: 20px; bottom: 20px; background: #17223d; border: 1px solid var(--accent); color: var(--text); padding: 10px 14px; border-radius: 10px; font-size: 13px; display: none; z-index: 99; }
+    .tag { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; background: rgba(129, 140, 248, 0.18); color: #c7d2fe; }
+  </style>
+</head>
+<body>
+  <aside>
+    <div class="brand">
+      <h1>BeefTV Rust 工作台</h1>
+      <small>Workspace: __WORKSPACE_ID__</small>
+    </div>
+    <button class="nav-btn active" data-view="overview">概览与诊断</button>
+    <button class="nav-btn" data-view="canvas">无限画布</button>
+    <button class="nav-btn" data-view="tasks">任务队列与生成</button>
+    <button class="nav-btn" data-view="providers">模型与协议插件</button>
+    <button class="nav-btn" data-view="assistant">创作助手</button>
+    <button class="nav-btn" data-view="resources">本地资源库</button>
+  </aside>
+
+  <main>
+    <header>
+      <div id="pageTitle" style="font-weight:600;">概览与诊断</div>
+      <div class="row">
+        <span id="healthBadge" class="status-pill">连接中...</span>
+        <button class="btn secondary" id="btnRefresh">刷新</button>
+      </div>
+    </header>
+
+    <section id="view-overview" class="view active">
+      <div class="grid" id="kpiGrid"></div>
+      <div class="card">
+        <h3>完整运行诊断（/api/diagnostics）</h3>
+        <pre id="diagJson">加载中...</pre>
+      </div>
+    </section>
+
+    <section id="view-canvas" class="view">
+      <div class="canvas-layout">
+        <div class="card" style="margin:0; overflow:auto;">
+          <h3>画布列表</h3>
+          <div class="row" style="margin-bottom:10px;">
+            <input id="newCanvasTitle" placeholder="新建画布名称" style="flex:1; min-width:120px;" />
+            <button class="btn" id="btnCreateCanvas">新建</button>
+          </div>
+          <div id="canvasList"></div>
+        </div>
+        <div class="canvas-stage-wrap">
+          <div class="canvas-toolbar">
+            <strong id="activeCanvasTitle">未选择画布</strong>
+            <span class="tag" id="activeCanvasRev">rev -</span>
+            <button class="btn secondary" data-add-node="text">+ 文本节点</button>
+            <button class="btn secondary" data-add-node="image">+ 图片节点</button>
+            <button class="btn secondary" data-add-node="video">+ 视频节点</button>
+            <button class="btn secondary" id="btnResetViewport">重置视角</button>
+            <button class="btn" id="btnSaveCanvas">保存画布</button>
+            <span class="muted" style="margin-left:auto;">滚轮缩放 · 拖拽空白平移 · 拖动节点移位</span>
+          </div>
+          <canvas id="board"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-tasks" class="view">
+      <div class="card">
+        <h3>新建异步生成任务</h3>
+        <div class="row">
+          <select id="taskType">
+            <option value="text">文本流式生成 (text)</option>
+            <option value="image">图片生成 (image)</option>
+            <option value="video">视频生成 (video)</option>
+          </select>
+          <input id="taskProvider" value="mock" placeholder="provider (默认 mock)" style="width:150px;" />
+          <input id="taskPrompt" placeholder="输入提示词，例如：赛博朋克雨夜霓虹街景" style="flex:1; min-width:260px;" />
+          <button class="btn" id="btnCreateTask">提交任务</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>流式输出实时预览（SSE）</h3>
+        <pre id="sseOutput">提交文本任务或点击下方“查看流”即可实时观看增量输出...</pre>
+      </div>
+      <div class="card">
+        <h3>任务列表</h3>
+        <table>
+          <thead><tr><th>ID</th><th>类型</th><th>状态</th><th>进度</th><th>操作</th></tr></thead>
+          <tbody id="taskTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="view-providers" class="view">
+      <div class="card">
+        <h3>模型供应商配置（model_channels · AES-256-GCM 加密）</h3>
+        <div class="row" style="margin-bottom:10px;">
+          <input id="provKey" placeholder="provider 标识 (如 openai)" style="width:150px;" />
+          <input id="provName" placeholder="显示名称" style="width:140px;" />
+          <input id="provUrl" placeholder="Base URL" style="flex:1; min-width:200px;" />
+          <input id="provModel" placeholder="默认模型" style="width:140px;" />
+          <input id="provApiKey" type="password" placeholder="API Key" style="width:160px;" />
+          <input id="provSecretKey" type="password" placeholder="Secret Key (可选)" style="width:160px;" />
+          <button class="btn" id="btnSaveProvider">保存渠道</button>
+        </div>
+        <table>
+          <thead><tr><th>渠道</th><th>名称</th><th>Base URL</th><th>默认模型</th><th>密钥状态</th><th>操作</th></tr></thead>
+          <tbody id="providerTableBody"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>协议插件引擎（/api/plugins/protocols）</h3>
+        <div id="pluginList" style="margin-bottom:12px;"></div>
+        <div class="row">
+          <select id="testPluginId"></select>
+          <input id="testPluginPrompt" value="电影感特写镜头，柔和侧逆光" style="flex:1;" />
+          <button class="btn" id="btnTestPlugin">试跑 buildSubmitRequest</button>
+        </div>
+        <pre id="pluginTestOut" style="margin-top:10px;">点击“试跑”验证插件输出...</pre>
+      </div>
+    </section>
+
+    <section id="view-assistant" class="view">
+      <div class="grid" style="grid-template-columns: 280px 1fr;">
+        <div class="card">
+          <h3>创作助手会话（/api/assistant/*）</h3>
+          <div class="row" style="margin-bottom:10px;">
+            <input id="assistantTitle" placeholder="新会话标题" style="flex:1;" />
+            <button class="btn" id="btnCreateSession">新建</button>
+          </div>
+          <div id="assistantSessionList"></div>
+        </div>
+        <div>
+          <div class="card">
+            <h3>对话记录 <span class="muted" id="assistantSessionLabel"></span></h3>
+            <pre id="assistantMessages" style="min-height:180px;">请先选择或创建一个会话</pre>
+            <div class="row" style="margin-top:10px;">
+              <input id="assistantInput" placeholder="输入指令，例如：帮我新增一个开场分镜节点" style="flex:1;" />
+              <button class="btn" id="btnSendMessage">发送</button>
+            </div>
+          </div>
+          <div class="card">
+            <h3>待审批画布修改提案</h3>
+            <div id="assistantProposals" class="muted">暂无提案</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-resources" class="view">
+      <div class="card">
+        <h3>上传本地素材（上限 512MB · 流式写入）</h3>
+        <div class="row">
+          <input type="file" id="resourceFile" />
+          <button class="btn" id="btnUploadResource">上传文件</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>资源列表</h3>
+        <table>
+          <thead><tr><th>ID</th><th>类型</th><th>MIME</th><th>大小</th><th>尺寸/时长</th><th>操作</th></tr></thead>
+          <tbody id="resourceTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const state = {
+      view: 'overview',
+      canvases: [],
+      activeCanvas: null,
+      nodes: [],
+      vp: { x: 40, y: 40, zoom: 1 },
+      drag: null,
+      activeSessionId: null,
+      sse: null,
+    };
+
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.style.display = 'none', 2600);
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: opts.body instanceof FormData ? {} : { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      const json = await res.json();
+      if (json.code !== 0) throw new Error(json.msg || '请求失败');
+      return json.data;
+    }
+
+    const titles = {
+      overview: '概览与诊断',
+      canvas: '无限画布',
+      tasks: '任务队列与生成',
+      providers: '模型与协议插件',
+      assistant: '创作助手',
+      resources: '本地资源库',
+    };
+
+    function switchView(v) {
+      state.view = v;
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.view === v));
+      document.querySelectorAll('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + v));
+      document.getElementById('pageTitle').textContent = titles[v] || v;
+      refreshCurrent();
+    }
+
+    async function refreshCurrent() {
+      try {
+        const h = await api('/api/health');
+        document.getElementById('healthBadge').textContent = `Rust 在线 (${h.status})`;
+      } catch {
+        document.getElementById('healthBadge').textContent = '后端离线';
+      }
+      if (state.view === 'overview') return loadOverview();
+      if (state.view === 'canvas') return loadCanvases();
+      if (state.view === 'tasks') return loadTasks();
+      if (state.view === 'providers') return loadProvidersAndPlugins();
+      if (state.view === 'assistant') return loadAssistantSessions();
+      if (state.view === 'resources') return loadResources();
+    }
+
+    async function loadOverview() {
+      const diag = await api('/api/diagnostics');
+      document.getElementById('diagJson').textContent = JSON.stringify(diag, null, 2);
+      const items = [
+        ['画布工程', diag.canvasCount ?? 0],
+        ['活跃任务', diag.activeTaskCount ?? 0],
+        ['本地资源', diag.resourceCount ?? 0],
+        ['已配置渠道', diag.providerCount ?? 0],
+      ];
+      document.getElementById('kpiGrid').innerHTML = items.map(([k, v]) =>
+        `<div class="card"><div class="muted">${escapeHtml(k)}</div><div class="kpi">${Number(v)}</div></div>`
+      ).join('');
+    }
+
+    async function loadCanvases() {
+      state.canvases = await api('/api/canvas/projects');
+      const wrap = document.getElementById('canvasList');
+      if (!state.canvases.length) {
+        wrap.innerHTML = '<div class="muted">暂无画布，点击上方“新建”创建第一张画布。</div>';
+      } else {
+        wrap.innerHTML = state.canvases.map(c =>
+          `<div class="list-item ${state.activeCanvas && state.activeCanvas.id === c.id ? 'active' : ''}" data-action="select-canvas" data-id="${escapeHtml(c.id)}">
+            <div style="font-weight:600;">${escapeHtml(c.title || '未命名画布')}</div>
+            <div class="muted">rev ${Number(c.revision)} · ${escapeHtml(String(c.id).slice(0, 8))}</div>
+          </div>`
+        ).join('');
+        if (!state.activeCanvas) selectCanvas(state.canvases[0].id);
+      }
+      resizeBoard();
+      drawBoard();
+    }
+
+    async function createCanvas() {
+      const title = document.getElementById('newCanvasTitle').value.trim() || '新建分镜画布';
+      const created = await api('/api/canvas/projects', {
+        method: 'POST',
+        body: JSON.stringify({ title, payloadJson: JSON.stringify({ nodes: [] }) }),
+      });
+      document.getElementById('newCanvasTitle').value = '';
+      toast('已创建画布：' + created.title);
+      await loadCanvases();
+      await selectCanvas(created.id);
+    }
+
+    async function selectCanvas(id) {
+      const detail = await api('/api/canvas/projects/' + encodeURIComponent(id));
+      state.activeCanvas = detail;
+      try {
+        const parsed = JSON.parse(detail.payloadJson || '{}');
+        state.nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];
+      } catch { state.nodes = []; }
+      document.getElementById('activeCanvasTitle').textContent = detail.title || '未命名画布';
+      document.getElementById('activeCanvasRev').textContent = 'rev ' + detail.revision;
+      document.querySelectorAll('#canvasList .list-item').forEach(el => el.classList.toggle('active', el.dataset.id === id));
+      resizeBoard();
+      drawBoard();
+    }
+
+    function addCanvasNode(kind) {
+      if (!state.activeCanvas) return toast('请先新建或选择一个画布');
+      const idx = state.nodes.length + 1;
+      state.nodes.push({
+        id: 'node-' + Date.now().toString(36),
+        type: kind,
+        title: `${kind.toUpperCase()} 节点 #${idx}`,
+        x: 80 + (idx % 4) * 210,
+        y: 80 + Math.floor(idx / 4) * 140,
+        w: 180,
+        h: 96,
+      });
+      drawBoard();
+    }
+
+    function resetViewport() { state.vp = { x: 40, y: 40, zoom: 1 }; drawBoard(); }
+
+    async function saveCanvas() {
+      if (!state.activeCanvas) return;
+      const updated = await api('/api/canvas/projects/' + encodeURIComponent(state.activeCanvas.id), {
+        method: 'PUT',
+        body: JSON.stringify({
+          title: state.activeCanvas.title,
+          payloadJson: JSON.stringify({ nodes: state.nodes }),
+          expectedRevision: state.activeCanvas.revision,
+        }),
+      });
+      state.activeCanvas = updated;
+      document.getElementById('activeCanvasRev').textContent = 'rev ' + updated.revision;
+      toast('画布已保存（rev ' + updated.revision + '）');
+      loadCanvases();
+    }
+
+    const board = document.getElementById('board');
+    const ctx = board.getContext('2d');
+    function resizeBoard() {
+      const rect = board.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        board.width = rect.width * devicePixelRatio;
+        board.height = rect.height * devicePixelRatio;
+      }
+    }
+    function screenToWorld(sx, sy) {
+      return { x: (sx - state.vp.x) / state.vp.zoom, y: (sy - state.vp.y) / state.vp.zoom };
+    }
+    function drawBoard() {
+      const dpr = devicePixelRatio || 1;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const w = board.width / dpr, h = board.height / dpr;
+      ctx.fillStyle = '#070b16';
+      ctx.fillRect(0, 0, w, h);
+      const step = 32 * state.vp.zoom;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+      ctx.lineWidth = 1;
+      for (let x = state.vp.x % step; x < w; x += step) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+      }
+      for (let y = state.vp.y % step; y < h; y += step) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+      }
+      ctx.save();
+      ctx.translate(state.vp.x, state.vp.y);
+      ctx.scale(state.vp.zoom, state.vp.zoom);
+      for (const n of state.nodes) {
+        const nw = n.w || 180, nh = n.h || 96;
+        ctx.fillStyle = '#15203a';
+        ctx.strokeStyle = n.type === 'video' ? '#f472b6' : n.type === 'image' ? '#34d399' : '#38bdf8';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.roundRect(n.x || 0, n.y || 0, nw, nh, 10);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#e6edf7';
+        ctx.font = '600 13px sans-serif';
+        ctx.fillText(String(n.title || n.id), (n.x || 0) + 12, (n.y || 0) + 28);
+        ctx.fillStyle = '#93a4c3';
+        ctx.font = '11px sans-serif';
+        ctx.fillText('type: ' + String(n.type || 'node'), (n.x || 0) + 12, (n.y || 0) + 52);
+      }
+      ctx.restore();
+    }
+
+    async function loadTasks() {
+      const tasks = await api('/api/tasks');
+      document.getElementById('taskTableBody').innerHTML = tasks.map(t => `
+        <tr>
+          <td><code>${escapeHtml(String(t.id).slice(0, 8))}</code></td>
+          <td><span class="tag">${escapeHtml(t.type || '')}</span></td>
+          <td>${escapeHtml(t.status || '')}</td>
+          <td>${Number(t.progress ?? 0)}%</td>
+          <td class="row">
+            <button class="btn secondary" data-action="watch-task" data-id="${escapeHtml(t.id)}">查看流</button>
+            <button class="btn danger" data-action="cancel-task" data-id="${escapeHtml(t.id)}">取消</button>
+          </td>
+        </tr>
+      `).join('') || '<tr><td colspan="5" class="muted">暂无任务</td></tr>';
+    }
+
+    async function createTask() {
+      const taskType = document.getElementById('taskType').value;
+      const provider = document.getElementById('taskProvider').value.trim() || 'mock';
+      const prompt = document.getElementById('taskPrompt').value.trim() || '测试生成任务';
+      const created = await api('/api/tasks', {
+        method: 'POST',
+        body: JSON.stringify({ type: taskType, provider, prompt, inputJson: JSON.stringify({ prompt }) }),
+      });
+      toast('任务已入队：' + created.id.slice(0, 8));
+      if (taskType === 'text') watchTaskStream(created.id);
+      setTimeout(loadTasks, 400);
+    }
+
+    function watchTaskStream(id) {
+      if (state.sse) state.sse.close();
+      const out = document.getElementById('sseOutput');
+      out.textContent = `[订阅任务 ${id} 的 SSE 文本流...]\n`;
+      const es = new EventSource(`/api/tasks/${encodeURIComponent(id)}/text-events`);
+      state.sse = es;
+      es.addEventListener('delta', e => {
+        try { const p = JSON.parse(e.data); out.textContent += (p.text || p.delta || e.data); }
+        catch { out.textContent += e.data; }
+      });
+      es.addEventListener('done', () => { out.textContent += '\n[流式结束]'; es.close(); loadTasks(); });
+      es.onerror = () => { es.close(); };
+    }
+
+    async function cancelTask(id) {
+      await api(`/api/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+      toast('已请求取消任务');
+      loadTasks();
+    }
+
+    async function loadProvidersAndPlugins() {
+      const [providers, plugins] = await Promise.all([
+        api('/api/settings/providers'),
+        api('/api/plugins/protocols'),
+      ]);
+      document.getElementById('providerTableBody').innerHTML = providers.map(p => `
+        <tr>
+          <td><strong>${escapeHtml(p.provider)}</strong></td>
+          <td>${escapeHtml(p.name)}</td>
+          <td><code>${escapeHtml(p.baseUrl)}</code></td>
+          <td>${escapeHtml(p.defaultModel)}</td>
+          <td>${p.hasApiKey ? '<span style="color:var(--ok)">已加密</span>' : '<span class="muted">未设置</span>'}${p.hasSecretKey ? ' · SK已设' : ''}</td>
+          <td><button class="btn danger" data-action="delete-provider" data-id="${escapeHtml(p.id)}">删除</button></td>
+        </tr>
+      `).join('') || '<tr><td colspan="6" class="muted">暂无配置渠道</td></tr>';
+
+      document.getElementById('pluginList').innerHTML = plugins.map(pl =>
+        `<span class="tag" style="margin-right:8px;">${escapeHtml(pl.id)} (${escapeHtml(pl.kind)}) v${escapeHtml(pl.version)}</span>`
+      ).join('');
+      document.getElementById('testPluginId').innerHTML = plugins.map(pl =>
+        `<option value="${escapeHtml(pl.id)}">${escapeHtml(pl.id)} - ${escapeHtml(pl.name)}</option>`
+      ).join('');
+    }
+
+    async function saveProvider() {
+      await api('/api/settings/providers', {
+        method: 'POST',
+        body: JSON.stringify({
+          provider: document.getElementById('provKey').value.trim(),
+          name: document.getElementById('provName').value.trim(),
+          baseUrl: document.getElementById('provUrl').value.trim(),
+          defaultModel: document.getElementById('provModel').value.trim(),
+          apiKey: document.getElementById('provApiKey').value || null,
+          secretKey: document.getElementById('provSecretKey').value || null,
+        }),
+      });
+      document.getElementById('provApiKey').value = '';
+      document.getElementById('provSecretKey').value = '';
+      toast('供应商配置已加密保存');
+      loadProvidersAndPlugins();
+    }
+
+    async function deleteProvider(id) {
+      await api('/api/settings/providers/' + encodeURIComponent(id), { method: 'DELETE' });
+      toast('已删除渠道');
+      loadProvidersAndPlugins();
+    }
+
+    async function testPlugin() {
+      const pluginId = document.getElementById('testPluginId').value;
+      const prompt = document.getElementById('testPluginPrompt').value;
+      const res = await api('/api/plugins/protocols/test', {
+        method: 'POST',
+        body: JSON.stringify({ pluginId, input: { prompt, model: 'demo-model' } }),
+      });
+      document.getElementById('pluginTestOut').textContent = JSON.stringify(res, null, 2);
+    }
+
+    async function loadAssistantSessions() {
+      const list = await api('/api/assistant/sessions');
+      document.getElementById('assistantSessionList').innerHTML = list.map(s => `
+        <div class="list-item ${state.activeSessionId === s.id ? 'active' : ''}" data-action="select-session" data-id="${escapeHtml(s.id)}">
+          <div style="font-weight:600;">${escapeHtml(s.title || '创作会话')}</div>
+          <div class="muted">${escapeHtml(String(s.id).slice(0, 8))} · ${escapeHtml(s.status || 'active')}</div>
+        </div>
+      `).join('') || '<div class="muted">暂无会话</div>';
+      if (state.activeSessionId) selectAssistantSession(state.activeSessionId);
+    }
+
+    async function createAssistantSession() {
+      const title = document.getElementById('assistantTitle').value.trim() || '创作助手会话';
+      const s = await api('/api/assistant/sessions', {
+        method: 'POST',
+        body: JSON.stringify({
+          title,
+          canvasProjectId: state.activeCanvas ? state.activeCanvas.id : '',
+          maxBudgetCents: 500,
+        }),
+      });
+      document.getElementById('assistantTitle').value = '';
+      state.activeSessionId = s.id;
+      toast('已创建会话');
+      loadAssistantSessions();
+    }
+
+    async function selectAssistantSession(id) {
+      state.activeSessionId = id;
+      document.getElementById('assistantSessionLabel').textContent = `(${id.slice(0, 8)})`;
+      const [msgs, props] = await Promise.all([
+        api(`/api/assistant/sessions/${encodeURIComponent(id)}/messages`),
+        api(`/api/assistant/sessions/${encodeURIComponent(id)}/proposals`),
+      ]);
+      document.getElementById('assistantMessages').textContent =
+        msgs.map(m => `[#${m.seq} ${m.role}] ${m.content}`).join('\n\n') || '暂无消息，在下方输入指令开始对话。';
+      document.getElementById('assistantProposals').innerHTML = props.map(p => `
+        <div class="list-item">
+          <div><strong>${escapeHtml(p.summary || p.id)}</strong> <span class="tag">${escapeHtml(p.status)}</span></div>
+          ${p.status === 'pending' ? `<div class="row" style="margin-top:8px;">
+            <button class="btn" data-action="approve-proposal" data-id="${escapeHtml(p.id)}">批准应用</button>
+            <button class="btn danger" data-action="reject-proposal" data-id="${escapeHtml(p.id)}">拒绝</button>
+          </div>` : ''}
+        </div>
+      `).join('') || '<span class="muted">暂无提案</span>';
+    }
+
+    async function sendAssistantMessage() {
+      if (!state.activeSessionId) return toast('请先选择或创建会话');
+      const input = document.getElementById('assistantInput');
+      const content = input.value.trim();
+      if (!content) return;
+      input.value = '';
+      await api(`/api/assistant/sessions/${encodeURIComponent(state.activeSessionId)}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ content }),
+      });
+      selectAssistantSession(state.activeSessionId);
+    }
+
+    async function decideProposal(id, action) {
+      await api(`/api/assistant/proposals/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
+      toast(action === 'approve' ? '提案已应用' : '提案已拒绝');
+      if (state.activeSessionId) selectAssistantSession(state.activeSessionId);
+    }
+
+    async function loadResources() {
+      const items = await api('/api/resources');
+      document.getElementById('resourceTableBody').innerHTML = items.map(r => `
+        <tr>
+          <td><code>${escapeHtml(String(r.id).slice(0, 8))}</code></td>
+          <td><span class="tag">${escapeHtml(r.kind || '')}</span></td>
+          <td>${escapeHtml(r.mimeType || '')}</td>
+          <td>${Number(r.size || 0)} B</td>
+          <td>${Number(r.width || 0)}x${Number(r.height || 0)} / ${Number(r.durationMs || 0)}ms</td>
+          <td class="row">
+            <a style="color:var(--accent);" href="/api/resources/${encodeURIComponent(r.id)}/content" target="_blank" rel="noopener">打开</a>
+            <button class="btn danger" data-action="delete-resource" data-id="${escapeHtml(r.id)}">删除</button>
+          </td>
+        </tr>
+      `).join('') || '<tr><td colspan="6" class="muted">暂无上传资源</td></tr>';
+    }
+
+    async function uploadResource() {
+      const f = document.getElementById('resourceFile').files[0];
+      if (!f) return toast('请先选择一个本地文件');
+      const fd = new FormData();
+      fd.append('file', f);
+      await api('/api/resources/upload', { method: 'POST', body: fd });
+      toast('上传成功：' + f.name);
+      loadResources();
+    }
+
+    async function deleteResource(id) {
+      try {
+        await api('/api/resources/' + encodeURIComponent(id), { method: 'DELETE' });
+        toast('已删除资源');
+        loadResources();
+      } catch (e) {
+        toast(e.message || '删除失败');
+      }
+    }
+
+    // 统一事件委托，杜绝内联 onclick 字符串拼接带来的 DOM XSS
+    document.addEventListener('click', e => {
+      const navBtn = e.target.closest('.nav-btn[data-view]');
+      if (navBtn) return switchView(navBtn.dataset.view);
+      const addNodeBtn = e.target.closest('[data-add-node]');
+      if (addNodeBtn) return addCanvasNode(addNodeBtn.dataset.addNode);
+      const actionEl = e.target.closest('[data-action][data-id]');
+      if (!actionEl) return;
+      const { action, id } = actionEl.dataset;
+      if (action === 'select-canvas') return selectCanvas(id);
+      if (action === 'watch-task') return watchTaskStream(id);
+      if (action === 'cancel-task') return cancelTask(id);
+      if (action === 'delete-provider') return deleteProvider(id);
+      if (action === 'select-session') return selectAssistantSession(id);
+      if (action === 'approve-proposal') return decideProposal(id, 'approve');
+      if (action === 'reject-proposal') return decideProposal(id, 'reject');
+      if (action === 'delete-resource') return deleteResource(id);
+    });
+
+    document.getElementById('btnRefresh').addEventListener('click', refreshCurrent);
+    document.getElementById('btnCreateCanvas').addEventListener('click', createCanvas);
+    document.getElementById('btnResetViewport').addEventListener('click', resetViewport);
+    document.getElementById('btnSaveCanvas').addEventListener('click', saveCanvas);
+    document.getElementById('btnCreateTask').addEventListener('click', createTask);
+    document.getElementById('btnSaveProvider').addEventListener('click', saveProvider);
+    document.getElementById('btnTestPlugin').addEventListener('click', testPlugin);
+    document.getElementById('btnCreateSession').addEventListener('click', createAssistantSession);
+    document.getElementById('btnSendMessage').addEventListener('click', sendAssistantMessage);
+    document.getElementById('btnUploadResource').addEventListener('click', uploadResource);
+
+    window.addEventListener('resize', () => { resizeBoard(); drawBoard(); });
+    board.addEventListener('wheel', e => {
+      e.preventDefault();
+      const rect = board.getBoundingClientRect();
+      const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+      const before = screenToWorld(sx, sy);
+      const factor = e.deltaY < 0 ? 1.1 : 0.9;
+      state.vp.zoom = Math.min(4, Math.max(0.2, state.vp.zoom * factor));
+      state.vp.x = sx - before.x * state.vp.zoom;
+      state.vp.y = sy - before.y * state.vp.zoom;
+      drawBoard();
+    }, { passive: false });
+    board.addEventListener('mousedown', e => {
+      const rect = board.getBoundingClientRect();
+      const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+      const wp = screenToWorld(sx, sy);
+      const hit = [...state.nodes].reverse().find(n =>
+        wp.x >= (n.x || 0) && wp.x <= (n.x || 0) + (n.w || 180) &&
+        wp.y >= (n.y || 0) && wp.y <= (n.y || 0) + (n.h || 96)
+      );
+      state.drag = hit
+        ? { mode: 'node', node: hit, ox: wp.x - (hit.x || 0), oy: wp.y - (hit.y || 0) }
+        : { mode: 'pan', sx, sy, vx: state.vp.x, vy: state.vp.y };
+    });
+    window.addEventListener('mousemove', e => {
+      if (!state.drag) return;
+      const rect = board.getBoundingClientRect();
+      const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+      if (state.drag.mode === 'pan') {
+        state.vp.x = state.drag.vx + (sx - state.drag.sx);
+        state.vp.y = state.drag.vy + (sy - state.drag.sy);
+      } else {
+        const wp = screenToWorld(sx, sy);
+        state.drag.node.x = Math.round(wp.x - state.drag.ox);
+        state.drag.node.y = Math.round(wp.y - state.drag.oy);
+      }
+      drawBoard();
+    });
+    window.addEventListener('mouseup', () => { state.drag = null; });
+
+    refreshCurrent();
+  </script>
+</body>
+</html>
