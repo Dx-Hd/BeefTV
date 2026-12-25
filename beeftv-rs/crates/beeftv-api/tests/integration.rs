@@ -1502,3 +1502,277 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
     worker.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn frontend_pages_response_shapes_contract() {
+    let dir = std::env::temp_dir().join(format!("beeftv-api-ui-{}", Uuid::new_v4()));
+    let db = Database::open(&DbConfig::from_data_dir(&dir)).await.unwrap();
+    db.ensure_core_tables().await.unwrap();
+    let ws = repo::ensure_default_workspace(db.pool()).await.unwrap();
+
+    let text_replay = TextReplayHub::new();
+    let storage = LocalResourceStore::from_data_dir(&dir);
+    let plugin_registry = PluginRegistry::with_builtins();
+    let worker = spawn_task_worker(
+        db.clone(),
+        text_replay.clone(),
+        storage.clone(),
+        plugin_registry.clone(),
+        1,
+    );
+    let ops = WorkspaceOps::new(db.clone(), ws.id.clone(), Some(worker.clone()));
+    let agent = AgentRuntime::new(ops);
+    let app = build_router(AppState {
+        db: db.clone(),
+        workspace_id: ws.id.clone(),
+        text_replay,
+        storage,
+        plugin_registry,
+        worker: worker.clone(),
+        agent,
+        security: SecurityConfig::default(),
+        rate_limiter: RateLimiter::new(),
+    });
+
+    // 1. Plugins shape (must contain manifest.contributes.providers) + toggle
+    let plugins_json = read_json(
+        app.clone()
+            .oneshot(Request::builder().uri("/api/plugins").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let first_plugin = &plugins_json["data"]["plugins"][0];
+    assert!(first_plugin["manifest"]["contributes"]["providers"].is_array());
+    assert!(first_plugin["manifest"]["permissions"].is_array());
+    let pid = first_plugin["manifest"]["id"].as_str().unwrap().to_string();
+    let disabled = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/plugins/{pid}/disable"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(disabled["data"]["state"]["effectiveEnabled"], false);
+
+    // 2. Skills shape + market + assistant settings
+    let skill_created = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/skills")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "skillName": "电影感调色", "description": "desc", "instruction": "冷色调" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let skill_id = skill_created["data"]["skill"]["skillId"].as_str().unwrap().to_string();
+    let skills_list = read_json(
+        app.clone()
+            .oneshot(Request::builder().uri("/api/skills").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(skills_list["data"]["skills"].is_array());
+    assert!(skills_list["data"]["categories"].is_array());
+    assert_eq!(skills_list["data"]["skills"][0]["skillId"], skill_id);
+    let added = read_json(
+        app.clone()
+            .oneshot(Request::builder().uri("/api/skills/added").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(added["data"]["skills"].as_array().unwrap().len(), 1);
+    let mkt = read_json(
+        app.clone()
+            .oneshot(Request::builder().uri("/api/skills/market/search").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(mkt["data"]["items"], json!([]));
+    let aset = read_json(
+        app.clone()
+            .oneshot(Request::builder().uri("/api/assistant/settings").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(aset["data"]["skillScriptAutoRun"], false);
+
+    // 3. Assets shape + batch lookup
+    let asset = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/assets")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "kind": "image", "category": "character", "title": "女主" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let aid = asset["data"]["id"].as_str().unwrap().to_string();
+    let assets_page = read_json(
+        app.clone()
+            .oneshot(Request::builder().uri("/api/assets?page=1&pageSize=20").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(assets_page["data"]["assets"].is_array());
+    assert!(assets_page["data"]["kindCounts"].is_object());
+    assert_eq!(assets_page["data"]["total"], 1);
+    let batch = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/assets/batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "ids": [aid] }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(batch["data"]["assets"].as_array().unwrap().len(), 1);
+
+    // 4. Projects summary & detail shape
+    let proj_created = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "name": "短剧A" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let proj_id = proj_created["data"]["project"]["id"].as_str().unwrap().to_string();
+    let proj_list = read_json(
+        app.clone()
+            .oneshot(Request::builder().uri("/api/projects?page=1&pageSize=50").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(proj_list["data"]["projects"][0]["project"]["name"], "短剧A");
+    assert_eq!(proj_list["data"]["projects"][0]["canvasCount"], 0);
+    let proj_detail = read_json(
+        app.clone()
+            .oneshot(Request::builder().uri(format!("/api/projects/{proj_id}")).body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(proj_detail["data"]["canvasUnitLinks"].is_array());
+    assert!(proj_detail["data"]["shots"].is_array());
+    assert!(proj_detail["data"]["tasks"].is_array());
+
+    // 5. Team entry + /api/teams/* management routes
+    let entry = read_json(
+        app.clone()
+            .oneshot(Request::builder().uri("/api/team-entry").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(entry["data"]["enabled"], true);
+    let team = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/teams")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "name": "剪辑组" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let tid = team["data"]["id"].as_str().unwrap().to_string();
+    let inv = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/teams/{tid}/invitations"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "role": "editor", "hours": 24 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let inv_id = inv["data"]["invitation"]["id"].as_str().unwrap().to_string();
+    assert!(!inv["data"]["code"].as_str().unwrap().is_empty());
+    let revoked = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/teams/{tid}/invitations/{inv_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(revoked["data"]["revoked"], true);
+    let granted = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/teams/{tid}/points/grants"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "amount": 500, "note": "初始化" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(granted["data"]["account"]["balance"], 500);
+    let pts = read_json(
+        app.clone()
+            .oneshot(Request::builder().uri(format!("/api/teams/{tid}/points")).body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(pts["data"]["account"]["balance"], 500);
+    assert_eq!(pts["data"]["events"].as_array().unwrap().len(), 1);
+
+    worker.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

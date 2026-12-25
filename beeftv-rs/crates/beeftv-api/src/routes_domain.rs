@@ -1,25 +1,26 @@
-//! Phase 3 业务域 HTTP 路由：工作流（`/workflows`）、技能（`/skills`）、团队（`/teams`）、审校（`/critiques`）、诊断（`/diagnostics`）。
+//! Phase 3 业务域 HTTP 路由：工作流（`/workflows`）、技能（`/skills`）、审校（`/critiques`）、诊断（`/diagnostics`）。
 
 use crate::{default_empty_json, ok, ApiResult, AppState, DeletedPayload, ListQuery};
 use axum::{
     extract::{Path, Query, State},
-    routing::{delete, get, post},
+    routing::{get, post},
     Json, Router,
 };
 use beeftv_core::AppError;
 use beeftv_db::{
     models::{
         ArtCritiqueRow, CanvasWorkflowRevisionRow, CanvasWorkflowRow, CanvasWorkflowRunRow,
-        SkillRow, TeamMemberRow, TeamPointEventRow, TeamRow,
+        SkillRow,
     },
     repo::UpsertSkillInput,
 };
 use beeftv_domain::{
     diagnostics::{build_diagnostics_report, DiagnosticsReport},
     workflow::WorkflowService,
-    ArtCritiqueService, SkillService, TeamService,
+    ArtCritiqueService, SkillService,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::{json, Value};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +55,8 @@ struct UpsertSkillRequest {
     #[serde(default)]
     name: String,
     #[serde(default)]
+    skill_name: String,
+    #[serde(default)]
     author_name: String,
     #[serde(default)]
     version_label: String,
@@ -69,37 +72,6 @@ struct UpsertSkillRequest {
 
 fn default_enabled_status() -> i64 {
     1
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateTeamRequest {
-    name: String,
-    #[serde(default)]
-    initial_credits: i64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AddTeamMemberRequest {
-    member_name: String,
-    #[serde(default)]
-    role: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AdjustCreditsRequest {
-    delta: i64,
-    #[serde(default)]
-    reason: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CreditAdjustPayload {
-    team: TeamRow,
-    ledger: TeamPointEventRow,
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,20 +167,98 @@ async fn trigger_workflow_run(
     Ok(ok(run))
 }
 
-async fn list_skills(State(state): State<AppState>) -> ApiResult<Vec<SkillRow>> {
+fn skill_row_to_view(s: &SkillRow) -> Value {
+    json!({
+        "skillId": s.id,
+        "skillName": s.name,
+        "description": s.description,
+        "instruction": s.instruction,
+        "versionId": s.id,
+        "version": if s.version_label.is_empty() { "1.0.0" } else { s.version_label.as_str() },
+        "contentHash": "",
+        "fileCount": 0,
+        "totalBytes": s.instruction.len(),
+        "sourceType": if s.source_type.is_empty() { "markdown" } else { s.source_type.as_str() },
+        "sourceUrl": "",
+        "sourceRef": "",
+        "sourceSubdir": "",
+        "sourceCommit": "",
+        "syncStatus": "synced",
+        "autoUpdate": false,
+        "status": s.status,
+        "markdownUrl": "",
+        "createdAt": s.created_at,
+        "updatedAt": s.updated_at,
+        "source": s.source,
+        "tag": "",
+        "sortWeight": 0,
+        "isPrivate": false,
+        "likeCount": 0,
+        "isLike": false,
+        "ownerUid": s.owner_id,
+        "effectiveUser": {
+            "name": if s.author_name.is_empty() { "本地工作区" } else { s.author_name.as_str() },
+            "avatarUrl": "",
+            "uid": s.owner_id
+        },
+        "originalSkillId": Value::Null,
+        "showcaseMedia": [],
+        "addedCount": 1,
+        "isTest": false,
+        "extraInfo": "",
+        "isAdded": true,
+        "isOwner": true
+    })
+}
+
+async fn list_skills(State(state): State<AppState>) -> ApiResult<Value> {
     let items = SkillService::list(&state.db, &state.workspace_id).await?;
-    Ok(ok(items))
+    let total = items.len();
+    let skills: Vec<Value> = items.iter().map(skill_row_to_view).collect();
+    Ok(ok(json!({
+        "skills": skills,
+        "totalCount": total,
+        "hasMore": false,
+        "nextOffset": 0,
+        "page": 1,
+        "pageSize": 20,
+        "categories": []
+    })))
+}
+
+async fn list_added_skills(State(state): State<AppState>) -> ApiResult<Value> {
+    let items = SkillService::list(&state.db, &state.workspace_id).await?;
+    let skills: Vec<Value> = items
+        .iter()
+        .filter(|s| s.status == 1)
+        .map(skill_row_to_view)
+        .collect();
+    Ok(ok(json!({ "skills": skills })))
+}
+
+async fn get_skill(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let items = SkillService::list(&state.db, &state.workspace_id).await?;
+    let found = items
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| AppError::not_found("技能不存在"))?;
+    Ok(ok(json!({ "skill": skill_row_to_view(found) })))
 }
 
 async fn upsert_skill(
     State(state): State<AppState>,
     Json(req): Json<UpsertSkillRequest>,
-) -> ApiResult<SkillRow> {
+) -> ApiResult<Value> {
+    let name = if !req.skill_name.trim().is_empty() {
+        req.skill_name.trim().to_string()
+    } else {
+        req.name.trim().to_string()
+    };
     let item = SkillService::install_or_update(
         &state.db,
         &state.workspace_id,
         UpsertSkillInput {
-            name: req.name,
+            name,
             author_name: req.author_name,
             version_label: req.version_label,
             source_type: req.source_type,
@@ -218,7 +268,89 @@ async fn upsert_skill(
         },
     )
     .await?;
-    Ok(ok(item))
+    Ok(ok(json!({ "skill": skill_row_to_view(&item) })))
+}
+
+async fn update_skill(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertSkillRequest>,
+) -> ApiResult<Value> {
+    let existing = SkillService::list(&state.db, &state.workspace_id)
+        .await?
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| AppError::not_found("技能不存在"))?;
+    let name = if !req.skill_name.trim().is_empty() {
+        req.skill_name.trim().to_string()
+    } else if !req.name.trim().is_empty() {
+        req.name.trim().to_string()
+    } else {
+        existing.name
+    };
+    let item = SkillService::install_or_update(
+        &state.db,
+        &state.workspace_id,
+        UpsertSkillInput {
+            name,
+            author_name: if req.author_name.is_empty() {
+                existing.author_name
+            } else {
+                req.author_name
+            },
+            version_label: if req.version_label.is_empty() {
+                existing.version_label
+            } else {
+                req.version_label
+            },
+            source_type: if req.source_type.is_empty() {
+                existing.source_type
+            } else {
+                req.source_type
+            },
+            description: req.description,
+            instruction: req.instruction,
+            status: req.status,
+        },
+    )
+    .await?;
+    Ok(ok(json!({ "skill": skill_row_to_view(&item) })))
+}
+
+async fn add_or_remove_skill_noop(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let items = SkillService::list(&state.db, &state.workspace_id).await?;
+    let found = items
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| AppError::not_found("技能不存在"))?;
+    Ok(ok(json!({ "skill": skill_row_to_view(found) })))
+}
+
+async fn list_skill_files() -> ApiResult<Value> {
+    Ok(ok(json!({ "files": [] })))
+}
+
+async fn market_search_empty() -> ApiResult<Value> {
+    Ok(ok(json!({ "items": [], "total": 0 })))
+}
+
+async fn market_public_empty() -> ApiResult<Value> {
+    Ok(ok(json!({ "items": [], "total": 0, "fallback": false })))
+}
+
+async fn market_public_about_empty() -> ApiResult<Value> {
+    Ok(ok(json!({ "about": {} })))
+}
+
+async fn market_auth_disconnected() -> ApiResult<Value> {
+    Ok(ok(json!({ "connected": false })))
+}
+
+async fn market_items_empty() -> ApiResult<Value> {
+    Ok(ok(json!({ "items": [] })))
 }
 
 async fn delete_skill(
@@ -230,60 +362,6 @@ async fn delete_skill(
         return Err(AppError::not_found("技能不存在").into());
     }
     Ok(ok(DeletedPayload { deleted }))
-}
-
-async fn list_teams(State(state): State<AppState>) -> ApiResult<Vec<TeamRow>> {
-    let items = TeamService::list(&state.db, &state.workspace_id).await?;
-    Ok(ok(items))
-}
-
-async fn create_team(
-    State(state): State<AppState>,
-    Json(req): Json<CreateTeamRequest>,
-) -> ApiResult<TeamRow> {
-    let item =
-        TeamService::create(&state.db, &state.workspace_id, req.name, req.initial_credits).await?;
-    Ok(ok(item))
-}
-
-async fn list_team_members(
-    State(state): State<AppState>,
-    Path(team_id): Path<String>,
-) -> ApiResult<Vec<TeamMemberRow>> {
-    let items = TeamService::members(&state.db, &state.workspace_id, &team_id).await?;
-    Ok(ok(items))
-}
-
-async fn add_team_member(
-    State(state): State<AppState>,
-    Path(team_id): Path<String>,
-    Json(req): Json<AddTeamMemberRequest>,
-) -> ApiResult<TeamMemberRow> {
-    let item = TeamService::add_member(
-        &state.db,
-        &state.workspace_id,
-        &team_id,
-        req.member_name,
-        req.role,
-    )
-    .await?;
-    Ok(ok(item))
-}
-
-async fn adjust_team_credits(
-    State(state): State<AppState>,
-    Path(team_id): Path<String>,
-    Json(req): Json<AdjustCreditsRequest>,
-) -> ApiResult<CreditAdjustPayload> {
-    let (team, ledger) = TeamService::adjust_credits(
-        &state.db,
-        &state.workspace_id,
-        &team_id,
-        req.delta,
-        req.reason,
-    )
-    .await?;
-    Ok(ok(CreditAdjustPayload { team, ledger }))
 }
 
 async fn list_critiques(
@@ -331,13 +409,22 @@ pub fn routes() -> Router<AppState> {
             get(list_workflow_runs).post(trigger_workflow_run),
         )
         .route("/skills", get(list_skills).post(upsert_skill))
-        .route("/skills/{id}", delete(delete_skill))
-        .route("/teams", get(list_teams).post(create_team))
+        .route("/skills/added", get(list_added_skills))
+        .route("/skills/market/search", get(market_search_empty))
+        .route("/skills/market/public", get(market_public_empty))
+        .route("/skills/market/public/about", post(market_public_about_empty))
+        .route("/skills/market/authorization", get(market_auth_disconnected))
+        .route("/skills/market/publish-plans", get(market_items_empty))
+        .route("/skills/market/submissions", get(market_items_empty))
         .route(
-            "/teams/{id}/members",
-            get(list_team_members).post(add_team_member),
+            "/skills/{id}",
+            get(get_skill).put(update_skill).delete(delete_skill),
         )
-        .route("/teams/{id}/credits", post(adjust_team_credits))
+        .route(
+            "/skills/{id}/add",
+            post(add_or_remove_skill_noop).delete(add_or_remove_skill_noop),
+        )
+        .route("/skills/{id}/files", get(list_skill_files))
         .route("/critiques", get(list_critiques).post(create_critique))
         .route("/diagnostics", get(get_diagnostics))
 }

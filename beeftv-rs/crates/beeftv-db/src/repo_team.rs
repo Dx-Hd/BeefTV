@@ -3,8 +3,23 @@
 use crate::models::{TeamMemberRow, TeamPointEventRow, TeamRow, TeamUserRow};
 use crate::DbError;
 use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
 use sqlx::SqlitePool;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInvitationRow {
+    pub id: String,
+    pub team_id: String,
+    pub role: String,
+    pub expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+    pub created_at: String,
+}
 
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
@@ -734,7 +749,7 @@ pub async fn create_team_invitation(
     secret_hash: &str,
     role: &str,
     ttl_hours: i64,
-) -> Result<String, DbError> {
+) -> Result<(String, String), DbError> {
     let now = Utc::now();
     let now_str = now.to_rfc3339();
     let expires = (now + Duration::hours(ttl_hours.clamp(1, 720))).to_rfc3339();
@@ -753,5 +768,101 @@ pub async fn create_team_invitation(
     .bind(&now_str)
     .execute(pool)
     .await?;
-    Ok(expires)
+    Ok((id, expires))
+}
+
+pub async fn list_team_invitations(
+    pool: &SqlitePool,
+    team_id: &str,
+) -> Result<Vec<TeamInvitationRow>, DbError> {
+    let rows = sqlx::query_as::<_, TeamInvitationRow>(
+        "SELECT id, team_id, role, CAST(expires_at AS TEXT) AS expires_at, \
+         CAST(used_at AS TEXT) AS used_at, CAST(revoked_at AS TEXT) AS revoked_at, \
+         CAST(created_at AS TEXT) AS created_at \
+         FROM dxtv_team_invitations WHERE team_id = ? ORDER BY created_at DESC LIMIT 100",
+    )
+    .bind(team_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn revoke_team_invitation(
+    pool: &SqlitePool,
+    team_id: &str,
+    invitation_id: &str,
+) -> Result<bool, DbError> {
+    let now_str = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE dxtv_team_invitations SET revoked_at = ? WHERE id = ? AND team_id = ? AND revoked_at IS NULL",
+    )
+    .bind(&now_str)
+    .bind(invitation_id)
+    .bind(team_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn list_team_point_events(
+    pool: &SqlitePool,
+    team_id: &str,
+) -> Result<Vec<TeamPointEventRow>, DbError> {
+    let rows = sqlx::query_as::<_, TeamPointEventRow>(
+        "SELECT id, team_id, operation_id, actor_id, COALESCE(member_id, '') AS member_id, \
+         kind, amount, COALESCE(note, '') AS note, CAST(created_at AS TEXT) AS created_at \
+         FROM dxtv_team_point_events WHERE team_id = ? ORDER BY created_at DESC LIMIT 200",
+    )
+    .bind(team_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn update_team_member_role_or_active(
+    pool: &SqlitePool,
+    team_id: &str,
+    member_id: &str,
+    role: Option<&str>,
+    active: Option<bool>,
+) -> Result<Option<TeamMemberRow>, DbError> {
+    let now_str = now_rfc3339();
+    if let Some(r) = role {
+        let safe_role = match r.trim() {
+            "admin" => "admin",
+            "viewer" => "viewer",
+            _ => "editor",
+        };
+        sqlx::query(
+            "UPDATE dxtv_team_members SET role = ?, updated_at = ? WHERE id = ? AND team_id = ? AND role != 'owner'",
+        )
+        .bind(safe_role)
+        .bind(&now_str)
+        .bind(member_id)
+        .bind(team_id)
+        .execute(pool)
+        .await?;
+    }
+    if let Some(is_active) = active {
+        sqlx::query(
+            "UPDATE dxtv_team_members SET active = ?, updated_at = ? WHERE id = ? AND team_id = ? AND role != 'owner'",
+        )
+        .bind(i64::from(is_active))
+        .bind(&now_str)
+        .bind(member_id)
+        .bind(team_id)
+        .execute(pool)
+        .await?;
+    }
+    let row = sqlx::query_as::<_, TeamMemberRow>(
+        "SELECT id, team_id, COALESCE(user_id, '') AS user_id, login, \
+         COALESCE(display_name, '') AS display_name, role, COALESCE(active, 1) AS active, \
+         CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at \
+         FROM dxtv_team_members WHERE id = ? AND team_id = ? LIMIT 1",
+    )
+    .bind(member_id)
+    .bind(team_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
 }

@@ -204,9 +204,46 @@ async fn set_session_skills(
     Ok(ok(json!({ "skillIds": skill_ids })))
 }
 
+const ASSISTANT_SETTINGS_KEY: &str = "assistant_settings";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssistantSettingsPayload {
+    #[serde(default)]
+    skill_script_auto_run: bool,
+}
+
+async fn get_assistant_settings(State(state): State<AppState>) -> ApiResult<Value> {
+    let raw = beeftv_db::repo::get_system_setting(state.db.pool(), ASSISTANT_SETTINGS_KEY).await?;
+    let val = raw
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({ "skillScriptAutoRun": false }));
+    Ok(ok(val))
+}
+
+async fn update_assistant_settings(
+    State(state): State<AppState>,
+    Json(req): Json<AssistantSettingsPayload>,
+) -> ApiResult<Value> {
+    let val = json!({ "skillScriptAutoRun": req.skill_script_auto_run });
+    beeftv_db::repo::put_system_setting(
+        state.db.pool(),
+        ASSISTANT_SETTINGS_KEY,
+        &val.to_string(),
+        &state.workspace_id,
+    )
+    .await?;
+    Ok(ok(val))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/assistant/status", get(assistant_status))
+        .route(
+            "/assistant/settings",
+            get(get_assistant_settings).patch(update_assistant_settings),
+        )
         .route("/assistant/tools", get(list_tools))
         .route(
             "/assistant/sessions",

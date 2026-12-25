@@ -109,11 +109,10 @@ async fn team_detail_view(state: &AppState, team: &TeamRow, current_user_id: &st
     let members = repo::list_team_members(state.db.pool(), &team.id)
         .await
         .map_err(AppError::internal)?;
-    let my_role = members
-        .iter()
-        .find(|m| m.user_id == current_user_id)
-        .map(|m| m.role.as_str())
-        .unwrap_or("member");
+    let my_member = members.iter().find(|m| m.user_id == current_user_id);
+    let my_role = my_member.map(|m| m.role.as_str()).unwrap_or("member");
+    let my_member_id = my_member.map(|m| m.id.as_str()).unwrap_or("");
+    let my_active = my_member.map(|m| m.active).unwrap_or(true);
     let owner_user_id = members
         .iter()
         .find(|m| m.role == "owner")
@@ -121,7 +120,11 @@ async fn team_detail_view(state: &AppState, team: &TeamRow, current_user_id: &st
         .unwrap_or("");
     Ok(json!({
         "id": team.id,
+        "teamId": team.id,
         "name": team.name,
+        "teamName": team.name,
+        "memberId": my_member_id,
+        "active": my_active,
         "ownerUserId": owner_user_id,
         "role": my_role,
         "creditBalance": team.credit_balance,
@@ -674,7 +677,7 @@ async fn create_team_invite_code(
         .collect::<String>()
         .to_uppercase();
     let secret_hash = password::sha256_hex(&invite_code);
-    let expires_at = repo::create_team_invitation(
+    let (_inv_id, expires_at) = repo::create_team_invitation(
         state.db.pool(),
         &team_id,
         &secret_hash,
@@ -689,8 +692,271 @@ async fn create_team_invite_code(
     })))
 }
 
+// ---------- 前端管理页兼容路由（`/api/team-entry` 与 `/api/teams/*`） ----------
+
+async fn get_team_entry(headers: HeaderMap) -> ApiResult<Value> {
+    Ok(ok(json!({
+        "enabled": true,
+        "pageAvailable": true,
+        "secure": is_https_request(&headers),
+        "localUrl": "",
+        "port": ""
+    })))
+}
+
+async fn mgmt_list_teams(State(state): State<AppState>) -> ApiResult<Vec<TeamRow>> {
+    let items = repo::list_teams(state.db.pool(), &state.workspace_id).await?;
+    Ok(ok(items))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MgmtCreateTeamRequest {
+    name: String,
+    #[serde(default)]
+    initial_credits: i64,
+}
+
+async fn mgmt_create_team(
+    State(state): State<AppState>,
+    Json(req): Json<MgmtCreateTeamRequest>,
+) -> ApiResult<TeamRow> {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::bad_request("团队名称不能为空").into());
+    }
+    let item = repo::create_team(
+        state.db.pool(),
+        &state.workspace_id,
+        name,
+        req.initial_credits.max(0),
+    )
+    .await?;
+    Ok(ok(item))
+}
+
+async fn mgmt_list_members(
+    State(state): State<AppState>,
+    Path(team_id): Path<String>,
+) -> ApiResult<Value> {
+    let members = repo::list_team_members(state.db.pool(), &team_id).await?;
+    Ok(ok(json!(members)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MgmtAddMemberRequest {
+    #[serde(default)]
+    member_name: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    role: String,
+}
+
+async fn mgmt_add_member(
+    State(state): State<AppState>,
+    Path(team_id): Path<String>,
+    Json(req): Json<MgmtAddMemberRequest>,
+) -> ApiResult<Value> {
+    let display = if !req.member_name.trim().is_empty() {
+        req.member_name.trim().to_string()
+    } else {
+        req.display_name.trim().to_string()
+    };
+    if display.is_empty() {
+        return Err(AppError::bad_request("成员名称不能为空").into());
+    }
+    let member = repo::add_team_member(state.db.pool(), &team_id, display, req.role).await?;
+    Ok(ok(json!(member)))
+}
+
+#[derive(Debug, Deserialize)]
+struct MgmtUpdateMemberRequest {
+    role: Option<String>,
+    active: Option<bool>,
+}
+
+async fn mgmt_update_member(
+    State(state): State<AppState>,
+    Path((team_id, member_id)): Path<(String, String)>,
+    Json(req): Json<MgmtUpdateMemberRequest>,
+) -> ApiResult<Value> {
+    let updated = repo::update_team_member_role_or_active(
+        state.db.pool(),
+        &team_id,
+        &member_id,
+        req.role.as_deref(),
+        req.active,
+    )
+    .await?
+    .ok_or_else(|| AppError::not_found("团队成员不存在"))?;
+    Ok(ok(json!(updated)))
+}
+
+async fn mgmt_list_invitations(
+    State(state): State<AppState>,
+    Path(team_id): Path<String>,
+) -> ApiResult<Value> {
+    let items = repo::list_team_invitations(state.db.pool(), &team_id).await?;
+    Ok(ok(json!(items)))
+}
+
+#[derive(Debug, Deserialize)]
+struct MgmtCreateInvitationRequest {
+    #[serde(default)]
+    role: String,
+    #[serde(default = "default_invite_ttl_hours")]
+    hours: i64,
+}
+
+async fn mgmt_create_invitation(
+    State(state): State<AppState>,
+    Path(team_id): Path<String>,
+    Json(req): Json<MgmtCreateInvitationRequest>,
+) -> ApiResult<Value> {
+    let role = if req.role.trim() == "admin" {
+        "admin"
+    } else {
+        "member"
+    };
+    let code = Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(12)
+        .collect::<String>()
+        .to_uppercase();
+    let secret_hash = password::sha256_hex(&code);
+    let (inv_id, expires_at) = repo::create_team_invitation(
+        state.db.pool(),
+        &team_id,
+        &secret_hash,
+        role,
+        req.hours,
+    )
+    .await?;
+    let invitation = json!({
+        "id": inv_id,
+        "teamId": team_id,
+        "role": if req.role.trim().is_empty() { "editor" } else { req.role.trim() },
+        "expiresAt": expires_at
+    });
+    Ok(ok(json!({ "invitation": invitation, "code": code })))
+}
+
+async fn mgmt_revoke_invitation(
+    State(state): State<AppState>,
+    Path((team_id, invitation_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let revoked = repo::revoke_team_invitation(state.db.pool(), &team_id, &invitation_id).await?;
+    Ok(ok(json!({ "revoked": revoked })))
+}
+
+async fn mgmt_list_groups() -> ApiResult<Value> {
+    Ok(ok(json!({ "groups": [], "members": [] })))
+}
+
+async fn mgmt_get_points(
+    State(state): State<AppState>,
+    Path(team_id): Path<String>,
+) -> ApiResult<Value> {
+    let team = repo::get_team(state.db.pool(), &state.workspace_id, &team_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("团队不存在"))?;
+    let events = repo::list_team_point_events(state.db.pool(), &team_id).await?;
+    Ok(ok(json!({
+        "account": {
+            "teamId": team.id,
+            "balance": team.credit_balance
+        },
+        "events": events
+    })))
+}
+
+async fn mgmt_get_points_usage() -> ApiResult<Value> {
+    Ok(ok(json!([])))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MgmtGrantPointsRequest {
+    amount: i64,
+    #[serde(default)]
+    note: String,
+}
+
+async fn mgmt_grant_points(
+    State(state): State<AppState>,
+    Path(team_id): Path<String>,
+    Json(req): Json<MgmtGrantPointsRequest>,
+) -> ApiResult<Value> {
+    let (team, _) = repo::append_team_credit(
+        state.db.pool(),
+        &state.workspace_id,
+        &team_id,
+        req.amount,
+        &state.workspace_id,
+        req.note,
+    )
+    .await?
+    .ok_or_else(|| AppError::not_found("团队不存在"))?;
+    Ok(ok(json!({
+        "account": {
+            "teamId": team.id,
+            "balance": team.credit_balance
+        }
+    })))
+}
+
+async fn mgmt_adjust_credits_compat(
+    State(state): State<AppState>,
+    Path(team_id): Path<String>,
+    Json(req): Json<AdjustCollabCreditsRequest>,
+) -> ApiResult<Value> {
+    let (team, ledger) = repo::append_team_credit(
+        state.db.pool(),
+        &state.workspace_id,
+        &team_id,
+        req.delta,
+        &state.workspace_id,
+        req.reason,
+    )
+    .await?
+    .ok_or_else(|| AppError::not_found("团队不存在"))?;
+    Ok(ok(json!({ "team": team, "ledger": ledger })))
+}
+
+async fn mgmt_generation_costs() -> ApiResult<Value> {
+    Ok(ok(json!([])))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/team-entry", get(get_team_entry))
+        .route("/teams", get(mgmt_list_teams).post(mgmt_create_team))
+        .route(
+            "/teams/{id}/members",
+            get(mgmt_list_members).post(mgmt_add_member),
+        )
+        .route(
+            "/teams/{id}/members/{member_id}",
+            axum::routing::patch(mgmt_update_member),
+        )
+        .route(
+            "/teams/{id}/invitations",
+            get(mgmt_list_invitations).post(mgmt_create_invitation),
+        )
+        .route(
+            "/teams/{id}/invitations/{invitation_id}",
+            delete(mgmt_revoke_invitation),
+        )
+        .route("/teams/{id}/groups", get(mgmt_list_groups))
+        .route("/teams/{id}/points", get(mgmt_get_points))
+        .route("/teams/{id}/points/usage", get(mgmt_get_points_usage))
+        .route("/teams/{id}/points/grants", post(mgmt_grant_points))
+        .route("/teams/{id}/generation-costs", get(mgmt_generation_costs))
+        .route("/teams/{id}/credits", post(mgmt_adjust_credits_compat))
         .route("/team/register", post(team_account_register))
         .route("/team/account/login", post(team_account_login))
         .route("/team/account/me", get(team_account_me))

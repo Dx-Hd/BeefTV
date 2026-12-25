@@ -73,6 +73,7 @@ pub enum ProtocolEngine {
 pub struct ProtocolPlugin {
     pub manifest: ProtocolPluginManifest,
     pub engine: ProtocolEngine,
+    pub raw_manifest: Option<Value>,
 }
 
 impl ProtocolPlugin {
@@ -364,6 +365,7 @@ impl PluginRegistry {
                 builtin: true,
             },
             engine: ProtocolEngine::QuickJs(BUILTIN_OPENAI_IMAGES_JS.to_string()),
+            raw_manifest: None,
         });
         registry.register(ProtocolPlugin {
             manifest: ProtocolPluginManifest {
@@ -375,6 +377,7 @@ impl PluginRegistry {
                 builtin: true,
             },
             engine: ProtocolEngine::QuickJs(BUILTIN_ASYNC_VIDEO_JS.to_string()),
+            raw_manifest: None,
         });
         registry
     }
@@ -402,6 +405,16 @@ impl PluginRegistry {
         items
     }
 
+    pub fn list_plugins(&self) -> Vec<ProtocolPlugin> {
+        let mut items: Vec<ProtocolPlugin> = self
+            .plugins
+            .read()
+            .map(|guard| guard.values().cloned().collect())
+            .unwrap_or_default();
+        items.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+        items
+    }
+
     pub fn load_from_dir(&self, dir: impl AsRef<Path>) -> usize {
         let Ok(entries) = std::fs::read_dir(dir.as_ref()) else {
             return 0;
@@ -424,6 +437,7 @@ impl PluginRegistry {
                     self.register(ProtocolPlugin {
                         manifest,
                         engine: ProtocolEngine::QuickJs(script),
+                        raw_manifest: serde_json::from_str(&manifest_raw).ok(),
                     });
                     loaded += 1;
                     continue;
@@ -431,6 +445,7 @@ impl PluginRegistry {
             }
 
             if let Ok(providers) = parse_v2_manifest_providers(&manifest_raw) {
+                let parsed_raw = serde_json::from_str::<Value>(&manifest_raw).ok();
                 for (name, version, spec) in providers {
                     let kind = spec.primary_kind();
                     let id = spec.id.clone();
@@ -444,6 +459,7 @@ impl PluginRegistry {
                             builtin: false,
                         },
                         engine: ProtocolEngine::DeclarativeV2(Box::new(spec)),
+                        raw_manifest: parsed_raw.clone(),
                     });
                     loaded += 1;
                 }

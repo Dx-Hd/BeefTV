@@ -262,12 +262,88 @@ async fn delete_canvas_project(
     Ok(ok(DeletedPayload { deleted }))
 }
 
+fn asset_row_to_view(row: &AssetRow) -> serde_json::Value {
+    let mut obj = serde_json::from_str::<serde_json::Value>(&row.payload_json)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("id".to_string(), serde_json::json!(row.id));
+    obj.insert("userId".to_string(), serde_json::json!(row.user_id));
+    obj.insert("kind".to_string(), serde_json::json!(row.kind));
+    obj.insert("category".to_string(), serde_json::json!(row.category));
+    obj.insert("status".to_string(), serde_json::json!(row.status));
+    obj.insert("title".to_string(), serde_json::json!(row.title));
+    if !row.folder_id.is_empty() {
+        obj.insert("folderId".to_string(), serde_json::json!(row.folder_id));
+    }
+    if !row.primary_version_id.is_empty() {
+        obj.insert(
+            "primaryVersionId".to_string(),
+            serde_json::json!(row.primary_version_id),
+        );
+    }
+    obj.insert("createdAt".to_string(), serde_json::json!(row.created_at));
+    obj.insert("updatedAt".to_string(), serde_json::json!(row.updated_at));
+    serde_json::Value::Object(obj)
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchAssetIdsRequest {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
 async fn list_assets(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
-) -> ApiResult<Vec<AssetRow>> {
-    let items = repo::list_assets(state.db.pool(), &state.workspace_id, query.page_size).await?;
-    Ok(ok(items))
+) -> ApiResult<serde_json::Value> {
+    let page_size = query.page_size.clamp(1, 200);
+    let items = repo::list_assets(state.db.pool(), &state.workspace_id, page_size).await?;
+    let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut category_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut folder_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut assets = Vec::with_capacity(items.len());
+    for row in &items {
+        if !row.kind.is_empty() {
+            *kind_counts.entry(row.kind.clone()).or_insert(0) += 1;
+        }
+        if !row.category.is_empty() {
+            *category_counts.entry(row.category.clone()).or_insert(0) += 1;
+        }
+        if !row.folder_id.is_empty() {
+            *folder_counts.entry(row.folder_id.clone()).or_insert(0) += 1;
+        }
+        assets.push(asset_row_to_view(row));
+    }
+    let total = assets.len();
+    Ok(ok(serde_json::json!({
+        "assets": assets,
+        "kindCounts": kind_counts,
+        "categoryCounts": category_counts,
+        "folderCounts": folder_counts,
+        "favoriteTotal": 0,
+        "recentTotal": total,
+        "projectCounts": {},
+        "generatedTotal": 0,
+        "generatedKindCounts": {},
+        "page": 1,
+        "pageSize": page_size,
+        "total": total,
+        "hasMore": false
+    })))
+}
+
+async fn lookup_assets_batch(
+    State(state): State<AppState>,
+    Json(req): Json<BatchAssetIdsRequest>,
+) -> ApiResult<serde_json::Value> {
+    let mut assets = Vec::new();
+    for id in req.ids.into_iter().take(100) {
+        if let Some(row) = repo::get_asset(state.db.pool(), &state.workspace_id, &id).await? {
+            assets.push(asset_row_to_view(&row));
+        }
+    }
+    Ok(ok(serde_json::json!({ "assets": assets })))
 }
 
 async fn get_asset(
@@ -604,6 +680,7 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(delete_canvas_project),
         )
         .route("/assets", get(list_assets).post(create_asset))
+        .route("/assets/batch", post(lookup_assets_batch))
         .route("/assets/{id}", get(get_asset).delete(delete_asset))
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task))
