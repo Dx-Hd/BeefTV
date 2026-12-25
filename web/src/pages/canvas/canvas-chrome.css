@@ -1,0 +1,215 @@
+/* 画布外框与悬浮控件的精致暗面玻璃样式，独立文件避免增大 globals.css 行数。 */
+
+.canvas-topbar.canvas-topbar {
+    z-index: calc(var(--z-node-toolbar) + 5);
+}
+
+.canvas-topbar .canvas-topbar-cluster {
+    border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
+    border-radius: 12px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);
+}
+
+.canvas-main-toolbar {
+    --canvas-rail-width: 56px;
+}
+
+.canvas-rail-dock {
+    display: flex;
+    width: var(--canvas-rail-width);
+    max-height: calc(100dvh - var(--canvas-topbar-h) - 48px);
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
+    border-radius: 16px;
+    padding: 6px 4px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+    backdrop-filter: blur(20px) saturate(140%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%);
+    scrollbar-width: none;
+}
+
+.canvas-rail-dock::-webkit-scrollbar {
+    display: none;
+}
+
+.canvas-rail-btn {
+    display: flex;
+    width: 46px;
+    height: 44px;
+    flex-shrink: 0;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    background: transparent;
+    padding: 2px;
+    color: var(--foreground);
+    opacity: 0.72;
+    cursor: pointer;
+    outline: none;
+    transition:
+        background-color 120ms ease-out,
+        border-color 120ms ease-out,
+        opacity 120ms ease-out;
+}
+
+.canvas-rail-btn:hover:not(:disabled) {
+    background: var(--dock-command-hover, color-mix(in srgb, var(--foreground) 8%, transparent));
+    opacity: 1;
+}
+
+.canvas-rail-btn[data-active="true"],
+.canvas-rail-btn[aria-expanded="true"],
+.canvas-rail-btn[aria-pressed="true"] {
+    background: var(--dock-command-active, color-mix(in srgb, var(--foreground) 14%, transparent));
+    opacity: 1;
+}
+
+.canvas-rail-btn:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 1px;
+}
+
+.canvas-rail-btn:disabled {
+    opacity: 0.32;
+    cursor: not-allowed;
+}
+
+.canvas-rail-btn.is-danger {
+    color: var(--status-error, #ef4444);
+}
+
+.canvas-rail-btn.is-add {
+    border-color: color-mix(in srgb, var(--foreground) 16%, transparent);
+    background: color-mix(in srgb, var(--foreground) 12%, transparent);
+    color: var(--foreground);
+    opacity: 1;
+}
+
+.canvas-rail-btn.is-add:hover:not(:disabled),
+.canvas-rail-btn.is-add[aria-expanded="true"] {
+    border-color: color-mix(in srgb, var(--foreground) 24%, transparent);
+    background: color-mix(in srgb, var(--foreground) 19%, transparent);
+}
+
+.canvas-rail-btn svg {
+    width: 17px;
+    height: 17px;
+    flex-shrink: 0;
+}
+
+.canvas-rail-btn-label {
+    max-width: 100%;
+    overflow: hidden;
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1.15;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.canvas-rail-sep {
+    width: 24px;
+    height: 1px;
+    flex-shrink: 0;
+    margin: 4px 0;
+    background: color-mix(in srgb, var(--foreground) 12%, transparent);
+}
+
+.canvas-node-toolbar [role="toolbar"] {
+    border: 1px solid color-mix(in srgb, var(--foreground) 11%, transparent);
+    border-radius: 12px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+}
+
+.canvas-node-external-header {
+    padding-bottom: 6px;
+}
+
+.canvas-asset-tray-trigger {
+    display: inline-flex;
+    height: 40px;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
+    border-radius: 12px;
+    padding: 0 12px;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    outline: none;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.3);
+    backdrop-filter: blur(20px) saturate(140%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%);
+    transition:
+        background-color 120ms ease-out,
+        border-color 120ms ease-out;
+}
+
+.canvas-asset-tray-trigger:hover {
+    border-color: color-mix(in srgb, var(--foreground) 18%, transparent);
+}
+
+.canvas-asset-tray-trigger:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+}
+
+.canvas-asset-tray-count {
+    display: inline-flex;
+    min-width: 18px;
+    height: 18px;
+    align-items: center;
+    justify-content: center;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--foreground) 12%, transparent);
+    padding: 0 5px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+}
+
+.canvas-zoom-cluster.canvas-floating-dock {
+    height: 40px;
+    align-items: center;
+    border-radius: 12px;
+    padding-bottom: 0;
+}
+
+.canvas-zoom-menu-toggle {
+    display: flex;
+    width: 100%;
+    height: 36px;
+    align-items: center;
+    justify-content: space-between;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    padding: 0 10px;
+    color: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 120ms ease;
+}
+
+.canvas-zoom-menu-toggle:hover,
+.canvas-zoom-menu-toggle:focus-visible {
+    background: color-mix(in srgb, var(--foreground) 8%, transparent);
+    outline: none;
+}
+
+.dark [data-canvas-grid-layer] {
+    opacity: 0.62;
+}

@@ -366,7 +366,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             {!data.metadata?.reusableWorkflow ? <NodeExternalHeader
                 node={data}
                 scale={scale}
-                dimensionLabel={data.type === CanvasNodeType.Audio && data.metadata?.durationMs ? formatAudioTime(data.metadata.durationMs) : null}
+                dimensionLabel={data.type === CanvasNodeType.Audio && data.metadata?.durationMs ? formatAudioTime(data.metadata.durationMs) : (data.type === CanvasNodeType.Image || data.type === CanvasNodeType.Video) && data.metadata?.naturalWidth && data.metadata?.naturalHeight ? `${Math.round(data.metadata.naturalWidth)} × ${Math.round(data.metadata.naturalHeight)}` : null}
                 active={isSelected || isFocusRelated || hovered || Boolean(lodPinned)}
                 editable={!readOnly && !data.metadata?.locked && Boolean(onTitleChange)}
                 editing={isEditingTitle && !readOnly}
@@ -862,15 +862,11 @@ function ConnectionSideRail({ side, scale, theme, visible = false, onPointerDown
     const handleRef = useRef<HTMLSpanElement>(null);
     const [railHovered, setRailHovered] = useState(false);
     const inverseScale = 1 / Math.max(scale, 0.05);
-    const railSize = 80;
-    // Keep the control responsive to zoom, but avoid sub-pixel circles and
-    // strokes at far zoom levels where the plus sign appears visually off-center.
-    const handleSize = Math.max(20, 8 * inverseScale);
-    const restingRailWidth = Math.max(28, Math.ceil(15 + handleSize / 2 + 3));
-    // LibTV centers the visual quick-add icon in an approximately 80px
-    // circular hit zone, then offsets it toward the node edge. Keep that
-    // visual layer separate from the real centered connection anchor.
-    const sideOffset = side === "left" ? 25 : -25;
+    // Keep the quick-add circle visually crisp (~24px on screen) across zoom levels.
+    const handleSize = Math.min(72, Math.max(22, Math.round(24 * inverseScale)));
+    const railSize = Math.min(200, Math.max(80, Math.round(72 * inverseScale)));
+    const restingRailWidth = Math.max(36, Math.ceil(16 * inverseScale + handleSize / 2 + 4));
+    const sideOffset = (side === "left" ? 1 : -1) * Math.round(14 * inverseScale);
 
     const resetHandle = useCallback(() => {
         if (!handleRef.current) return;
@@ -880,7 +876,7 @@ function ConnectionSideRail({ side, scale, theme, visible = false, onPointerDown
     const updateHandle = (event: React.PointerEvent<HTMLButtonElement>) => {
         const bounds = event.currentTarget.getBoundingClientRect();
         const height = Math.max(bounds.height, 1);
-        const followLimit = 30;
+        const followLimit = 28;
         const railScreenWidth = railSize * scale;
         const centerX = side === "left" ? bounds.right - railScreenWidth / 2 : bounds.left + railScreenWidth / 2;
         const deltaX = event.clientX - centerX;

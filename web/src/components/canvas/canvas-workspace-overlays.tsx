@@ -111,10 +111,11 @@ export function CanvasNodePanelOverlay({ node, viewport, containerRef, panelWidt
             liveViewport = nextViewport;
             const nextWidth = resolveNodePanelWidth(node, nextViewport, panelWidth, panelMinWidth, panelMaxWidth, panelWidthScale);
             panel.style.width = `${nextWidth}px`;
+            const effectiveHeight = Math.max(panelHeight, panel.offsetHeight || 0);
             const nodeElement = container.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(node.id)}"]`);
             const position = nodeElement
-                ? getAttachedNodePanelPosition(nodeElement, container, nextWidth, panelHeight, keepBelowNode, avoidBottomDock)
-                : getNodePanelPosition(node, nextViewport, viewportSize, nextWidth, panelHeight, liveDragOffset, keepBelowNode, avoidBottomDock);
+                ? getAttachedNodePanelPosition(nodeElement, container, nextWidth, effectiveHeight, keepBelowNode, avoidBottomDock)
+                : getNodePanelPosition(node, nextViewport, viewportSize, nextWidth, effectiveHeight, liveDragOffset, keepBelowNode, avoidBottomDock);
             panel.style.transform = `translate3d(${position.left}px, ${position.top}px, 0)`;
         };
         update(viewport);
@@ -123,6 +124,7 @@ export function CanvasNodePanelOverlay({ node, viewport, containerRef, panelWidt
             update(liveViewport);
         });
         resizeObserver.observe(container);
+        resizeObserver.observe(panel);
         const unsubscribeViewport = subscribeCanvasGraphicsViewportPreview(container, update);
         const unsubscribeDrag = subscribeCanvasNodeDragPreview(container, (preview) => {
             liveDragOffset = preview?.nodeIds.has(node.id) ? { x: preview.x, y: preview.y } : null;
@@ -271,16 +273,18 @@ function getConnectionMenuPosition(position: Position, viewport: ViewportTransfo
 
 function constrainNodePanelPosition(left: number, top: number, viewportSize: { width: number; height: number }, panelWidth: number, panelHeight: number, preferredTop: number, keepBelowNode = false, avoidBottomDock = false) {
     const gap = 16;
+    const minLeft = avoidBottomDock && viewportSize.width >= 900 ? 78 : gap;
+    const minTop = avoidBottomDock ? 64 : gap;
     // Keep the compact composer below the node on short viewports; LibTV
     // reserves only a small gap above the bottom controls.
     const bottomReserve = avoidBottomDock ? CANVAS_MAIN_DOCK_CLEARANCE : 16;
-    const maxLeft = Math.max(gap, viewportSize.width - panelWidth - gap);
-    const maxTop = Math.max(gap, viewportSize.height - panelHeight - bottomReserve);
+    const maxLeft = Math.max(minLeft, viewportSize.width - panelWidth - gap);
+    const maxTop = Math.max(minTop, viewportSize.height - panelHeight - bottomReserve);
     return {
-        left: clamp(left, gap, maxLeft),
+        left: clamp(left, minLeft, maxLeft),
         top: keepBelowNode
-            ? (avoidBottomDock ? Math.min(top, maxTop) : top)
-            : clamp(top > maxTop ? Math.max(gap, preferredTop - panelHeight - gap) : top, gap, maxTop),
+            ? (avoidBottomDock ? clamp(top, minTop, maxTop) : top)
+            : clamp(top > maxTop ? Math.max(minTop, preferredTop - panelHeight - gap) : top, minTop, maxTop),
     };
 }
 

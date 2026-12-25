@@ -60,7 +60,6 @@ export function CanvasAssetTray({ libraryAssets, canvasImages, showLibrary = tru
     const { bringToFront, zIndex } = useCanvasOverlayLayer("asset-tray", "var(--z-panel)");
     const rootRef = useRef<HTMLDivElement>(null);
     const [open, setOpen] = useState(false);
-    const [desktopDockLabels, setDesktopDockLabels] = useState(() => typeof window !== "undefined" && window.innerWidth >= 1024);
     const [tab, setTab] = useState<TrayTab>(() => showLibrary ? "library" : "canvas");
     const [keyword, setKeyword] = useState("");
     const [trayHeight, setTrayHeight] = useState(() => clampTrayHeight(TRAY_DEFAULT_HEIGHT));
@@ -77,12 +76,6 @@ export function CanvasAssetTray({ libraryAssets, canvasImages, showLibrary = tru
         return [canvasImageTitle(node), node.metadata?.workflowTitle || "", node.metadata?.prompt || ""].join(" ").toLowerCase().includes(query);
     }), [canvasImages, query]);
     const safeTrayHeight = clampTrayHeight(trayHeight);
-
-    useEffect(() => {
-        const updateDockLabels = () => setDesktopDockLabels(window.innerWidth >= 1024);
-        window.addEventListener("resize", updateDockLabels);
-        return () => window.removeEventListener("resize", updateDockLabels);
-    }, []);
     const motionEnabled = !reducedMotion;
 
     const startAssetDrag = (event: DragEvent<HTMLElement>, asset: ImageAsset) => {
@@ -177,12 +170,13 @@ export function CanvasAssetTray({ libraryAssets, canvasImages, showLibrary = tru
         };
     }, [open]);
 
+    const totalCount = (showLibrary ? libraryAssets.length : 0) + canvasImages.length;
     const dockItems: FloatingDockEntry[] = [
         {
             id: "asset-tray-toggle",
-            label: open ? "收起素材空间" : `打开素材空间，共 ${(showLibrary ? libraryAssets.length : 0) + canvasImages.length} 项`,
-            displayLabel: libtvReadonlyDense ? "" : "资产管理",
-            icon: libtvReadonlyDense ? <CircleUserRound /> : <span className="relative"><Images /><span className="absolute -right-1.5 -top-1.5 min-w-3 rounded-full px-0.5 text-center text-[var(--fs-nano)] font-bold leading-3" style={{ background: theme.accent.primary, color: theme.accent.onPrimary }}>{(showLibrary ? libraryAssets.length : 0) + canvasImages.length}</span></span>,
+            label: open ? "收起素材空间" : `打开素材空间，共 ${totalCount} 项`,
+            displayLabel: "",
+            icon: <CircleUserRound />,
             active: open,
             onClick: () => {
                 bringToFront();
@@ -252,20 +246,41 @@ export function CanvasAssetTray({ libraryAssets, canvasImages, showLibrary = tru
                 ) : null}
             </AnimatePresence>
 
-            <FloatingDock
-                items={dockItems}
-                className="canvas-floating-dock canvas-asset-tray-dock"
-                style={{
-                    ...canvasDockStyle(theme),
-                    width: desktopDockLabels ? 92 : 30,
-                    minWidth: desktopDockLabels ? 92 : 30,
-                    flex: "0 0 auto",
-                    ...(desktopDockLabels ? { background: "transparent", borderColor: "transparent", boxShadow: "none" } : {}),
-                }}
-                ariaLabel="素材空间"
-                showLabels={libtvReadonlyDense ? false : desktopDockLabels}
-                embedded={libtvReadonlyDense ? false : desktopDockLabels}
-            />
+            {libtvReadonlyDense ? (
+                <FloatingDock
+                    items={dockItems}
+                    className="canvas-floating-dock canvas-asset-tray-dock"
+                    style={{
+                        ...canvasDockStyle(theme),
+                        width: 30,
+                        minWidth: 30,
+                        flex: "0 0 auto",
+                    }}
+                    ariaLabel="素材空间"
+                    showLabels={false}
+                    embedded={false}
+                />
+            ) : (
+                <button
+                    type="button"
+                    className="canvas-asset-tray-trigger"
+                    aria-label={open ? "收起素材空间" : `打开素材空间，共 ${totalCount} 项`}
+                    aria-expanded={open}
+                    style={{
+                        background: theme.toolbar.panel,
+                        borderColor: open ? theme.node.activeStroke : theme.toolbar.border,
+                        color: theme.node.text,
+                    }}
+                    onClick={() => {
+                        bringToFront();
+                        setOpen((value) => !value);
+                    }}
+                >
+                    <Images className="size-4 shrink-0" aria-hidden="true" />
+                    <span className="hidden sm:inline">资产</span>
+                    {totalCount > 0 ? <span className="canvas-asset-tray-count">{totalCount}</span> : null}
+                </button>
+            )}
         </div>
     );
 }

@@ -247,7 +247,7 @@ export function CanvasNodePromptPanel({ projectId, node, isRunning, onPromptChan
     } as CSSProperties;
     const controlSurface = "var(--canvas-composer-control-surface)";
     const defaultPromptBounds = promptEditorBounds(false, activeReferenceCount > 0, promptFontSize);
-    const videoPromptMinHeight = 140 + (activeReferenceCount ? PROMPT_REFERENCE_SHELF_HEIGHT : 0);
+    const videoPromptMinHeight = 84 + (activeReferenceCount ? PROMPT_REFERENCE_SHELF_HEIGHT : 0);
     const promptBounds = mode === "video" ? { min: Math.max(defaultPromptBounds.min, videoPromptMinHeight), max: Math.max(defaultPromptBounds.max, videoPromptMinHeight) } : defaultPromptBounds;
     const expandedPromptBounds = promptEditorBounds(true, activeReferenceCount > 0, expandedFontSize);
     const composerHeight = clampPromptHeight(manualPromptHeight ?? promptContentHeight + (activeReferenceCount ? PROMPT_REFERENCE_SHELF_HEIGHT : 0), promptBounds);

@@ -2,7 +2,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { Hand, Layers3, MousePointer2, ScanFace } from "lucide-react";
 
-import { FloatingDock, type FloatingDockCommand, type FloatingDockEntry } from "@/components/ui/aceternity/floating-dock";
+import type { FloatingDockCommand, FloatingDockEntry } from "@/components/ui/aceternity/floating-dock";
 import { SpotlightSurface } from "@/components/ui/aceternity/spotlight-surface";
 import { useCanvasOverlayLayer } from "@/components/canvas/canvas-overlay-layer";
 import { CanvasCreateMenu, type CanvasCreateCommand } from "@/components/canvas/canvas-create-menu";
@@ -18,10 +18,27 @@ import { canvasThemes, type CanvasBackgroundMode, type CanvasTheme } from "@/lib
 import { defaultToolbarPrefs, readToolbarPrefs, resolveToolbarEntries, type ToolContext, type ToolbarHandlers, type ToolbarPrefs } from "@/lib/canvas/tool-registry";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import type { CanvasNodeTypeId, CanvasToolMode, CanvasWorkspaceMode } from "@/types/canvas";
-import { CanvasNodeType } from "@/types/canvas";
 
-/** dx 左侧竖排把最常用的建节点动作直接暴露成按钮，其余类型仍走「添加节点」浮层。 */
-const RAIL_CREATE_IDS: string[] = [CanvasNodeType.Video, CanvasNodeType.Image, CanvasNodeType.Text, CanvasNodeType.Script, CanvasNodeType.Audio, "folder"];
+const RAIL_RESOURCE_IDS = new Set(["tool-assets", "tool-generation-history", "tool-portrait-studio", "tool-libtv-director"]);
+
+function railShortLabel(command: FloatingDockCommand, canvasTool: CanvasToolMode): string {
+    switch (command.id) {
+        case "tool-add": return "添加";
+        case "tool-canvas-mode-trigger": return canvasTool === "move" ? "抓手" : "选择";
+        case "tool-assets": return "资产";
+        case "tool-generation-history": return "历史";
+        case "tool-appearance": return "外观";
+        case "tool-shortcuts": return "快捷键";
+        case "tool-portrait-studio": return "造型";
+        case "tool-libtv-director": return "导演";
+        case "tool-undo": return "撤销";
+        case "tool-redo": return "重做";
+        case "tool-settings": return "设置";
+        case "tool-delete": return "删除";
+        case "tool-clear": return "清空";
+        default: return (command.displayLabel || command.label).slice(0, 2);
+    }
+}
 
 export function CanvasToolbar({
     selectedCount,
@@ -286,37 +303,20 @@ export function CanvasToolbar({
                 setShortcutsOpen((value) => !value);
             },
         } : item);
-    // 中央空白起点与左侧竖排共用同一份命令解析，避免素材类型和插件节点逐渐分叉。
+    // 中央空白起点与左侧添加菜单共用同一份命令解析，避免素材类型和插件节点分叉。
     const createCommands = useCanvasCreateCommands(ctx, runAddAction);
-    const railCreateItems: FloatingDockEntry[] = RAIL_CREATE_IDS.flatMap((id) => {
-        const command = createCommands.find((item) => item.id === id);
-        if (!command) return [];
-        return [{
-            kind: "command",
-            id: `rail-create-${command.id}`,
-            label: command.disabledReason ? `${command.label}（${command.disabledReason}）` : command.label,
-            icon: command.icon,
-            disabled: Boolean(command.disabledReason),
-            onClick: command.onClick,
-        }];
-    });
-
-    // 竖排顺序对齐 dx：当前工具 → 建节点 → 资源/视图。注册表里被用户隐藏或排序的
-    // 命令仍然按 prefs 生效，这里只决定分组落位。
-    const modeEntry = mainItemsWithCanvasMode.find((item) => item.id === "tool-canvas-mode-trigger");
-    const addEntry = mainItemsWithCanvasMode.find((item) => item.id === "tool-add");
-    const utilityEntries = trimSeparators(mainItemsWithCanvasMode.filter((item) => item.id !== "tool-add" && item.id !== "tool-canvas-mode-trigger"));
-    const chromeEntries: FloatingDockEntry[] = libtvChrome ? [
+    const addEntry = mainItemsWithCanvasMode.find((item): item is FloatingDockCommand => item.kind !== "separator" && item.id === "tool-add");
+    const modeEntry = mainItemsWithCanvasMode.find((item): item is FloatingDockCommand => item.kind !== "separator" && item.id === "tool-canvas-mode-trigger");
+    const otherCommands = mainItemsWithCanvasMode.filter((item): item is FloatingDockCommand => item.kind === "command" || item.kind === undefined).filter((item) => item.id !== "tool-add" && item.id !== "tool-canvas-mode-trigger");
+    const chromeEntries: FloatingDockCommand[] = libtvChrome ? [
         ...(mainItemsWithCanvasMode.some((item) => item.id === "tool-portrait-studio") ? [] : [{ kind: "command" as const, id: "tool-portrait-studio", label: "人像造型室", icon: <ScanFace />, onClick: onOpenProjectCharacters }]),
-        { kind: "command", id: "tool-libtv-director", label: "TV Director", icon: <Layers3 />, onClick: onOpenDirector },
+        { kind: "command" as const, id: "tool-libtv-director", label: "TV Director", icon: <Layers3 />, onClick: onOpenDirector },
     ] : [];
-    const tailEntries = [...utilityEntries, ...chromeEntries];
-    const items: FloatingDockEntry[] = [
-        ...(modeEntry ? [modeEntry, { kind: "separator" as const, id: "sep-rail-mode" }] : []),
-        ...(addEntry ? [addEntry] : []),
-        ...railCreateItems,
-        ...(tailEntries.length ? [{ kind: "separator" as const, id: "sep-rail-utility" }, ...tailEntries] : []),
-    ];
+    const primaryGroup = [addEntry, modeEntry].filter((item): item is FloatingDockCommand => Boolean(item));
+    const resourceGroup = [...otherCommands.filter((item) => RAIL_RESOURCE_IDS.has(item.id)), ...chromeEntries];
+    const utilityGroup = otherCommands.filter((item) => !RAIL_RESOURCE_IDS.has(item.id));
+    const groups = [primaryGroup, resourceGroup, utilityGroup].filter((group) => group.length > 0);
+    const items: FloatingDockEntry[] = groups.flatMap((group, index) => index === 0 ? group : [{ kind: "separator" as const, id: `sep-rail-${index}` }, ...group]);
 
     return (
         <div ref={rootRef} data-onboarding="canvas-tools" data-canvas-no-zoom className="canvas-main-toolbar canvas-create-rail pointer-events-none absolute left-[var(--canvas-inset-x)] top-1/2 flex -translate-y-1/2 flex-col items-start" style={{ zIndex }} onPointerDownCapture={bringToFront} onFocusCapture={bringToFront}>
@@ -350,33 +350,43 @@ export function CanvasToolbar({
                 </div>
             ) : null}
 
-            <FloatingDock
+            <div
                 ref={dockRef}
-                items={items}
-                size="libtv"
-                orientation="vertical"
-                className="canvas-floating-dock libtv-main-dock pointer-events-auto"
+                role="toolbar"
+                aria-label="画布工具"
+                aria-orientation="vertical"
+                data-orientation="vertical"
+                className="canvas-rail-dock pointer-events-auto"
                 style={{ ...canvasDockStyle(theme), background: theme.toolbar.panel, borderColor: theme.toolbar.border }}
-            />
+            >
+                {items.map((entry) => {
+                    if (entry.kind === "separator") return <span key={entry.id} aria-hidden className="canvas-rail-sep" />;
+                    if (entry.kind === "switch") return null;
+                    const isAdd = entry.id === "tool-add";
+                    const shortLabel = railShortLabel(entry, canvasTool);
+                    return (
+                        <button
+                            key={entry.id}
+                            type="button"
+                            className={`canvas-rail-btn${isAdd ? " is-add" : ""}${entry.danger ? " is-danger" : ""}`}
+                            aria-label={entry.label}
+                            title={entry.label}
+                            aria-expanded={entry.expands ? Boolean(entry.active) : undefined}
+                            aria-pressed={entry.expands ? undefined : Boolean(entry.active)}
+                            data-active={entry.active ? "true" : undefined}
+                            disabled={entry.disabled}
+                            onClick={entry.onClick}
+                        >
+                            {entry.icon}
+                            <span className="canvas-rail-btn-label">{shortLabel}</span>
+                        </button>
+                    );
+                })}
+            </div>
 
             <ToolbarSettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} toolbar="main" />
         </div>
     );
-}
-
-/** 去掉首尾与连续分隔线——竖排重新分组后原来的分类边界会留下空隔断。 */
-function trimSeparators(entries: FloatingDockEntry[]): FloatingDockEntry[] {
-    const result: FloatingDockEntry[] = [];
-    for (const entry of entries) {
-        if (entry.kind === "separator") {
-            if (!result.length || result[result.length - 1].kind === "separator") continue;
-            result.push(entry);
-            continue;
-        }
-        result.push(entry);
-    }
-    while (result.length && result[result.length - 1].kind === "separator") result.pop();
-    return result;
 }
 
 export function createCanvasModeDockCommand(

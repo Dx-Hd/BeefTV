@@ -1,3 +1,4 @@
+import "./canvas-chrome.css";
 import { localAssetToInsertPayload } from "@/components/canvas/asset-picker-modal";
 import { CanvasAssistantSidebar } from "./canvas-assistant-sidebar";
 import { useCanvasAssistantContinuation } from "./use-canvas-assistant-continuation";
@@ -1710,10 +1711,8 @@ function InfiniteCanvasPage() {
                                 containerRef={containerRef}
                                 panelHeight={dialogNode.type === CanvasNodeType.Text ? 148 : dialogNode.type === CanvasNodeType.Video ? 238 : undefined}
                                 allowOverflow={dialogNode.type !== CanvasNodeType.Config}
-                                // Media composers follow the LibTV layout: keep the prompt
-                                // panel attached below the node instead of flipping above it
-                                // when the node is near the bottom of the canvas.
                                 keepBelowNode={dialogNode.type === CanvasNodeType.Image || dialogNode.type === CanvasNodeType.Video || dialogNode.type === CanvasNodeType.Audio}
+                                avoidBottomDock={dialogNode.type === CanvasNodeType.Image || dialogNode.type === CanvasNodeType.Video || dialogNode.type === CanvasNodeType.Audio}
                                 dragOffset={dragPreview?.nodeIds.has(dialogNode.id) ? { x: dragPreview.x, y: dragPreview.y } : null}
                                 isDragging={isNodeDragging && Boolean(dragPreview?.nodeIds.has(dialogNode.id))}
                             >

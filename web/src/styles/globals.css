@@ -8839,8 +8839,8 @@ html:not(.dark) .creation-studio-control:hover,
     }
 
     .canvas-node-external-header:is([data-expanded="true"], :hover, :focus-within) .canvas-node-title-text {
-        white-space: normal;
-        overflow-wrap: anywhere;
+        white-space: nowrap;
+        overflow: hidden; text-overflow: ellipsis;
     }
 
     .canvas-node-external-header:is([data-expanded="true"], :hover, :focus-within) .canvas-node-title-edit-icon {

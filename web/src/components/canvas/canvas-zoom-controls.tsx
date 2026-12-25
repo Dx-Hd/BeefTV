@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { Focus, Grid3X3, LayoutTemplate, Link2, Map, Minus, Plus } from "lucide-react";
+import { Check, ChevronDown, Grid3X3, LayoutGrid, Link2, Map, Minus, Plus, Scan } from "lucide-react";
 
 import { FloatingDock, type FloatingDockEntry } from "@/components/ui/aceternity/floating-dock";
 import { aceternityMotion } from "@/lib/aceternity-motion";
@@ -119,8 +119,8 @@ export function CanvasZoomControls({ scale, onScaleChange, onFitContent, onAutoA
         setPrecisionOpen(false);
     }
 
-    // dx 左下缩放簇：− / % / + 为一组，视图动作（适配、排版、小地图）为一组，
-    // 画布开关（连线、吸附）单独一组，避免百分比按钮被挤到末尾找不到。
+    // 左下缩放簇：− / % / + 为一组，视图动作（适配、排版、小地图、连线）为一组；
+    // 低频的网格吸附收进百分比菜单底部，减少外部胶囊的视觉拥挤。
     const items: FloatingDockEntry[] = [
         { id: "zoom-out", label: "缩小画布", icon: <Minus />, onClick: () => commitScale(liveScaleRef.current - ZOOM_STEP) },
         {
@@ -129,18 +129,16 @@ export function CanvasZoomControls({ scale, onScaleChange, onFitContent, onAutoA
             wide: true,
             quiet: true,
             expands: true,
-            icon: <span className="inline-flex h-full items-center justify-center whitespace-nowrap text-[12px] font-medium leading-none tabular-nums"><span ref={dockLabelRef}>{Math.round(scale * 100)}</span><span className="ml-px text-[10px] font-normal leading-none opacity-50">%</span></span>,
+            icon: <span className="inline-flex h-full items-center justify-center whitespace-nowrap text-[12px] font-medium leading-none tabular-nums"><span ref={dockLabelRef}>{Math.round(scale * 100)}</span><span className="ml-px text-[10px] font-normal leading-none opacity-50">%</span><ChevronDown className="ml-0.5 size-3 shrink-0 opacity-60" aria-hidden="true" /></span>,
             active: precisionOpen,
             onClick: () => setPrecisionOpen((value) => !value),
         },
         { id: "zoom-in", label: "放大画布", icon: <Plus />, onClick: () => commitScale(liveScaleRef.current + ZOOM_STEP) },
         { kind: "separator", id: "sep-zoom-view" },
-        { id: "zoom-fit", label: "适合屏幕", icon: <Focus />, onClick: onFitContent },
-        ...(onAutoArrange ? [{ id: "zoom-auto-arrange", label: "自动整理节点", icon: <LayoutTemplate />, onClick: onAutoArrange }] : []),
+        { id: "zoom-fit", label: "适合屏幕", icon: <Scan />, onClick: onFitContent },
+        ...(onAutoArrange ? [{ id: "zoom-auto-arrange", label: "自动整理节点", icon: <LayoutGrid />, onClick: onAutoArrange }] : []),
         { id: "zoom-minimap", label: "切换小地图", icon: <Map />, active: isMiniMapOpen, onClick: onToggleMiniMap },
-        { kind: "separator", id: "sep-zoom-toggles" },
         { id: "zoom-connections", label: showConnections ? "隐藏节点连线" : "显示节点连线", icon: <Link2 />, active: showConnections, onClick: onToggleConnections },
-        { id: "zoom-snap-grid", label: "网格吸附", icon: <Grid3X3 />, active: snapToGrid, onClick: () => onSnapToGridChange(!snapToGrid) },
     ];
 
     return (
@@ -204,6 +202,21 @@ export function CanvasZoomControls({ scale, onScaleChange, onFitContent, onAutoA
                                 </button>
                             ))}
                         </div>
+
+                        <div className="canvas-zoom-menu-divider" />
+
+                        <button
+                            type="button"
+                            className="canvas-zoom-menu-toggle"
+                            aria-pressed={snapToGrid}
+                            onClick={() => onSnapToGridChange(!snapToGrid)}
+                        >
+                            <span className="inline-flex items-center gap-2">
+                                <Grid3X3 className="size-3.5 opacity-75" aria-hidden="true" />
+                                <span>网格吸附</span>
+                            </span>
+                            {snapToGrid ? <Check className="size-3.5" aria-hidden="true" /> : null}
+                        </button>
                     </motion.div>
                 ) : null}
             </AnimatePresence>
