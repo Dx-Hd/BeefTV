@@ -295,6 +295,12 @@ pub fn object_endpoint_url(cfg: &ReferenceStorageConfig, key: &str) -> Result<Ur
         base.set_host(Some(&new_host))
             .map_err(|_| R2Error::InvalidConfig("构造虚拟主机域名失败".to_string()))?;
         format!("/{clean_key}")
+    } else if base_path.eq_ignore_ascii_case(&format!("/{}", cfg.bucket))
+        || base_path
+            .to_ascii_lowercase()
+            .ends_with(&format!("/{}", cfg.bucket.to_ascii_lowercase()))
+    {
+        format!("{base_path}/{clean_key}")
     } else {
         format!("{base_path}/{}/{clean_key}", cfg.bucket)
     };
@@ -571,6 +577,31 @@ mod tests {
         assert!(url.contains("X-Amz-Signature="));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn object_endpoint_url_deduplicates_bucket_path_suffix() {
+        let base_cfg = ReferenceStorageConfig {
+            enabled: true,
+            endpoint: "https://acct.r2.cloudflarestorage.com".into(),
+            bucket: "my-bucket".into(),
+            region: "auto".into(),
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            public_base_url: String::new(),
+        };
+        let suffix_cfg = ReferenceStorageConfig {
+            endpoint: "https://acct.r2.cloudflarestorage.com/my-bucket".into(),
+            ..base_cfg.clone()
+        };
+        assert_eq!(
+            object_endpoint_url(&base_cfg, "beeftv/test.png").unwrap().as_str(),
+            "https://acct.r2.cloudflarestorage.com/my-bucket/beeftv/test.png"
+        );
+        assert_eq!(
+            object_endpoint_url(&suffix_cfg, "beeftv/test.png").unwrap().as_str(),
+            "https://acct.r2.cloudflarestorage.com/my-bucket/beeftv/test.png"
+        );
     }
 
     #[tokio::test]

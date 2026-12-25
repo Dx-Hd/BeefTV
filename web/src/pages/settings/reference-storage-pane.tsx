@@ -120,7 +120,7 @@ export function ReferenceStoragePane() {
             {testResult && <Alert showIcon type={testResult.success ? "success" : "error"} title={testResult.success ? "存储测试通过" : "存储测试未通过"} description={testResult.detail} />}
             <div className="flex flex-wrap gap-3">
                 <Button onClick={() => void save()} loading={busy} disabled={loading}>保存对象存储配置</Button>
-                {transport.test && <Button onClick={() => void save(true)} loading={busy} disabled={loading || !config.enabled}>保存并测试上传</Button>}
+                {transport.test && <Button onClick={() => void save(true)} loading={busy} disabled={loading || !config.enabled} title={!config.enabled ? "请先开启上方「生成时上传需要公网地址的参考素材」开关" : undefined}>保存并测试上传</Button>}
             </div>
             <p className="text-sm leading-6 text-foreground/60">私有桶使用一小时有效的签名下载链接。连接测试会复用一张小图片，只需上传和读取权限。配置公开分发地址时，测试结束会删除测试图片。</p>
         </section>
