@@ -59,22 +59,23 @@ sudo chmod 750 /opt/beeftv/data
    sudo systemctl enable --now beeftv-rs
    sudo systemctl status beeftv-rs
    ```
-4. 配置 Caddy 自动 HTTPS：
+4. 配置 Caddy 自动 HTTPS（`beeftv-server` 已原生处理 `/team` 登录入口与前端 SPA 深链鉴权跳转，无需在 Caddy 写额外路径改写）：
    ```bash
    sudo cp /opt/beeftv/deploy/Caddyfile /etc/caddy/Caddyfile
    sudo sed -i 's|canvas.example.com|canvas.你的域名.com|g' /etc/caddy/Caddyfile
    sudo caddy validate --config /etc/caddy/Caddyfile
    sudo systemctl reload caddy
    ```
-   （如果你 VPS 上已有 Nginx，改用 `/opt/beeftv/deploy/nginx-beeftv-rs.conf`。）
-5. 防火墙只放行 `22`（SSH）、`80`、`443`，**严禁开放 `8080`**。
+   - **`:443` 端口共存可选方案（`:8443` HTTPS）**：若宿主机 `:443` 已被其他服务占用，可取消 `/etc/caddy/Caddyfile` 顶部的全局配置注释（`http_port 80`、`https_port 8443`、`auto_https disable_redirects`）及站点内的 `tls { issuer acme { disable_tlsalpn_challenge } }`，将站点地址改为 `canvas.example.com:8443`（无独立域名时也可用 `<IP-dashed>.sslip.io:8443`），并同步将 `beeftv-rs.service` 中的 `CANVAS_CORS_ORIGINS` 设为 `https://canvas.example.com:8443`（或 `https://<IP-dashed>.sslip.io:8443`）。
+   - 如果 VPS 上已有 Nginx，也可改用 `/opt/beeftv/deploy/nginx-beeftv-rs.conf`。
+5. 防火墙只放行 `22`（SSH）、`80`、`443`（若采用 `:8443` 共存方案则放行 `8443`），**严禁对公网开放 `8080`**。
 
 ---
 
-## 4. 首次初始化、小团队入组与 Cloudflare R2 配置
+## 4. 首次初始化（`/team` 首管理员注册）、小团队入组与 Cloudflare R2 配置
 
-1. 浏览器打开 `https://canvas.你的域名.com`，注册**第 1 个账号**（自动成为最高管理员 `isSuperAdmin: true`）。
-2. 此后陌生访客再调用 `POST /api/team/register` 会直接返回 `403 Forbidden`。
+1. 浏览器打开 `https://canvas.example.com`（或 `https://<IP-dashed>.sslip.io:8443`）：未登录访问 `/` 或 `/projects` 等任意前端深链时，`beeftv-server` 会自动 `303 See Other` 跳转到 `/team` 团队认证页。在 `/team` 页面注册**第 1 个账号**（调用 `POST /api/team/register`，自动成为最高管理员 `isSuperAdmin: true` 并签发登录会话）。
+2. 首管理员创建完成后，公开注册立即自动锁定：此后任何未授权访客调用 `POST /api/team/register` 均直接返回 `403 Forbidden`。
 3. 最高管理员开通小团队账号并邀请入组：
    - 调用 `POST /api/team/account/system-permissions/users`（或管理后台「开通成员账号」）创建成员账号与初始密码（≥8 位）；
    - 创建团队后调用 `POST /api/team/teams/{id}/invites` 生成 24 小时一次性邀请码；

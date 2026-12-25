@@ -1,5 +1,22 @@
+# Optional: when port 443 is already used by another service on the same host,
+# listen on :8443 for HTTPS (ACME HTTP-01 still uses :80), replace the site
+# address below with `canvas.example.com:8443` (or `<IP-dashed>.sslip.io:8443`),
+# and uncomment the `tls` block inside the site definition:
+# {
+#     http_port 80
+#     https_port 8443
+#     auto_https disable_redirects
+# }
+
 # Replace canvas.example.com with your real domain pointed to your US VPS IP.
 canvas.example.com {
+    # Uncomment when using `https_port 8443` so ACME uses HTTP-01 on :80 instead of TLS-ALPN-01 on :443:
+    # tls {
+    #     issuer acme {
+    #         disable_tlsalpn_challenge
+    #     }
+    # }
+
     encode zstd gzip
 
     request_body {
@@ -10,15 +27,6 @@ canvas.example.com {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Content-Type-Options "nosniff"
         X-Frame-Options "SAMEORIGIN"
-    }
-
-    @team_entry {
-        method GET HEAD
-        path /team
-    }
-    handle @team_entry {
-        rewrite * /team.html
-        reverse_proxy 127.0.0.1:8080
     }
 
     @sse {

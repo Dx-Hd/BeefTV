@@ -431,6 +431,7 @@ dependencies = [
  "axum",
  "beeftv-agent",
  "beeftv-api",
+ "beeftv-core",
  "beeftv-db",
  "beeftv-media",
  "beeftv-ops",
@@ -439,9 +440,11 @@ dependencies = [
  "beeftv-web",
  "clap",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
