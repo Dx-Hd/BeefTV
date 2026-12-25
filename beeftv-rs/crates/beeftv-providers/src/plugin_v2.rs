@@ -441,6 +441,92 @@ fn parse_json_bool(val: &Value) -> Option<bool> {
     }
 }
 
+fn normalize_reference_media_array(items: &[Value]) -> Value {
+    let mut normalized = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            Value::Object(map) => {
+                let mut obj = map.clone();
+                let resolved_val = ["value", "url", "dataUrl"]
+                    .iter()
+                    .find_map(|k| {
+                        obj.get(*k)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    });
+                if let Some(ref val) = resolved_val {
+                    if obj
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        obj.insert("value".to_string(), json!(val));
+                    }
+                    if obj
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        obj.insert("url".to_string(), json!(val));
+                    }
+                }
+                if obj
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                    && let Some(mime) = obj
+                        .get("mime_type")
+                        .or_else(|| obj.get("type"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                {
+                    obj.insert("mimeType".to_string(), json!(mime));
+                }
+                if obj
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                    && let Some(fname) = obj
+                        .get("fileName")
+                        .or_else(|| obj.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                {
+                    obj.insert("filename".to_string(), json!(fname));
+                }
+                if obj
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    obj.insert("role".to_string(), json!("reference"));
+                }
+                obj.entry("order".to_string()).or_insert_with(|| json!(idx));
+                normalized.push(Value::Object(obj));
+            }
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    normalized.push(json!({
+                        "value": trimmed,
+                        "url": trimmed,
+                        "role": "reference",
+                        "order": idx,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    Value::Array(normalized)
+}
+
 fn project_frontend_config_into_request(request: &mut Map<String, Value>, input_obj: &Map<String, Value>) {
     if let Some(cfg) = input_obj.get("config").and_then(Value::as_object) {
         if !request.contains_key("duration")
@@ -528,17 +614,17 @@ fn project_frontend_config_into_request(request: &mut Map<String, Value>, input_
     if !request.contains_key("images")
         && let Some(arr) = input_obj.get("referenceImages").and_then(Value::as_array)
     {
-        request.insert("images".to_string(), Value::Array(arr.clone()));
+        request.insert("images".to_string(), normalize_reference_media_array(arr));
     }
     if !request.contains_key("videos")
         && let Some(arr) = input_obj.get("referenceVideos").and_then(Value::as_array)
     {
-        request.insert("videos".to_string(), Value::Array(arr.clone()));
+        request.insert("videos".to_string(), normalize_reference_media_array(arr));
     }
     if !request.contains_key("audios")
         && let Some(arr) = input_obj.get("referenceAudios").and_then(Value::as_array)
     {
-        request.insert("audios".to_string(), Value::Array(arr.clone()));
+        request.insert("audios".to_string(), normalize_reference_media_array(arr));
     }
 }
 
@@ -1867,5 +1953,40 @@ mod tests {
         .unwrap();
         assert_eq!(result_req.method, "GET");
         assert_eq!(result_req.path, "/v1/videos/vid-999/content");
+    }
+
+    #[test]
+    fn newapi_video_references_projects_frontend_reference_images_into_json_urls() {
+        let raw = std::fs::read_to_string(
+            "../../../plugin-packages/newapi-video-references/manifest.json",
+        )
+        .expect("newapi-video-references manifest should exist");
+        let parsed = parse_v2_manifest_providers(&raw).unwrap();
+        let (_, _, spec) = &parsed[0];
+        assert_eq!(spec.id, "newapi-video-references");
+
+        let submit_req = build_v2_submit_request(
+            spec,
+            &json!({
+                "kind": "video",
+                "model": "seedance-2.0-standard-multi",
+                "prompt": "Animate both images",
+                "input": {
+                    "mode": "video",
+                    "referenceImages": [
+                        { "id": "img-1", "name": "a.png", "type": "image/png", "url": "https://example.org/a.png" },
+                        { "id": "img-2", "name": "b.png", "type": "image/png", "url": "https://example.org/b.png" }
+                    ],
+                    "referenceVideos": [],
+                    "referenceAudios": []
+                }
+            }),
+        )
+        .unwrap();
+        let body = submit_req.body.unwrap();
+        assert_eq!(
+            body["images"],
+            json!(["https://example.org/a.png", "https://example.org/b.png"])
+        );
     }
 }

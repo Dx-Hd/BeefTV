@@ -1997,3 +1997,255 @@ async fn frontend_canvas_video_and_text_tasks_call_real_upstream_and_encrypt_key
     worker.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn resources_multipart_upload_envelope_and_r2_proxy() {
+    use axum::{
+        body::Bytes,
+        extract::Path as AxumPath,
+        http::HeaderMap,
+        response::IntoResponse,
+        routing::put,
+        Router,
+    };
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    let s3_store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let s3_put = Arc::clone(&s3_store);
+    let s3_get = Arc::clone(&s3_store);
+    let s3_del = Arc::clone(&s3_store);
+
+    let mock_router = Router::new().route(
+        "/{bucket}/{*key}",
+        put(
+            move |AxumPath((bucket, key)): AxumPath<(String, String)>, body: Bytes| {
+                let st = Arc::clone(&s3_put);
+                async move {
+                    st.lock()
+                        .unwrap()
+                        .insert(format!("{bucket}/{key}"), body.to_vec());
+                    StatusCode::OK
+                }
+            },
+        )
+        .get(
+            move |AxumPath((bucket, key)): AxumPath<(String, String)>, headers: HeaderMap| {
+                let st = Arc::clone(&s3_get);
+                async move {
+                    let Some(data) = st.lock().unwrap().get(&format!("{bucket}/{key}")).cloned()
+                    else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+                        && range == "bytes=0-3"
+                    {
+                        let slice = data[..data.len().min(4)].to_vec();
+                        return (
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                                (
+                                    header::CONTENT_RANGE,
+                                    format!("bytes 0-{}/{}", slice.len() - 1, data.len()),
+                                ),
+                            ],
+                            slice,
+                        )
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "image/png")],
+                        data,
+                    )
+                        .into_response()
+                }
+            },
+        )
+        .delete(
+            move |AxumPath((bucket, key)): AxumPath<(String, String)>| {
+                let st = Arc::clone(&s3_del);
+                async move {
+                    st.lock().unwrap().remove(&format!("{bucket}/{key}"));
+                    StatusCode::NO_CONTENT
+                }
+            },
+        ),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_base = format!("http://{mock_addr}");
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("beeftv-api-res-proxy-{}", Uuid::new_v4()));
+    let db = Database::open(&DbConfig::from_data_dir(&dir)).await.unwrap();
+    db.ensure_core_tables().await.unwrap();
+    let ws = repo::ensure_default_workspace(db.pool()).await.unwrap();
+
+    let text_replay = TextReplayHub::new();
+    let storage = LocalResourceStore::from_data_dir(&dir);
+    let plugin_registry = PluginRegistry::with_builtins();
+    let worker = spawn_task_worker(
+        db.clone(),
+        text_replay.clone(),
+        storage.clone(),
+        plugin_registry.clone(),
+        1,
+    );
+    let ops = WorkspaceOps::new(db.clone(), ws.id.clone(), Some(worker.clone()));
+    let agent = AgentRuntime::new(ops);
+    let app = build_router(AppState {
+        db: db.clone(),
+        workspace_id: ws.id.clone(),
+        text_replay,
+        storage,
+        plugin_registry,
+        worker: worker.clone(),
+        agent,
+        security: SecurityConfig::default(),
+        rate_limiter: RateLimiter::new(),
+    });
+
+    let r2_save = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/settings/reference-storage")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "endpoint": mock_base,
+                        "bucket": "beeftv-proxy-test",
+                        "region": "auto",
+                        "accessKeyId": "r2-ak",
+                        "secretAccessKey": "r2-sk",
+                        "publicBaseURL": ""
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2_save.status(), StatusCode::OK);
+
+    // Put metadata text fields BEFORE the file part to guard against field-order regressions.
+    let file_bytes: Vec<u8> = b"PNG-BYTES-FOR-PROXY-CHECK".to_vec();
+    let boundary = "----beeftv-test-boundary";
+    let mut body = Vec::new();
+    for (name, val) in [("kind", "image"), ("width", "640"), ("height", "360")] {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"ref.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&file_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let upload_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/resources")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+    let upload_json = read_json(upload_resp).await;
+    let res_obj = &upload_json["data"]["resource"];
+    let res_id = res_obj["id"].as_str().expect("resource id").to_string();
+    assert_eq!(res_obj["width"], 640);
+    assert_eq!(res_obj["height"], 360);
+    assert_eq!(res_obj["provider"], "s3");
+
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/resources/{res_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_json = read_json(get_resp).await;
+    assert_eq!(get_json["data"]["resource"]["id"], res_id);
+
+    // proxy=1 streams bytes directly with 200 OK instead of 302 redirect.
+    let proxy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/resources/{res_id}/file?proxy=1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxy_resp.status(), StatusCode::OK);
+    let proxy_bytes = axum::body::to_bytes(proxy_resp.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&proxy_bytes[..], &file_bytes[..]);
+
+    // proxy=1 forwards Range header and preserves 206 Partial Content.
+    let range_proxy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/resources/{res_id}/file?proxy=1"))
+                .header(header::RANGE, "bytes=0-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(range_proxy_resp.status(), StatusCode::PARTIAL_CONTENT);
+    let range_proxy_bytes = axum::body::to_bytes(range_proxy_resp.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&range_proxy_bytes[..], &file_bytes[..4]);
+
+    // Without proxy=1, R2 resources continue redirecting with 302 Found.
+    let redir_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/resources/{res_id}/content"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redir_resp.status(), StatusCode::FOUND);
+
+    mock_task.abort();
+    worker.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

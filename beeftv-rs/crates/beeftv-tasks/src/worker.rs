@@ -508,11 +508,26 @@ async fn hydrate_reference_media_urls(
             continue;
         };
         for item in items.iter_mut() {
-            let has_http_url = item
+            if let Some(existing_url) = item
                 .get("url")
                 .and_then(Value::as_str)
-                .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("data:"));
-            if has_http_url {
+                .map(str::trim)
+                .filter(|u| {
+                    u.starts_with("http://")
+                        || u.starts_with("https://")
+                        || u.starts_with("data:")
+                })
+                .map(ToOwned::to_owned)
+            {
+                if let Some(obj) = item.as_object_mut() {
+                    let needs_value = obj
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty());
+                    if needs_value {
+                        obj.insert("value".to_string(), json!(existing_url));
+                    }
+                }
                 continue;
             }
             let Some(storage_key) = item
@@ -553,6 +568,7 @@ async fn hydrate_reference_media_urls(
                 && let Some(obj) = item.as_object_mut()
             {
                 obj.insert("url".to_string(), json!(u));
+                obj.insert("value".to_string(), json!(u));
             }
         }
     }

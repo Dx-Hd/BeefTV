@@ -20,6 +20,7 @@ use beeftv_media::{
 };
 use beeftv_providers::client::SafeHttpClient;
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -55,14 +56,20 @@ async fn list_resources(
     Ok(ok(items))
 }
 
+#[derive(Debug, Deserialize)]
+struct ResourceContentQuery {
+    #[serde(default)]
+    proxy: Option<String>,
+}
+
 async fn get_resource(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> ApiResult<ResourceRow> {
+) -> ApiResult<Value> {
     let item = repo::get_resource(state.db.pool(), &state.workspace_id, &id)
         .await?
         .ok_or_else(|| AppError::not_found("资源不存在"))?;
-    Ok(ok(item))
+    Ok(ok(json!({ "resource": item })))
 }
 
 /// 流式 Multipart 上传（上限 512MB）：逐块落盘并计算 SHA-256 ETag。
@@ -99,9 +106,12 @@ pub(crate) async fn maybe_offload_to_r2(
 async fn upload_resource(
     State(state): State<AppState>,
     mut multipart: Multipart,
-) -> ApiResult<ResourceRow> {
+) -> ApiResult<Value> {
     let mut stored_opt = None;
     let mut explicit_kind: Option<String> = None;
+    let mut explicit_width: Option<i64> = None;
+    let mut explicit_height: Option<i64> = None;
+    let mut explicit_duration_ms: Option<i64> = None;
     let resource_id = Uuid::new_v4().to_string();
 
     while let Some(mut field) = multipart
@@ -119,7 +129,34 @@ async fn upload_resource(
             }
             continue;
         }
-        if name == "file" || stored_opt.is_none() {
+        if name == "width" {
+            if let Ok(val) = field.text().await
+                && let Ok(parsed) = val.trim().parse::<i64>()
+                && parsed >= 0
+            {
+                explicit_width = Some(parsed);
+            }
+            continue;
+        }
+        if name == "height" {
+            if let Ok(val) = field.text().await
+                && let Ok(parsed) = val.trim().parse::<i64>()
+                && parsed >= 0
+            {
+                explicit_height = Some(parsed);
+            }
+            continue;
+        }
+        if name == "durationMs" {
+            if let Ok(val) = field.text().await
+                && let Ok(parsed) = val.trim().parse::<i64>()
+                && parsed >= 0
+            {
+                explicit_duration_ms = Some(parsed);
+            }
+            continue;
+        }
+        if name == "file" || (stored_opt.is_none() && field.file_name().is_some()) {
             let file_name = field.file_name().map(ToOwned::to_owned);
             let content_type = field.content_type().map(ToOwned::to_owned);
             let mut writer = state
@@ -152,13 +189,28 @@ async fn upload_resource(
     let stored = stored_opt.ok_or_else(|| AppError::bad_request("缺少上传文件字段 file"))?;
     let kind = explicit_kind.unwrap_or_else(|| stored.kind.clone());
 
-    let (width, height, duration_ms) = if matches!(kind.as_str(), "video" | "audio" | "image") {
+    let (probed_w, probed_h, probed_d) = if matches!(kind.as_str(), "video" | "audio" | "image") {
         match probe::probe_local(&stored.absolute_path).await {
             Ok(meta) => (meta.width as i64, meta.height as i64, meta.duration_ms),
             Err(_) => (0, 0, 0),
         }
     } else {
         (0, 0, 0)
+    };
+    let width = if probed_w > 0 {
+        probed_w
+    } else {
+        explicit_width.unwrap_or(0)
+    };
+    let height = if probed_h > 0 {
+        probed_h
+    } else {
+        explicit_height.unwrap_or(0)
+    };
+    let duration_ms = if probed_d > 0 {
+        probed_d
+    } else {
+        explicit_duration_ms.unwrap_or(0)
     };
 
     let r2_offload = maybe_offload_to_r2(
@@ -227,7 +279,7 @@ async fn upload_resource(
         row
     };
 
-    Ok(ok(row))
+    Ok(ok(json!({ "resource": row })))
 }
 
 fn parse_byte_range(range_hdr: &str, total_len: u64) -> Option<(u64, u64)> {
@@ -263,6 +315,7 @@ fn parse_byte_range(range_hdr: &str, total_len: u64) -> Option<(u64, u64)> {
 async fn get_resource_content(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<ResourceContentQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let row = repo::get_resource(state.db.pool(), &state.workspace_id, &id)
@@ -280,6 +333,78 @@ async fn get_resource_content(
             r2::resolve_read_url(&cfg, &row.object_key)
                 .map_err(|e| AppError::new(502, e.to_string()))?
         };
+        let proxy_mode = query
+            .proxy
+            .as_deref()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if proxy_mode {
+            let client = SafeHttpClient::from_env().map_err(AppError::internal)?;
+            let mut out_headers = reqwest::header::HeaderMap::new();
+            if let Some(range_val) = headers.get(header::RANGE)
+                && let Ok(range_str) = range_val.to_str()
+                && let Ok(val) = reqwest::header::HeaderValue::from_str(range_str)
+            {
+                out_headers.insert(reqwest::header::RANGE, val);
+            }
+            let upstream_resp = client
+                .send_json(reqwest::Method::GET, &target_url, out_headers, None)
+                .await
+                .map_err(|e| AppError::new(502, e.to_string()))?;
+            let upstream_status = upstream_resp.status();
+            if !upstream_status.is_success() {
+                return Err(AppError::new(
+                    502,
+                    format!("读取对象存储资源失败 (HTTP {})", upstream_status.as_u16()),
+                )
+                .into());
+            }
+            let resp_status = StatusCode::from_u16(upstream_status.as_u16())
+                .unwrap_or(StatusCode::OK);
+            let mut builder = Response::builder()
+                .status(resp_status)
+                .header(header::CACHE_CONTROL, "private, max-age=300");
+            let ct = upstream_resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if row.mime_type.trim().is_empty() {
+                        "application/octet-stream"
+                    } else {
+                        row.mime_type.as_str()
+                    }
+                });
+            if let Ok(ct_val) = HeaderValue::from_str(ct) {
+                builder = builder.header(header::CONTENT_TYPE, ct_val);
+            }
+            for (src_name, dst_name) in [
+                (reqwest::header::CONTENT_LENGTH, header::CONTENT_LENGTH),
+                (reqwest::header::CONTENT_RANGE, header::CONTENT_RANGE),
+                (reqwest::header::ACCEPT_RANGES, header::ACCEPT_RANGES),
+            ] {
+                if let Some(raw_val) = upstream_resp.headers().get(&src_name)
+                    && let Ok(text) = raw_val.to_str()
+                    && let Ok(hv) = HeaderValue::from_str(text)
+                {
+                    builder = builder.header(dst_name, hv);
+                }
+            }
+            let etag = upstream_resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!row.etag.trim().is_empty()).then_some(row.etag.as_str()));
+            if let Some(etag_str) = etag
+                && let Ok(hv) = HeaderValue::from_str(etag_str)
+            {
+                builder = builder.header(header::ETAG, hv);
+            }
+            return builder
+                .body(Body::from_stream(upstream_resp.bytes_stream()))
+                .map_err(|e| AppError::internal(e).into());
+        }
         let loc = HeaderValue::from_str(&target_url).map_err(AppError::internal)?;
         return Response::builder()
             .status(StatusCode::FOUND)
@@ -401,7 +526,12 @@ async fn delete_resource(
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/resources", get(list_resources))
+        .route(
+            "/resources",
+            get(list_resources)
+                .post(upload_resource)
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
         .route(
             "/resources/upload",
             post(upload_resource).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),

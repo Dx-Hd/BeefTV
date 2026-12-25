@@ -16,8 +16,45 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::watch;
 
-const MAX_POLL_ATTEMPTS: usize = 120;
+const MAX_POLL_ATTEMPTS: usize = 240;
+const MAX_CONSECUTIVE_POLL_ERRORS: usize = 8;
+const MAX_RESULT_FETCH_ATTEMPTS: usize = 4;
 const MAX_BINARY_MEDIA_BYTES: usize = 64 * 1024 * 1024;
+
+fn is_retryable_media_error(err: &MediaProtocolError) -> bool {
+    match err {
+        MediaProtocolError::Client(ProviderClientError::Http(_)) => true,
+        MediaProtocolError::Client(ProviderClientError::UpstreamStatus { status, .. }) => {
+            *status == 408 || *status == 429 || *status >= 500
+        }
+        MediaProtocolError::Client(ProviderClientError::Outbound(
+            crate::outbound::OutboundError::InvalidUrl(_),
+        )) => true,
+        _ => false,
+    }
+}
+
+async fn sleep_or_cancel(
+    delay: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaProtocolError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaProtocolError::Cancelled);
+    }
+    if delay.is_zero() {
+        return Ok(());
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => Ok(()),
+        _ = cancel_rx.changed() => {
+            if *cancel_rx.borrow() {
+                Err(MediaProtocolError::Cancelled)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
 
 enum PluginHttpPayload {
     Json(Value),
@@ -61,9 +98,36 @@ pub async fn execute_media_generation<FSub, FutSub, FProg, FutProg>(
     client: &SafeHttpClient,
     registry: &PluginRegistry,
     req: &MediaGenerateRequest,
+    on_submitted: FSub,
+    on_progress: FProg,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<MediaGenerationResult, MediaProtocolError>
+where
+    FSub: FnMut(String) -> FutSub,
+    FutSub: std::future::Future<Output = ()>,
+    FProg: FnMut(String, i64) -> FutProg,
+    FutProg: std::future::Future<Output = ()>,
+{
+    execute_media_generation_with_delay_unit(
+        client,
+        registry,
+        req,
+        on_submitted,
+        on_progress,
+        cancel_rx,
+        Duration::from_secs(1),
+    )
+    .await
+}
+
+async fn execute_media_generation_with_delay_unit<FSub, FutSub, FProg, FutProg>(
+    client: &SafeHttpClient,
+    registry: &PluginRegistry,
+    req: &MediaGenerateRequest,
     mut on_submitted: FSub,
     mut on_progress: FProg,
     cancel_rx: &mut watch::Receiver<bool>,
+    delay_unit: Duration,
 ) -> Result<MediaGenerationResult, MediaProtocolError>
 where
     FSub: FnMut(String) -> FutSub,
@@ -149,6 +213,7 @@ where
                     req,
                     &submit_outcome.provider_request_id,
                     cancel_rx,
+                    delay_unit,
                 )
                 .await?;
             }
@@ -169,21 +234,10 @@ where
 
     let provider_request_id = submit_outcome.provider_request_id;
     let mut backoff_secs = 1u64;
+    let mut consecutive_poll_errors = 0usize;
 
     for attempt in 0..MAX_POLL_ATTEMPTS {
-        if *cancel_rx.borrow() {
-            return Err(MediaProtocolError::Cancelled);
-        }
-
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
-                    return Err(MediaProtocolError::Cancelled);
-                }
-            }
-        }
-        backoff_secs = (backoff_secs + 1).min(5);
+        sleep_or_cancel(delay_unit.saturating_mul(backoff_secs as u32), cancel_rx).await?;
 
         let poll_ctx = json!({
             "kind": req.kind,
@@ -194,7 +248,7 @@ where
             "attempt": attempt + 1,
         });
         let poll_http = plugin.build_poll_request(&poll_ctx)?;
-        let poll_payload = tokio::select! {
+        let poll_res = tokio::select! {
             res = send_plugin_request(
                 client,
                 &req.base_url,
@@ -204,10 +258,33 @@ where
                 &poll_http,
                 false,
                 &req.extra_headers,
-            ) => res?,
+            ) => res,
             _ = cancel_rx.changed() => {
                 return Err(MediaProtocolError::Cancelled);
             }
+        };
+        let poll_payload = match poll_res {
+            Ok(payload) => {
+                consecutive_poll_errors = 0;
+                backoff_secs = (backoff_secs + 1).min(5);
+                payload
+            }
+            Err(err) if is_retryable_media_error(&err) => {
+                consecutive_poll_errors += 1;
+                tracing::warn!(
+                    provider_request_id = %provider_request_id,
+                    attempt = attempt + 1,
+                    consecutive_errors = consecutive_poll_errors,
+                    error = %err,
+                    "media poll transient error, retrying"
+                );
+                if consecutive_poll_errors >= MAX_CONSECUTIVE_POLL_ERRORS {
+                    return Err(err);
+                }
+                backoff_secs = (backoff_secs + 2).min(10);
+                continue;
+            }
+            Err(err) => return Err(err),
         };
         let poll_resp_json = match poll_payload {
             PluginHttpPayload::Json(val) => val,
@@ -239,6 +316,7 @@ where
                         req,
                         &provider_request_id,
                         cancel_rx,
+                        delay_unit,
                     )
                     .await?;
                 }
@@ -312,12 +390,14 @@ async fn resolve_file_part_bytes(
     Ok((bytes, mime))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn maybe_fetch_result_endpoint(
     client: &SafeHttpClient,
     plugin: &crate::plugin_runtime::ProtocolPlugin,
     req: &MediaGenerateRequest,
     provider_request_id: &str,
     cancel_rx: &mut watch::Receiver<bool>,
+    delay_unit: Duration,
 ) -> Result<Vec<MediaOutput>, MediaProtocolError> {
     let result_ctx = json!({
         "kind": req.kind,
@@ -330,21 +410,41 @@ async fn maybe_fetch_result_endpoint(
         return Ok(Vec::new());
     };
     let result_http = result_req_res?;
-    let payload = tokio::select! {
-        res = send_plugin_request(
-            client,
-            &req.base_url,
-            &req.api_key,
-            &req.secret_key,
-            plugin.auth_spec(),
-            &result_http,
-            true,
-            &req.extra_headers,
-        ) => res?,
-        _ = cancel_rx.changed() => {
-            return Err(MediaProtocolError::Cancelled);
+    let mut payload_opt = None;
+    for attempt in 1..=MAX_RESULT_FETCH_ATTEMPTS {
+        let fetch_res = tokio::select! {
+            res = send_plugin_request(
+                client,
+                &req.base_url,
+                &req.api_key,
+                &req.secret_key,
+                plugin.auth_spec(),
+                &result_http,
+                true,
+                &req.extra_headers,
+            ) => res,
+            _ = cancel_rx.changed() => {
+                return Err(MediaProtocolError::Cancelled);
+            }
+        };
+        match fetch_res {
+            Ok(p) => {
+                payload_opt = Some(p);
+                break;
+            }
+            Err(err) if is_retryable_media_error(&err) && attempt < MAX_RESULT_FETCH_ATTEMPTS => {
+                tracing::warn!(
+                    provider_request_id = %provider_request_id,
+                    attempt,
+                    error = %err,
+                    "media result fetch transient error, retrying"
+                );
+                sleep_or_cancel(delay_unit.saturating_mul((attempt * 2) as u32), cancel_rx).await?;
+            }
+            Err(err) => return Err(err),
         }
-    };
+    }
+    let payload = payload_opt.ok_or(MediaProtocolError::PollTimeout)?;
     match payload {
         PluginHttpPayload::Binary { bytes, mime_type } => Ok(vec![MediaOutput {
             kind: req.kind.clone(),
@@ -558,4 +658,277 @@ async fn send_plugin_request(
     let parsed = serde_json::from_str(&text)
         .map_err(|e| ProviderClientError::Parse(format!("上游非 JSON 响应: {e}")))?;
     Ok(PluginHttpPayload::Json(parsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outbound::{OutboundError, OutboundPolicy};
+    use crate::plugin_runtime::{ProtocolEngine, ProtocolPlugin, ProtocolPluginManifest};
+    use crate::plugin_v2::parse_v2_manifest_providers;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn registry_with_openai_videos() -> PluginRegistry {
+        let raw = std::fs::read_to_string(
+            "../../../plugin-packages/openai-videos/manifest.json",
+        )
+        .expect("openai-videos manifest should exist");
+        let parsed = parse_v2_manifest_providers(&raw).unwrap();
+        let (_provider_id, plugin_name, spec) = parsed.into_iter().next().unwrap();
+        let registry = PluginRegistry::with_builtins();
+        registry.register(ProtocolPlugin {
+            manifest: ProtocolPluginManifest {
+                id: "openai-videos".to_string(),
+                name: plugin_name,
+                version: "2.0.3".to_string(),
+                kind: "video".to_string(),
+                entry: "declarative".to_string(),
+                builtin: true,
+            },
+            engine: ProtocolEngine::DeclarativeV2(Box::new(spec)),
+            raw_manifest: None,
+        });
+        registry
+    }
+
+    async fn read_http_request_head(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = vec![0u8; 4096];
+        let mut collected = Vec::new();
+        loop {
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            collected.extend_from_slice(&buf[..n]);
+            if collected.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&collected).to_string()
+    }
+
+    async fn write_http_response(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+        let _ = stream.flush().await;
+    }
+
+    #[test]
+    fn is_retryable_media_error_classifies_transient_vs_permanent() {
+        for status in [408, 429, 500, 502, 503, 504] {
+            let err = MediaProtocolError::Client(ProviderClientError::UpstreamStatus {
+                status,
+                message: "temp".to_string(),
+            });
+            assert!(is_retryable_media_error(&err), "status {status} should retry");
+        }
+        for status in [400, 401, 403, 404, 422] {
+            let err = MediaProtocolError::Client(ProviderClientError::UpstreamStatus {
+                status,
+                message: "perm".to_string(),
+            });
+            assert!(
+                !is_retryable_media_error(&err),
+                "status {status} should not retry"
+            );
+        }
+        assert!(is_retryable_media_error(&MediaProtocolError::Client(
+            ProviderClientError::Outbound(OutboundError::InvalidUrl("dns".to_string()))
+        )));
+        assert!(!is_retryable_media_error(&MediaProtocolError::Cancelled));
+        assert!(!is_retryable_media_error(&MediaProtocolError::PollTimeout));
+    }
+
+    #[tokio::test]
+    async fn execute_media_generation_recovers_from_transient_poll_drop_and_502() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let content_count = Arc::new(AtomicUsize::new(0));
+        let poll_c = Arc::clone(&poll_count);
+        let content_c = Arc::clone(&content_count);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let head = read_http_request_head(&mut stream).await;
+                let first_line = head.lines().next().unwrap_or_default();
+                if first_line.starts_with("POST /v1/videos ") {
+                    let body = br#"{"id":"task_retry_1","status":"queued"}"#;
+                    write_http_response(&mut stream, "200 OK", "application/json", body).await;
+                } else if first_line.starts_with("GET /v1/videos/task_retry_1/content ") {
+                    let n = content_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        write_http_response(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            "application/json",
+                            br#"{"error":"busy"}"#,
+                        )
+                        .await;
+                    } else {
+                        write_http_response(
+                            &mut stream,
+                            "200 OK",
+                            "video/mp4",
+                            b"\x00\x00\x00\x18ftypmp42test",
+                        )
+                        .await;
+                    }
+                } else if first_line.starts_with("GET /v1/videos/task_retry_1 ") {
+                    let n = poll_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        // Drop socket without sending an HTTP response
+                        drop(stream);
+                    } else if n == 2 {
+                        write_http_response(
+                            &mut stream,
+                            "502 Bad Gateway",
+                            "application/json",
+                            br#"{"error":"bad gateway"}"#,
+                        )
+                        .await;
+                    } else {
+                        write_http_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            br#"{"id":"task_retry_1","status":"completed"}"#,
+                        )
+                        .await;
+                    }
+                } else {
+                    write_http_response(&mut stream, "404 Not Found", "text/plain", b"not found")
+                        .await;
+                }
+            }
+        });
+
+        let client = SafeHttpClient::new(OutboundPolicy {
+            allow_private_upstreams: true,
+            allowed_private_hosts: Vec::new(),
+        })
+        .unwrap();
+        let registry = registry_with_openai_videos();
+        let req = MediaGenerateRequest {
+            kind: "video".to_string(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-test".to_string(),
+            secret_key: String::new(),
+            model: "seedance-2.0".to_string(),
+            prompt: "test prompt".to_string(),
+            input: json!({ "referenceImages": [], "referenceVideos": [], "referenceAudios": [] }),
+            plugin_id: Some("openai-videos".to_string()),
+            extra_headers: Vec::new(),
+        };
+        let (_tx, mut rx) = watch::channel(false);
+        let result = execute_media_generation_with_delay_unit(
+            &client,
+            &registry,
+            &req,
+            |_| async {},
+            |_, _| async {},
+            &mut rx,
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("should recover from socket drop, 502 poll, and 503 content fetch");
+
+        assert_eq!(result.provider_request_id, "task_retry_1");
+        assert_eq!(result.outputs.len(), 1);
+        assert!(!result.outputs[0].b64_json.is_empty());
+        assert_eq!(poll_count.load(Ordering::SeqCst), 3);
+        assert_eq!(content_count.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_media_generation_fails_fast_on_non_retryable_401() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let poll_c = Arc::clone(&poll_count);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let head = read_http_request_head(&mut stream).await;
+                let first_line = head.lines().next().unwrap_or_default();
+                if first_line.starts_with("POST /v1/videos ") {
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        br#"{"id":"task_401","status":"queued"}"#,
+                    )
+                    .await;
+                } else if first_line.starts_with("GET /v1/videos/task_401 ") {
+                    poll_c.fetch_add(1, Ordering::SeqCst);
+                    write_http_response(
+                        &mut stream,
+                        "401 Unauthorized",
+                        "application/json",
+                        br#"{"error":{"message":"invalid key"}}"#,
+                    )
+                    .await;
+                } else {
+                    write_http_response(&mut stream, "404 Not Found", "text/plain", b"not found")
+                        .await;
+                }
+            }
+        });
+
+        let client = SafeHttpClient::new(OutboundPolicy {
+            allow_private_upstreams: true,
+            allowed_private_hosts: Vec::new(),
+        })
+        .unwrap();
+        let registry = registry_with_openai_videos();
+        let req = MediaGenerateRequest {
+            kind: "video".to_string(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-bad".to_string(),
+            secret_key: String::new(),
+            model: "seedance-2.0".to_string(),
+            prompt: "test prompt".to_string(),
+            input: json!({ "referenceImages": [], "referenceVideos": [], "referenceAudios": [] }),
+            plugin_id: Some("openai-videos".to_string()),
+            extra_headers: Vec::new(),
+        };
+        let (_tx, mut rx) = watch::channel(false);
+        let err = execute_media_generation_with_delay_unit(
+            &client,
+            &registry,
+            &req,
+            |_| async {},
+            |_, _| async {},
+            &mut rx,
+            Duration::from_millis(10),
+        )
+        .await
+        .expect_err("401 should fail immediately");
+
+        assert!(matches!(
+            err,
+            MediaProtocolError::Client(ProviderClientError::UpstreamStatus { status: 401, .. })
+        ));
+        assert_eq!(poll_count.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
 }

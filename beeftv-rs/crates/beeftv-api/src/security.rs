@@ -231,8 +231,9 @@ pub async fn require_team_auth_middleware(
         if !state.rate_limiter.check(&bucket, state.security.relay_rpm) {
             return error_response(AppError::new(429, "中转请求过于频繁，请稍后重试"));
         }
-    } else if (method == Method::POST || method == Method::PUT)
-        && (norm == "/resources/upload" || norm.starts_with("/resources/uploads"))
+    } else if (method == Method::POST && matches!(norm, "/resources" | "/resources/upload"))
+        || ((method == Method::POST || method == Method::PUT)
+            && norm.starts_with("/resources/uploads"))
     {
         let bucket = format!("upload:{client_ip}");
         if !state.rate_limiter.check(&bucket, state.security.upload_rpm) {
