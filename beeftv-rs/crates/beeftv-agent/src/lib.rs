@@ -5,8 +5,15 @@
 //! - 预算守卫（`spent_budget_cents < max_budget_cents`）
 //! - 只读画布摘要上下文注入 + 提案审批闸门（`pending -> applied / rejected`），绝不未经审批破坏画布
 
+mod compat_chat;
+mod model_config;
 mod tools;
 
+pub use compat_chat::{
+    AssistantChatInput, AssistantHistoryView, AssistantTurnView, CanvasSessionList,
+    CanvasSessionSummary, DeleteSessionResult,
+};
+pub use model_config::AssistantModelStatus;
 pub use tools::public_tool_catalog;
 
 use beeftv_core::{crypto, AppError};
@@ -51,8 +58,9 @@ pub struct AgentTurnReply {
 
 #[derive(Clone)]
 pub struct AgentRuntime {
-    ops: WorkspaceOps,
+    pub(crate) ops: WorkspaceOps,
     streams: Arc<RwLock<HashMap<String, broadcast::Sender<AgentStreamEvent>>>>,
+    pub(crate) active_chats: Arc<RwLock<Vec<compat_chat::ActiveChatHandle>>>,
 }
 
 impl AgentRuntime {
@@ -60,6 +68,7 @@ impl AgentRuntime {
         Self {
             ops,
             streams: Arc::new(RwLock::new(HashMap::new())),
+            active_chats: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -125,7 +134,7 @@ impl AgentRuntime {
         tx.subscribe()
     }
 
-    async fn emit(&self, session_id: &str, seq: i64, event: &str, data: Value) {
+    pub(crate) async fn emit(&self, session_id: &str, seq: i64, event: &str, data: Value) {
         let mut guard = self.streams.write().await;
         if let Some(tx) = guard.get(session_id) {
             let _ = tx.send(AgentStreamEvent {

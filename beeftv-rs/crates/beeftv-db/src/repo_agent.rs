@@ -100,6 +100,90 @@ pub async fn get_agent_session(
     Ok(row)
 }
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AgentSessionSummaryRow {
+    pub id: String,
+    pub title: String,
+    pub canvas_project_id: String,
+    pub updated_at: String,
+    pub turn_count: i64,
+}
+
+pub async fn list_agent_sessions_for_canvas(
+    pool: &SqlitePool,
+    user_id: &str,
+    canvas_project_id: &str,
+    limit: i64,
+) -> Result<Vec<AgentSessionSummaryRow>, DbError> {
+    let limit = limit.clamp(1, 200);
+    let rows = sqlx::query_as::<_, AgentSessionSummaryRow>(
+        "SELECT s.id, s.title, COALESCE(s.canvas_project_id, '') AS canvas_project_id, \
+         CAST(s.updated_at AS TEXT) AS updated_at, \
+         COALESCE((SELECT COUNT(*) FROM agent_messages m WHERE m.session_id = s.id AND m.role = 'user'), 0) AS turn_count \
+         FROM agent_sessions s \
+         WHERE s.user_id = ? AND s.canvas_project_id = ? \
+         ORDER BY s.updated_at DESC \
+         LIMIT ?",
+    )
+    .bind(user_id)
+    .bind(canvas_project_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn update_agent_session_title(
+    pool: &SqlitePool,
+    user_id: &str,
+    session_id: &str,
+    title: &str,
+) -> Result<bool, DbError> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE agent_sessions SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+    )
+    .bind(title)
+    .bind(&now)
+    .bind(session_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn delete_agent_session(
+    pool: &SqlitePool,
+    user_id: &str,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query("DELETE FROM agent_sessions WHERE id = ? AND user_id = ?")
+        .bind(session_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM agent_messages WHERE session_id = ?")
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM agent_proposals WHERE session_id = ? AND user_id = ?")
+        .bind(session_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    let skill_key = format!("assistant_session_skills:{session_id}");
+    sqlx::query("DELETE FROM system_settings WHERE key = ?")
+        .bind(&skill_key)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 pub async fn append_agent_message(
     pool: &SqlitePool,
     user_id: &str,
