@@ -5,11 +5,16 @@
 //! 否则自动提供内置的 `beeftv-web` 交互式工作台界面。
 
 use anyhow::Result;
-use axum::response::Html;
+use axum::{
+    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    response::{Html, IntoResponse, Response},
+    routing::get,
+    Router,
+};
 use beeftv_agent::AgentRuntime;
 use beeftv_api::{
     build_router,
-    security::{RateLimiter, SecurityConfig},
+    security::{has_valid_team_session, RateLimiter, SecurityConfig},
     AppState,
 };
 use beeftv_db::{repo, Database, DbConfig};
@@ -19,9 +24,9 @@ use beeftv_providers::plugin_runtime::PluginRegistry;
 use beeftv_tasks::{text_replay::TextReplayHub, worker::spawn_task_worker};
 use clap::Parser;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::services::ServeDir;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -85,7 +90,7 @@ async fn main() -> Result<()> {
     let registration_enabled = security.registration_enabled;
     let workspace_id = workspace.id.clone();
     let api_router = build_router(AppState {
-        db,
+        db: db.clone(),
         workspace_id: workspace_id.clone(),
         text_replay,
         storage,
@@ -98,10 +103,59 @@ async fn main() -> Result<()> {
 
     let index_html = cli.web_dir.join("index.html");
     let (app, ui_mode) = if index_html.is_file() {
+        let team_html = cli.web_dir.join("team.html");
+        let web_ctx = Arc::new(StaticWebContext {
+            db: db.clone(),
+            index_html,
+            team_html: team_html.is_file().then_some(team_html),
+            require_auth,
+        });
+        let entry_routes = Router::new()
+            .route(
+                "/",
+                get({
+                    let ctx = Arc::clone(&web_ctx);
+                    move |headers: HeaderMap| serve_spa_index(ctx, headers)
+                }),
+            )
+            .route(
+                "/index.html",
+                get({
+                    let ctx = Arc::clone(&web_ctx);
+                    move |headers: HeaderMap| serve_spa_index(ctx, headers)
+                }),
+            )
+            .route(
+                "/team",
+                get({
+                    let ctx = Arc::clone(&web_ctx);
+                    move |headers: HeaderMap| serve_team_entry(ctx, headers)
+                }),
+            )
+            .route(
+                "/team.html",
+                get({
+                    let ctx = Arc::clone(&web_ctx);
+                    move |headers: HeaderMap| serve_team_entry(ctx, headers)
+                }),
+            );
+        let spa_fallback = Router::new().fallback(get({
+            let ctx = Arc::clone(&web_ctx);
+            move |uri: Uri, headers: HeaderMap| async move {
+                let last_seg = uri.path().rsplit('/').next().unwrap_or("");
+                if last_seg.contains('.') {
+                    return (StatusCode::NOT_FOUND, "Not Found").into_response();
+                }
+                serve_spa_index(ctx, headers).await
+            }
+        }));
         let static_service = ServeDir::new(&cli.web_dir)
-            .append_index_html_on_directories(true)
-            .not_found_service(ServeFile::new(index_html));
-        (api_router.fallback_service(static_service), "static-dist")
+            .append_index_html_on_directories(false)
+            .not_found_service(spa_fallback);
+        (
+            api_router.merge(entry_routes).fallback_service(static_service),
+            "static-dist",
+        )
     } else {
         let shell_html = Arc::new(beeftv_web::render_shell_html(&workspace_id));
         let fallback_router = api_router.fallback(move || {
@@ -153,4 +207,59 @@ async fn shutdown_signal(worker: beeftv_tasks::worker::TaskWorkerHandle) {
     }
     tracing::info!("shutdown signal received, stopping background task worker");
     worker.shutdown();
+}
+
+struct StaticWebContext {
+    db: Database,
+    index_html: PathBuf,
+    team_html: Option<PathBuf>,
+    require_auth: bool,
+}
+
+async fn read_html_no_store(path: &Path) -> Response {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/html; charset=utf-8"),
+                ),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read HTML").into_response(),
+    }
+}
+
+async fn serve_team_entry(ctx: Arc<StaticWebContext>, headers: HeaderMap) -> Response {
+    if let Some(ref team_html) = ctx.team_html {
+        return read_html_no_store(team_html).await;
+    }
+    serve_spa_index(ctx, headers).await
+}
+
+async fn serve_spa_index(ctx: Arc<StaticWebContext>, headers: HeaderMap) -> Response {
+    if ctx.require_auth
+        && ctx.team_html.is_some()
+        && !has_valid_team_session(&ctx.db, &headers).await
+    {
+        return (
+            StatusCode::SEE_OTHER,
+            [
+                (header::LOCATION, HeaderValue::from_static("/team")),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                (
+                    header::SET_COOKIE,
+                    HeaderValue::from_static(
+                        "dxtv_team_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0",
+                    ),
+                ),
+            ],
+        )
+            .into_response();
+    }
+    read_html_no_store(&ctx.index_html).await
 }

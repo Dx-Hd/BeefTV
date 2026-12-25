@@ -183,7 +183,23 @@ fn is_public_api_path(method: &Method, path: &str) -> bool {
             | (&Method::POST, "/team/register")
             | (&Method::POST, "/team/account/login")
             | (&Method::POST, "/team/account/logout")
+            | (&Method::POST, "/team/login")
+            | (&Method::POST, "/team/join")
+            | (&Method::POST, "/team/logout")
     )
+}
+
+/// 校验浏览器请求是否携带数据库中有效（未过期且账号启用）的团队会话 Cookie / Header。
+pub async fn has_valid_team_session(db: &beeftv_db::Database, headers: &HeaderMap) -> bool {
+    let Some(token) = extract_cookie_or_custom_session(headers) else {
+        return false;
+    };
+    let secret_hash = password::sha256_hex(&token);
+    repo::resolve_team_user_by_session_hash(db.pool(), &secret_hash)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 fn error_response(err: AppError) -> Response {
@@ -203,7 +219,9 @@ pub async fn require_team_auth_middleware(
     let client_ip = client_key_from_headers(req.headers());
 
     // 即使在本地模式也对高频入口做宽松限流保护
-    if method == Method::POST && norm == "/team/account/login" {
+    if method == Method::POST
+        && matches!(norm, "/team/account/login" | "/team/login" | "/team/join")
+    {
         let bucket = format!("login:{client_ip}");
         if !state.rate_limiter.check(&bucket, state.security.login_rpm) {
             return error_response(AppError::new(429, "登录请求过于频繁，请稍后重试"));

@@ -12,6 +12,15 @@ canvas.example.com {
         X-Frame-Options "SAMEORIGIN"
     }
 
+    @team_entry {
+        method GET HEAD
+        path /team
+    }
+    handle @team_entry {
+        rewrite * /team.html
+        reverse_proxy 127.0.0.1:8080
+    }
+
     @sse {
         path /api/tasks/*/text-events /api/ai/custom /api/ai/custom/* /api/assistant/sessions/*/events
     }

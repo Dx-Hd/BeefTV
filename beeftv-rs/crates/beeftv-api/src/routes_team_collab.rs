@@ -26,18 +26,18 @@ use uuid::Uuid;
 
 const REGISTRATION_POLICY_KEY: &str = "registration_closed";
 
-fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_session_token(headers: &HeaderMap) -> Option<String> {
     security::extract_session_token(headers, true)
 }
 
-fn is_https_request(headers: &HeaderMap) -> bool {
+pub(crate) fn is_https_request(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
 }
 
-fn session_cookie_header(token: &str, secure: bool) -> Result<HeaderValue, AppError> {
+pub(crate) fn session_cookie_header(token: &str, secure: bool) -> Result<HeaderValue, AppError> {
     let sec_attr = if secure { "; Secure" } else { "" };
     let val = format!(
         "{}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=604800{sec_attr}",
@@ -46,8 +46,16 @@ fn session_cookie_header(token: &str, secure: bool) -> Result<HeaderValue, AppEr
     HeaderValue::from_str(&val).map_err(AppError::internal)
 }
 
-fn clear_session_cookie_header() -> HeaderValue {
+pub(crate) fn clear_session_cookie_header() -> HeaderValue {
     HeaderValue::from_static("dxtv_team_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0")
+}
+
+pub(crate) fn ui_team_role(db_role: &str) -> &'static str {
+    match db_role.trim() {
+        "owner" | "admin" => "admin",
+        "viewer" => "viewer",
+        _ => "editor",
+    }
 }
 
 async fn is_registration_closed(state: &AppState) -> bool {
@@ -65,7 +73,10 @@ async fn is_registration_closed(state: &AppState) -> bool {
     false
 }
 
-async fn require_super_admin(state: &AppState, headers: &HeaderMap) -> Result<TeamUserRow, AppError> {
+pub(crate) async fn require_super_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<TeamUserRow, AppError> {
     let user = resolve_authed_user(state, headers).await?;
     let is_super = repo::is_first_team_user(state.db.pool(), &user.id)
         .await
@@ -76,7 +87,10 @@ async fn require_super_admin(state: &AppState, headers: &HeaderMap) -> Result<Te
     Ok(user)
 }
 
-async fn resolve_authed_user(state: &AppState, headers: &HeaderMap) -> Result<TeamUserRow, AppError> {
+pub(crate) async fn resolve_authed_user(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<TeamUserRow, AppError> {
     let token =
         extract_session_token(headers).ok_or_else(|| AppError::unauthorized("未登录或会话已失效"))?;
     let secret_hash = password::sha256_hex(&token);
@@ -86,21 +100,29 @@ async fn resolve_authed_user(state: &AppState, headers: &HeaderMap) -> Result<Te
         .ok_or_else(|| AppError::unauthorized("未登录或会话已失效"))
 }
 
-async fn team_user_view(state: &AppState, u: &TeamUserRow) -> Value {
+pub(crate) async fn team_user_view(state: &AppState, u: &TeamUserRow) -> Value {
     let is_super_admin = repo::is_first_team_user(state.db.pool(), &u.id)
         .await
         .unwrap_or(false);
+    let permissions = if is_super_admin {
+        json!(["channels", "storage", "points", "agents"])
+    } else {
+        let key = format!("user_permissions:{}", u.id);
+        repo::get_system_setting(state.db.pool(), &key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter(Value::is_array)
+            .unwrap_or_else(|| json!([]))
+    };
     json!({
         "id": u.id,
         "login": u.login,
         "displayName": u.display_name,
         "active": u.active,
         "isSuperAdmin": is_super_admin,
-        "permissions": if is_super_admin {
-            json!(["channels", "storage", "points", "agents"])
-        } else {
-            json!([])
-        },
+        "permissions": permissions,
         "createdAt": u.created_at
     })
 }
@@ -110,7 +132,7 @@ async fn team_detail_view(state: &AppState, team: &TeamRow, current_user_id: &st
         .await
         .map_err(AppError::internal)?;
     let my_member = members.iter().find(|m| m.user_id == current_user_id);
-    let my_role = my_member.map(|m| m.role.as_str()).unwrap_or("member");
+    let my_role = ui_team_role(my_member.map(|m| m.role.as_str()).unwrap_or("editor"));
     let my_member_id = my_member.map(|m| m.id.as_str()).unwrap_or("");
     let my_active = my_member.map(|m| m.active).unwrap_or(true);
     let owner_user_id = members
@@ -321,7 +343,16 @@ struct CreateCollabTeamRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JoinCollabTeamRequest {
+    #[serde(default)]
     invite_code: String,
+    #[serde(default)]
+    invitation: String,
+    #[serde(default)]
+    login: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -389,19 +420,86 @@ async fn team_join_by_code(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<JoinCollabTeamRequest>,
-) -> ApiResult<Value> {
-    let code = req.invite_code.trim().to_uppercase();
+) -> Result<Response, crate::ApiError> {
+    let raw_code = if !req.invite_code.trim().is_empty() {
+        req.invite_code.trim()
+    } else {
+        req.invitation.trim()
+    };
+    let code = raw_code.to_uppercase();
     if code.is_empty() {
         return Err(AppError::bad_request("邀请码不能为空").into());
     }
-    let user = resolve_authed_user(&state, &headers).await?;
+
+    let (user, issued_token) = if let Ok(existing) = resolve_authed_user(&state, &headers).await {
+        let tok = extract_session_token(&headers).unwrap_or_default();
+        (existing, Option::<String>::None.or(Some(tok)))
+    } else if !req.login.trim().is_empty() && !req.password.is_empty() {
+        let login = req.login.trim().to_string();
+        if req.password.len() < 6 {
+            return Err(AppError::bad_request("密码长度至少 6 位").into());
+        }
+        let raw_token = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
+        let token_hash = password::sha256_hex(&raw_token);
+        let user = if let Some(existing) = repo::find_team_user_by_login(state.db.pool(), &login).await? {
+            if !existing.active || !password::verify_password(&existing.password_hash, &req.password) {
+                return Err(AppError::unauthorized("该账号已存在且密码不匹配").into());
+            }
+            repo::create_team_user_session(state.db.pool(), &existing.id, &token_hash).await?;
+            existing
+        } else {
+            let display_name = if req.display_name.trim().is_empty() {
+                login.clone()
+            } else {
+                req.display_name.trim().to_string()
+            };
+            let pw_hash = password::hash_password(&req.password)
+                .map_err(|_| AppError::new(500, "密码哈希生成失败"))?;
+            repo::register_team_user_with_session(
+                state.db.pool(),
+                login,
+                display_name,
+                pw_hash,
+                token_hash,
+            )
+            .await?
+        };
+        (user, Some(raw_token))
+    } else {
+        return Err(AppError::unauthorized("请先登录或提供成员账号与密码").into());
+    };
+
     let invite_hash = password::sha256_hex(&code);
     let team =
         repo::join_team_by_invite_hash(state.db.pool(), &state.workspace_id, &invite_hash, &user)
             .await?
             .ok_or_else(|| AppError::not_found("邀请码无效或已过期"))?;
     let view = team_detail_view(&state, &team, &user.id).await?;
-    Ok(ok(json!({ "team": view })))
+    let member = repo::find_team_member_by_user(state.db.pool(), &team.id, &user.id)
+        .await?
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "teamId": m.team_id,
+                "login": m.login,
+                "displayName": m.display_name,
+                "role": ui_team_role(&m.role),
+                "active": m.active
+            })
+        })
+        .unwrap_or(Value::Null);
+    let session_str = issued_token.unwrap_or_default();
+    let body = Json(ApiEnvelope::ok(json!({
+        "team": view,
+        "member": member,
+        "session": session_str
+    })));
+    if !req.login.trim().is_empty() && !session_str.is_empty() {
+        let cookie = session_cookie_header(&session_str, is_https_request(&headers))?;
+        Ok((StatusCode::OK, [(header::SET_COOKIE, cookie)], body).into_response())
+    } else {
+        Ok((StatusCode::OK, body).into_response())
+    }
 }
 
 async fn require_team_member(

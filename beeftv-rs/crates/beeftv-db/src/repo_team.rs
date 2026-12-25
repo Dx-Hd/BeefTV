@@ -866,3 +866,24 @@ pub async fn update_team_member_role_or_active(
     .await?;
     Ok(row)
 }
+
+pub async fn update_team_user_active(
+    pool: &SqlitePool,
+    user_id: &str,
+    active: bool,
+) -> Result<Option<TeamUserRow>, DbError> {
+    let now_str = now_rfc3339();
+    sqlx::query("UPDATE dxtv_team_users SET active = ?, updated_at = ? WHERE id = ?")
+        .bind(i64::from(active))
+        .bind(&now_str)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    if !active {
+        sqlx::query("DELETE FROM dxtv_team_sessions WHERE member_id = ?")
+            .bind(user_id)
+            .execute(pool)
+            .await?;
+    }
+    get_team_user(pool, user_id).await
+}
