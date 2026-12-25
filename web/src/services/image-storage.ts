@@ -8,6 +8,7 @@ import { importResourceFromUrl, isResourceUrl, ownedResourceIdFromMediaRef, reso
 import { resolveEmbeddedAssetUrl } from "@/lib/embedded-runtime";
 import { cacheResourceObjectUrl, getCachedResourceBlob, getCachedResourceObjectUrl, primeResourceBlobCache } from "@/services/resource-blob-cache";
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
+import { hasBackendResourceStore } from "@/services/workspace-mode";
 import { startOperation } from "@/stores/use-operation-progress";
 import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
 
@@ -63,7 +64,7 @@ export async function uploadImage(input: string | Blob, onProgress?: (uploadedBy
     try {
         const meta = await readImageMeta(previewUrl);
         if (team) requireCurrentTeamCanvasSession(team);
-        if (usesBrowserLocalResourceStore()) {
+        if (usesBrowserLocalResourceStore() && !hasBackendResourceStore()) {
             const progress = startOperation(input instanceof File ? input.name : "保存图片", { totalBytes: blob.size, detail: "正在保存图片到本机" });
             try { await store.setItem(storageKey, blob); progress.done("图片已保存到本机"); }
             catch (error) { progress.fail("图片保存未完成，请检查本机存储空间"); throw error; }

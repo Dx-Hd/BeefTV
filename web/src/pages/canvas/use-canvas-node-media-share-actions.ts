@@ -49,17 +49,13 @@ export function useCanvasNodeMediaShareActions({
                         message.success("图片已复制到剪贴板");
                         return;
                     } catch (imageErr) {
-                        const fallbackUrl = new URL(copySource, window.location.href).toString();
-                        if (navigator.clipboard?.writeText) {
-                            await navigator.clipboard.writeText(fallbackUrl);
-                            message.info("图片复制失败，已复制图片地址");
-                            return;
+                        if (copySource.startsWith("blob:") && !resourceId) {
+                            throw new Error("图片仅保存在原上传设备或已失效，请重新上传后再复制");
                         }
-                        if (await copyToClipboard(fallbackUrl)) {
-                            message.info("图片复制失败，已复制图片地址");
-                            return;
+                        if (imageErr instanceof Error && imageErr.message.trim()) {
+                            throw imageErr;
                         }
-                        throw imageErr;
+                        throw new Error("复制图片失败，请确认图片已加载完成并允许浏览器剪贴板权限");
                     }
                 }
 

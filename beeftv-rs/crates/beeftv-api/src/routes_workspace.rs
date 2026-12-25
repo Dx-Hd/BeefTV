@@ -86,7 +86,8 @@ async fn workspace_bootstrap(State(state): State<AppState>) -> ApiResult<Value> 
         "profile": "local",
         "capabilities": {
             "localAssets": true,
-            "providerCalls": true
+            "providerCalls": true,
+            "backendResources": true
         },
         "workspace": {
             "id": ws_id,

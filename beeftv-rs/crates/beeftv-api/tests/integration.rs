@@ -2231,8 +2231,8 @@ async fn resources_multipart_upload_envelope_and_r2_proxy() {
         .unwrap();
     assert_eq!(&range_proxy_bytes[..], &file_bytes[..4]);
 
-    // Without proxy=1, R2 resources continue redirecting with 302 Found.
-    let redir_resp = app
+    // Private-bucket images stream directly (200 OK) even without proxy=1 to avoid CORS failures.
+    let img_content_resp = app
         .clone()
         .oneshot(
             Request::builder()
@@ -2243,7 +2243,86 @@ async fn resources_multipart_upload_envelope_and_r2_proxy() {
         )
         .await
         .unwrap();
+    assert_eq!(img_content_resp.status(), StatusCode::OK);
+    let img_content_bytes = axum::body::to_bytes(img_content_resp.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&img_content_bytes[..], &file_bytes[..]);
+
+    // Video resources in private buckets still redirect (302 Found) unless proxy=1 or Sec-Fetch-Mode: cors.
+    let vid_boundary = "----beeftv-test-vid-boundary";
+    let vid_bytes: Vec<u8> = b"MP4-BYTES-FOR-REDIRECT".to_vec();
+    let mut vid_body = Vec::new();
+    vid_body.extend_from_slice(
+        format!(
+            "--{vid_boundary}\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\nvideo\r\n--{vid_boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.mp4\"\r\nContent-Type: video/mp4\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    vid_body.extend_from_slice(&vid_bytes);
+    vid_body.extend_from_slice(format!("\r\n--{vid_boundary}--\r\n").as_bytes());
+    let vid_upload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/resources")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={vid_boundary}"),
+                )
+                .body(Body::from(vid_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vid_upload.status(), StatusCode::OK);
+    let vid_id = read_json(vid_upload).await["data"]["resource"]["id"]
+        .as_str()
+        .expect("video resource id")
+        .to_string();
+
+    let redir_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/resources/{vid_id}/content"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(redir_resp.status(), StatusCode::FOUND);
+
+    let cors_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/resources/{vid_id}/content"))
+                .header("sec-fetch-mode", "cors")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cors_resp.status(), StatusCode::OK);
+
+    let boot_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/workspace/bootstrap")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(boot_resp.status(), StatusCode::OK);
+    let boot_json = read_json(boot_resp).await;
+    assert_eq!(boot_json["data"]["capabilities"]["backendResources"], true);
 
     mock_task.abort();
     worker.shutdown();

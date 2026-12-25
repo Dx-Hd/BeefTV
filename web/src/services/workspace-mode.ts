@@ -6,6 +6,7 @@ export type WorkspaceCapabilityContract = {
     capabilities: {
         localAssets: boolean;
         providerCalls: boolean;
+        backendResources?: boolean;
     };
 };
 
@@ -31,6 +32,10 @@ export function workspaceCapabilities(): WorkspaceCapabilities {
 
 export function setWorkspaceCapabilitySnapshot(snapshot: WorkspaceCapabilityContract | null) {
     capabilitySnapshot = snapshot;
+}
+
+export function hasBackendResourceStore() {
+    return capabilitySnapshot?.capabilities.backendResources === true;
 }
 
 export function resetWorkspaceMode() {

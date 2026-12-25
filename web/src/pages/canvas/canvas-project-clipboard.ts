@@ -1,4 +1,5 @@
-import { getCachedResourceBlob } from "@/services/resource-blob-cache";
+import { getResourceBlob, isResourceUrl, ownedResourceIdFromMediaRef, resourceStorageKey } from "@/services/api/resources";
+import { getImageBlob } from "@/services/image-storage";
 
 export async function copyImageToSystemClipboard(source: string, storageKey?: string) {
     if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) throw new Error("当前浏览器不支持复制图片");
@@ -7,13 +8,20 @@ export async function copyImageToSystemClipboard(source: string, storageKey?: st
     const fetchPNG = async (): Promise<Blob> => {
         let sourceBlob: Blob | null = null;
         if (storageKey) {
-            sourceBlob = await getCachedResourceBlob(storageKey).catch(() => null);
+            sourceBlob = await getImageBlob(storageKey).catch(() => null);
         }
         if (!sourceBlob) {
-            const response = await fetch(source);
+            const resourceId = ownedResourceIdFromMediaRef(storageKey, source);
+            if (resourceId) {
+                sourceBlob = await getResourceBlob(resourceStorageKey(resourceId)).catch(() => null);
+            }
+        }
+        if (!sourceBlob) {
+            const response = await fetch(source, { credentials: isResourceUrl(source) ? "include" : "same-origin" });
             if (!response.ok) throw new Error(`图片读取失败（HTTP ${response.status}）`);
             sourceBlob = await response.blob();
         }
+        if (!sourceBlob.size) throw new Error("图片内容为空，无法复制");
         return sourceBlob.type === "image/png" ? sourceBlob : await convertClipboardImageToPNG(sourceBlob);
     };
 
@@ -32,19 +40,44 @@ export async function copyImageToSystemClipboard(source: string, storageKey?: st
     await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
 }
 
-export async function convertClipboardImageToPNG(blob: Blob) {
-    if (typeof createImageBitmap !== "function") throw new Error("当前浏览器无法转换这张图片的格式");
-    const bitmap = await createImageBitmap(blob);
-    try {
+export async function convertClipboardImageToPNG(blob: Blob): Promise<Blob> {
+    const drawToPng = (source: CanvasImageSource, width: number, height: number) => {
         const canvas = document.createElement("canvas");
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
+        canvas.width = width;
+        canvas.height = height;
         const context = canvas.getContext("2d");
         if (!context) throw new Error("当前浏览器无法处理这张图片");
-        context.drawImage(bitmap, 0, 0);
-        return await new Promise<Blob>((resolve, reject) => canvas.toBlob((value) => (value ? resolve(value) : reject(new Error("图片格式转换失败"))), "image/png"));
+        context.drawImage(source, 0, 0);
+        return new Promise<Blob>((resolve, reject) => canvas.toBlob((value) => (value ? resolve(value) : reject(new Error("图片格式转换失败"))), "image/png"));
+    };
+
+    if (typeof createImageBitmap === "function") {
+        try {
+            const bitmap = await createImageBitmap(blob);
+            try {
+                return await drawToPng(bitmap, bitmap.width, bitmap.height);
+            } finally {
+                bitmap.close();
+            }
+        } catch {
+            // 部分格式或环境 createImageBitmap 解码失败，回退至 HTMLImageElement 解码
+        }
+    }
+
+    if (typeof Image === "undefined" || typeof URL?.createObjectURL !== "function") {
+        throw new Error("当前浏览器无法转换这张图片的格式");
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+        const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const element = new Image();
+            element.onload = () => resolve(element);
+            element.onerror = () => reject(new Error("图片解码失败，无法转换格式"));
+            element.src = objectUrl;
+        });
+        return await drawToPng(image, image.naturalWidth || image.width, image.naturalHeight || image.height);
     } finally {
-        bitmap.close();
+        URL.revokeObjectURL(objectUrl);
     }
 }
 

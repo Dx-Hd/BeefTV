@@ -325,18 +325,23 @@ async fn get_resource_content(
     if row.provider == "s3" {
         let cfg = r2::load_config(state.db.data_dir())
             .map_err(|e| AppError::internal(std::io::Error::other(e.to_string())))?;
-        let target_url = if !row.public_url.is_empty()
-            && (row.public_url.starts_with("http://") || row.public_url.starts_with("https://"))
-        {
+        let has_custom_public_url = !row.public_url.is_empty()
+            && (row.public_url.starts_with("http://") || row.public_url.starts_with("https://"));
+        let target_url = if has_custom_public_url {
             row.public_url.clone()
         } else {
             r2::resolve_read_url(&cfg, &row.object_key)
                 .map_err(|e| AppError::new(502, e.to_string()))?
         };
+        let is_cors_fetch = headers
+            .get("sec-fetch-mode")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("cors"));
         let proxy_mode = query
             .proxy
             .as_deref()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            || (!has_custom_public_url && (row.kind == "image" || is_cors_fetch));
         if proxy_mode {
             let client = SafeHttpClient::from_env().map_err(AppError::internal)?;
             let mut out_headers = reqwest::header::HeaderMap::new();

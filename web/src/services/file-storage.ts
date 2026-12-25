@@ -10,6 +10,7 @@ import { useConfigStore } from "@/stores/use-config-store";
 import { cacheResourceObjectUrl, getCachedResourceBlob, getCachedResourceObjectUrl, primeResourceBlobCache } from "@/services/resource-blob-cache";
 import { cleanupLocalMedia, deleteLocalMedia, getLocalMediaBlob, resolveLocalMediaUrl, saveLocalMedia, setLocalMediaBlob } from "@/services/local-media-repository";
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
+import { hasBackendResourceStore } from "@/services/workspace-mode";
 import { startOperation } from "@/stores/use-operation-progress";
 import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
 
@@ -89,7 +90,7 @@ export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?:
         }
 
         if (team) requireCurrentTeamCanvasSession(team);
-        if (usesBrowserLocalResourceStore()) {
+        if (usesBrowserLocalResourceStore() && !hasBackendResourceStore()) {
             const progress = startOperation(input instanceof File ? input.name : "保存媒体文件", { totalBytes: blob.size, detail: "正在保存媒体文件到本机" });
             try { await saveLocalMedia(storageKey, blob, previewUrl); progress.done("媒体文件已保存到本机"); }
             catch (error) { progress.fail("媒体保存未完成，请检查本机存储空间"); throw error; }
