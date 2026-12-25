@@ -2249,3 +2249,227 @@ async fn resources_multipart_upload_envelope_and_r2_proxy() {
     worker.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ops_canvas_task_bind_applies_video_result_and_is_idempotent() {
+    let dir = std::env::temp_dir().join(format!("beeftv-api-task-bind-{}", Uuid::new_v4()));
+    let db = Database::open(&DbConfig::from_data_dir(&dir)).await.unwrap();
+    db.ensure_core_tables().await.unwrap();
+    let ws = repo::ensure_default_workspace(db.pool()).await.unwrap();
+
+    let res_row = repo::create_resource(
+        db.pool(),
+        &ws.id,
+        repo::CreateResourceInput {
+            id: None,
+            kind: "video".into(),
+            provider: "s3".into(),
+            object_key: "beeftv/resources/ws/vid-1.mp4".into(),
+            public_url: String::new(),
+            mime_type: "video/mp4".into(),
+            size: 2_611_445,
+            width: 720,
+            height: 1280,
+            duration_ms: 4096,
+            etag: "etag-vid".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let task = repo::create_task(
+        db.pool(),
+        &ws.id,
+        repo::CreateTaskInput {
+            project_id: String::new(),
+            client_operation_id: Some("op-bind-vid-1".into()),
+            task_type: "canvas_video".into(),
+            prompt: "test video".into(),
+            operation: "video".into(),
+            provider: String::new(),
+            model: "ch::seedance-2.0-standard-multi".into(),
+            input_json: "{}".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let result_json = json!({
+        "mode": "video",
+        "model": "ch::seedance-2.0-standard-multi",
+        "outputs": [{
+            "durationMs": 4096,
+            "height": 1280,
+            "kind": "video",
+            "mimeType": "video/mp4",
+            "resourceId": res_row.id,
+            "url": format!("/api/resources/{}/content", res_row.id),
+            "width": 720
+        }],
+        "provider": "",
+        "providerRequestId": "task_real_123",
+        "video": {
+            "dataUrl": "",
+            "durationMs": 4096,
+            "height": 1280,
+            "mimeType": "video/mp4",
+            "storageKey": format!("resource:{}", res_row.id),
+            "url": format!("/api/resources/{}/content", res_row.id),
+            "width": 720
+        }
+    })
+    .to_string();
+    let claimed = repo::claim_next_queued_task(db.pool())
+        .await
+        .unwrap()
+        .expect("task should be claimed");
+    assert_eq!(claimed.id, task.id);
+    assert!(repo::complete_task_succeeded(db.pool(), &task.id, &result_json, "")
+        .await
+        .unwrap());
+
+    let canvas = repo::create_canvas_project(
+        db.pool(),
+        &ws.id,
+        None,
+        "绑定测试画布".into(),
+        json!({
+            "nodes": [{
+                "id": "video-node-1",
+                "type": "video",
+                "metadata": {
+                    "status": "failed",
+                    "errorDetails": "生成结果已保留，还没放回画布",
+                    "generationErrorCode": "result_apply_failed",
+                    "taskId": task.id
+                }
+            }],
+            "connections": []
+        })
+        .to_string(),
+        String::new(),
+        String::new(),
+    )
+    .await
+    .unwrap();
+
+    let text_replay = TextReplayHub::new();
+    let storage = LocalResourceStore::from_data_dir(&dir);
+    let plugin_registry = PluginRegistry::with_builtins();
+    let worker = spawn_task_worker(
+        db.clone(),
+        text_replay.clone(),
+        storage.clone(),
+        plugin_registry.clone(),
+        1,
+    );
+    let ops = WorkspaceOps::new(db.clone(), ws.id.clone(), Some(worker.clone()));
+    let agent = AgentRuntime::new(ops);
+    let app = build_router(AppState {
+        db: db.clone(),
+        workspace_id: ws.id.clone(),
+        text_replay,
+        storage,
+        plugin_registry,
+        worker: worker.clone(),
+        agent,
+        security: SecurityConfig::default(),
+        rate_limiter: RateLimiter::new(),
+    });
+
+    let op_id = format!("attach-node:{}:video-node-1:0", task.id);
+    let bind_body = json!({
+        "opId": op_id,
+        "params": {
+            "canvasId": canvas.id,
+            "taskId": task.id,
+            "nodeId": "video-node-1",
+            "outputIndex": 0
+        }
+    });
+
+    let first_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ops/canvas.task.bind")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bind_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    let first_json = read_json(first_resp).await;
+    let first_res = &first_json["data"]["result"];
+    assert_eq!(first_res["bindingStatus"], "bound");
+    assert_eq!(first_res["applied"], true);
+    assert_eq!(first_res["alreadyBound"], false);
+    let bound_rev = first_res["revision"].as_i64().unwrap();
+    assert!(bound_rev >= 2);
+    let expected_sk = format!("resource:{}", res_row.id);
+    let expected_content = format!("/api/resources/{}/file", res_row.id);
+    assert_eq!(first_res["storageKey"], expected_sk);
+    assert_eq!(first_res["content"], expected_content);
+    assert_eq!(first_res["canvas"]["id"], canvas.id);
+    let meta = &first_res["canvas"]["nodes"][0]["metadata"];
+    assert_eq!(meta["status"], "success");
+    assert_eq!(meta["storageKey"], expected_sk);
+    assert_eq!(meta["content"], expected_content);
+    assert_eq!(meta["naturalWidth"], 720);
+    assert_eq!(meta["naturalHeight"], 1280);
+    assert_eq!(meta["durationMs"], 4096);
+    assert_eq!(meta["bytes"], 2_611_445);
+    assert!(meta.get("errorDetails").is_none());
+    assert!(meta.get("generationErrorCode").is_none());
+
+    // Second bind with the same opId is idempotent and keeps revision unchanged.
+    let second_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ops/canvas.task.bind")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bind_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_resp.status(), StatusCode::OK);
+    let second_json = read_json(second_resp).await;
+    assert_eq!(second_json["data"]["result"]["alreadyBound"], true);
+    assert_eq!(second_json["data"]["result"]["revision"], bound_rev);
+
+    // Missing node reports bindingStatus="deleted".
+    let deleted_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ops/canvas.task.bind")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "opId": format!("attach-node:{}:deleted-node:0", task.id),
+                        "params": {
+                            "canvasId": canvas.id,
+                            "taskId": task.id,
+                            "nodeId": "deleted-node",
+                            "outputIndex": 0
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted_resp.status(), StatusCode::OK);
+    let deleted_json = read_json(deleted_resp).await;
+    assert_eq!(deleted_json["data"]["result"]["bindingStatus"], "deleted");
+
+    worker.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-fn canvas_row_to_frontend_project(row: &CanvasProjectRow) -> Value {
+pub(crate) fn canvas_row_to_frontend_project(row: &CanvasProjectRow) -> Value {
     let parsed: Value = serde_json::from_str(&row.payload_json).unwrap_or_else(|_| json!({}));
     let mut obj = match parsed {
         Value::Object(map) => map,
@@ -81,7 +81,7 @@ fn snapshot_row_to_summary(row: &CanvasSnapshotRow) -> Value {
     })
 }
 
-async fn record_canvas_snapshot_best_effort(
+pub(crate) async fn record_canvas_snapshot_best_effort(
     state: &AppState,
     row: &CanvasProjectRow,
     reason: &str,
@@ -371,6 +371,9 @@ async fn execute_workspace_op(
 ) -> ApiResult<Value> {
     let op_id = req.op_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     match op.as_str() {
+        "canvas.task.bind" => {
+            crate::routes_task_bind::op_canvas_task_bind(&state, op_id, &req.params).await
+        }
         "canvas.document.commit" => {
             let canvas_id = req
                 .params

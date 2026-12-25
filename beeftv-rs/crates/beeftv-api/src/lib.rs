@@ -14,6 +14,7 @@ mod routes_providers;
 mod routes_r2_storage;
 mod routes_resources;
 mod routes_settings_compat;
+mod routes_task_bind;
 mod routes_team_collab;
 mod routes_team_workspace;
 mod routes_workspace;
