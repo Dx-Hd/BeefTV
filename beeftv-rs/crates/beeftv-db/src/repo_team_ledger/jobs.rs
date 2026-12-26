@@ -2,7 +2,7 @@
 use super::{Entry, LedgerError, Result, change_balance, check_budget, settlement};
 use crate::{
     DbError,
-    models::CanvasProjectRow,
+    models::{CanvasProjectRow, TaskRow},
     repo::{self, CreateTaskBindingInput, CreateTaskInput},
     repo_team_canvas,
 };
@@ -63,7 +63,7 @@ impl Record {
     }
 }
 
-const SELECT:&str="SELECT j.task_id,j.member_id,j.scene,j.operation_id,j.request_hash,j.batch,j.bind,
+const SELECT:&str="SELECT j.team_id,c.canvas_id,j.task_id,j.member_id,j.scene,j.operation_id,j.request_hash,j.batch,j.bind,
     json_object('id',c.id,'teamId',c.team_id,'memberId',c.member_id,'taskId',c.task_id,'canvasId',c.canvas_id,
     'nodeId',c.node_id,'operationId',j.operation_id,'kind',c.kind,'modelKey',c.model_key,'points',c.points,
     'aspectRatio',c.aspect_ratio,'status',c.status,'rateRevision',c.rate_revision,'configRevision',c.config_revision,
@@ -93,16 +93,41 @@ pub async fn operation(pool: &SqlitePool, team: &str, id: &str) -> Result<Vec<Re
     Ok(rows)
 }
 
-pub async fn find(pool: &SqlitePool, team: &str, id: &str, by_charge: bool) -> Result<Record> {
+#[derive(FromRow, Debug)]
+pub struct Snapshot {
+    #[sqlx(flatten)]
+    pub job: Record,
+    #[sqlx(flatten)]
+    pub task: TaskRow,
+    pub canvas_revision: Option<i64>,
+}
+
+pub enum Lookup<'a> {
+    Task(&'a str),
+    Charge(&'a str),
+    Operation(&'a str),
+}
+
+pub async fn snapshot(pool: &SqlitePool, team: &str, key: Lookup<'_>) -> Result<Option<Snapshot>> {
+    let (filter, id) = match key {
+        Lookup::Task(id) => ("j.task_id=?", id),
+        Lookup::Charge(id) => ("c.id=?", id),
+        Lookup::Operation(id) => ("j.operation_id=? ORDER BY j.position", id),
+    };
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     settlement::reconcile(&mut tx, team).await?;
-    let select = if by_charge { "c.id" } else { "c.task_id" };
-    let row = sqlx::query_as::<_, Record>(&format!("{SELECT} AND {select}=?"))
-        .bind(team)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(LedgerError::NotFound)?;
+    // Worker 可能随时写入终态。回执、任务和画布版本必须来自对账后的同一个快照。
+    let row = sqlx::query_as::<_, Snapshot>(&format!(
+        "SELECT r.*, t.*, CASE WHEN p.id IS NOT NULL THEN COALESCE(p.revision,1) END AS canvas_revision
+         FROM ({SELECT} AND {filter} LIMIT 1) r
+         JOIN ({}) t ON t.user_id=r.team_id AND t.id=r.task_id
+         LEFT JOIN canvas_projects p ON p.user_id=r.team_id AND p.id=r.canvas_id",
+        repo::TASK_SELECT
+    ))
+    .bind(team)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(row)
 }

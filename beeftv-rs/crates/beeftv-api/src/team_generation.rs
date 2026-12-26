@@ -15,7 +15,7 @@ use beeftv_core::{AppError, Result};
 use beeftv_db::{
     models::{CanvasProjectRow, TeamMemberRow},
     repo,
-    repo_team_ledger::jobs::{self, Order, Record, Submission},
+    repo_team_ledger::jobs::{self, Lookup, Order, Record, Snapshot, Submission},
 };
 use beeftv_domain::pricing::Kind;
 use serde_json::{Value, json};
@@ -127,51 +127,50 @@ async fn commit(s: &AppState, sub: Submission) -> Result<Value> {
     s.worker.notify();
     receipt(&rows, replayed)
 }
-async fn details(s: &AppState, m: &TeamMemberRow, row: &Record) -> Result<Value> {
+async fn find(s: &AppState, m: &TeamMemberRow, key: Lookup<'_>) -> Result<Snapshot> {
+    jobs::snapshot(s.db.pool(), &m.team_id, key)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(missing)
+}
+fn details(m: &TeamMemberRow, snapshot: &Snapshot) -> Result<Value> {
+    let row = &snapshot.job;
     visible(m, row, false)?;
     let charge = row.charge().map_err(db_error)?;
-    let t = repo::get_task(s.db.pool(), &m.team_id, &row.task_id)
-        .await
-        .map_err(AppError::internal)?
-        .ok_or_else(missing)?;
-    let c = repo::get_canvas_project(s.db.pool(), &m.team_id, value(&charge, "canvasId"))
-        .await
-        .map_err(AppError::internal)?;
+    let t = &snapshot.task;
     let input: Value = serde_json::from_str(&t.input_json).unwrap_or_default();
     let result: Value = serde_json::from_str(&t.result_json).unwrap_or_default();
     Ok(
         json!({"charge":charge,"scene":row.scene,"requestHash":row.request_hash,"metadata":input["teamAi"],
         "result":result,"taskStatus":t.status,"progress":t.progress,"error":t.error,"errorCode":t.error_code,
-        "outcome":t.disposition().0,"canvasRevision":c.map(|v|v.revision),"upscale":input["upscale"]}),
+        "outcome":t.disposition().0,"canvasRevision":snapshot.canvas_revision,"upscale":input["upscale"]}),
     )
 }
 pub(crate) async fn lookup(s: &AppState, h: &HeaderMap, operation: &str) -> Result<Option<Value>> {
     let m = actor(s, h, false).await?;
-    let rows = jobs::operation(s.db.pool(), &m.team_id, operation)
+    let Some(snapshot) = jobs::snapshot(s.db.pool(), &m.team_id, Lookup::Operation(operation))
         .await
-        .map_err(db_error)?;
-    let Some(row) = rows.first() else {
+        .map_err(db_error)?
+    else {
         return Ok(None);
     };
-    visible(&m, row, row.scene != "workflow")?;
-    Ok(Some(details(s, &m, row).await?))
+    visible(&m, &snapshot.job, snapshot.job.scene != "workflow")?;
+    Ok(Some(details(&m, &snapshot)?))
 }
-async fn act(s: &AppState, m: &TeamMemberRow, row: Record, action: &str) -> Result<Value> {
+async fn act(s: &AppState, m: &TeamMemberRow, snapshot: Snapshot, action: &str) -> Result<Value> {
+    let row = &snapshot.job;
     let id = &row.task_id;
     let pool = s.db.pool();
     let team = &m.team_id;
     visible(
         m,
-        &row,
+        row,
         action != "status" && !(action == "cancel" && row.scene == "workflow"),
     )?;
     if action == "status" {
-        return details(s, m, &row).await;
+        return details(m, &snapshot);
     }
-    let t = repo::get_task(pool, team, id)
-        .await
-        .map_err(AppError::internal)?
-        .ok_or_else(missing)?;
+    let t = &snapshot.task;
     match action {
         "cancel" => {
             if matches!(
@@ -187,7 +186,7 @@ async fn act(s: &AppState, m: &TeamMemberRow, row: Record, action: &str) -> Resu
                 if row.charge().map_err(db_error)?["status"] != "reserved" {
                     return Err(stale());
                 }
-                repo::requeue_task(pool, team, &t, true)
+                repo::requeue_task(pool, team, t, true)
                     .await
                     .map_err(db_error)?;
                 s.worker.notify();
@@ -201,15 +200,13 @@ async fn act(s: &AppState, m: &TeamMemberRow, row: Record, action: &str) -> Resu
         }
         _ => return Err(invalid()),
     }
-    let updated = jobs::find(pool, team, id, false).await.map_err(db_error)?;
-    details(s, m, &updated).await
+    let updated = find(s, m, Lookup::Task(id)).await?;
+    details(m, &updated)
 }
 pub(crate) async fn task(s: &AppState, h: &HeaderMap, id: &str, action: &str) -> Result<Value> {
     let m = actor(s, h, action != "status").await?;
-    let row = jobs::find(s.db.pool(), &m.team_id, id, false)
-        .await
-        .map_err(db_error)?;
-    act(s, &m, row, action).await
+    let snapshot = find(s, &m, Lookup::Task(id)).await?;
+    act(s, &m, snapshot, action).await
 }
 pub(crate) async fn text_models(s: &AppState, h: &HeaderMap) -> Result<Value> {
     actor(s, h, false).await?;
@@ -418,13 +415,16 @@ async fn status(
     action: &str,
 ) -> ApiResult<Value> {
     let m = actor(&s, &h, action != "status").await?;
-    let row = jobs::find(s.db.pool(), &m.team_id, &id, by_charge)
-        .await
-        .map_err(db_error)?;
-    if !matches!(row.scene.as_str(), "media" | "workflow" | "text") {
+    let key = if by_charge {
+        Lookup::Charge(&id)
+    } else {
+        Lookup::Task(&id)
+    };
+    let snapshot = find(&s, &m, key).await?;
+    if !matches!(snapshot.job.scene.as_str(), "media" | "workflow" | "text") {
         return Err(missing().into());
     }
-    let mut out = act(&s, &m, row, action).await?;
+    let mut out = act(&s, &m, snapshot, action).await?;
     out.as_object_mut().unwrap().retain(|k, _| {
         matches!(
             k.as_str(),

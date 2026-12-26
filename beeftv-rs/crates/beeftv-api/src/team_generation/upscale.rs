@@ -293,13 +293,11 @@ async fn by_op(s: AppState, h: HeaderMap, id: String, batch: bool) -> ApiResult<
 }
 async fn state(s: AppState, h: HeaderMap, id: String, action: &str) -> ApiResult<Value> {
     let m = actor(&s, &h, action != "status").await?;
-    let row = jobs::find(s.db.pool(), &m.team_id, &id, false)
-        .await
-        .map_err(db_error)?;
-    if row.scene != "upscale" {
+    let snapshot = find(&s, &m, Lookup::Task(&id)).await?;
+    if snapshot.job.scene != "upscale" {
         return Err(missing().into());
     }
-    let mut data = act(&s, &m, row, action).await?;
+    let mut data = act(&s, &m, snapshot, action).await?;
     data.as_object_mut().unwrap().retain(|k, _| {
         matches!(
             k.as_str(),

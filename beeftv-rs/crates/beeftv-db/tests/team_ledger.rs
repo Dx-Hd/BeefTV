@@ -75,6 +75,65 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn concurrent_team_polling_observes_one_consistent_settlement() {
+    use ledger::jobs::{Lookup, ensure_schema, snapshot};
+
+    let f = Fixture::new().await;
+    let pool = f.db.pool();
+    ensure_schema(pool).await.unwrap();
+    f.reserve("draft", "text", "running").await.unwrap();
+    sqlx::query("INSERT INTO rs_team_jobs(task_id,team_id,member_id,operation_id,position,scene,request_hash,hosted,batch,bind,source_revision)
+        VALUES('draft',?,?,'write',0,'text','test',0,0,0,1)")
+        .bind(&f.team).bind(&f.member).execute(pool).await.unwrap();
+
+    let before = snapshot(pool, &f.team, Lookup::Task("draft"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.task.status, "running");
+    assert_eq!(before.job.charge().unwrap()["status"], "reserved");
+    // 模拟 worker 已交付、还没执行独立对账的窗口，同时从两种入口轮询。
+    let (by_op, finished, by_charge) = tokio::join!(
+        snapshot(pool, &f.team, Lookup::Operation("write")),
+        repo::complete_task_succeeded(pool, "draft", r#"{"text":"ok"}"#, ""),
+        snapshot(pool, &f.team, Lookup::Charge("draft")),
+    );
+    assert!(finished.unwrap());
+    for read in [by_op, by_charge] {
+        let row = read.unwrap().unwrap();
+        let charge = row.job.charge().unwrap();
+        assert!(matches!(
+            (row.task.status.as_str(), charge["status"].as_str()),
+            ("running", Some("reserved")) | ("succeeded", Some("settled"))
+        ));
+    }
+    for key in [
+        Lookup::Task("draft"),
+        Lookup::Operation("write"),
+        Lookup::Charge("draft"),
+    ] {
+        let row = snapshot(pool, &f.team, key).await.unwrap().unwrap();
+        assert_eq!(row.task.status, "succeeded");
+        assert_eq!(row.job.charge().unwrap()["status"], "settled");
+        assert_eq!(row.canvas_revision, Some(1));
+    }
+    assert!(
+        snapshot(pool, "other", Lookup::Task("draft"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM dxtv_team_point_events WHERE team_id=? AND charge_id='draft' AND kind='settled'"
+    ).bind(&f.team).fetch_one(pool).await.unwrap();
+    assert_eq!(events, 1);
+    let budget = ledger::available(pool, &f.team, &f.member, 10)
+        .await
+        .unwrap();
+    assert_eq!(budget.team_balance, 90);
+}
+
+#[tokio::test]
 async fn competing_reservations_cannot_overspend_and_a_refund_is_applied_once() {
     let f = Fixture::new().await;
     let pool = f.db.pool();
