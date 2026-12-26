@@ -411,6 +411,11 @@ const TASK_SELECT: &str = "SELECT id, user_id, COALESCE(project_id, '') AS proje
     COALESCE(prompt, '') AS prompt, COALESCE(operation, '') AS operation, \
     COALESCE(provider, '') AS provider, COALESCE(model, '') AS model, \
     COALESCE(provider_request_id, '') AS provider_request_id, \
+    COALESCE(provider_cancel_status, '') AS provider_cancel_status, \
+    COALESCE(provider_cancel_error, '') AS provider_cancel_error, \
+    COALESCE(provider_cancel_attempts, 0) AS provider_cancel_attempts, \
+    CAST(provider_cancel_requested_at AS TEXT) AS provider_cancel_requested_at, \
+    CAST(provider_cancelled_at AS TEXT) AS provider_cancelled_at, \
     COALESCE(input_json, '{}') AS input_json, COALESCE(result_json, '') AS result_json, \
     COALESCE(text_draft, '') AS text_draft, COALESCE(error, '') AS error, \
     COALESCE(error_code, '') AS error_code, COALESCE(attempts, 0) AS attempts, \
@@ -461,32 +466,33 @@ pub async fn get_task(
 #[path = "repo_task_admission.rs"]
 mod task_admission;
 pub use task_admission::*;
+#[path = "repo_task_history.rs"]
+mod task_history;
+pub use task_history::*;
 
 pub async fn cancel_task(
     pool: &SqlitePool,
     user_id: &str,
     id: &str,
 ) -> Result<Option<TaskRow>, DbError> {
-    let Some(mut task) = get_task(pool, user_id, id).await? else {
-        return Ok(None);
-    };
-    if matches!(task.status.as_str(), "succeeded" | "failed" | "cancelled") {
-        return Ok(Some(task));
-    }
     let now = now_rfc3339();
-    task.status = "cancelled".to_string();
-    task.stage = "cancelled".to_string();
-    task.completed_at = Some(now.clone());
-    task.updated_at = now;
-
+    // 在同一条写入中检查最新的受理号，避免读取和取消之间恰好收到上游回执。
     sqlx::query(
-        "UPDATE tasks SET status = ?, stage = ?, completed_at = ?, updated_at = ? \
-         WHERE id = ? AND user_id = ? AND status IN ('queued', 'running', 'text_replay')",
+        "UPDATE tasks SET status='cancelled', stage='cancelled', completed_at=?1, updated_at=?1,
+          provider_cancel_attempts=0, provider_cancelled_at=NULL,
+          provider_cancel_requested_at=CASE WHEN status='running' OR COALESCE(provider_request_id,'')<>'' THEN ?1 END,
+          provider_cancel_next_check_at=CASE WHEN COALESCE(provider_request_id,'')<>'' THEN ?1 END,
+          provider_cancel_status=CASE
+            WHEN COALESCE(error_code,'') IN ('BINDING_PENDING','DELIVERY_PENDING') THEN 'uncertain'
+            WHEN COALESCE(provider_request_id,'')<>'' THEN 'requested'
+            WHEN status='running' AND stage NOT IN ('running','queued') THEN 'uncertain' ELSE '' END,
+          provider_cancel_error=CASE
+            WHEN COALESCE(error_code,'') IN ('BINDING_PENDING','DELIVERY_PENDING') THEN '上游已有产物，已停止本地交付'
+            WHEN COALESCE(provider_request_id,'')='' AND status='running' AND stage NOT IN ('running','queued')
+              THEN '没有上游任务号，无法确认上游取消' ELSE '' END
+         WHERE id=?2 AND user_id=?3 AND status IN ('queued','running','text_replay')",
     )
-    .bind(&task.status)
-    .bind(&task.stage)
-    .bind(&task.completed_at)
-    .bind(&task.updated_at)
+    .bind(now)
     .bind(id)
     .bind(user_id)
     .execute(pool)
@@ -691,13 +697,29 @@ pub async fn set_task_provider_request_id(
 ) -> Result<bool, DbError> {
     let now = now_rfc3339();
     let res = sqlx::query(
-        "UPDATE tasks SET provider_request_id = ?, updated_at = ? WHERE id = ? AND status = 'running'",
+        "UPDATE tasks SET provider_request_id = ?, updated_at = ? WHERE id = ? AND status = 'running'
+        AND (COALESCE(provider_request_id,'')='' OR provider_request_id=?)",
     )
     .bind(provider_request_id)
     .bind(&now)
     .bind(id)
+    .bind(provider_request_id)
     .execute(pool)
     .await?;
+    if res.rows_affected() == 0 && !provider_request_id.trim().is_empty() {
+        // 本地取消与上游回执并发时，保留迟到的任务号进入取消核对，不恢复正常生成。
+        sqlx::query(
+            "UPDATE tasks SET provider_request_id=?1,provider_cancel_status='requested',
+            provider_cancel_error='',provider_cancel_attempts=0,provider_cancel_requested_at=?2,
+            provider_cancel_next_check_at=?2,updated_at=?2 WHERE id=?3 AND status='cancelled'
+            AND COALESCE(provider_request_id,'')='' AND provider_cancel_status='uncertain'",
+        )
+        .bind(provider_request_id)
+        .bind(&now)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    }
     Ok(res.rows_affected() > 0)
 }
 

@@ -54,6 +54,22 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 | 提交与取回 | `POST /api/tasks` 使用 `input.metadata.clientOperationId`，也接受一致的顶层操作号。超时后通过 `GET /api/tasks/by-operation/{id}` 查询原任务。未配置渠道会报告失败。 |
 | 恢复 | 以服务端 `outcome` 为准。向 `/api/tasks/{id}/query-provider` 发送 POST 查询原单，向 `/recover` 子路径发送 POST 补交结果或绑定。只有确认请求未发出时才允许 `/retry` 原单重试。确认重新生成需使用新的操作号。 |
 
+### 托管账号、定价和任务回放
+
+下列地址都以 `/api` 开头。最高管理员可以通过 `PATCH /team/account/system-permissions/{userId}` 单独提交 `transferSuperAdmin`，转移权限后每个账号保留原个人工作区。指定了 `CANVAS_SUPER_ADMIN_LOGIN` 时以配置为准。管理员重置用户密码或停用用户会撤销该用户的账号和团队会话。
+
+| 业务 | 请求和返回 |
+| --- | --- |
+| 成员、分组和邀请 | `PATCH /team/members/{id}` 修改角色或启用状态。`/team/groups` 管理分组，`PUT /team/groups/{group}/members/{id}` 以 `present` 表示是否加入。团队管理角色才可列出、创建或撤销邀请。 |
+| 团队账本 | 积分管理员在 `/team/account/point-admin/teams/{id}/ledger` 查询分页流水，后续页传回 `snapshot`。向 `/ledger/{event}/corrections` 子路径 POST 提交 `operationId`、`expectedTotal`、`correctedTotal` 和 `reason`。原发放流水保留。 |
+| 成员限额 | 在同一管理入口的 `/members/{member}/point-limit` 子路径 PUT 提交 `revision` 和 `limit`，明确传入 `null` 可移除限额。成员从 `GET /team/points/availability?required=10` 读取当前可用积分和不足原因。普通成员仅能查询自己的用量，流水不展示内部备注和操作者。 |
+| 成本复核 | `/teams/{id}/generation-costs` 支持按成员和起止时间查记录。向 `/{charge}/resolution` 子路径 POST 提交状态与说明，后端检查原任务、结算状态与回执。证据不足时保留预留记录。 |
+| 模型与费率 | 托管系统配置入口为 `/system-config/workspace/model-config`。积分管理员通过 `/system-config/settings/` 下的 `point-rates`、`image-point-rates`、`audio-point-rates`、`text-point-rates`、`upscale-point-rates`、`art-critique-point-rates` 和 `transcription-point-rates` 读写带版本的定价。提交过期版本返回 409。 |
+| 模型目录与估算 | `/team/models`、`/team/text-models` 只列出已配置、协议受支持且有费率的系统模型。向 `/points/estimate` 或 `/team/points/estimate` POST 提交 `targets`，未定价的项返回 `amount: null`。估算不创建任务或扣款。系统设置中的 `catalog-price-reference` 单独给出渠道参考价格。 |
+| 官方连接 | 通过 `GET /beeftv/connection` 读状态，使用 POST 调用 `/start`、`/cancel`、`/models` 和 `/disconnect` 子路径。托管系统连接另加 `/system-config` 前缀。刷新转写模型使用 `POST /system-config/settings/transcription-models/refresh`。连接变化后旧目录不可用。 |
+| 取消与日志 | `POST /tasks/{id}/cancel` 先停止本地执行。查看 `providerCancelStatus` 判断原单，只有 `confirmed` 表示上游已确认取消。协议无取消能力或结果不明时不得据此认定退款。使用 `GET /tasks/{id}/logs` 读取工作区内脱敏阶段记录。 |
+| 文本任务 | 文本支持 Chat Completions、Responses、Claude 和 Gemini。游标读取 `/tasks/{id}/text-deltas?after=…` 或订阅 `/tasks/{id}/text-events`，SSE 的 `delta` 包含 `sequence`、`content`，最终事件为 `terminal`。显式回放任务向 `text-deltas` 追加内容并向 `text-replay-complete` 提交完整正文。 |
+
 ## Rust 托管版的团队画布与媒体
 
 下列路径使用 `/api` 前缀。账号登录后，通过 `POST /team/account/enter` 指定 `teamId`。创建、加入或进入团队均返回独立的成员会话。团队请求在 `Authorization` 中携带该成员的 Bearer 凭据。退出团队只结束该成员会话。升级后，已打开的团队页面如收到 401，请保留草稿并从账号页重新进入对应团队。

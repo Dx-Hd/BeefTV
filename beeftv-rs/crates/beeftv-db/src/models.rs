@@ -190,6 +190,16 @@ pub struct TaskRow {
     pub model: String,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub provider_request_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider_cancel_status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider_cancel_error: String,
+    #[serde(default)]
+    pub provider_cancel_attempts: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_cancel_requested_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_cancelled_at: Option<String>,
     pub input_json: String,
     pub result_json: String,
     #[serde(skip_serializing_if = "String::is_empty", default)]
@@ -208,6 +218,17 @@ pub struct TaskRow {
 }
 
 impl TaskRow {
+    pub fn manual_replay(input_json: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(input_json)
+            .ok()
+            .is_some_and(|input| {
+                input["replay"] == true
+                    || input["replay"]
+                        .as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
+            })
+    }
+
     pub fn with_outcome(mut self) -> Self {
         self.outcome = Some(self.disposition().0);
         self
@@ -224,6 +245,17 @@ impl TaskRow {
         let pending = |reason, action| (outcome("retrievable", "blocked", reason), action);
         let code = self.error_code.trim().to_ascii_uppercase();
         let has_receipt = !self.provider_request_id.trim().is_empty();
+        if self.status == "cancelled" {
+            if Self::manual_replay(&self.input_json) {
+                return failed("blocked", "replay_closed");
+            }
+            match self.provider_cancel_status.as_str() {
+                "requested" => return failed("blocked", "cancellation_pending"),
+                "confirmed" => return failed("confirm", "no_result"),
+                "uncertain" if !has_receipt => return pending("evidence_unavailable", None),
+                _ => {}
+            }
+        }
         if matches!(self.status.as_str(), "queued" | "running" | "text_replay") {
             return if matches!(code.as_str(), "DELIVERY_PENDING" | "BINDING_PENDING")
                 || matches!(
@@ -244,6 +276,7 @@ impl TaskRow {
             }
         };
         let has_output = result["outputs"].as_array().is_some_and(|a| !a.is_empty())
+            || result["toolCalls"].as_array().is_some_and(|a| !a.is_empty())
             || ["text", "resourceId"]
                 .iter()
                 .any(|key| result[*key].as_str().is_some_and(|s| !s.is_empty()))

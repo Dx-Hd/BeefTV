@@ -654,12 +654,17 @@ pub async fn append_team_credit(
         tx.commit().await?;
         return Ok(Some((team, existing)));
     }
-    let actual = team.credit_balance;
+    crate::repo_team_ledger::reconcile_for_grant(&mut tx,team_id).await?;
+    let actual:i64 = sqlx::query_scalar("SELECT balance FROM dxtv_team_point_accounts WHERE team_id=?")
+        .bind(team_id).fetch_one(&mut *tx).await?;
     if let Some(expected) = expected_balance && expected != actual {
         return Err(DbError::RevisionConflict { expected, actual });
     }
     let next_balance = actual.checked_add(delta).filter(|n| (0..=MAX_POINTS).contains(n))
         .ok_or_else(|| DbError::Conflict("团队积分不足或余额超出范围".into()))?;
+    if delta>0 && !crate::repo_team_ledger::fits_balance(&mut tx,team_id,next_balance).await? {
+        return Err(DbError::Conflict("团队余额与待结算积分合计超出范围".into()));
+    }
 
     let now = now_rfc3339();
     team.credit_balance = next_balance;

@@ -4,8 +4,6 @@ use crate::{ApiError, ApiResult, AppState, ListQuery, ok, routes_plugins::Create
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::HeaderMap,
-    response::sse::{Event, KeepAlive, Sse},
     routing::{get, post},
 };
 use beeftv_core::{AppError, password::sha256_hex};
@@ -13,12 +11,9 @@ use beeftv_db::{
     models::{TaskRecovery, TaskRow},
     repo::{self, CreateTaskBindingInput, CreateTaskInput},
 };
-use beeftv_tasks::text_replay::TextEvent;
-use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{convert::Infallible, time::Duration};
-use tokio_stream::{StreamExt as _, wrappers::BroadcastStream};
+use std::time::Duration;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,12 +166,6 @@ struct CreateTaskRequest {
     node_id: String,
     #[serde(default)]
     bindings: Vec<CreateTaskBindingSpec>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TextEventsQuery {
-    #[serde(default)]
-    after: Option<u64>,
 }
 
 fn validate_no_inline_secrets(value: &Value) -> Result<(), AppError> {
@@ -398,6 +387,9 @@ async fn create_task(
         return Err(AppError::bad_request("重新生成需要唯一的提交标识").into());
     }
     encrypt_task_input_secrets(state.db.data_dir(), &mut input)?;
+    beeftv_tasks::worker::bind_managed_task(
+        state.db.data_dir(), &req.task_type, &req.model, &mut input
+    )?;
     let task = repo::admit_task(
         state.db.pool(),
         &state.workspace_id,
@@ -478,85 +470,16 @@ async fn query_provider(State(state): State<AppState>, Path(id): Path<String>) -
     ))
 }
 
-/// 文本任务 SSE 游标事件流：`GET /api/tasks/{id}/text-events`
-/// 优先命中内存 `TextReplayHub`，进程重启或内存淘汰后自动从 `task_text_delta` 回放。
-async fn task_text_events(
+#[path = "task_history.rs"]
+mod history;
+
+async fn logs(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Query(query): Query<TextEventsQuery>,
-    headers: HeaderMap,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let task = repo::get_task(state.db.pool(), &state.workspace_id, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("任务不存在"))?;
-
-    let header_cursor = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    let after = query.after.or(header_cursor).unwrap_or(0);
-
-    let (backlog, rx) = match state.text_replay.peek_backlog(&id, after).await {
-        Some((ev, rx)) => (ev, rx),
-        None => {
-            let db_deltas = repo::list_task_text_deltas_after(
-                state.db.pool(),
-                &state.workspace_id,
-                &id,
-                after as i64,
-            )
-            .await?;
-            let mut events: Vec<TextEvent> = db_deltas
-                .into_iter()
-                .map(|d| TextEvent {
-                    id: d.sequence as u64,
-                    event: "delta".to_string(),
-                    data: d.content,
-                })
-                .collect();
-            let active = matches!(task.status.as_str(), "queued" | "running" | "text_replay");
-            let rx = if active {
-                state.text_replay.subscribe(&id, after).await.1
-            } else {
-                let done_id = events.last().map(|e| e.id + 1).unwrap_or(after + 1);
-                events.push(TextEvent {
-                    id: done_id,
-                    event: "done".to_string(),
-                    data: serde_json::json!({ "status": task.status }).to_string(),
-                });
-                None
-            };
-            (events, rx)
-        }
-    };
-
-    let max_backlog_id = backlog.iter().map(|e| e.id).max().unwrap_or(after);
-    let initial = futures::stream::iter(backlog.into_iter().map(|ev| {
-        Ok(Event::default()
-            .id(ev.id.to_string())
-            .event(ev.event)
-            .data(ev.data))
-    }));
-
-    let live = match rx {
-        Some(receiver) => {
-            futures::future::Either::Left(BroadcastStream::new(receiver).filter_map(move |msg| {
-                match msg {
-                    Ok(ev) if ev.id > max_backlog_id => Some(Ok(Event::default()
-                        .id(ev.id.to_string())
-                        .event(ev.event)
-                        .data(ev.data))),
-                    _ => None,
-                }
-            }))
-        }
-        None => futures::future::Either::Right(futures::stream::empty()),
-    };
-
-    Ok(Sse::new(initial.chain(live)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keep-alive"),
+) -> ApiResult<Vec<repo::TaskLogView>> {
+    owned_task(&state, &id).await?;
+    Ok(ok(
+        repo::task_logs(state.db.pool(), &state.workspace_id, &id).await?
     ))
 }
 
@@ -569,5 +492,6 @@ pub fn routes() -> Router<AppState> {
         .route("/tasks/{id}/retry", post(retry_task))
         .route("/tasks/{id}/recover", post(recover_task))
         .route("/tasks/{id}/query-provider", post(query_provider))
-        .route("/tasks/{id}/text-events", get(task_text_events))
+        .route("/tasks/{id}/logs", get(logs))
+        .merge(history::routes())
 }

@@ -458,6 +458,8 @@ async fn proxy_custom_relay(
 #[serde(rename_all = "camelCase")]
 struct ChannelModelsRequest {
     #[serde(default)]
+    credential_ref: String,
+    #[serde(default)]
     channel_id: String,
     #[serde(default)]
     has_headers: bool,
@@ -483,12 +485,12 @@ fn catalog_url_for(base_url: &str, api_format: &str) -> String {
 }
 
 fn resolve_catalog_credentials(
-    state: &AppState, req: &mut ChannelModelsRequest,
+    dir: &std::path::Path, req: &mut ChannelModelsRequest,
 ) -> Result<(), AppError> {
     if req.channel_id.trim().is_empty() || (!req.api_key.trim().is_empty() && !req.has_headers) {
         return Ok(());
     }
-    let stored = beeftv_core::model_config::load(state.db.data_dir())?;
+    let stored = beeftv_core::model_config::load(dir)?;
     let channel = stored.config["channels"].as_array()
         .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(req.channel_id.as_str())))
         .ok_or_else(|| AppError::not_found("渠道未保存，请重新填写凭据"))?;
@@ -514,9 +516,15 @@ fn resolve_catalog_credentials(
 }
 
 async fn fetch_channel_models(
-    State(state): State<AppState>, Json(mut req): Json<ChannelModelsRequest>,
+    State(state): State<AppState>,
+    system: Option<axum::Extension<crate::access::SystemModels>>,
+    Json(mut req): Json<ChannelModelsRequest>,
 ) -> ApiResult<Value> {
-    resolve_catalog_credentials(&state, &mut req)?;
+    let dir = system.map_or_else(|| state.db.data_dir().to_owned(), |axum::Extension(v)|v.0);
+    if !req.credential_ref.is_empty() {
+        return Err(AppError::bad_request("受管渠道请通过官方连接刷新模型目录").into());
+    }
+    resolve_catalog_credentials(&dir, &mut req)?;
     let api_format = normalize_api_format(&req.api_format)?;
     let catalog_url = catalog_url_for(&req.base_url, api_format);
     let target = validate_upstream_url(&catalog_url)?;
@@ -596,10 +604,21 @@ async fn fetch_channel_models(
                     .or_else(|| item.get("displayName"))
                     .and_then(Value::as_str)
                     .unwrap_or(id);
-                models.push(json!({
+                let mut record = json!({
                     "id": id,
                     "displayName": display_name,
-                }));
+                });
+                for (raw, public) in [("supported_endpoint_types", "supportedEndpointTypes"),
+                    ("model_type", "modelType"), ("video_pricing", "videoPricing"),
+                    ("video_capabilities", "videoCapabilities"), ("image_capabilities", "imageCapabilities"),
+                    ("video_capabilities_version", "videoCapabilitiesVersion"),
+                    ("image_capabilities_version", "imageCapabilitiesVersion")] {
+                    if let Some(value) = item.get(raw).or_else(|| item.get(public)) {
+                        record[public] = value.clone();
+                    }
+                }
+                beeftv_core::model_config::hide(&mut record);
+                models.push(record);
             }
         }
     } else if let Some(items) = parsed.get("models").and_then(Value::as_array) {

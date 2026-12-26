@@ -11,12 +11,12 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::HeaderMap,
-    routing::{delete, get, post, put},
+    routing::{get, post, put},
 };
 use beeftv_core::{AppError, password};
 use beeftv_db::{
-    models::{TeamMemberRow, TeamRow},
-    repo,
+    models::{TeamMemberRow, TeamRow, TeamUserRow},
+    repo, repo_team_admin,
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -37,15 +37,24 @@ pub(crate) fn member_view(m: &TeamMemberRow) -> Value {
 pub(crate) async fn issue_member_session(
     state: &AppState,
     member: &TeamMemberRow,
+    user: &TeamUserRow,
 ) -> Result<String, AppError> {
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    repo::create_member_session(state.db.pool(), &member.id, &password::sha256_hex(&token))
-        .await
-        .map_err(AppError::internal)?;
+    let issued = repo_team_admin::issue_session(
+        state.db.pool(),
+        user,
+        Some(&member.id),
+        &password::sha256_hex(&token),
+    )
+    .await
+    .map_err(AppError::internal)?;
+    if !issued {
+        return Err(AppError::unauthorized("账号或成员状态已变化，请重新登录"));
+    }
     Ok(token)
 }
 
-async fn resolve_active_team_and_member(
+pub(crate) async fn resolve_active_team_and_member(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(TeamRow, TeamMemberRow), AppError> {
@@ -133,7 +142,7 @@ async fn create_account_team(
     let member = repo::find_team_member_by_user(state.db.pool(), &team.id, &user.id)
         .await?
         .ok_or_else(|| AppError::new(500, "创建团队成员记录失败"))?;
-    let session = issue_member_session(&state, &member).await?;
+    let session = issue_member_session(&state, &member, &user).await?;
     Ok(ok(json!({
         "team": { "id": team.id, "name": team.name },
         "member": member_view(&member),
@@ -160,7 +169,7 @@ async fn enter_account_team(
         .await?
         .filter(|m| m.active)
         .ok_or_else(|| AppError::forbidden("无权进入该团队"))?;
-    let session = issue_member_session(&state, &member).await?;
+    let session = issue_member_session(&state, &member, &user).await?;
     Ok(ok(json!({
         "member": member_view(&member),
         "session": session
@@ -190,7 +199,7 @@ async fn join_account_team(
     let member = repo::find_team_member_by_user(state.db.pool(), &team.id, &user.id)
         .await?
         .ok_or_else(|| AppError::new(500, "读取团队成员失败"))?;
-    let session = issue_member_session(&state, &member).await?;
+    let session = issue_member_session(&state, &member, &user).await?;
     Ok(ok(json!({
         "member": member_view(&member),
         "session": session
@@ -213,19 +222,23 @@ async fn put_user_system_permissions(
     let target = repo::get_team_user(state.db.pool(), &user_id)
         .await?
         .ok_or_else(|| AppError::not_found("用户不存在"))?;
-    let filtered: Vec<String> = req
+    let mut normalized: Vec<String> = req
         .permissions
-        .into_iter()
-        .filter(|p| matches!(p.as_str(), "channels" | "storage" | "points" | "agents"))
+        .iter()
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| !p.is_empty())
         .collect();
-    let key = format!("user_permissions:{}", target.id);
-    repo::put_system_setting(
-        state.db.pool(),
-        &key,
-        &serde_json::to_string(&filtered).unwrap_or_else(|_| "[]".to_string()),
-        &admin.id,
-    )
-    .await?;
+    let mut allowed = Vec::new();
+    for key in ["channels", "storage", "points", "agents"] {
+        if normalized.iter().any(|p| p == key) {
+            allowed.push(key);
+            normalized.retain(|p| p != key);
+        }
+    }
+    if !normalized.is_empty() {
+        return Err(AppError::bad_request("存在无效的系统权限").into());
+    }
+    repo_team_admin::set_grants(state.db.pool(), &admin.id, &target.id, &allowed).await?;
     Ok(ok(json!({ "user": team_user_view(&state, &target).await })))
 }
 
@@ -234,6 +247,8 @@ async fn put_user_system_permissions(
 struct PatchAdminUserReq {
     active: Option<bool>,
     new_password: Option<String>,
+    #[serde(default)]
+    transfer_super_admin: bool,
 }
 
 async fn patch_admin_user(
@@ -243,20 +258,34 @@ async fn patch_admin_user(
     Json(req): Json<PatchAdminUserReq>,
 ) -> ApiResult<Value> {
     let admin = require_super_admin(&state, &headers).await?;
-    if let Some(ref new_pw) = req.new_password {
-        if new_pw.len() < 8 {
-            return Err(AppError::bad_request("重置密码长度至少 8 位").into());
-        }
-        let pw_hash =
-            password::hash_password(new_pw).map_err(|_| AppError::new(500, "密码哈希生成失败"))?;
-        repo::update_team_user_password(state.db.pool(), &user_id, &pw_hash).await?;
+    let target = repo::get_team_user(state.db.pool(), &user_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("用户不存在"))?;
+    if (user_id == admin.id && req.active == Some(false))
+        || (req.transfer_super_admin && !req.active.unwrap_or(target.active))
+    {
+        return Err(AppError::bad_request("最高管理员必须是启用中的账号").into());
     }
-    if let Some(active) = req.active {
-        if !active && user_id == admin.id {
-            return Err(AppError::bad_request("不能停用当前最高管理员账号").into());
+    let password_hash = if let Some(new_pw) = req.new_password {
+        if new_pw.trim().is_empty() || !(12..=72).contains(&new_pw.len()) {
+            return Err(AppError::bad_request("新密码长度必须在 12 至 72 字节之间").into());
         }
-        repo::update_team_user_active(state.db.pool(), &user_id, active).await?;
+        Some(password::hash_password(&new_pw).map_err(|_| AppError::new(500, "密码哈希生成失败"))?)
+    } else {
+        None
+    };
+    if password_hash.is_none() && req.active.is_none() && !req.transfer_super_admin {
+        return Err(AppError::bad_request("没有指定账号变更").into());
     }
+    repo_team_admin::manage_user(
+        state.db.pool(),
+        &admin.id,
+        &user_id,
+        req.active,
+        password_hash.as_deref(),
+        req.transfer_super_admin,
+    )
+    .await?;
     let updated = repo::get_team_user(state.db.pool(), &user_id)
         .await?
         .ok_or_else(|| AppError::not_found("用户不存在"))?;
@@ -300,7 +329,7 @@ async fn team_member_login(
         .await?
         .filter(|m| m.active)
         .ok_or_else(|| AppError::forbidden("该账号不是指定团队的有效成员"))?;
-    let session = issue_member_session(&state, &member).await?;
+    let session = issue_member_session(&state, &member, &user).await?;
     Ok(ok(
         json!({ "member": member_view(&member), "session": session }),
     ))
@@ -318,40 +347,6 @@ async fn team_member_me(State(state): State<AppState>, headers: HeaderMap) -> Ap
     Ok(ok(member_view(&member)))
 }
 
-async fn team_dashboard_points(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Value> {
-    let (team, _) = resolve_active_team_and_member(&state, &headers).await?;
-    let mut events = repo::list_team_point_events(state.db.pool(), &team.id).await?;
-    for event in &mut events {
-        event.actor_id.clear();
-        event.operation_id.clear();
-        event.note.clear();
-    }
-    Ok(ok(json!({
-        "account": { "teamId": team.id, "balance": team.credit_balance },
-        "events": events
-    })))
-}
-
-async fn empty_array(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
-    resolve_active_team_and_member(&state, &headers).await?;
-    Ok(ok(json!([])))
-}
-
-async fn team_generation_capabilities(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Value> {
-    resolve_active_team_and_member(&state, &headers).await?;
-    Ok(ok(json!({
-        "batch": true,
-        "advancedAudio": true,
-        "advancedImage": true
-    })))
-}
-
 async fn list_active_team_members(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -360,86 +355,6 @@ async fn list_active_team_members(
     let rows = repo::list_team_members(state.db.pool(), &team.id).await?;
     let items: Vec<Value> = rows.iter().map(member_view).collect();
     Ok(ok(json!(items)))
-}
-
-async fn list_active_team_groups(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Value> {
-    let _ = resolve_active_team_and_member(&state, &headers).await?;
-    Ok(ok(json!({ "groups": [], "members": [] })))
-}
-
-async fn list_active_team_invitations(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Value> {
-    let (team, _) = resolve_active_team_and_member(&state, &headers).await?;
-    let rows = repo::list_team_invitations(state.db.pool(), &team.id).await?;
-    Ok(ok(json!(rows)))
-}
-
-#[derive(Debug, Deserialize)]
-struct MemberInviteReq {
-    #[serde(default)]
-    role: String,
-    #[serde(default = "default_hours")]
-    hours: i64,
-}
-
-fn default_hours() -> i64 {
-    24
-}
-
-async fn create_active_team_invitation(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<MemberInviteReq>,
-) -> ApiResult<Value> {
-    let (team, caller) = resolve_active_team_and_member(&state, &headers).await?;
-    if !matches!(caller.role.as_str(), "owner" | "admin") {
-        return Err(AppError::forbidden("仅团队管理员可生成邀请码").into());
-    }
-    let db_role = if req.role.trim() == "admin" {
-        "admin"
-    } else if req.role.trim() == "viewer" {
-        "viewer"
-    } else {
-        "member"
-    };
-    let code = Uuid::new_v4()
-        .simple()
-        .to_string()
-        .chars()
-        .take(12)
-        .collect::<String>()
-        .to_uppercase();
-    let secret_hash = password::sha256_hex(&code);
-    let (inv_id, expires_at) =
-        repo::create_team_invitation(state.db.pool(), &team.id, &secret_hash, db_role, req.hours)
-            .await?;
-    Ok(ok(json!({
-        "invitation": {
-            "id": inv_id,
-            "teamId": team.id,
-            "role": ui_team_role(db_role),
-            "expiresAt": expires_at
-        },
-        "code": code
-    })))
-}
-
-async fn revoke_active_team_invitation(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(inv_id): Path<String>,
-) -> ApiResult<Value> {
-    let (team, caller) = resolve_active_team_and_member(&state, &headers).await?;
-    if !matches!(caller.role.as_str(), "owner" | "admin") {
-        return Err(AppError::forbidden("仅团队管理员可撤销邀请码").into());
-    }
-    let revoked = repo::revoke_team_invitation(state.db.pool(), &team.id, &inv_id).await?;
-    Ok(ok(json!({ "revoked": revoked })))
 }
 
 pub fn routes() -> Router<AppState> {
@@ -454,23 +369,5 @@ pub fn routes() -> Router<AppState> {
         .route("/team/login", post(team_member_login))
         .route("/team/logout", post(team_member_logout))
         .route("/team/me", get(team_member_me))
-        .route("/team/points", get(team_dashboard_points))
-        .route("/team/points/usage", get(empty_array))
-        .route("/team/point-rates", get(empty_array))
-        .route("/team/image-point-rates", get(empty_array))
-        .route("/team/audio-point-rates", get(empty_array))
-        .route(
-            "/team/generation/capabilities",
-            get(team_generation_capabilities),
-        )
         .route("/team/members", get(list_active_team_members))
-        .route("/team/groups", get(list_active_team_groups))
-        .route(
-            "/team/invitations",
-            get(list_active_team_invitations).post(create_active_team_invitation),
-        )
-        .route(
-            "/team/invitations/{id}",
-            delete(revoke_active_team_invitation),
-        )
 }

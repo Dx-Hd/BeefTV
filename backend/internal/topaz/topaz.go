@@ -2,8 +2,11 @@
 package topaz
 
 import (
+	_ "embed"
+	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 )
 
 type Request struct {
@@ -28,17 +31,41 @@ type Mode struct {
 	FixedScale    int      `json:"fixedScale,omitempty"`
 }
 
-func Modes() []Mode {
-	return []Mode{
-		{"image", "precision", []string{"Standard V2"}, []int{1, 2, 3, 4}, []string{"png", "jpeg"}, 0},
-		{"image", "generative", []string{"Wonder 3.5"}, []int{1, 2, 3, 4}, []string{"png", "jpeg"}, 0},
-		{"video", "precision", []string{"Proteus"}, []int{1, 2, 3, 4}, []string{"mp4"}, 0},
-		{"video", "generative", []string{"Starlight Fast 2"}, []int{1, 2, 3, 4}, []string{"mp4"}, 0},
+//go:embed modes.json
+var modesJSON []byte
+
+type definition struct {
+	Mode
+	ModelID string `json:"modelId"`
+}
+
+var catalog = func() []definition {
+	var rows []definition
+	if err := json.Unmarshal(modesJSON, &rows); err != nil {
+		panic(err)
 	}
+	return rows
+}()
+
+func Modes() []Mode {
+	modes := make([]Mode, 0, len(catalog))
+	for _, row := range catalog {
+		mode := row.Mode
+		mode.Models = slices.Clone(mode.Models)
+		mode.Scales = slices.Clone(mode.Scales)
+		mode.OutputFormats = slices.Clone(mode.OutputFormats)
+		modes = append(modes, mode)
+	}
+	return modes
 }
 
 func ModelID(name string) string {
-	return map[string]string{"Standard V2": "topaz-standard-v2", "Wonder 3.5": "topaz-wonder-3.5", "Proteus": "topaz-proteus", "Starlight Fast 2": "topaz-starlight-fast-2"}[name]
+	for _, row := range catalog {
+		if slices.Contains(row.Models, name) {
+			return row.ModelID
+		}
+	}
+	return ""
 }
 
 func Validate(r Request, kind string) error {

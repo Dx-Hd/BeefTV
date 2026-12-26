@@ -1,6 +1,7 @@
 //! 核心业务领域层（1:1 对齐 Go 物理表与业务语义）。
 
 pub mod diagnostics;
+pub mod pricing;
 pub mod workflow;
 
 use beeftv_core::AppError;

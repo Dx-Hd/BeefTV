@@ -85,6 +85,13 @@ Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并
 
 首次读取旧版 `model-config.json` 时先校验内容，再原子替换为加密文件，保留原修订号。解密失败会停止覆盖。备份要同时保留个人目录、主库、配置、对应密钥和 `pending-media/` 下待补交的加密产物。升级前备份可用于回退旧程序。
 
+### Rust 托管版管理及计价数据
+
+- 主库的 `team_system_permissions` 设置记录最高管理员与授权。原始数据库仍绑定最初的账号。分组和成员关系使用 `dxtv_team_groups` 和 `dxtv_team_group_members`。
+- `dxtv_team_member_point_limits` 按成员维护限额与修订号，`dxtv_team_generation_charges` 记录生成预留和结算证据。`dxtv_team_point_events` 增加 `charge_id`、`source_event_id`、`corrected_total`，更正流水可回溯原发放。费率通过 `system_settings` 比较修订号后原子写入。
+- `tasks` 补齐 `route_run`、`beef_usage_state`、`beef_billing_state`、`provider_cancel_status`、`provider_cancel_error`、`provider_cancel_attempts`、`provider_cancel_requested_at`、`provider_cancelled_at` 和 `provider_cancel_next_check_at`。脱敏日志使用 `task_logs`，增量回放使用 `task_text_delta`。已有 Go 表与迁移记录保留。
+- 托管系统渠道及官方连接保存在 `personal-workspaces/system-models/`，和个人模型配置分开。备份须包含该目录的配置与对应密钥。官方连接快照加密保存在 `beeftv-connection.json`，旧版连接的模型目录需重新同步。转写目录与连接和服务地址绑定。
+
 ### 本地模型配置加密
 
 `local-model-config.json` 和它的 `.bak` 使用 `schemaVersion: 2` 外层封装，`encryptedConfig` 为 AES-GCM 密文。解密后仍使用原有 provider state、revision 与助手默认授权记录；保存冲突校验保持不变。API Key、Secret Key 和自定义 Header 值不以明文保存在这些文件或持久任务输入中。明文旧配置可以读取，在下一次成功保存时连同备份迁移。

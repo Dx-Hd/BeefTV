@@ -53,10 +53,16 @@ async fn workspace_bootstrap(
 async fn get_local_model_config(
     State(state): State<AppState>,
     pricing: Option<axum::Extension<crate::access::PricingView>>,
+    system: Option<axum::Extension<crate::access::SystemModels>>,
 ) -> ApiResult<Value> {
-    let stored = tokio::task::spawn_blocking(move || model_config::load(state.db.data_dir()))
-        .await
-        .map_err(AppError::internal)??;
+    let dir = system.map_or_else(|| state.db.data_dir().to_owned(), |axum::Extension(v)| v.0);
+    let stored = tokio::task::spawn_blocking(move || {
+        let mut current = model_config::load(&dir)?;
+        crate::routes_connection::project_catalog(&dir, &mut current.config)?;
+        Ok::<_, AppError>(current)
+    })
+    .await
+    .map_err(AppError::internal)??;
     let mut config = model_config::public_config(stored.config);
     if pricing.is_some() {
         let channels: Vec<Value> = config["channels"]
@@ -100,27 +106,31 @@ struct SaveModelConfigRequest {
 
 async fn save_local_model_config(
     State(state): State<AppState>,
-    Json(req): Json<SaveModelConfigRequest>,
+    system: Option<axum::Extension<crate::access::SystemModels>>,
+    Json(mut req): Json<SaveModelConfigRequest>,
 ) -> ApiResult<Value> {
     let expected = req
         .expected_revision
         .filter(|v| *v > 0)
         .ok_or_else(|| AppError::bad_request("保存配置前请先读取当前版本"))?;
-    let revision = tokio::task::spawn_blocking(move || {
-        model_config::save(state.db.data_dir(), req.config, expected)
-    })
-    .await
-    .map_err(AppError::internal)??;
+    let dir = system.map_or_else(|| state.db.data_dir().to_owned(), |axum::Extension(v)| v.0);
+    // 受管渠道仅来自服务端目录，不能回写成可由用户指定地址和凭据的自建渠道。
+    if let Some(channels) = req.config.get_mut("channels").and_then(Value::as_array_mut) {
+        channels.retain(|row| row["id"] != "beeftv" && row["credentialRef"] != "beeftv");
+    }
+    let revision =
+        tokio::task::spawn_blocking(move || model_config::save(&dir, req.config, expected))
+            .await
+            .map_err(AppError::internal)??;
     Ok(ok(json!({ "saved": true, "revision": revision })))
 }
 
 async fn normalize_capability(Json(req): Json<Value>) -> ApiResult<Value> {
-    let capability_config = req
-        .get("capabilityConfig")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let config = beeftv_providers::capability::normalize(&req).map_err(AppError::bad_request)?;
     Ok(ok(json!({
-        "capabilityConfig": capability_config
+        "version": config["version"], "text": config["text"],
+        "image": config["image"], "video": config["video"],
+        "capabilityConfig": config,
     })))
 }
 

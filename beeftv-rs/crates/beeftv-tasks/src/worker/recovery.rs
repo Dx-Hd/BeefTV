@@ -214,8 +214,11 @@ pub(super) async fn finish(
     output: TaskOutcome,
 ) -> Result<(), TaskRunError> {
     match output {
-        TaskOutcome::Text(text) => {
-            let result = json!({ "mode": "text", "text": text, "provider": task.provider, "model": task.model });
+        TaskOutcome::Text(output) => {
+            let mut result = json!({ "mode": "text", "text": output.text, "provider": task.provider, "model": task.model });
+            if !output.tool_calls.is_empty() {
+                result["toolCalls"] = Value::Array(output.tool_calls);
+            }
             bind_and_commit(db, task, result).await
         }
         TaskOutcome::Media(response) => {

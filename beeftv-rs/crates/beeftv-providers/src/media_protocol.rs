@@ -100,6 +100,140 @@ pub struct MediaGenerationResult {
     pub outputs: Vec<MediaOutput>,
 }
 
+fn media_plugin(
+    registry: &PluginRegistry,
+    req: &MediaGenerateRequest,
+) -> Result<ProtocolPlugin, PluginRuntimeError> {
+    let id = req
+        .plugin_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| {
+            if req.kind.eq_ignore_ascii_case("video") {
+                "async-video-generic"
+            } else {
+                "openai-images"
+            }
+        });
+    registry
+        .get(id)
+        .ok_or_else(|| PluginRuntimeError::NotFound(id.to_string()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderCancellation {
+    Confirmed,
+    Completed,
+    Failed,
+    Running,
+    Unsupported,
+    Unknown,
+}
+
+/// 只向已登记的取消和查询地址发请求。即使取消命令成功，也必须核对原任务实际状态。
+pub async fn reconcile_cancellation(
+    client: &SafeHttpClient,
+    registry: &PluginRegistry,
+    req: &MediaGenerateRequest,
+    request_cancel: bool,
+) -> Result<ProviderCancellation, MediaProtocolError> {
+    use crate::plugin_runtime::ProtocolEngine;
+    use crate::plugin_v2::{build_v2_cancel_request, cancellation_status};
+    use ProviderCancellation::*;
+    let id = req
+        .resume_provider_request_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(MediaProtocolError::ReceiptUnavailable)?;
+    // 路径模板可以承载有层级的任务名，但不能允许任务名切换请求地址、查询或父级路径。
+    if id.starts_with('/')
+        || id.contains(['?', '#', '\\', '%', ':'])
+        || id.split('/').any(|s| matches!(s, "." | ".." | ""))
+    {
+        return Ok(Unknown);
+    }
+    let plugin = media_plugin(registry, req)?;
+    let ProtocolEngine::DeclarativeV2(spec) = &plugin.engine else {
+        return Ok(Unsupported);
+    };
+    let ctx =
+        json!({"kind":req.kind,"model":req.model,"providerRequestId":id,"taskId":id,"input":req.input});
+    let Some(cancel) = build_v2_cancel_request(spec, &ctx)? else {
+        return Ok(Unsupported);
+    };
+    if request_cancel {
+        let response = send_plugin_request(
+            client,
+            &req.base_url,
+            &req.api_key,
+            &req.secret_key,
+            plugin.auth_spec(),
+            &cancel,
+            false,
+            &req.extra_headers,
+        )
+        .await;
+        // 超时、空响应和错误都不能作为已取消的证据，仍需查询原任务。
+        if let Ok(PluginHttpPayload::Json(body)) = response
+            && matches!(
+                cancellation_status(spec, &body)?
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "cancelled" | "canceled"
+            )
+        {
+            return Ok(Confirmed);
+        }
+    }
+    if spec.poll.is_none() {
+        return Ok(Unknown);
+    }
+    let poll = plugin.build_poll_request(&ctx)?;
+    let PluginHttpPayload::Json(body) = send_plugin_request(
+        client,
+        &req.base_url,
+        &req.api_key,
+        &req.secret_key,
+        plugin.auth_spec(),
+        &poll,
+        false,
+        &req.extra_headers,
+    )
+    .await?
+    else {
+        return Ok(Unknown);
+    };
+    let status = cancellation_status(spec, &body)?.trim().to_ascii_lowercase();
+    if matches!(status.as_str(), "cancelled" | "canceled")
+        || (body["done"] == true && body.pointer("/error/code").and_then(Value::as_i64) == Some(1))
+    {
+        return Ok(Confirmed);
+    }
+    let actual = plugin.parse_poll_response(&body)?;
+    Ok(match actual.status.as_str() {
+        "succeeded" => Completed,
+        "failed" if matches!(status.as_str(), "failed" | "fail" | "timeout" | "error") => Failed,
+        "pending"
+            if matches!(
+                status.as_str(),
+                "queued"
+                    | "pending"
+                    | "running"
+                    | "processing"
+                    | "in_progress"
+                    | "submitted"
+                    | "starting"
+                    | "generating"
+            ) =>
+        {
+            Running
+        }
+        _ => Unknown,
+    })
+}
+
 pub async fn execute_media_generation<FSub, FutSub, FProg, FutProg>(
     client: &SafeHttpClient,
     registry: &PluginRegistry,
@@ -145,22 +279,7 @@ where
         return Err(MediaProtocolError::Cancelled);
     }
 
-    let plugin_id = req
-        .plugin_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if req.kind.eq_ignore_ascii_case("video") {
-                "async-video-generic"
-            } else {
-                "openai-images"
-            }
-        });
-
-    let plugin = registry
-        .get(plugin_id)
-        .ok_or_else(|| PluginRuntimeError::NotFound(plugin_id.to_string()))?;
+    let plugin = media_plugin(registry, req)?;
 
     if let Some(id) = &req.resume_provider_request_id {
         return poll_media_generation(

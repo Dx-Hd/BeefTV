@@ -430,38 +430,6 @@ async fn post_diagnostics_environment(
     })))
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PointsEstimateRequest {
-    #[serde(default)]
-    targets: Vec<Value>,
-}
-
-async fn post_points_estimate(
-    body: Option<Json<PointsEstimateRequest>>,
-) -> ApiResult<Value> {
-    let targets = body.map(|Json(req)| req.targets).unwrap_or_default();
-    let count = targets.len();
-    let items: Vec<Value> = (0..count)
-        .map(|_| {
-            json!({
-                "amount": Value::Null,
-                "basis": "self_hosted",
-                "text": "自建工作区不扣平台积分"
-            })
-        })
-        .collect();
-    Ok(ok(json!({
-        "items": items,
-        "summary": {
-            "amount": 0,
-            "priced": 0,
-            "unknown": count,
-            "text": "自建渠道按上游计费"
-        }
-    })))
-}
-
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/workflows", get(list_workflows).post(create_workflow))
@@ -496,5 +464,4 @@ pub fn routes() -> Router<AppState> {
             "/diagnostics/environment",
             post(post_diagnostics_environment),
         )
-        .route("/points/estimate", post(post_points_estimate))
 }

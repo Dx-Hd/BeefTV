@@ -223,10 +223,6 @@ async fn list_creation_conversations(State(state): State<AppState>) -> ApiResult
     Ok(ok(json!({ "conversations": conversations })))
 }
 
-async fn beeftv_connection_status() -> ApiResult<Value> {
-    Ok(ok(json!({ "connected": false, "status": "disconnected" })))
-}
-
 async fn get_appearance(State(state): State<AppState>) -> ApiResult<Value> {
     let raw = repo::get_system_setting(state.db.pool(), APPEARANCE_KEY).await?;
     let val = raw
@@ -341,7 +337,6 @@ pub fn routes() -> Router<AppState> {
         .route("/plugins/{id}/disable", post(disable_plugin))
         .route("/plugins/{id}/load-error", post(report_plugin_load_error))
         .route("/creation-conversations", get(list_creation_conversations))
-        .route("/beeftv/connection", get(beeftv_connection_status))
         .route(
             "/voice-profiles",
             get(list_voice_profiles).post(create_voice_profile),

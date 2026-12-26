@@ -1,0 +1,6 @@
+[
+  {"mediaType":"image","mode":"precision","models":["Standard V2"],"modelId":"topaz-standard-v2","scales":[1,2,3,4],"outputFormats":["png","jpeg"]},
+  {"mediaType":"image","mode":"generative","models":["Wonder 3.5"],"modelId":"topaz-wonder-3.5","scales":[1,2,3,4],"outputFormats":["png","jpeg"]},
+  {"mediaType":"video","mode":"precision","models":["Proteus"],"modelId":"topaz-proteus","scales":[1,2,3,4],"outputFormats":["mp4"]},
+  {"mediaType":"video","mode":"generative","models":["Starlight Fast 2"],"modelId":"topaz-starlight-fast-2","scales":[1,2,3,4],"outputFormats":["mp4"]}
+]

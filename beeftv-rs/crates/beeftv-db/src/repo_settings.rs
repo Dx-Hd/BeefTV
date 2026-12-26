@@ -45,6 +45,39 @@ pub async fn put_system_setting(
     Ok(())
 }
 
+/// 插入与版本更新都由单条 SQLite 语句比较修订号，避免并发写覆盖。
+pub async fn replace_setting_revision(
+    pool: &SqlitePool,
+    key: &str,
+    expected: i64,
+    value_json: &str,
+    actor: &str,
+) -> Result<(), DbError> {
+    let now = now_rfc3339();
+    let changed = if expected == 0 {
+        sqlx::query(
+            "INSERT INTO system_settings (key,value_json,updated_by,created_at,updated_at)
+                     VALUES (?,?,?,?,?) ON CONFLICT(key) DO NOTHING",
+        )
+        .bind(key)
+        .bind(value_json)
+        .bind(actor)
+        .bind(&now)
+        .bind(&now)
+        .execute(pool)
+        .await?
+    } else {
+        sqlx::query("UPDATE system_settings SET value_json=?, updated_by=?, updated_at=?
+                     WHERE key=? AND json_valid(value_json) AND json_extract(value_json,'$.revision')=?")
+            .bind(value_json).bind(actor).bind(&now).bind(key).bind(expected)
+            .execute(pool).await?
+    };
+    if changed.rows_affected() != 1 {
+        return Err(DbError::Conflict("设置已被修改，请重新读取最新版本".into()));
+    }
+    Ok(())
+}
+
 pub async fn list_voice_profiles(
     pool: &SqlitePool,
     user_id: &str,

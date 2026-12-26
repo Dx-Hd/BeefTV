@@ -8,9 +8,11 @@ mod routes_ai_relay;
 mod routes_canvas_compat;
 mod routes_canvas_workflows;
 mod routes_chunked_upload;
+mod routes_connection;
 mod routes_domain;
 mod routes_folders;
 mod routes_plugins;
+mod routes_pricing;
 mod routes_projects;
 mod routes_providers;
 mod routes_r2_storage;
@@ -527,6 +529,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes_r2_storage::routes())
         .merge(routes_plugins::routes())
         .merge(routes_domain::routes())
+        .merge(routes_connection::routes())
+        .merge(routes_pricing::routes())
         .merge(routes_agent::routes())
         .merge(routes_workspace::routes())
         .merge(routes_canvas_compat::routes())

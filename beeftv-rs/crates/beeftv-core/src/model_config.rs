@@ -180,6 +180,7 @@ pub fn credential_key(key: &str) -> bool {
             | "clientsecret"
             | "accesskey"
             | "secretaccesskey"
+            | "managedreceipt"
     )
 }
 

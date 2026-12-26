@@ -3,6 +3,7 @@ use base64::Engine as _;
 use beeftv_core::crypto;
 use beeftv_db::{Database, models::TaskRow, repo};
 use beeftv_media::{r2, storage::LocalResourceStore};
+use beeftv_providers::client::SafeHttpClient;
 use serde_json::{Value, json};
 
 pub(super) struct ResolvedTaskProvider {
@@ -13,6 +14,17 @@ pub(super) struct ResolvedTaskProvider {
     pub(super) model: String,
     pub(super) plugin_id: Option<String>,
     pub(super) extra_headers: Vec<(String, String)>,
+}
+
+impl ResolvedTaskProvider {
+    pub(super) fn client(&self, http: &SafeHttpClient) -> Result<SafeHttpClient, TaskRunError> {
+        if self.provider_label == "beeftv" {
+            return http
+                .for_origin(&self.base_url)
+                .map_err(|_| TaskRunError::failed("CONFIG_INVALID", "授权服务地址无效"));
+        }
+        Ok(http.clone())
+    }
 }
 
 pub(super) fn normalize_task_mode(task_type: &str, input_val: &Value) -> String {
@@ -135,6 +147,9 @@ pub(super) async fn resolve_task_provider(
     input_val: &Value,
 ) -> Result<ResolvedTaskProvider, TaskRunError> {
     let cfg_obj = input_val.get("config").and_then(Value::as_object);
+    if let Some(provider) = super::managed::resolve(db.data_dir(), &task.model, input_val)? {
+        return Ok(provider);
+    }
     let raw_model_from_cfg = cfg_obj
         .and_then(|c| c.get("model"))
         .and_then(Value::as_str)
@@ -260,6 +275,17 @@ pub(super) async fn resolve_task_provider(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                if normalize_task_mode(&task.task_type, input_val) != "text" {
+                    return None;
+                }
+                [cfg_obj, saved_obj]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|fields| fields.get("apiFormat").and_then(Value::as_str))
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
             })
             .map(ToOwned::to_owned);
 

@@ -58,6 +58,11 @@
 | `poll.method` | `"GET"` |
 | `poll.path` | `"/v1beta/{{taskId}}"` |
 | `poll.contentType` | `"application/json"` |
+| `cancel.method` | `"POST"` |
+| `cancel.path` | `"/v1beta/{{taskId}}:cancel"` |
+| `cancel.body` | `{}` |
+
+取消请求使用原任务编号。发送请求后继续查询该任务，以上游返回的最终状态确认是否取消。
 
 ## Provider 扩展键
 
@@ -503,6 +508,11 @@
         "poll": {
           "method": "GET",
           "path": "/v1beta/{{taskId}}"
+        },
+        "cancel": {
+          "method": "POST",
+          "path": "/v1beta/{{taskId}}:cancel",
+          "body": {}
         },
         "response": {
           "taskId": {

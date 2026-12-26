@@ -115,6 +115,11 @@ pub async fn admit_task(
         }
     }
     let now = now_rfc3339();
+    let replay = TaskRow::manual_replay(&input.input_json);
+    if replay && !matches!(input.task_type.as_str(), "text" | "canvas_text" | "text_replay") {
+        return Err(DbError::Conflict("只有文本任务支持回放".into()));
+    }
+    let status = if replay { "text_replay" } else { "queued" };
     let row = TaskRow {
         id: Uuid::new_v4().to_string(),
         user_id: user_id.to_string(),
@@ -122,14 +127,19 @@ pub async fn admit_task(
         client_operation_id: client_op,
         client_operation_hash: fingerprint.to_string(),
         task_type: input.task_type,
-        status: "queued".to_string(),
-        stage: "queued".to_string(),
+        status: status.to_string(),
+        stage: status.to_string(),
         progress: 0,
         prompt: input.prompt,
         operation: input.operation,
         provider: input.provider,
         model: input.model,
         provider_request_id: String::new(),
+        provider_cancel_status: String::new(),
+        provider_cancel_error: String::new(),
+        provider_cancel_attempts: 0,
+        provider_cancel_requested_at: None,
+        provider_cancelled_at: None,
         input_json: if input.input_json.trim().is_empty() {
             "{}".to_string()
         } else {

@@ -8,7 +8,7 @@ use axum::{
 };
 use beeftv_agent::AgentRuntime;
 use beeftv_core::{AppError, password};
-use beeftv_db::{Database, DbConfig, models::TeamUserRow, repo};
+use beeftv_db::{Database, DbConfig, models::TeamUserRow, repo, repo_team_admin};
 use beeftv_media::storage::LocalResourceStore;
 use beeftv_ops::WorkspaceOps;
 use beeftv_tasks::text_replay::TextReplayHub;
@@ -22,6 +22,7 @@ pub struct Account {
     pub login: String,
     pub display_name: String,
     pub is_admin: bool,
+    pub owns_primary: bool,
     pub permissions: Vec<String>,
 }
 
@@ -30,7 +31,10 @@ impl Account {
         if !user.active || user.id.trim().is_empty() {
             return Err(AppError::unauthorized("账号已失效"));
         }
-        let is_admin = repo::is_first_team_user(db.pool(), &user.id)
+        let owns_primary = repo::is_first_team_user(db.pool(), &user.id)
+            .await
+            .map_err(AppError::internal)?;
+        let is_admin = repo_team_admin::is_super_admin(db.pool(), &user.id)
             .await
             .map_err(AppError::internal)?;
         let permissions = if is_admin {
@@ -39,20 +43,16 @@ impl Account {
                 .map(str::to_owned)
                 .collect()
         } else {
-            let key = format!("user_permissions:{}", user.id);
-            match repo::get_system_setting(db.pool(), &key)
+            repo_team_admin::grants(db.pool(), &user.id)
                 .await
                 .map_err(AppError::internal)?
-            {
-                None => Vec::new(),
-                Some(raw) => serde_json::from_str(&raw).map_err(AppError::internal)?,
-            }
         };
         Ok(Self {
             id: user.id.clone(),
             login: user.login.clone(),
             display_name: user.display_name.clone(),
             is_admin,
+            owns_primary,
             permissions,
         })
     }
@@ -119,6 +119,22 @@ impl Account {
 #[derive(Clone, Copy)]
 pub(crate) struct PricingView;
 
+/// 系统模型不得随最高管理员身份切换到某人的私人工作区。
+#[derive(Clone)]
+pub(crate) struct SystemModels(pub PathBuf);
+
+impl SystemModels {
+    pub fn directory(state: &AppState) -> PathBuf {
+        let dir = state.db.data_dir();
+        if state.security.require_auth {
+            // 与个人库并列，纳入既有的按目录加密备份。
+            dir.join("personal-workspaces").join("system-models")
+        } else {
+            dir.to_owned()
+        }
+    }
+}
+
 fn at(path: &str, root: &str) -> bool {
     path == root
         || path
@@ -132,10 +148,16 @@ fn config_permission(path: &str) -> Option<&'static str> {
         | "/workspace/model-config/capability"
         | "/ai/models"
         | "/ai/request-urls"
+        | "/beeftv/connection"
+        | "/beeftv/connection/start"
+        | "/beeftv/connection/cancel"
+        | "/beeftv/connection/disconnect"
+        | "/beeftv/connection/models"
         | "/plugins"
         | "/plugins/status"
         | "/plugins/catalog" => Some("channels"),
         "/assistant/settings" => Some("agents"),
+        "/media-upscale/capabilities" => Some("points"),
         _ if at(path, "/settings/providers") => Some("channels"),
         _ if at(path, "/settings/reference-storage") => Some("storage"),
         _ if path.starts_with("/settings/")
@@ -313,6 +335,8 @@ impl WorkspaceGateway {
             } else {
                 account.require(permission)?;
             }
+            req.extensions_mut()
+                .insert(SystemModels(SystemModels::directory(root)));
             let tail = req
                 .uri()
                 .query()
@@ -328,6 +352,9 @@ impl WorkspaceGateway {
             let points = matches!(
                 pieces.get(3),
                 Some(&"generation-costs" | &"points" | &"credits")
+            ) || matches!(
+                pieces.as_slice(),
+                ["", "teams", _, "members", _, "point-limit"]
             );
             if points
                 || (path == "/teams" && req.method() == Method::GET && account.permits("points"))
@@ -344,8 +371,7 @@ impl WorkspaceGateway {
             account.require(permission)?;
             return Ok(self.0.primary.clone());
         }
-        // 老版唯一工作区只分配给既有首位管理员。普通账号的模型配置、任务、助手和文件全部在独立目录。
-        if account.is_admin {
+        if path == "/points/estimate" {
             return Ok(self.0.primary.clone());
         }
         if (at(path, "/plugins") && !matches!(*req.method(), Method::GET | Method::HEAD))
@@ -353,7 +379,15 @@ impl WorkspaceGateway {
             || at(path, "/diagnostics")
             || path == "/assistant/host/restart"
         {
-            return Err(AppError::forbidden("该操作仅对系统管理员开放"));
+            return if account.is_admin {
+                Ok(self.0.primary.clone())
+            } else {
+                Err(AppError::forbidden("该操作仅对系统管理员开放"))
+            };
+        }
+        // 最高管理员可以转移，原库的个人数据始终属于原账号。
+        if account.owns_primary {
+            return Ok(self.0.primary.clone());
         }
         self.personal_router(&account.id).await
     }

@@ -1,6 +1,9 @@
 //! 后台任务队列。只允许新任务提交，已受理原单和未完成交付单独恢复。
 
 mod channel;
+mod managed;
+pub use managed::bind_managed_task;
+mod cancellation;
 #[cfg(test)]
 mod fixtures;
 mod recovery;
@@ -12,10 +15,8 @@ mod tests;
 use crate::text_replay::TextReplayHub;
 use beeftv_db::{Database, models::TaskRow, repo};
 use beeftv_media::storage::LocalResourceStore;
-use beeftv_providers::client::{
-    ChatMessage, ProviderClientError, SafeHttpClient, TextGenerationRequest,
-    stream_openai_chat_completions,
-};
+use beeftv_providers::client::{ProviderClientError, SafeHttpClient};
+use beeftv_providers::text_protocol::{TextRequest, TextResult};
 use beeftv_providers::media_protocol::{
     MediaGenerateRequest, MediaGenerationResult, MediaProtocolError, execute_media_generation,
 };
@@ -34,6 +35,7 @@ use channel::{
 #[derive(Clone)]
 pub struct TaskWorkerHandle {
     notify: Arc<Notify>,
+    cancellation_notify: Arc<Notify>,
     cancellations: Arc<RwLock<HashMap<String, watch::Sender<bool>>>>,
     shutdown_tx: watch::Sender<bool>,
     permits: Arc<Semaphore>,
@@ -66,6 +68,7 @@ impl TaskWorkerHandle {
         if let Some(tx) = guard.get(task_id) {
             let _ = tx.send(true);
         }
+        self.cancellation_notify.notify_one();
     }
 
     pub fn shutdown(&self) {
@@ -104,11 +107,18 @@ fn spawn_worker(
 
     let handle = TaskWorkerHandle {
         notify: Arc::clone(&notify),
+        cancellation_notify: Arc::new(Notify::new()),
         cancellations: Arc::clone(&cancellations),
         shutdown_tx,
         permits: permits.clone(),
     };
 
+    tokio::spawn(cancellation::run(
+        db.clone(),
+        plugin_registry.clone(),
+        handle.cancellation_notify.clone(),
+        shutdown_rx.clone(),
+    ));
     tokio::spawn(async move {
         let mut cleanup_deadline = tokio::time::Instant::now();
         if let Ok(requeued) = repo::requeue_interrupted_tasks(db.pool()).await
@@ -131,6 +141,9 @@ fn spawn_worker(
             }
             if cleanup_deadline <= tokio::time::Instant::now() {
                 recovery::prune_expired(&db).await;
+                if repo::prune_task_deltas(db.pool()).await.is_err() {
+                    tracing::warn!("文本回放清理失败");
+                }
                 cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(6 * 3600);
             }
 
@@ -171,7 +184,10 @@ fn spawn_worker(
                         }
 
                         let mut guard = cancel_map.write().await;
-                        if guard.get(&task.id).is_some_and(|current| current.same_channel(&cancel_tx)) {
+                        if guard
+                            .get(&task.id)
+                            .is_some_and(|current| current.same_channel(&cancel_tx))
+                        {
                             guard.remove(&task.id);
                         }
                     });
@@ -200,7 +216,7 @@ fn spawn_worker(
 }
 
 enum TaskOutcome {
-    Text(String),
+    Text(TextResult),
     Media(MediaGenerationResult),
 }
 
@@ -329,10 +345,12 @@ async fn dispatch(
         } else {
             fixtures::run_mock_text_task(db, text_replay, task, cancel_rx)
                 .await
-                .map(TaskOutcome::Text)
+                .map(|text| TaskOutcome::Text(TextResult { text, ..Default::default() }))
         };
     }
     let provider = resolve_task_provider(db, task, &input).await?;
+    let client = provider.client(http_client)?;
+    let http_client = &client;
     if provider.model.trim().is_empty() {
         return Err(TaskRunError::failed(
             "MODEL_NOT_CONFIGURED",
@@ -345,10 +363,10 @@ async fn dispatch(
         Ok(false) => return Err(TaskRunError::Cancelled),
         Err(_) => return Err(TaskRunError::failed("REQUEST_NOT_SENT", "任务状态不可写，未发出请求")),
     }
+    if !accepted {
+        hydrate_reference_media_urls(db, storage, &task.user_id, &mut input).await;
+    }
     if media {
-        if !accepted {
-            hydrate_reference_media_urls(db, storage, &task.user_id, &mut input).await;
-        }
         run_provider_media_task(
             db,
             plugin_registry,
@@ -361,23 +379,19 @@ async fn dispatch(
         )
         .await
     } else {
-        run_provider_text_task(db, text_replay, http_client, task, provider, cancel_rx)
+        run_provider_text_task(db, text_replay, http_client, task, provider, &input, cancel_rx)
             .await
             .map(TaskOutcome::Text)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_provider_media_task(
-    db: &Database,
+fn media_request(
     plugin_registry: &PluginRegistry,
-    http_client: &SafeHttpClient,
     task: &TaskRow,
     kind: &str,
     provider: ResolvedTaskProvider,
     input_val: Value,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<TaskOutcome, TaskRunError> {
+) -> Result<MediaGenerateRequest, TaskRunError> {
     let plugin_id = match provider
         .plugin_id
         .as_deref()
@@ -402,7 +416,7 @@ async fn run_provider_media_task(
         None => None,
     };
 
-    let req = MediaGenerateRequest {
+    Ok(MediaGenerateRequest {
         resume_provider_request_id: (!task.provider_request_id.trim().is_empty())
             .then(|| task.provider_request_id.clone()),
         kind: kind.to_string(),
@@ -414,8 +428,21 @@ async fn run_provider_media_task(
         input: input_val,
         plugin_id,
         extra_headers: provider.extra_headers,
-    };
+    })
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn run_provider_media_task(
+    db: &Database,
+    plugin_registry: &PluginRegistry,
+    http_client: &SafeHttpClient,
+    task: &TaskRow,
+    kind: &str,
+    provider: ResolvedTaskProvider,
+    input_val: Value,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<TaskOutcome, TaskRunError> {
+    let req = media_request(plugin_registry, task, kind, provider, input_val)?;
     let db_sub = db.clone();
     let task_id_sub = task.id.clone();
     let db_prog = db.clone();
@@ -484,36 +511,58 @@ async fn run_provider_text_task(
     http_client: &SafeHttpClient,
     task: &TaskRow,
     provider: ResolvedTaskProvider,
+    input: &Value,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<String, TaskRunError> {
-    let (messages, temperature) = build_chat_messages(task);
-    let req = TextGenerationRequest {
-        base_url: provider.base_url,
-        api_key: provider.api_key,
-        model: provider.model,
-        messages,
-        temperature,
-    };
-
-    let _ = repo::update_task_progress(db.pool(), &task.id, "streaming", 10, None).await;
+) -> Result<TextResult, TaskRunError> {
+    let official = provider.provider_label == "beeftv";
+    let protocol = provider
+        .plugin_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if official {
+                None
+            } else {
+                input.pointer("/config/apiFormat").and_then(Value::as_str)
+            }
+        })
+        .unwrap_or_default();
+    let req = TextRequest::prepare(
+        protocol,
+        &provider.base_url,
+        &provider.model,
+        &provider.api_key,
+        &provider.extra_headers,
+        official,
+        &task.prompt,
+        input,
+    )
+    .map_err(|message| TaskRunError::failed("CONFIG_INVALID", message))?;
+    let stage = if req.stream { "streaming" } else { "submitting" };
+    match repo::update_task_progress(db.pool(), &task.id, stage, 10, None).await {
+        Ok(true) if !*cancel_rx.borrow() => {}
+        Ok(_) => return Err(TaskRunError::Cancelled),
+        Err(_) => {
+            return Err(TaskRunError::failed(
+                "REQUEST_NOT_SENT",
+                "任务状态不可写，未发出请求",
+            ));
+        }
+    }
 
     let cancelled_flag = Arc::new(AtomicBool::new(*cancel_rx.borrow()));
     let flag_for_cb = Arc::clone(&cancelled_flag);
     let mut acc = String::new();
     let mut chunk_count: usize = 0;
 
-    let stream_fut = stream_openai_chat_completions(http_client, &req, |delta| {
+    let stream_fut = req.send(http_client, |delta| {
         let is_cancelled = flag_for_cb.load(Ordering::Relaxed);
         if !is_cancelled {
             acc.push_str(&delta);
             chunk_count += 1;
         }
         let should_flush = chunk_count.is_multiple_of(8);
-        let draft_snapshot = if should_flush {
-            Some(acc.clone())
-        } else {
-            None
-        };
+        let draft_snapshot = if should_flush { Some(acc.clone()) } else { None };
         let task_id = task.id.clone();
         let user_id = task.user_id.clone();
         let db_ref = db.clone();
@@ -524,23 +573,13 @@ async fn run_provider_text_task(
             }
             let payload = json!({ "text": delta }).to_string();
             let seq = replay_ref.append(&task_id, "delta", payload.clone()).await;
-            let _ = repo::append_task_text_delta(
-                db_ref.pool(),
-                &user_id,
-                &task_id,
-                seq as i64,
-                &payload,
-            )
-            .await;
+            let _ =
+                repo::append_task_text_delta(db_ref.pool(), &user_id, &task_id, seq as i64, &payload)
+                    .await;
             if let Some(draft) = draft_snapshot {
-                let _ = repo::update_task_progress(
-                    db_ref.pool(),
-                    &task_id,
-                    "streaming",
-                    50,
-                    Some(&draft),
-                )
-                .await;
+                let _ =
+                    repo::update_task_progress(db_ref.pool(), &task_id, "streaming", 50, Some(&draft))
+                        .await;
             }
             Ok(())
         }
@@ -556,11 +595,10 @@ async fn run_provider_text_task(
     };
 
     match result {
-        Ok(full_text) if full_text.trim().is_empty() => Err(TaskRunError::failed(
-            "NO_RESULT",
-            "上游未返回可用文本，请核对原任务",
-        )),
-        Ok(full_text) => Ok(full_text),
+        Ok(output) if output.text.trim().is_empty() && output.tool_calls.is_empty() => Err(
+            TaskRunError::failed("NO_RESULT", "上游未返回可用文本，请核对原任务"),
+        ),
+        Ok(output) => Ok(output),
         Err(ProviderClientError::Cancelled) => Err(TaskRunError::Cancelled),
         Err(ProviderClientError::UpstreamStatus { status, .. }) => Err(TaskRunError::Failed {
             code: format!("UPSTREAM_{status}"),
@@ -571,48 +609,4 @@ async fn run_provider_text_task(
             "文本请求中断，请核对原任务",
         )),
     }
-}
-
-fn build_chat_messages(task: &TaskRow) -> (Vec<ChatMessage>, Option<f32>) {
-    let parsed: Value = serde_json::from_str(&task.input_json).unwrap_or(Value::Null);
-    let temperature = parsed
-        .get("temperature")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32);
-
-    let mut messages = Vec::new();
-    if let Some(sys) = parsed
-        .get("systemPrompt")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        messages.push(ChatMessage {
-            role: "system".to_string(),
-            content: sys.to_string(),
-        });
-    }
-
-    if let Some(arr) = parsed.get("messages").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let (Some(role), Some(content)) = (
-                item.get("role").and_then(|v| v.as_str()),
-                item.get("content").and_then(|v| v.as_str()),
-            ) {
-                messages.push(ChatMessage {
-                    role: role.to_string(),
-                    content: content.to_string(),
-                });
-            }
-        }
-    }
-
-    if messages.is_empty() || !messages.iter().any(|m| m.role == "user") {
-        messages.push(ChatMessage {
-            role: "user".to_string(),
-            content: task.prompt.clone(),
-        });
-    }
-
-    (messages, temperature)
 }

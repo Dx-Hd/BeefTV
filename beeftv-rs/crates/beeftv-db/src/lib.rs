@@ -19,7 +19,9 @@ mod repo_resources;
 mod repo_settings;
 mod repo_team;
 mod repo_member_sessions;
+pub mod repo_team_admin;
 pub mod repo_team_canvas;
+pub mod repo_team_ledger;
 pub mod repo_team_media;
 pub mod schema;
 

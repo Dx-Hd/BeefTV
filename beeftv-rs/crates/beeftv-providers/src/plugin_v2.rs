@@ -160,6 +160,8 @@ pub struct V2ProviderSpec {
     #[serde(default)]
     pub poll: Option<V2OperationSpec>,
     #[serde(default)]
+    pub cancel: Option<V2OperationSpec>,
+    #[serde(default)]
     pub result: Option<V2OperationSpec>,
     #[serde(default)]
     pub response: Option<V2ResponseSpec>,
@@ -935,6 +937,28 @@ pub fn build_v2_result_request(
         return Some(Err(e));
     }
     Some(build_operation_request(op, &env))
+}
+
+pub(crate) fn build_v2_cancel_request(
+    spec: &V2ProviderSpec,
+    ctx: &Value,
+) -> Result<Option<PluginHttpRequest>, PluginRuntimeError> {
+    let Some(op) = &spec.cancel else { return Ok(None) };
+    let mut env = build_env_from_ctx(ctx);
+    apply_v2_variables(spec, &mut env)?;
+    build_operation_request(op, &env).map(Some)
+}
+
+pub(crate) fn cancellation_status(
+    spec: &V2ProviderSpec,
+    resp: &Value,
+) -> Result<String, PluginRuntimeError> {
+    let Some(response) = &spec.response else {
+        return Ok(String::new());
+    };
+    let mut env = Map::new();
+    env.insert("response".to_string(), resp.clone());
+    extract_string_field(response.status.as_ref(), &response.status_paths, resp, &env)
 }
 
 pub fn parse_v2_submit_response(
