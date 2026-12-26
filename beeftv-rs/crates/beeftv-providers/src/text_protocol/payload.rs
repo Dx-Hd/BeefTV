@@ -81,6 +81,30 @@ fn content(p: Protocol, value: &Value) -> InputResult<Value> {
                 Responses => json!({"type":"input_text","text":part["text"]}),
                 _ => json!({"type":"text","text":part["text"]}),
             },
+            "input_audio" => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                let audio = &part["input_audio"];
+                let data = string(&audio["data"]);
+                if audio["format"] != "wav" || data.len() > 4 * 1024 * 1024 {
+                    return Err("音频数据格式无效");
+                }
+                let raw = STANDARD.decode(data).map_err(|_| "音频数据格式无效")?;
+                if raw.len() < 44
+                    || !raw.starts_with(b"RIFF")
+                    || &raw[8..16] != b"WAVEfmt "
+                    || raw[20..22] != [1, 0]
+                    || &raw[36..40] != b"data"
+                {
+                    return Err("音频数据格式无效");
+                }
+                match p {
+                    Chat => {
+                        json!({"type":"input_audio","input_audio":{"format":"wav","data":data}})
+                    }
+                    Gemini => json!({"inlineData":{"mimeType":"audio/wav","data":data}}),
+                    _ => return Err("当前文本协议不支持音频输入"),
+                }
+            }
             key @ ("image_url" | "video_url" | "file_url") => {
                 let file = &part[key];
                 media(

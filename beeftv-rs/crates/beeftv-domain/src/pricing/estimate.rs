@@ -52,7 +52,7 @@ fn entries<'a>(rate: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> {
     rate[k].as_array().into_iter().flatten()
 }
 
-fn video(t: &Target, r: &Value) -> Option<(i64, String)> {
+fn video(t: &Target, r: &Value) -> Option<(i64, String, Value)> {
     let res = normalize::resolution(t.param("vquality"));
     let aspect = t.param("size");
     let voice = t.boolean("generateAudio")?;
@@ -97,10 +97,15 @@ fn video(t: &Target, r: &Value) -> Option<(i64, String)> {
             "{res} · {aspect}，{seconds} 秒 × {unit} 积分/秒{}",
             if voice { "，生成声音" } else { "" }
         ),
+        {
+            let cost = tier.unwrap_or(r)["apiCostMicros"].as_i64()?;
+            json!({"resolution":res,"aspectRatio":aspect,"durationMs":millis as i64,"pointsPerSecond":unit,
+            "generateAudio":voice,"apiCostMicrosPerSec":cost,"apiCostMicros":(cost*(millis as i64)+999)/1000})
+        },
     ))
 }
 
-fn image(t: &Target, r: &Value) -> Option<(i64, String)> {
+fn image(t: &Target, r: &Value) -> Option<(i64, String, Value)> {
     let size = t.param("size").to_ascii_lowercase();
     let quality = t.param("quality").to_ascii_lowercase();
     let alpha = t.boolean("transparentBackground")?;
@@ -131,10 +136,12 @@ fn image(t: &Target, r: &Value) -> Option<(i64, String)> {
     Some((
         points,
         format!("{size} · {quality}，{points} 积分/张，{n} 张参考图"),
+        json!({"size":size,"quality":quality,"hasMask":t.has_mask,"transparentBackground":alpha,
+            "apiCostMicros":selected["apiCostMicros"]}),
     ))
 }
 
-fn audio(t: &Target, r: &Value) -> Option<(i64, String)> {
+fn audio(t: &Target, r: &Value) -> Option<(i64, String, Value)> {
     let voice = t.param("audioVoice");
     let chars = t.text.chars().count() as i64;
     if r["voice"] != voice
@@ -174,15 +181,18 @@ fn audio(t: &Target, r: &Value) -> Option<(i64, String)> {
         if tier["samePrice"] == true { r } else { tier }
     };
     let unit = selected["pointsPerThousand"].as_i64()?;
+    let cost = selected["apiCostMicrosPerThousand"].as_i64()?;
     Some((
         (unit * chars + 999) / 1000,
         format!(
             "{voice}，{chars} 字符 · {unit} 积分/千字符，语速 {speed}、音高 {pitch}、音量 {volume}"
         ),
+        json!({"audioVoice":voice,"audioFormat":r["format"],"audioSpeed":speed,"audioPitch":pitch,"audioVolume":volume,
+            "textCharacters":chars,"pointsPerThousand":unit,"apiCostMicrosPerThousand":cost,"apiCostMicros":(cost*chars+999)/1000}),
     ))
 }
 
-pub(super) fn match_row(t: &Target, rate: &Value) -> Option<(i64, String)> {
+pub(super) fn match_row(t: &Target, rate: &Value) -> Option<(i64, String, Value)> {
     if t.model_key.trim() != rate["modelKey"].as_str()? || !matches!(t.param("count"), "" | "1") {
         return None;
     }
@@ -192,6 +202,35 @@ pub(super) fn match_row(t: &Target, rate: &Value) -> Option<(i64, String)> {
         "audio" => audio(t, rate),
         _ => None,
     }
+}
+
+/// 返回同一档报价与内部成本。调用方仅向成员展示积分字段。
+pub async fn quote(db: &Database, t: &Target) -> Result<(Kind, Value)> {
+    t.validate()?;
+    let kind = Kind::MEDIA
+        .into_iter()
+        .find(|k| k.label() == t.kind)
+        .ok_or_else(|| AppError::bad_request("生成类别无效"))?;
+    let rates = kind.load(db).await?;
+    let (points, _, mut details) = entries(&rates, "items")
+        .find_map(|r| match_row(t, r))
+        .ok_or_else(|| AppError::bad_request("该模型、参数或参考素材组合未配置费率"))?;
+    let fields = details.as_object_mut().unwrap();
+    for (name, v) in [
+        ("resolution", json!("")),
+        ("pointsPerSecond", json!(0)),
+        ("durationMs", json!(0)),
+    ] {
+        fields.entry(name).or_insert(v);
+    }
+    details["modelKey"] = json!(t.model_key);
+    details["kind"] = json!(t.kind);
+    details["rateRevision"] = rates["revision"].clone();
+    details["points"] = json!(points);
+    details["referenceImages"] = json!(t.reference_images);
+    details["referenceVideos"] = json!(t.reference_videos);
+    details["referenceAudios"] = json!(t.reference_audios);
+    Ok((kind, details))
 }
 
 pub async fn estimate(db: &Database, targets: &[Target], team: bool) -> Result<Value> {
@@ -222,7 +261,7 @@ pub async fn estimate(db: &Database, targets: &[Target], team: bool) -> Result<V
         let rows = rates.get(&(target.kind.as_str(), target.model_key.trim().to_owned()));
         let quote = rows.and_then(|rows| rows.iter().find_map(|r| match_row(target, r)));
         match quote {
-            Some((p, basis)) => {
+            Some((p, basis, _)) => {
                 amount = amount
                     .checked_add(p)
                     .filter(|n| *n <= 9_007_199_254_740_991)

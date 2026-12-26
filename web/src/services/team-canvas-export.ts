@@ -84,8 +84,23 @@ function readTeamExportJSON<T>(session: TeamCanvasSession, path: string, signal:
     });
 }
 
-function readTeamExportCanvases(session: TeamCanvasSession, signal: AbortSignal) {
-    return readTeamExportJSON<TeamCanvas[]>(session, "/team/canvases", signal);
+async function readTeamExportCanvases(session: TeamCanvasSession, signal: AbortSignal) {
+    const rows = await readTeamExportJSON<TeamCanvas[]>(session, "/team/canvases", signal);
+    if (!Array.isArray(rows)) throw new Error("团队画布列表无效");
+    // 摘要列表只有节点缩略。分次获取完整文档，避免后端一次加载所有画布。
+    const ids = new Set<string>();
+    for (const [index, row] of rows.entries()) {
+        signal.throwIfAborted();
+        if (!row || typeof row.id !== "string" || !row.id.trim() || row.id !== row.id.trim() || ids.has(row.id) || !Number.isSafeInteger(row.revision) || (row.revision ?? 0) < 1) throw new Error("团队画布列表无效");
+        ids.add(row.id);
+        if (row.connections !== undefined) continue;
+        requireCurrentTeamCanvasSession(session);
+        const document = await readTeamExportJSON<TeamCanvas>(session, `/team/canvases/${encodeURIComponent(row.id)}`, signal);
+        signal.throwIfAborted();
+        if (document?.id !== row.id || document.revision !== row.revision) throw new Error("团队画布已变化，请重新导出");
+        rows[index] = document;
+    }
+    return rows;
 }
 
 function readTeamExportAsset(session: TeamCanvasSession, id: string, signal: AbortSignal) {

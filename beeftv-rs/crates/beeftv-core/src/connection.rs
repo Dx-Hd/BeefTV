@@ -14,6 +14,10 @@ use std::{
 use uuid::Uuid;
 
 const FILE: &str = "beeftv-connection.json";
+
+pub fn system_dir(root: &Path) -> std::path::PathBuf {
+    root.join("personal-workspaces").join("system-models")
+}
 pub const PRODUCTION: &str = "https://beeftv.app";
 static WRITES: Mutex<()> = Mutex::new(());
 

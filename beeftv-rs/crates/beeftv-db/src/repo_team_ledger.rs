@@ -1,6 +1,7 @@
 //! 团队积分使用团队 ID 分账。预留时扣减可用余额，结算只记状态，退款才回增余额。
 
 mod history;
+pub mod jobs;
 mod schema;
 mod settlement;
 mod usage;

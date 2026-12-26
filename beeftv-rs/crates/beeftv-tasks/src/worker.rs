@@ -2,6 +2,8 @@
 
 mod channel;
 mod managed;
+pub mod team_media;
+pub mod transcription;
 pub use managed::bind_managed_task;
 mod cancellation;
 #[cfg(test)]
@@ -16,11 +18,11 @@ use crate::text_replay::TextReplayHub;
 use beeftv_db::{Database, models::TaskRow, repo};
 use beeftv_media::storage::LocalResourceStore;
 use beeftv_providers::client::{ProviderClientError, SafeHttpClient};
-use beeftv_providers::text_protocol::{TextRequest, TextResult};
 use beeftv_providers::media_protocol::{
     MediaGenerateRequest, MediaGenerationResult, MediaProtocolError, execute_media_generation,
 };
 use beeftv_providers::plugin_runtime::PluginRegistry;
+use beeftv_providers::text_protocol::{TextRequest, TextResult};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -235,6 +237,53 @@ impl TaskRunError {
     }
 }
 
+async fn execution(db: &Database, task: &TaskRow) -> Result<(bool, i64, String), TaskRunError> {
+    beeftv_db::repo_team_ledger::jobs::execution(db.pool(), &task.user_id, &task.id)
+        .await
+        .map_err(|_| TaskRunError::failed("REQUEST_NOT_SENT", "团队任务回执不可用"))?
+        .ok_or_else(|| TaskRunError::failed("REQUEST_NOT_SENT", "团队授权或预留已失效"))
+}
+
+async fn reconcile_team(db: &Database, task: &TaskRow) {
+    if task.task_type.starts_with("team_")
+        && beeftv_db::repo_team_ledger::jobs::reconcile(db.pool(), &task.user_id)
+            .await
+            .is_err()
+    {
+        tracing::warn!("团队结算暂不可用，保留原始回执等待复核");
+    }
+}
+
+async fn transcribe(
+    db: &Database,
+    task: &TaskRow,
+    input: &Value,
+    storage: &LocalResourceStore,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(), TaskRunError> {
+    if task.task_type == "team_transcription" {
+        if task.attempts > 1 {
+            return Err(TaskRunError::failed(
+                "SUBMISSION_UNKNOWN",
+                "未重复提交云端识别请求",
+            ));
+        }
+        let (_, _, scene) = execution(db, task).await?;
+        if scene != "transcription" {
+            return Err(TaskRunError::failed("REQUEST_NOT_SENT", "转写回执不匹配"));
+        }
+    }
+    let data = transcription::run(db, task, input, storage, cancel).await?;
+    match repo::complete_task_succeeded(db.pool(), &task.id, &data.to_string(), "").await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(TaskRunError::Cancelled),
+        Err(_) => Err(TaskRunError::failed(
+            "SUBMISSION_UNKNOWN",
+            "转写已完成但结果未保存",
+        )),
+    }
+}
+
 async fn execute_task(
     db: Database,
     text_replay: TextReplayHub,
@@ -246,7 +295,12 @@ async fn execute_task(
 ) {
     let input: Value = serde_json::from_str(&task.input_json).unwrap_or(Value::Null);
     let kind = normalize_task_mode(&task.task_type, &input);
-    let result = if recovery::can_resume_locally(&task) {
+    let result = if matches!(
+        task.task_type.as_str(),
+        "team_transcription" | "team_local_transcription"
+    ) {
+        transcribe(&db, &task, &input, &storage, &mut cancel_rx).await
+    } else if recovery::can_resume_locally(&task) {
         recovery::resume(&db, &storage, &http_client, &task, &kind).await
     } else {
         match dispatch(
@@ -302,6 +356,7 @@ async fn execute_task(
     if status == "cancelled" {
         recovery::discard(&db, &task).await;
     }
+    reconcile_team(&db, &task).await;
     text_replay
         .close(&task.id, json!({ "status": status }).to_string())
         .await;
@@ -345,10 +400,25 @@ async fn dispatch(
         } else {
             fixtures::run_mock_text_task(db, text_replay, task, cancel_rx)
                 .await
-                .map(|text| TaskOutcome::Text(TextResult { text, ..Default::default() }))
+                .map(|text| {
+                    TaskOutcome::Text(TextResult {
+                        text,
+                        ..Default::default()
+                    })
+                })
         };
     }
+    if task.task_type.starts_with("team_") && !accepted && task.attempts == 1 {
+        beeftv_db::repo_team_ai::verify_task_skills(db.pool(), &task.user_id, &task.id)
+            .await
+            .map_err(|_| {
+                TaskRunError::failed("REQUEST_NOT_SENT", "团队技能授权已变化，未发出请求")
+            })?;
+    }
     let provider = resolve_task_provider(db, task, &input).await?;
+    if media && task.task_type.starts_with("team_") && provider.provider_label == "beeftv" {
+        return team_media::run(db, storage, task, &provider, kind, &input, cancel_rx).await;
+    }
     let client = provider.client(http_client)?;
     let http_client = &client;
     if provider.model.trim().is_empty() {
@@ -361,10 +431,31 @@ async fn dispatch(
     match repo::update_task_progress(db.pool(), &task.id, stage, task.progress, None).await {
         Ok(true) => {}
         Ok(false) => return Err(TaskRunError::Cancelled),
-        Err(_) => return Err(TaskRunError::failed("REQUEST_NOT_SENT", "任务状态不可写，未发出请求")),
+        Err(_) => {
+            return Err(TaskRunError::failed(
+                "REQUEST_NOT_SENT",
+                "任务状态不可写，未发出请求",
+            ));
+        }
     }
     if !accepted {
         hydrate_reference_media_urls(db, storage, &task.user_id, &mut input).await;
+        if task.task_type.starts_with("team_")
+            && ["referenceImages", "referenceVideos", "referenceAudios"]
+                .iter()
+                .any(|k| {
+                    input[*k]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|v| v["url"].as_str().is_none_or(str::is_empty))
+                })
+        {
+            return Err(TaskRunError::failed(
+                "REQUEST_NOT_SENT",
+                "团队素材不可用，未发出请求",
+            ));
+        }
     }
     if media {
         run_provider_media_task(
@@ -379,9 +470,17 @@ async fn dispatch(
         )
         .await
     } else {
-        run_provider_text_task(db, text_replay, http_client, task, provider, &input, cancel_rx)
-            .await
-            .map(TaskOutcome::Text)
+        run_provider_text_task(
+            db,
+            text_replay,
+            http_client,
+            task,
+            provider,
+            &input,
+            cancel_rx,
+        )
+        .await
+        .map(TaskOutcome::Text)
     }
 }
 
@@ -538,7 +637,11 @@ async fn run_provider_text_task(
         input,
     )
     .map_err(|message| TaskRunError::failed("CONFIG_INVALID", message))?;
-    let stage = if req.stream { "streaming" } else { "submitting" };
+    let stage = if req.stream {
+        "streaming"
+    } else {
+        "submitting"
+    };
     match repo::update_task_progress(db.pool(), &task.id, stage, 10, None).await {
         Ok(true) if !*cancel_rx.borrow() => {}
         Ok(_) => return Err(TaskRunError::Cancelled),
@@ -562,7 +665,11 @@ async fn run_provider_text_task(
             chunk_count += 1;
         }
         let should_flush = chunk_count.is_multiple_of(8);
-        let draft_snapshot = if should_flush { Some(acc.clone()) } else { None };
+        let draft_snapshot = if should_flush {
+            Some(acc.clone())
+        } else {
+            None
+        };
         let task_id = task.id.clone();
         let user_id = task.user_id.clone();
         let db_ref = db.clone();
@@ -573,13 +680,23 @@ async fn run_provider_text_task(
             }
             let payload = json!({ "text": delta }).to_string();
             let seq = replay_ref.append(&task_id, "delta", payload.clone()).await;
-            let _ =
-                repo::append_task_text_delta(db_ref.pool(), &user_id, &task_id, seq as i64, &payload)
-                    .await;
+            let _ = repo::append_task_text_delta(
+                db_ref.pool(),
+                &user_id,
+                &task_id,
+                seq as i64,
+                &payload,
+            )
+            .await;
             if let Some(draft) = draft_snapshot {
-                let _ =
-                    repo::update_task_progress(db_ref.pool(), &task_id, "streaming", 50, Some(&draft))
-                        .await;
+                let _ = repo::update_task_progress(
+                    db_ref.pool(),
+                    &task_id,
+                    "streaming",
+                    50,
+                    Some(&draft),
+                )
+                .await;
             }
             Ok(())
         }

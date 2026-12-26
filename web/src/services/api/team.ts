@@ -3,7 +3,7 @@ import { http } from "@/services/api/request";
 export type TeamRole = "admin" | "editor" | "viewer";
 export type TeamEntry = { enabled: boolean; pageAvailable: boolean; secure: boolean; localUrl?: string; port?: string };
 export type Team = { id: string; name: string; createdAt: string };
-export type TeamMember = { id: string; teamId: string; login: string; displayName: string; role: TeamRole; active: boolean };
+export type TeamMember = { id: string; teamId: string; login: string; displayName: string; role: TeamRole; active: boolean; skillGrantMode?: "member" };
 export type TeamInvitation = { id: string; teamId: string; role: TeamRole; expiresAt: string; usedAt?: string; revokedAt?: string };
 export type TeamGroup = { id: string; teamId: string; name: string };
 export type TeamGroupLink = { groupId: string; memberId: string };

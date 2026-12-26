@@ -404,7 +404,7 @@ pub async fn move_assets_folder(
     Ok(moved)
 }
 
-const TASK_SELECT: &str = "SELECT id, user_id, COALESCE(project_id, '') AS project_id, client_operation_id, \
+pub(crate) const TASK_SELECT: &str = "SELECT id, user_id, COALESCE(project_id, '') AS project_id, client_operation_id, \
     COALESCE(client_operation_hash, '') AS client_operation_hash, \
     COALESCE(type, '') AS task_type, COALESCE(status, '') AS status, \
     COALESCE(stage, '') AS stage, COALESCE(progress, 0) AS progress, \
@@ -490,7 +490,7 @@ pub async fn cancel_task(
             WHEN COALESCE(error_code,'') IN ('BINDING_PENDING','DELIVERY_PENDING') THEN '上游已有产物，已停止本地交付'
             WHEN COALESCE(provider_request_id,'')='' AND status='running' AND stage NOT IN ('running','queued')
               THEN '没有上游任务号，无法确认上游取消' ELSE '' END
-         WHERE id=?2 AND user_id=?3 AND status IN ('queued','running','text_replay')",
+         WHERE id=?2 AND user_id=?3 AND status IN ('queued','running','text_replay','held')",
     )
     .bind(now)
     .bind(id)

@@ -68,7 +68,7 @@ test("完整团队画布使用文字引用报价并确认积分", { skip: !origi
             if (charge) { assert.deepEqual(body, originalRequest); return reply({ charge, replayed: true }); }
             assert.equal(body.canvasRevision, canvas.revision);
             originalRequest = body;
-            charge = { id: "charge", memberId: "member", canvasId: "canvas", nodeId: body.nodeId, taskId: "task", status: "reserved", points: 8 };
+            charge = { id: "charge", teamId: member.teamId, memberId: member.id, canvasId: body.canvasId, nodeId: body.nodeId, taskId: "task", kind: "image", modelKey: "fixture::image", canvasRevision: body.canvasRevision, configRevision: body.configRevision, rateRevision: body.rateRevision, status: "reserved", points: 8 };
             canvas = { ...canvas, revision: canvas.revision + 1, nodes: canvas.nodes.map(node => node.id === body.nodeId ? { ...node, metadata: { ...node.metadata, taskId: "task", status: "loading", taskStatus: "running" } } : node) };
             return route.abort("failed");
         }
@@ -89,7 +89,7 @@ test("完整团队画布使用文字引用报价并确认积分", { skip: !origi
         await frame.getByRole("textbox", { name: "图片提示词" }).waitFor();
         await frame.getByRole("button", { name: "生成", exact: true }).click();
         const quoteError = frame.getByRole("dialog").filter({ hasText: "团队生成提示" });
-        await quoteError.getByText(/团队积分报价失败.*尚未提交生成/).waitFor({ state: "visible" });
+        await quoteError.getByText("合成报价不可用。本次尚未提交生成。", { exact: true }).waitFor({ state: "visible" });
         assert.equal(operations.length, 0);
         await quoteError.getByRole("button", { name: "知道了" }).click();
         await frame.getByRole("button", { name: "生成", exact: true }).click();
@@ -109,7 +109,11 @@ test("完整团队画布使用文字引用报价并确认积分", { skip: !origi
         const recovery = frame.getByRole("dialog").filter({ hasText: "已核对原生成操作" });
         await recovery.getByText(/本次没有重新生成/).waitFor({ state: "visible" });
         await recovery.getByRole("button", { name: "知道了" }).click();
-        await frame.locator('[data-node-status="loading"]').first().waitFor();
+        await frame.getByText("当前画布 · 1 个进行中", { exact: true }).waitFor();
+        await frame.getByRole("button", { name: "适合屏幕", exact: true }).click();
+        const running = frame.locator('[data-task-id="task"][data-node-status="loading"][data-task-status="running"]');
+        await running.waitFor({ state: "visible" });
+        assert.equal(await running.getAttribute("data-node-id"), charge.nodeId);
         assert.deepEqual(operations, [originalRequest.operationId, originalRequest.operationId]);
         assert.equal(canvas.nodes.length, 3);
         assert.ok(canvas.nodes.some(node => node.metadata?.taskId === "task"));

@@ -128,7 +128,7 @@ impl SystemModels {
         let dir = state.db.data_dir();
         if state.security.require_auth {
             // 与个人库并列，纳入既有的按目录加密备份。
-            dir.join("personal-workspaces").join("system-models")
+            beeftv_core::connection::system_dir(dir)
         } else {
             dir.to_owned()
         }

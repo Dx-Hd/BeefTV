@@ -444,7 +444,10 @@ async fn team_templates_are_scoped_and_do_not_create_unbilled_runs() {
         .header("Authorization",format!("Bearer {token}"))
         .header("Content-Type","application/json")
         .body(Body::from("{}")).unwrap()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let (status, history) = request(&app, Method::GET, &format!("{path}/{id}/runs"), &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["data"]["runs"], json!([]));
     let (status, _) = request(&app, Method::GET, path, "", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

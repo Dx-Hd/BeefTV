@@ -36,7 +36,9 @@ test("团队图片技能展示授权后的实际提示词并确认积分", { ski
         await page.getByLabel("团队编号").fill(teamId);
         await page.getByLabel("成员账号").fill(login);
         await page.getByLabel("密码").fill("fixture-password");
+        const loggedIn = page.waitForResponse(response => new URL(response.url()).pathname === "/api/team/login");
         await page.getByRole("button", { name: /^登\s*录$/ }).click();
+        assert.equal((await loggedIn).status(), 200);
         await page.getByRole("listitem").filter({ hasText: "临时技能图片画布" }).getByRole("button", { name: "打开", exact: true }).click();
         const frame = page.frameLocator('iframe[title="团队画布"]');
         await frame.locator("[data-canvas-editor]").waitFor({ timeout: 60_000 });
@@ -48,11 +50,28 @@ test("团队图片技能展示授权后的实际提示词并确认积分", { ski
     const allowed = await createContext();
     try {
         const deniedUI = await enter(denied, "fixture-other");
+        const firstQuote = deniedUI.page.waitForResponse(response =>
+            new URL(response.url()).pathname === "/api/team/generation/quote" && response.request().method() === "POST"
+        );
         await deniedUI.frame.getByRole("button", { name: "生成", exact: true }).click();
-        const denial = deniedUI.frame.getByRole("dialog").filter({ hasText: "团队生成提示" });
-        await denial.getByText(/团队积分报价失败.*尚未提交生成/).waitFor();
+        const response = await firstQuote;
+        const quoteBody = await response.json();
+        if (process.env.STORYBOARD_SYNTHETIC_SKILL_MODE === "shared") {
+            assert.equal(quoteBody.code, 0);
+            const shared = deniedUI.frame.getByRole("dialog").filter({ hasText: "确认团队积分生成" });
+            await shared.getByText(/预计使用 8 积分/).waitFor();
+            await shared.getByText("浏览器合成技能正文", { exact: false }).waitFor();
+            assert.doesNotMatch(await shared.innerText(), /BROWSER_SCRIPT_MUST_NOT_LOAD/);
+            await shared.getByRole("button", { name: "取消", exact: true }).click();
+        } else {
+            assert.equal(response.status(), 403);
+            assert.notEqual(quoteBody.code, 0);
+            assert.match(quoteBody.msg, /授权/);
+            const denial = deniedUI.frame.getByRole("dialog").filter({ hasText: "团队生成提示" });
+            await denial.getByText(`${quoteBody.msg.trim()}。本次尚未提交生成。`, { exact: true }).waitFor();
+            await denial.getByRole("button", { name: "知道了" }).click();
+        }
         assert.equal(submissions.length, 0);
-        await denial.getByRole("button", { name: "知道了" }).click();
 
         const ui = await enter(allowed, "fixture-editor");
         await ui.frame.getByRole("button", { name: "生成", exact: true }).click();
@@ -66,7 +85,20 @@ test("团队图片技能展示授权后的实际提示词并确认积分", { ski
         await ui.frame.getByRole("button", { name: "生成", exact: true }).click();
         const submitted = ui.page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/team/generation/submit");
         await confirmation.getByRole("button", { name: "确认生成", exact: true }).click();
-        await submitted;
+        const receipt = await (await submitted).json();
+        assert.equal(receipt.code, 0, receipt.msg);
+        const id = receipt.data.charge.taskId;
+        assert.ok(id);
+        const terminal = await ui.frame.locator("[data-canvas-editor]").evaluate(async (_, id) => {
+            const { getTeamCanvasSession } = await import("/src/services/team-canvas-session.ts");
+            const { teamGenerationStatusByTask } = await import("/src/services/api/team-member.ts");
+            for (let i = 0; i < 100; i++) {
+                const task = await teamGenerationStatusByTask(getTeamCanvasSession().auth.session, id);
+                if (["failed", "succeeded", "cancelled"].includes(task.taskStatus)) return task;
+                await new Promise(resolve => setTimeout(resolve, 100));
+            }
+        }, id);
+        assert.equal(terminal?.taskStatus, "succeeded", terminal?.error);
         assert.equal(submissions.length, 1);
         assert.match(submissions[0].promptFingerprint, /^[a-f0-9]{64}$/);
         const quote = quotations.at(-1)?.data;

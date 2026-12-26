@@ -340,7 +340,11 @@ pub fn apply_delivery_to_canvas_json(
                     media_type: primary["kind"].as_str().unwrap_or("").to_owned(),
                     resource_id: rid.to_owned(),
                     storage_key: format!("resource:{rid}"),
-                    content: format!("/api/resources/{rid}/file"),
+                    content: if task_type.starts_with("team_") {
+                        format!("/api/team/resources/{rid}/file")
+                    } else {
+                        format!("/api/resources/{rid}/file")
+                    },
                     mime_type: primary["mimeType"].as_str().unwrap_or("").into(),
                     width: primary["width"].as_i64().unwrap_or(0),
                     height: primary["height"].as_i64().unwrap_or(0),

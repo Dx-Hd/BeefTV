@@ -13,7 +13,7 @@ const PROJECTS: &str = "/api/team/projects";
 async fn create(app: &Router, token: &str) {
     let body = json!({"document": {
         "id": "team-doc", "title": "原分镜", "revision": 0,
-        "nodes": [{"id": "n1", "type": "text", "metadata": {"content": "第一镜"}}],
+        "nodes": [{"id": "n1", "type": "text", "title":"分镜","position":{"x":-21,"y":84},"width":300,"height":205,"metadata": {"content": "第一镜"}}],
         "connections": [], "timeline": {"tracks": [{"id": "t1"}]},
         "directorScenes": [{"name":"门口"}], "unknownField": {"keep": true}
     }});
@@ -155,6 +155,12 @@ async fn team_scopes_do_not_share_canvases_or_allow_unowned_references() {
     create(&app, &first).await;
     let list = get(&app, &first, "/api/team/canvases").await;
     assert_eq!(list[0]["nodes"][0]["id"], "n1");
+    let card = &list[0]["nodes"][0];
+    assert_eq!(card["position"], json!({"x":-21,"y":84}));
+    assert_eq!(card["title"], "分镜");
+    assert_eq!(card["width"], 300);
+    assert_eq!(card["height"], 205);
+    assert!(card["metadata"].get("content").is_none());
     assert_eq!(get(&app, &second, "/api/team/canvases").await, json!([]));
     assert_eq!(
         request(&app, Method::GET, CANVAS, &second, None).await.0,

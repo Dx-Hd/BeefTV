@@ -20,9 +20,12 @@ mod repo_settings;
 mod repo_team;
 mod repo_member_sessions;
 pub mod repo_team_admin;
+pub mod repo_team_ai;
 pub mod repo_team_canvas;
 pub mod repo_team_ledger;
 pub mod repo_team_media;
+pub mod repo_team_projects;
+pub mod repo_team_workflows;
 pub mod schema;
 
 use serde::Serialize;

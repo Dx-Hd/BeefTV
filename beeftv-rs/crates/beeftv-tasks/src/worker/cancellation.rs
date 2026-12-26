@@ -24,6 +24,9 @@ async fn observe(db: &Database, registry: &PluginRegistry, task: &TaskRow) -> Ob
     let Ok(provider) = resolve_task_provider(db, task, &input).await else {
         return Observation::Unavailable;
     };
+    if task.task_type.starts_with("team_") && provider.provider_label == "beeftv" {
+        return super::team_media::observe(&provider, task, &kind).await;
+    }
     let Ok(client) = SafeHttpClient::from_env() else {
         return Observation::Unavailable;
     };
@@ -33,7 +36,8 @@ async fn observe(db: &Database, registry: &PluginRegistry, task: &TaskRow) -> Ob
     let Ok(req) = media_request(registry, task, &kind, provider, input) else {
         return Observation::Unavailable;
     };
-    match reconcile_cancellation(&client, registry, &req, task.provider_cancel_attempts == 1).await {
+    match reconcile_cancellation(&client, registry, &req, task.provider_cancel_attempts == 1).await
+    {
         Ok(ProviderCancellation::Confirmed) => Observation::Confirmed,
         Ok(ProviderCancellation::Completed) => Observation::Completed,
         Ok(ProviderCancellation::Failed) => Observation::Failed,
@@ -66,6 +70,7 @@ pub(super) async fn run(
                 {
                     tracing::warn!("上游取消状态保存失败，稍后继续查询原任务");
                 }
+                super::reconcile_team(&db, &task).await;
                 continue;
             }
             Ok(None) => {}

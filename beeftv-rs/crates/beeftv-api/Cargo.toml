@@ -16,9 +16,12 @@ beeftv-providers.workspace = true
 beeftv-tasks.workspace = true
 chrono.workspace = true
 futures.workspace = true
+hex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
@@ -27,3 +30,4 @@ tower.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+zip = { version = "2.4.2", default-features = false, features = ["deflate"] }

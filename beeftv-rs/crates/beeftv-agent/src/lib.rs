@@ -7,6 +7,7 @@
 
 mod canvas_ops_exec;
 mod compat_chat;
+pub mod durable;
 mod model_config;
 mod tools;
 
@@ -382,124 +383,33 @@ impl AgentRuntime {
             }
         }
 
-        let mut messages = vec![
-            json!({ "role": "system", "content": sys_prompt }),
-            json!({ "role": "user", "content": user_prompt }),
+        let messages = vec![
+            json!({"role":"system","content":sys_prompt}),
+            json!({"role":"user","content":user_prompt}),
         ];
-        let tool_defs = tools::tool_definitions();
-        let client = SafeHttpClient::from_env().map_err(AppError::internal)?;
-        let mut created_proposals = Vec::new();
-        let mut steps_used = 0usize;
-
-        for step in 0..MAX_TOOL_STEPS {
-            steps_used = step + 1;
-            let resp = chat_completions_with_tools(
-                &client,
-                &setting.base_url,
-                &api_key,
-                &model,
-                &messages,
-                &tool_defs,
-                Some(0.7),
-            )
-            .await
-            .map_err(|e| AppError::new(502, format!("上游模型调用失败: {e}")))?;
-
-            if resp.tool_calls.is_empty() {
-                return Ok((resp.content, created_proposals, steps_used));
-            }
-
-            let assistant_tool_calls: Vec<Value> = resp
-                .tool_calls
-                .iter()
-                .map(|tc| {
-                    json!({
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": tc.arguments.to_string()
-                        }
-                    })
-                })
-                .collect();
-            messages.push(json!({
-                "role": "assistant",
-                "content": if resp.content.is_empty() { Value::Null } else { Value::String(resp.content.clone()) },
-                "tool_calls": assistant_tool_calls
-            }));
-
-            for tc in resp.tool_calls {
-                self.emit(
-                    &session.id,
-                    session.last_seq,
-                    "tool_call",
-                    json!({ "id": tc.id, "name": tc.name, "arguments": tc.arguments }),
-                )
-                .await;
-
-                let tool_result_val = if tools::is_mutating_tool(&tc.name) {
-                    match tools::build_mutation_proposal(
-                        &tc.name,
-                        &tc.arguments,
-                        &session.canvas_project_id,
-                    ) {
-                        Ok((action_type, canvas_id, summary, patch)) => {
-                            let proposal = repo::create_agent_proposal(
-                                self.ops.db().pool(),
-                                self.ops.workspace_id(),
-                                &session.id,
-                                canvas_id,
-                                action_type,
-                                summary,
-                                patch.to_string(),
-                            )
-                            .await
-                            .map_err(AppError::internal)?;
-                            let pid = proposal.id.clone();
-                            created_proposals.push(proposal);
-                            json!({ "status": "pending_approval", "proposalId": pid })
-                        }
-                        Err(err) => json!({ "error": err }),
-                    }
-                } else {
-                    match tools::execute_read_tool(
-                        &self.ops,
-                        &tc.name,
-                        &tc.arguments,
-                        &session.canvas_project_id,
-                    )
-                    .await
-                    {
-                        Ok(data) => data,
-                        Err(err) => json!({ "error": err }),
-                    }
-                };
-
-                self.emit(
-                    &session.id,
-                    session.last_seq,
-                    "tool_result",
-                    json!({ "id": tc.id, "name": tc.name, "result": tool_result_val }),
-                )
-                .await;
-
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "content": tool_result_val.to_string()
-                }));
-            }
-        }
-
-        Ok((
-            format!(
-                "已执行 {MAX_TOOL_STEPS} 步工具调用，并生成 {} 条待审批提案。",
-                created_proposals.len()
+        let mut host = durable::PersonalHost {
+            runtime: self,
+            session,
+            client: SafeHttpClient::from_env().map_err(AppError::internal)?,
+            base_url: &setting.base_url,
+            key: &api_key,
+            model: &model,
+            proposals: vec![],
+        };
+        let (reply, steps) = match durable::run_turn(&mut host, messages).await? {
+            durable::TurnOutcome::Done(reply, steps) => (reply, steps),
+            durable::TurnOutcome::Limit(steps) => (
+                format!(
+                    "已执行 {MAX_TOOL_STEPS} 步工具调用，并生成 {} 条待审批提案。",
+                    host.proposals.len()
+                ),
+                steps,
             ),
-            created_proposals,
-            steps_used,
-        ))
+            durable::TurnOutcome::Waiting => {
+                return Err(AppError::conflict("当前对话缺少审批状态"));
+            }
+        };
+        Ok((reply, host.proposals, steps))
     }
 
     pub async fn list_proposals(&self, session_id: &str) -> Result<Vec<AgentProposalRow>, AppError> {

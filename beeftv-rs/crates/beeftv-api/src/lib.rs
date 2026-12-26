@@ -21,6 +21,10 @@ mod routes_settings_compat;
 mod routes_task_bind;
 mod routes_tasks;
 mod routes_team_canvas;
+mod routes_team_ai;
+mod routes_team_projects;
+mod routes_team_workflows;
+mod team_generation;
 mod routes_team_collab;
 mod routes_team_media;
 mod routes_team_workspace;
@@ -539,6 +543,10 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes_settings_compat::routes())
         .merge(routes_team_collab::routes())
         .merge(routes_team_canvas::routes())
+        .merge(routes_team_ai::routes())
+        .merge(routes_team_projects::routes())
+        .merge(routes_team_workflows::routes())
+        .merge(team_generation::routes())
         .merge(routes_team_media::routes())
         .merge(routes_team_workspace::routes());
 

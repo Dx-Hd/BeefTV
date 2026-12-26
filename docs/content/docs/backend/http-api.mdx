@@ -82,7 +82,26 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 | 媒体 | `POST /team/resources` 接收带 `X-Idempotency-Key` 的 multipart 表单。同一团队内重传相同文件返回原资源，相同编号提交其他内容返回 409。`GET /team/resources/{id}/file` 校验归属后通过同源接口读取，支持 Range。 |
 | 素材 | `GET/POST /team/assets` 列出或登记素材。媒体素材通过 `data.storageKey` 引用本团队的 `resource:{id}`。`PATCH /team/assets/{id}` 用上次读取的 `teamRevision` 作为 `revision`。 |
 
-普通工作区的 `/canvas-workflows` 运行视频剪辑和合并时依赖 FFmpeg、FFprobe、H.264 与 AAC 编码器。未安装必要工具时，操作目录不提供对应选项。云端不提供深度动作捕捉。团队的 `/team/canvas-workflows` 支持模板保存、校验和读取，模板接口不提供普通工作区的直接执行入口。
+普通工作区的 `/canvas-workflows` 运行视频剪辑和合并时依赖 FFmpeg、FFprobe、H.264 与 AAC 编码器。未安装必要工具时，操作目录不提供对应选项。云端不提供深度动作捕捉。
+
+### 团队创作
+
+以下路径以 `/api/team` 开头。生成时先保存画布，再按当前版本报价。确认时提交报价中的画布、配置和费率版本，有引用指纹时一并提交。服务端按成员权限、已保存的节点及可用余额再次核对。请求中断后使用原操作号和原参数核对回执，切勿自动换号重发。
+
+Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可在团队管理页选择成员并授权具体技能版本。撤销授权或修改技能正文后，未发送的生成请求会重新校验。采用团队共享技能的 Go 服务保留原有使用方式。
+
+| 用途 | 接口与行为 |
+| --- | --- |
+| 图片、视频、声音 | `/generation/quote` 和 `/generation/submit` 处理单个节点。批量使用 `/generation/batch/quote` 与 `/generation/batch/submit`，一次最多 24 个输出。按 `/generation/task/{id}` 或 `/generation/{chargeId}` 读状态。任务子路径提供 `cancel`、`recover-original` 和 `recover-delivery`。 |
+| 文本与分镜 | `/text-generation` 和 `/storyboard-generation` 提供 `quote`、`submit` 和 `by-operation/{operationId}`。分镜草稿经确认后向 `by-operation/{operationId}/apply` 提交，目标或原文变化需重新核对。 |
+| 工作流 | 向 `/canvas-workflows/{id}/runs` 提交运行请求。从 `/canvas-workflow-runs` 查询历史或按运行编号查看进度。每步依次报价、确认，成功后推进。重试失败步骤与取回原单分别使用 `retry-step` 和 `recover-delivery`。 |
+| 助手与技能 | `/assistant` 下按团队成员和画布管理会话与工具回执，`chat/confirm` 确认提议。团队管理员通过 `/skills/candidates`、`/skills/members/{id}` 和 `/skills/grants` 管理授权，撤销用 `/skills/grants/revoke`。成员从 `/skills/catalog` 读取已授权技能。 |
+| 项目与角色 | `/projects/{id}` 下的 `canvas-detail`、`units/{unit}`、`canvas-style` 对应详情、章节和画风。使用 `characters`、`characters/{asset}/representations` 和 `characters/{asset}/voice` 管理项目角色、造型及音色绑定。可用音色来自 `voice-profiles`。 |
+| 画布迁移 | `/canvas-copies/{operation}`、`/canvas-imports/{operation}` 使用 POST 提交，使用 GET 查原回执。绘图保存到 `/canvases/{id}/drawings/{drawing}`。导出遇到列表摘要时逐个读取完整文档，版本变化会中止导出。 |
+| 超分 | `/upscale/capabilities` 给出支持的模式。单项及批量先报价后提交，`quoteHash` 绑定成员、源文件与目标。用 `/upscale/by-operation/{id}` 或 `/upscale/batch/by-operation/{id}` 查回执。只对需要处理的任务调用 `/upscale/task/{id}/recover`。 |
+| 字幕与时间线 | `/canvases/{id}/transcriptions` 使用本地转写服务。云端先向 `transcription-quotes` 请求报价，再提交到 `cloud-transcriptions`，按实际解码采样数计费。两个入口都能按原操作号查询。时间线计划使用 `/timeline/render-plan`。 |
+
+任务回执中的 `charge.status` 表示预留、结算或退款。取消本地执行后，如仍无可靠的上游结果，预留会保留。取回仅查询原请求或继续本地交付。官方媒体使用 `managed-media-v1`，模型服务需支持该协议。上传与下载素材时不转发账号凭据。
 
 ## 核心路由组
 

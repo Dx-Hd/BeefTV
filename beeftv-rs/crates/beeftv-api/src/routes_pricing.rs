@@ -85,7 +85,7 @@ async fn team_estimate(
         pricing::estimate(&state.db, &targets(body)?, true).await?
     ))
 }
-async fn catalog(state: &AppState) -> Result<Catalog, AppError> {
+pub(crate) async fn catalog(state: &AppState) -> Result<Catalog, AppError> {
     let dir = SystemModels::directory(state);
     tokio::task::spawn_blocking(move || {
         let mut stored = model_config::load(&dir)?;
@@ -142,10 +142,7 @@ async fn generation_capabilities(
     headers: HeaderMap,
 ) -> ApiResult<Value> {
     resolve_active_team_and_member(&state, &headers).await?;
-    // 团队执行器的高级操作尚未上线，不能因找到费率就声称支持执行。
-    Ok(ok(
-        json!({"batch":false,"advancedAudio":false,"advancedImage":false}),
-    ))
+    Ok(ok(json!({"batch":true,"advancedAudio":true,"advancedImage":true})))
 }
 
 pub fn routes() -> Router<AppState> {

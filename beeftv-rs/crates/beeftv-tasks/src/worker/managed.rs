@@ -127,7 +127,11 @@ pub(super) fn resolve(
     let credential = beeftv_core::connection::resolve(dir).map_err(|_| invalid())?;
     validate_endpoint(config, &credential).map_err(|_| invalid())?;
     let id = requested_model(task_model, input).map_err(|_| invalid())?;
-    if receipt["connection"] != credential.fingerprints().0 || receipt["model"] != id {
+    let (connection, target) = credential.fingerprints();
+    if receipt["connection"] != connection
+        || receipt["model"] != id
+        || receipt.get("target").is_some_and(|v| v != &target)
+    {
         return Err(invalid());
     }
     let protocol = receipt["protocol"]

@@ -30,6 +30,7 @@ pub(crate) fn member_view(m: &TeamMemberRow) -> Value {
         "login": m.login,
         "displayName": m.display_name,
         "role": ui_team_role(&m.role),
+        "skillGrantMode": "member",
         "active": m.active
     })
 }

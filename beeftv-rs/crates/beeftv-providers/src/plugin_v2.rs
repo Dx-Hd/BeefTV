@@ -1225,18 +1225,25 @@ fn collect_media_values(val: &Value, kind: &str, out: &mut Vec<MediaOutput>) {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let b64 = map
-                .get("b64_json")
-                .or_else(|| map.get("base64"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            // 声明式图片协议将内联产物投影为 dataUrl，不能当作需要下载的 URL。
+            let b64 = ["b64_json", "base64", "dataUrl"]
+                .iter()
+                .filter_map(|key| map.get(*key).and_then(Value::as_str))
+                .map(str::trim)
+                .find(|v| !v.is_empty())
+                .unwrap_or_default();
+            let mime = b64.strip_prefix("data:")
+                .and_then(|s| s.split_once(";base64,"))
+                .map(|(ty, _)| ty)
+                .filter(|ty| ty.split_once('/').is_some_and(|(family, sub)| {
+                    family == kind && !sub.is_empty() && sub.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'-'|b'+'|b'.'))
+                }))
+                .unwrap_or(mime);
             if !url.is_empty() || !b64.is_empty() {
                 out.push(MediaOutput {
                     kind: kind.to_string(),
                     url,
-                    b64_json: b64,
+                    b64_json: b64.to_owned(),
                     mime_type: mime.to_string(),
                     width: map.get("width").and_then(Value::as_i64).unwrap_or(0),
                     height: map.get("height").and_then(Value::as_i64).unwrap_or(0),

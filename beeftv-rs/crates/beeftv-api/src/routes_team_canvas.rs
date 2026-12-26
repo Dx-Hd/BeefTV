@@ -207,29 +207,6 @@ fn take_title(fields: &mut Map<String, Value>, previous: String) -> Result<Strin
     }
 }
 
-fn collect_resources<'a>(value: &'a Value, ids: &mut HashSet<&'a str>) {
-    match value {
-        Value::Object(fields) => {
-            if let Some(id) = fields
-                .get("storageKey")
-                .and_then(Value::as_str)
-                .and_then(|s| s.strip_prefix("resource:"))
-            {
-                ids.insert(id);
-            }
-            for item in fields.values() {
-                collect_resources(item, ids);
-            }
-        }
-        Value::Array(values) => {
-            for item in values {
-                collect_resources(item, ids);
-            }
-        }
-        _ => {}
-    }
-}
-
 async fn encode_fields(
     state: &AppState,
     fields: Map<String, Value>,
@@ -252,16 +229,12 @@ async fn encode_fields(
         }
     }
     let value = Value::Object(fields);
-    let mut ids = HashSet::new();
-    collect_resources(&value, &mut ids);
-    if !ids.is_empty() {
-        team::check_resources(
-            state.db.pool(),
-            &state.workspace_id,
-            &json!(ids).to_string(),
-        )
-        .await?;
-    }
+    beeftv_db::repo_team_projects::drawings::check_resources(
+        &mut *state.db.pool().acquire().await.map_err(AppError::internal)?,
+        &state.workspace_id,
+        &value,
+    )
+    .await?;
     Ok(value.to_string())
 }
 

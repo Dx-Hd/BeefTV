@@ -28,6 +28,25 @@ pub async fn find_resource_references(
     let mut refs = Vec::new();
     let pat = like_pattern(resource_id);
 
+    let bound:Vec<(String,String,String)>=sqlx::query_as(
+        "SELECT 'canvas_drawing',d.drawing_id,COALESCE(c.title,'') FROM canvas_drawings d
+         JOIN canvas_projects c ON c.id=d.canvas_id AND c.user_id=d.user_id
+         WHERE d.user_id=?1 AND d.deleted_at IS NULL AND (d.preview_resource_id=?2 OR d.render_resource_id=?2)
+         UNION SELECT 'character_version',v.id,COALESCE(a.title,'') FROM asset_versions v
+         JOIN assets a ON a.id=v.asset_id JOIN asset_representations r ON r.asset_version_id=v.id
+         WHERE a.user_id=?1 AND r.resource_id=?2
+         UNION SELECT 'character_voice',v.id,COALESCE(a.title,'') FROM asset_versions v
+         JOIN assets a ON a.id=v.asset_id JOIN character_voice_bindings b ON b.asset_version_id=v.id
+         JOIN voice_profiles p ON p.id=b.voice_profile_id AND p.user_id=a.user_id
+         WHERE a.user_id=?1 AND p.sample_resource_id=?2",
+    ).bind(user_id).bind(resource_id).fetch_all(pool).await?;
+    for (entity_type, entity_id, label) in bound {
+        refs.push(EntityReference {
+            entity_type,
+            entity_id,
+            label,
+        });
+    }
     let projects: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, COALESCE(name, '') FROM projects WHERE user_id = ? AND cover_resource_id = ?",
     )
@@ -191,6 +210,17 @@ pub async fn find_asset_references(
 ) -> Result<Vec<EntityReference>, DbError> {
     let mut refs = Vec::new();
     let pat = like_pattern(asset_id);
+    let projects:Vec<(String,String)>=sqlx::query_as(
+        "SELECT p.id,COALESCE(p.name,'') FROM projects p JOIN project_asset_links l ON p.id=l.project_id
+         WHERE p.user_id=? AND l.asset_id=?",
+    ).bind(user_id).bind(asset_id).fetch_all(pool).await?;
+    for (entity_id, label) in projects {
+        refs.push(EntityReference {
+            entity_type: "project".into(),
+            entity_id,
+            label,
+        });
+    }
 
     let canvases: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, COALESCE(title, '') FROM canvas_projects \

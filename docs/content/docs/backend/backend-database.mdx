@@ -92,6 +92,13 @@ Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并
 - `tasks` 补齐 `route_run`、`beef_usage_state`、`beef_billing_state`、`provider_cancel_status`、`provider_cancel_error`、`provider_cancel_attempts`、`provider_cancel_requested_at`、`provider_cancelled_at` 和 `provider_cancel_next_check_at`。脱敏日志使用 `task_logs`，增量回放使用 `task_text_delta`。已有 Go 表与迁移记录保留。
 - 托管系统渠道及官方连接保存在 `personal-workspaces/system-models/`，和个人模型配置分开。备份须包含该目录的配置与对应密钥。官方连接快照加密保存在 `beeftv-connection.json`，旧版连接的模型目录需重新同步。转写目录与连接和服务地址绑定。
 
+### Rust 托管版团队创作数据
+
+- `rs_team_jobs` 关联成员、场景、操作号、批次序号、请求摘要和任务。按团队、操作号与序号唯一。与原积分流水、任务绑定、预留和画布版本一起写入。助手已预留而未执行的任务处于 `held`，不会被普通队列领取。
+- `team_workflow_journal` 保存每步确认和运行进度。`team_speech_quotes` 保存转写报价和原素材校验信息。恢复时核对已有任务，避免重复请求。
+- `team_skill_grants` 记录技能授权。`team_ai_sessions`、`team_ai_turns`、`team_ai_calls` 和 `team_ai_receipts` 按团队、成员及画布隔离会话、确认记录与操作回执。
+- `project_asset_folders`、`project_asset_links`、`asset_versions`、`asset_representations` 和 `character_voice_bindings` 保存项目素材关系、角色版本、造型与音色绑定。绘图使用 `canvas_drawings`。`team_canvas_copy_receipts` 与 `team_canvas_imports` 用于核对复制和导入结果。
+
 ### 本地模型配置加密
 
 `local-model-config.json` 和它的 `.bak` 使用 `schemaVersion: 2` 外层封装，`encryptedConfig` 为 AES-GCM 密文。解密后仍使用原有 provider state、revision 与助手默认授权记录；保存冲突校验保持不变。API Key、Secret Key 和自定义 Header 值不以明文保存在这些文件或持久任务输入中。明文旧配置可以读取，在下一次成功保存时连同备份迁移。

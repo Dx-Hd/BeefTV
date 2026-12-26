@@ -127,12 +127,20 @@ fn decrypt_optional_field(
     Ok(String::new())
 }
 
-fn load_saved_channels(db: &Database) -> Result<Vec<Value>, TaskRunError> {
-    let stored =
-        beeftv_core::model_config::load(db.data_dir()).map_err(|e| TaskRunError::Failed {
-            code: "CONFIG_INVALID".into(),
-            message: e.public_message().into(),
-        })?;
+fn load_saved_channels(
+    dir: &std::path::Path,
+    revision: Option<i64>,
+) -> Result<Vec<Value>, TaskRunError> {
+    let stored = beeftv_core::model_config::load(dir).map_err(|e| TaskRunError::Failed {
+        code: "CONFIG_INVALID".into(),
+        message: e.public_message().into(),
+    })?;
+    if revision.is_some_and(|n| n != stored.revision) {
+        return Err(TaskRunError::failed(
+            "CONFIG_INVALID",
+            "团队渠道版本已变化，未使用新配置发送",
+        ));
+    }
     Ok(stored
         .config
         .get("channels")
@@ -147,7 +155,16 @@ pub(super) async fn resolve_task_provider(
     input_val: &Value,
 ) -> Result<ResolvedTaskProvider, TaskRunError> {
     let cfg_obj = input_val.get("config").and_then(Value::as_object);
-    if let Some(provider) = super::managed::resolve(db.data_dir(), &task.model, input_val)? {
+    let mut dir = db.data_dir().to_path_buf();
+    let mut revision = None;
+    if task.task_type.starts_with("team_") {
+        let (hosted, version, _) = super::execution(db, task).await?;
+        if hosted {
+            dir = beeftv_core::connection::system_dir(&dir);
+        }
+        revision = Some(version);
+    }
+    if let Some(provider) = super::managed::resolve(&dir, &task.model, input_val)? {
         return Ok(provider);
     }
     let raw_model_from_cfg = cfg_obj
@@ -171,7 +188,7 @@ pub(super) async fn resolve_task_provider(
         .or(ch_from_cfg_model)
         .or(ch_from_task_model);
 
-    let saved_channels = load_saved_channels(db)?;
+    let saved_channels = load_saved_channels(&dir, revision)?;
     // 只允许凭明确渠道标识复用工作区密钥，同名模型不能推断凭据归属。
     let saved_obj = explicit_channel_id.as_deref().and_then(|id| {
         saved_channels
@@ -179,6 +196,12 @@ pub(super) async fn resolve_task_provider(
             .find(|ch| ch.get("id").and_then(Value::as_str) == Some(id))
             .and_then(Value::as_object)
     });
+    if revision.is_some() && saved_obj.is_none() {
+        return Err(TaskRunError::failed(
+            "PROVIDER_NOT_CONFIGURED",
+            "找不到团队启用的渠道",
+        ));
+    }
     if saved_obj
         .and_then(|c| c.get("enabled"))
         .and_then(Value::as_bool)

@@ -87,6 +87,8 @@ pub async fn change_project(
         .bind(id)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM project_asset_links WHERE project_id=?").bind(id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM project_asset_folders WHERE project_id=?").bind(id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM canvas_unit_links WHERE project_id=?")
             .bind(id)
             .execute(&mut *tx)
@@ -119,12 +121,15 @@ pub struct CanvasSummary {
 }
 
 pub async fn canvases(pool: &SqlitePool, team: &str) -> Result<Vec<CanvasSummary>, DbError> {
-    // 卡片用节点数量、类型和封面引用，无需一次把所有画布的提示词、时间线、聊天记录装入内存。
+    // 无封面时卡片用节点位置和尺寸生成缩略布局，列表不返回提示词、时间线或聊天记录。
     Ok(sqlx::query_as(
         "SELECT id, COALESCE(title,'') title, COALESCE(project_id,'') project_id, revision,
          CAST(created_at AS TEXT) created_at, CAST(updated_at AS TEXT) updated_at,
          (SELECT json_group_array(json_object(
            'id',n.value->>'id','type',n.value->>'type',
+           'title',COALESCE(n.value->>'title',''),
+           'position',json_object('x',COALESCE(n.value->>'$.position.x',0),'y',COALESCE(n.value->>'$.position.y',0)),
+           'width',n.value->>'width','height',n.value->>'height',
            'metadata',json_object('storageKey',n.value->>'$.metadata.storageKey',
              'videoPreview',json_object('storageKey',n.value->>'$.metadata.videoPreview.storageKey'))
          )) FROM json_each(c.payload_json,'$.nodes') n WHERE n.type='object') preview_nodes
@@ -159,7 +164,7 @@ pub async fn history(
     .await?)
 }
 
-async fn capture(
+pub(crate) async fn capture(
     db: &mut SqliteConnection,
     before: &CanvasProjectRow,
     now: &str,
@@ -195,22 +200,20 @@ async fn capture(
     Ok(())
 }
 
-pub async fn check_resources(pool: &SqlitePool, team: &str, ids: &str) -> Result<(), DbError> {
-    let missing: bool = sqlx::query_scalar(
+pub(crate) async fn missing_resource(
+    db: &mut SqliteConnection,
+    team: &str,
+    ids: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM json_each(?) ref WHERE NOT EXISTS (
           SELECT 1 FROM resources r WHERE r.id=ref.value AND r.user_id=? AND r.status='ready'
         ))",
     )
     .bind(ids)
     .bind(team)
-    .fetch_one(pool)
-    .await?;
-    if missing {
-        return Err(DbError::Conflict(
-            "画布引用的团队素材不存在或尚未保存".into(),
-        ));
-    }
-    Ok(())
+    .fetch_one(db)
+    .await
 }
 
 async fn touch_project(
@@ -285,11 +288,22 @@ async fn protect_generation(
 
 pub async fn save_canvas(
     pool: &SqlitePool,
-    mut row: CanvasProjectRow,
+    row: CanvasProjectRow,
     project: Option<String>,
     restore: bool,
 ) -> Result<CanvasProjectRow, DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = save_canvas_tx(&mut tx, row, project, restore).await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub(crate) async fn save_canvas_tx(
+    tx: &mut SqliteConnection,
+    mut row: CanvasProjectRow,
+    project: Option<String>,
+    restore: bool,
+) -> Result<CanvasProjectRow, DbError> {
     let current =
         sqlx::query_scalar("SELECT revision FROM canvas_projects WHERE user_id=? AND id=?")
             .bind(&row.user_id)
@@ -300,11 +314,10 @@ pub async fn save_canvas(
     let now = Utc::now().to_rfc3339();
     if let Some(target) = project {
         if target == row.project_id {
-            tx.commit().await?;
             return Ok(row);
         }
-        touch_project(&mut tx, &row.user_id, &row.project_id, &now).await?;
-        touch_project(&mut tx, &row.user_id, &target, &now).await?;
+        touch_project(tx, &row.user_id, &row.project_id, &now).await?;
+        touch_project(tx, &row.user_id, &target, &now).await?;
         sqlx::query("DELETE FROM canvas_unit_links WHERE canvas_id=? AND project_id=?")
             .bind(&row.id)
             .bind(&row.project_id)
@@ -312,15 +325,14 @@ pub async fn save_canvas(
             .await?;
         row.project_id = target;
     } else {
-        protect_generation(&mut tx, &row.user_id, &row.id, Some(&row.payload_json)).await?;
-        capture(&mut tx, &row, &now, restore).await?;
+        protect_generation(tx, &row.user_id, &row.id, Some(&row.payload_json)).await?;
+        capture(tx, &row, &now, restore).await?;
     }
     sqlx::query(
         "UPDATE canvas_projects SET title=?,payload_json=?,project_id=?,updated_at=?,revision=revision+1
          WHERE user_id=? AND id=? AND revision=?",
     ).bind(&row.title).bind(&row.payload_json).bind(&row.project_id).bind(&now)
         .bind(&row.user_id).bind(&row.id).bind(row.revision).execute(&mut *tx).await?;
-    tx.commit().await?;
     row.updated_at = now;
     row.revision += 1;
     Ok(row)

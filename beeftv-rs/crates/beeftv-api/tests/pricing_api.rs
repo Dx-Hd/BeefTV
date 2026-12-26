@@ -263,7 +263,7 @@ async fn catalogs_require_a_real_channel_matching_model_and_rate_and_never_expos
 }
 
 #[tokio::test]
-async fn member_cannot_substitute_team_or_enable_unimplemented_generation() {
+async fn member_cannot_substitute_team_and_sees_supported_generation_modes() {
     let (app, member) = team_app().await;
     assert_eq!(
         request(
@@ -280,6 +280,6 @@ async fn member_cannot_substitute_team_or_enable_unimplemented_generation() {
     let caps = get(&app, &member, "/api/team/generation/capabilities").await;
     assert_eq!(
         caps,
-        json!({"batch":false,"advancedImage":false,"advancedAudio":false})
+        json!({"batch":true,"advancedImage":true,"advancedAudio":true})
     );
 }

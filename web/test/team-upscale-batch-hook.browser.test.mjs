@@ -24,6 +24,10 @@ test("批量超分确认只展示积分，取消不显示成功", { timeout: 900
         await context.route("**/*", async route => {
             const url = new URL(route.request().url());
             if (url.origin !== origin) { errors.push(`external ${url.origin}`); return route.abort(); }
+            if (url.pathname === "/api/team/points/availability") {
+                assert.equal(url.searchParams.get("required"), "16");
+                return route.fulfill({ json: { code: 0, data: { available: 22, required: 16, memberRemaining: 22, teamBalance: 30 }, msg: "" } });
+            }
             if (url.pathname.startsWith("/api/")) { errors.push(`unexpected API ${url.pathname}`); return route.abort(); }
             if (url.pathname === "/src/pages/canvas/team-upscale-executor.ts") return route.fulfill({ contentType: "application/javascript", body: `export async function executeTeamUpscale() { throw new Error("unexpected single operation"); }
 export async function executeTeamUpscaleBatch(input) {
@@ -38,7 +42,8 @@ export async function executeTeamUpscaleBatch(input) {
         await page.waitForFunction(() => Boolean(window.upscaleHookFixture));
         await page.evaluate(() => { window.pendingBatchHook = window.upscaleHookFixture.runBatch(); });
         const confirmation = page.getByRole("dialog").filter({ hasText: "确认团队批量超分" });
-        await confirmation.getByText("source-1：8 积分；source-2：8 积分。本次共预留 16 积分。", { exact: true }).waitFor();
+        await confirmation.getByText("我当前可用 22 积分。团队余额 30 积分，个人剩余额度 22 积分。", { exact: true }).waitFor();
+        assert.ok((await confirmation.innerText()).split("\n").includes("source-1：8 积分；source-2：8 积分。本次共预留 16 积分。"));
         assert.doesNotMatch(await confirmation.innerText(), /[¥￥]|人民币|API 成本/);
         await confirmation.getByRole("button", { name: /取\s*消/ }).click();
         await confirmation.waitFor({ state: "hidden" });

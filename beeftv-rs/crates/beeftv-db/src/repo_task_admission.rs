@@ -34,7 +34,9 @@ async fn lookup(
         .fetch_all(conn)
         .await?;
     if rows.len() > 1 {
-        return Err(DbError::Conflict("这次提交对应多条任务，请核对任务记录".into()));
+        return Err(DbError::Conflict(
+            "这次提交对应多条任务，请核对任务记录".into(),
+        ));
     }
     Ok(rows.pop().map(|mut row| {
         row.client_operation_id = Some(key.to_owned());
@@ -114,9 +116,32 @@ pub async fn admit_task(
             return Err(DbError::Conflict("原任务已变化，请重新核对".into()));
         }
     }
+    let row = enqueue_in(&mut tx, user_id, input, fingerprint, bindings).await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub(crate) async fn enqueue_in(
+    tx: &mut SqliteConnection,
+    user_id: &str,
+    input: CreateTaskInput,
+    fingerprint: &str,
+    bindings: Vec<CreateTaskBindingInput>,
+) -> Result<TaskRow, DbError> {
+    let client_op = input
+        .client_operation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let now = now_rfc3339();
     let replay = TaskRow::manual_replay(&input.input_json);
-    if replay && !matches!(input.task_type.as_str(), "text" | "canvas_text" | "text_replay") {
+    if replay
+        && !matches!(
+            input.task_type.as_str(),
+            "text" | "canvas_text" | "text_replay"
+        )
+    {
         return Err(DbError::Conflict("只有文本任务支持回放".into()));
     }
     let status = if replay { "text_replay" } else { "queued" };
@@ -193,9 +218,8 @@ pub async fn admit_task(
 
     for mut binding in bindings {
         binding.task_id = row.id.clone();
-        crate::repo_bindings::insert_task_binding(&mut tx, user_id, binding).await?;
+        crate::repo_bindings::insert_task_binding(tx, user_id, binding).await?;
     }
-    tx.commit().await?;
     Ok(row.with_outcome())
 }
 
@@ -207,8 +231,8 @@ pub async fn requeue_task(
 ) -> Result<TaskRow, DbError> {
     let (outcome, action) = task.disposition();
     let (stage, code) = if recover {
-        let plan =
-            action.ok_or_else(|| DbError::Conflict("缺少可安全取回的原任务回执，未重新提交".into()))?;
+        let plan = action
+            .ok_or_else(|| DbError::Conflict("缺少可安全取回的原任务回执，未重新提交".into()))?;
         ("retry_delivery", plan.error_code())
     } else if outcome.phase == "failed" && outcome.regenerate == "allowed" {
         ("queued", "RETRY_AUTHORIZED")

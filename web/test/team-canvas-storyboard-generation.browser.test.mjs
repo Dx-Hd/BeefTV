@@ -107,7 +107,7 @@ test("分镜多节点一次报价确认并在丢失回执后恢复", { skip: !or
         await editor.locator(".ant-table-selection-column input[type=checkbox]").first().check();
         await editor.getByRole("button", { name: "生成分镜图", exact: true }).click();
         const quoteError = frame.getByRole("dialog").filter({ hasText: "团队分镜生成提示" });
-        await quoteError.getByText(/团队积分报价失败.*尚未提交生成/).waitFor({ state: "visible" });
+        await quoteError.getByText("合成报价不可用。本次尚未提交生成。", { exact: true }).waitFor({ state: "visible" });
         assert.equal(submissions.length, 0);
         await quoteError.getByRole("button", { name: "知道了" }).click();
         await editor.getByRole("button", { name: "生成分镜图", exact: true }).click();

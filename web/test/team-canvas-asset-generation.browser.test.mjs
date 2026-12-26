@@ -78,7 +78,7 @@ test("团队画布素材引用按快照报价并在素材变更后重新确认",
             assert.equal(body.nodeId, quotes.at(-1).nodeId);
             assert.equal(canvas.nodes.find((node) => node.id === body.nodeId).metadata.composerContent, quotes.at(-1).prompt);
             operations.push(body.operationId);
-            charge = { id: "charge", memberId: "member", canvasId: "canvas", nodeId: body.nodeId, taskId: "task", status: "reserved", points: 8 };
+            charge = { id: "charge", teamId: member.teamId, memberId: member.id, canvasId: body.canvasId, nodeId: body.nodeId, taskId: "task", kind: "image", modelKey: "fixture::image", canvasRevision: body.canvasRevision, configRevision: body.configRevision, rateRevision: body.rateRevision, status: "reserved", points: 8 };
             canvas = { ...canvas, revision: canvas.revision + 1, nodes: canvas.nodes.map((node) => node.id === body.nodeId ? { ...node, metadata: { ...node.metadata, taskId: "task", status: "loading", taskStatus: "running" } } : node) };
             return reply({ charge, replayed: false });
         }
@@ -120,7 +120,11 @@ test("团队画布素材引用按快照报价并在素材变更后重新确认",
         const submitted = page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/team/generation/submit" && response.ok());
         await confirmation.getByRole("button", { name: "确认生成", exact: true }).click();
         await submitted;
-        await frame.locator('[data-node-status="loading"]').first().waitFor();
+        await frame.getByText("当前画布 · 1 个进行中", { exact: true }).waitFor();
+        await frame.getByRole("button", { name: "适合屏幕", exact: true }).click();
+        const running = frame.locator('[data-task-id="task"][data-node-status="loading"][data-task-status="running"]');
+        await running.waitFor({ state: "visible" });
+        assert.equal(await running.getAttribute("data-node-id"), charge.nodeId);
         assert.equal(operations.length, 1);
         assert.equal(canvas.nodes.find((node) => node.id === "image").metadata.composerContent, prompt);
         assert.ok(calls.every((call) => call.includes(" /api/team/")));

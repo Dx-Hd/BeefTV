@@ -6,6 +6,8 @@ const origin = process.env.TEAM_UNIFIED_FIXTURE_URL;
 const backend = process.env.STORYBOARD_SYNTHETIC_BACKEND;
 const teamId = process.env.STORYBOARD_SYNTHETIC_TEAM;
 const skillId = process.env.STORYBOARD_SYNTHETIC_SKILL;
+const shared = process.env.STORYBOARD_SYNTHETIC_SKILL_MODE === "shared";
+const expectedAfterRefresh = shared ? 1 : 0;
 
 test("团队画布使用成员授权技能并恢复原分镜操作", { skip: !origin || !backend || !teamId || !skillId, timeout: 180_000 }, async () => {
     const browser = await chromium.launch({ headless: true });
@@ -59,21 +61,15 @@ test("团队画布使用成员授权技能并恢复原分镜操作", { skip: !or
                 const session = (await import(sessions)).getTeamCanvasSession();
                 return Boolean(session && (await import(models)).teamCanvasCatalog(session).textStatus === "ready");
             }, null, { timeout: 40_000 });
-            for (let attempt = 0; attempt < 3; attempt++) {
-                await deniedFrame.locator('[data-node-id="script"] .ant-btn-circle').last().click();
-                const denied = deniedFrame.getByRole("dialog").filter({ hasText: "团队分镜生成提示" });
-                await denied.waitFor();
-                const message = await denied.innerText();
-                if (message.includes("未获得当前成员授权")) break;
-                assert.match(message, /团队文本模型目录尚未就绪/);
-                await denied.getByRole("button", { name: "知道了" }).click();
-                await deniedCanvas.evaluate(async () => {
-                    const models = await import("/src/services/team-canvas-models.ts");
-                    const sessions = await import("/src/services/team-canvas-session.ts");
-                    await models.loadTeamCanvasTextCatalog(sessions.getTeamCanvasSession());
-                });
+            await deniedFrame.locator('[data-node-id="script"] .ant-btn-circle').last().click();
+            if (shared) {
+                const quote = deniedFrame.getByRole("dialog").filter({ hasText: "确认团队分镜生成" });
+                await quote.getByText(/7 积分/).waitFor();
+                await quote.getByRole("button", { name: "取消", exact: true }).click();
+            } else {
+                const denial = deniedFrame.getByRole("dialog").filter({ hasText: "团队分镜生成提示" });
+                await denial.getByText(/未获得当前成员授权|未获授权/).waitFor();
             }
-            await deniedFrame.getByRole("dialog").getByText(/未获得当前成员授权/).waitFor();
             assert.equal(submissions.length, 0);
         } finally { await deniedContext.unrouteAll({ behavior: "ignoreErrors" }); await deniedContext.close(); }
         await page.goto(`${origin}/team.html`);
@@ -148,12 +144,19 @@ test("团队画布使用成员授权技能并恢复原分镜操作", { skip: !or
             await adminPage.getByLabel("密码").fill("fixture-password");
             await adminPage.getByRole("button", { name: /^登\s*录$/ }).click();
             const grants = adminPage.getByRole("region", { name: "成员技能授权" });
-            await grants.getByRole("button", { name: "撤销授权" }).click();
-            await grants.getByText("技能授权已撤销。").waitFor();
-            await grants.locator("li").filter({ hasText: "合成分镜技能" }).getByRole("button", { name: /^授\s*权$/ }).click();
-            await grants.getByText("技能授权已更新。").waitFor();
-            await grants.getByRole("button", { name: "撤销授权" }).click();
-            await grants.getByText("技能授权已撤销。").waitFor();
+            await adminPage.getByRole("heading", { name: "团队管理", exact: true }).waitFor();
+            if (shared) {
+                assert.equal(await grants.count(), 0);
+            } else {
+                await grants.getByLabel("选择技能授权成员").click();
+                await adminPage.getByText("fixture-editor", { exact: true }).last().click();
+                await grants.getByRole("button", { name: "撤销授权" }).click();
+                await grants.getByText("技能授权已撤销。").waitFor();
+                await grants.locator("li").filter({ hasText: "合成分镜技能" }).getByRole("button", { name: /^授\s*权$/ }).click();
+                await grants.getByText("技能授权已更新。").waitFor();
+                await grants.getByRole("button", { name: "撤销授权" }).click();
+                await grants.getByText("技能授权已撤销。").waitFor();
+            }
             await adminPage.getByRole("button", { name: "退出", exact: true }).click();
             await adminPage.getByLabel("成员账号").fill("fixture-other");
             await adminPage.getByLabel("密码").fill("fixture-password");
@@ -168,12 +171,12 @@ test("团队画布使用成员授权技能并恢复原分镜操作", { skip: !or
             const sessions = await import("/src/services/team-canvas-session.ts");
             return (await (await import("/src/services/team-canvas-skills.ts")).teamCanvasSkillCatalog(sessions.getTeamCanvasSession())).length;
         });
-        assert.equal(refreshedCatalog, 0);
+        assert.equal(refreshedCatalog, expectedAfterRefresh);
         const reopenedEditor = frame.getByRole("textbox", { name: "分镜剧情与项目设定" });
         await reopenedEditor.click();
         await reopenedEditor.press("End");
         await reopenedEditor.pressSequentially(" @");
-        assert.equal(await frame.locator("[data-canvas-resource-mention-menu]").getByText("合成分镜技能", { exact: true }).count(), 0);
+        await frame.locator("[data-canvas-resource-mention-menu]").getByText("合成分镜技能", { exact: true }).waitFor({ state: shared ? "visible" : "hidden" });
         const loginAgain = async (login) => {
             await page.reload();
             await page.getByRole("button", { name: "按团队编号登录", exact: true }).click();
@@ -189,12 +192,12 @@ test("团队画布使用成员授权技能并恢复原分镜操作", { skip: !or
                 const sessions = await import("/src/services/team-canvas-session.ts");
                 return (await (await import("/src/services/team-canvas-skills.ts")).teamCanvasSkillCatalog(sessions.getTeamCanvasSession())).length;
             });
-            assert.equal(catalog, 0);
+            assert.equal(catalog, expectedAfterRefresh);
             const field = frame.getByRole("textbox", { name: "分镜剧情与项目设定" });
             await field.click();
             await field.press("End");
             await field.pressSequentially(" @");
-            assert.equal(await frame.locator("[data-canvas-resource-mention-menu]").getByText("合成分镜技能", { exact: true }).count(), 0);
+            await frame.locator("[data-canvas-resource-mention-menu]").getByText("合成分镜技能", { exact: true }).waitFor({ state: shared ? "visible" : "hidden" });
         };
         await loginAgain("fixture-editor");
         await loginAgain("fixture-other");

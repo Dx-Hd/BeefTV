@@ -256,7 +256,7 @@ impl TaskRow {
                 _ => {}
             }
         }
-        if matches!(self.status.as_str(), "queued" | "running" | "text_replay") {
+        if matches!(self.status.as_str(), "queued" | "running" | "text_replay" | "held") {
             return if matches!(code.as_str(), "DELIVERY_PENDING" | "BINDING_PENDING")
                 || matches!(
                     self.stage.as_str(),
@@ -275,7 +275,7 @@ impl TaskRow {
                 Err(_) => return pending("evidence_unavailable", None),
             }
         };
-        let has_output = result["outputs"].as_array().is_some_and(|a| !a.is_empty())
+        let has_output = result["segments"].is_array() || result["outputs"].as_array().is_some_and(|a| !a.is_empty())
             || result["toolCalls"].as_array().is_some_and(|a| !a.is_empty())
             || ["text", "resourceId"]
                 .iter()
@@ -299,7 +299,7 @@ impl TaskRow {
         if !matches!(self.status.as_str(), "failed" | "cancelled") {
             return pending("evidence_unavailable", None);
         }
-        let image = self.task_type == "canvas_image";
+        let image = matches!(self.task_type.as_str(),"canvas_image"|"team_image");
         let original = if image {
             "image_recovery_pending"
         } else {

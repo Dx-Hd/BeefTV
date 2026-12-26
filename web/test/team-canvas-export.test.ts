@@ -28,6 +28,8 @@ let calls: string[];
 let listReads: number;
 let currentReads: number;
 let changeList: boolean;
+let summaryOnly: boolean;
+let abortOnDetail: AbortController | undefined;
 let changeCurrent: boolean;
 let mismatchCurrent: boolean;
 let failMedia: boolean;
@@ -77,6 +79,8 @@ beforeEach(() => {
     listReads = 0;
     currentReads = 0;
     changeList = false;
+    summaryOnly = false;
+    abortOnDetail = undefined;
     changeCurrent = false;
     mismatchCurrent = false;
     failMedia = false;
@@ -124,6 +128,7 @@ beforeEach(() => {
             listReads++;
             const value = structuredClone(projects);
             if (changeList && listReads > 1) value[1].revision = 2;
+            if (summaryOnly) return reply(config, value.map(({ id, title, revision }) => ({ id, title, revision, nodes: [] })));
             if (rawNumber) {
                 (value[1] as unknown as Record<string, unknown>).numberProbe = "number-placeholder";
                 return { ...reply(config, value), data: JSON.stringify({ code: 0, msg: "ok", data: value }).replace('"number-placeholder"', rawNumber) };
@@ -132,6 +137,7 @@ beforeEach(() => {
         }
         if (config.url === "/team/canvases/current") {
             currentReads++;
+            abortOnDetail?.abort();
             const value = structuredClone(projects[0]);
             if (changeCurrent && currentReads > 1) value.revision = 2;
             if (mismatchCurrent) value.id = "other-0";
@@ -140,6 +146,10 @@ beforeEach(() => {
                 return { ...reply(config, value), data: JSON.stringify({ code: 0, msg: "ok", data: value }).replace('"number-placeholder"', rawNumber) };
             }
             return reply(config, value);
+        }
+        if (summaryOnly && config.url?.startsWith("/team/canvases/other-")) {
+            const id = config.url.slice("/team/canvases/".length);
+            return reply(config, projects.find((item) => item.id === id));
         }
         if (config.url === "/team/me") {
             memberReads++;
@@ -449,9 +459,39 @@ describe("团队当前画布导出", () => {
 });
 
 describe("团队完整画布导出", () => {
+    test("摘要列表在导出和保存复核时分别读取每份完整文档", async () => {
+        summaryOnly = true;
+        projects.length = 2;
+        expect(await runExport()).toBe("saved");
+        expect(currentReads).toBe(2);
+        expect(calls.filter((call) => call === "get /team/canvases/other-0")).toHaveLength(2);
+        const archive = await openCanvasArchive(saved[0]);
+        expect(archive.data.projects[0].project.nodes[0].metadata?.assetId).toBe("asset-1");
+    });
+
+    test("摘要和详情身份或版本不一致时终止导出", async () => {
+        summaryOnly = true;
+        projects.length = 2;
+        mismatchCurrent = true;
+        await expect(runExport()).rejects.toThrow("团队画布已变化");
+        mismatchCurrent = false;
+        changeList = true;
+        await expect(runExport()).rejects.toThrow("团队画布已变化");
+        expect(saved).toHaveLength(0);
+    });
+
+    test("读取详情时取消会停止后续画布请求", async () => {
+        summaryOnly = true;
+        abortOnDetail = new AbortController();
+        await expect(exportTeamCanvasArchive(session, access, { signal: abortOnDetail.signal })).rejects.toThrow();
+        expect(currentReads).toBe(1);
+        expect(calls).not.toContain("get /team/canvases/other-0");
+    });
+
     test("读取全部真实列表，保留 v4 画布、团队资源身份和素材文档", async () => {
         expect(await runExport()).toBe("saved");
         expect(listReads).toBe(2);
+        expect(currentReads).toBe(0);
         expect(calls.every((path) => path.startsWith("get /team/"))).toBe(true);
         const archive = await openCanvasArchive(saved[0]);
         expect(archive.data.projects).toHaveLength(56);

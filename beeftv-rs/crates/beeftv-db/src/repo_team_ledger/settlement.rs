@@ -274,6 +274,28 @@ async fn finalize(
     Ok(())
 }
 
+async fn sync_failure(
+    db: &mut SqliteConnection,
+    t: &crate::models::TaskRow,
+    c: &Charge,
+) -> Result<()> {
+    let node:Option<i64>=sqlx::query_scalar(
+        "SELECT CAST(n.key AS INTEGER) FROM canvas_projects p, json_each(p.payload_json,'$.nodes') n
+        WHERE p.user_id=? AND p.id=? AND n.value->>'id'=? AND n.value->>'$.metadata.taskId'=?
+        AND COALESCE(n.value->>'$.metadata.taskStatus','')<>?")
+        .bind(&c.team_id).bind(&c.canvas_id).bind(&c.node_id).bind(&t.id).bind(&t.status).fetch_optional(&mut *db).await?;
+    let Some(idx) = node else { return Ok(()) };
+    let prefix = format!("$.nodes[{idx}].metadata");
+    let verdict = t.disposition().0;
+    sqlx::query("UPDATE canvas_projects SET payload_json=json_set(payload_json,?,'error',?,?,?,json(?),?,?,?,?),
+        revision=revision+1,updated_at=? WHERE user_id=? AND id=?")
+        .bind(format!("{prefix}.status")).bind(format!("{prefix}.taskStatus")).bind(&t.status)
+        .bind(format!("{prefix}.taskOutcome")).bind(serde_json::json!(verdict).to_string())
+        .bind(format!("{prefix}.taskError")).bind(&t.error).bind(format!("{prefix}.taskErrorCode")).bind(&t.error_code)
+        .bind(Utc::now().to_rfc3339()).bind(&c.team_id).bind(&c.canvas_id).execute(db).await?;
+    Ok(())
+}
+
 async fn automatic(db: &mut SqliteConnection, row: &mut Review) -> Result<bool> {
     if !row.ready()
         || !matches!(
@@ -284,7 +306,61 @@ async fn automatic(db: &mut SqliteConnection, row: &mut Review) -> Result<bool> 
         return Ok(false);
     }
     let refunded = row.billing.as_deref() == Some("refunded");
-    let status = if matches!(row.charge.kind.as_str(), "text" | "transcription") {
+    let native: Option<bool> = sqlx::query_scalar(
+        "SELECT bind FROM rs_team_jobs WHERE team_id=? AND member_id=? AND task_id=?",
+    )
+    .bind(&row.charge.team_id)
+    .bind(&row.charge.member_id)
+    .bind(&row.charge.task_id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let status = if let Some(bound) = native {
+        let task = sqlx::query_as::<_, crate::models::TaskRow>(&format!(
+            "{} WHERE user_id=? AND id=?",
+            crate::repo::TASK_SELECT
+        ))
+        .bind(&row.charge.team_id)
+        .bind(&row.charge.task_id)
+        .fetch_one(&mut *db)
+        .await?;
+        if bound && task.status != "succeeded" {
+            sync_failure(db, &task, &row.charge).await?
+        }
+        // 只有本服务的明确回执才可用于自动结算。超时、交付待取回、取消待确认均保留预留。
+        match task.status.as_str() {
+            "succeeded" if !refunded => "settled",
+            "cancelled"
+                if task.provider_cancel_status == "confirmed"
+                    || (task.provider_cancel_status.is_empty()
+                        && task.provider_request_id.is_empty()
+                        && task.error_code.is_empty()
+                        && task.result_json.is_empty()) =>
+            {
+                "refunded"
+            }
+            "failed"
+                if task.error_code == "UPSTREAM_FAILED"
+                    || (task.provider_request_id.is_empty()
+                        && matches!(
+                            task.error_code.as_str(),
+                            "REQUEST_NOT_SENT"
+                                | "CONFIG_INVALID"
+                                | "PROVIDER_NOT_CONFIGURED"
+                                | "MODEL_NOT_CONFIGURED"
+                                | "PLUGIN_NOT_FOUND"
+                                | "KEY_DECRYPT_FAILED"
+                                | "UPSTREAM_400"
+                                | "UPSTREAM_401"
+                                | "UPSTREAM_403"
+                                | "UPSTREAM_422"
+                                | "UPSTREAM_429"
+                        )) =>
+            {
+                "refunded"
+            }
+            _ => return Ok(false),
+        }
+    } else if matches!(row.charge.kind.as_str(), "text" | "transcription") {
         let Some(verdict) = receipts::verdict(db, row).await? else {
             return Ok(false);
         };

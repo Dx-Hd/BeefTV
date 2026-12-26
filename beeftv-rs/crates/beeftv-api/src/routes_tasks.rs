@@ -242,7 +242,7 @@ fn validate_generation(
 ) -> Result<(), AppError> {
     if [task_type, operation]
         .iter()
-        .any(|v| v.starts_with("cloud_agent") || *v == "agent_memory_compact")
+        .any(|v| v.starts_with("cloud_agent") || v.starts_with("team_") || *v == "agent_memory_compact")
         || !input["cloudAgent"].is_null()
     {
         return Err(AppError::bad_request("旧版内置 Agent 任务类型已停用"));

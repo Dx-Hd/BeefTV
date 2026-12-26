@@ -25,7 +25,7 @@ pub(crate) fn spawn_workflow_run(state: AppState, row: CanvasWorkflowRunRow) {
     });
 }
 
-fn topo_order(definition: &Value) -> Result<Vec<Value>, String> {
+pub(crate) fn topo_order(definition: &Value) -> Result<Vec<Value>, String> {
     let nodes = definition
         .get("nodes")
         .and_then(Value::as_array)

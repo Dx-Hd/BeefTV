@@ -5,8 +5,8 @@ mod normalize;
 mod published;
 
 pub use catalog::{Catalog, transcription_models};
-pub use estimate::{Target, estimate};
-pub use normalize::upscale_modes;
+pub use estimate::{Target, estimate, quote};
+pub use normalize::{upscale_model_id, upscale_modes};
 pub use published::reference_prices;
 
 use beeftv_core::{AppError, Result};
@@ -52,7 +52,7 @@ impl Kind {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Video => "generation_point_rates",
             Self::Image => "generation_image_point_rates",

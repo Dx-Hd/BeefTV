@@ -483,17 +483,41 @@ impl PluginRegistry {
 const BUILTIN_OPENAI_IMAGES_JS: &str = r#"
 function buildSubmitRequest(ctx) {
     const input = ctx.input || {};
+    const config = input.config || {};
+    const size = input.size || config.size || "1024x1024";
+    const quality = String(input.quality || config.quality || "").trim().toLowerCase();
+    const body = {
+        model: ctx.model,
+        prompt: ctx.prompt || "",
+        n: Number(input.imageCount || input.n || config.count || 1),
+        response_format: input.responseFormat || "b64_json"
+    };
+    if (size !== "auto") body.size = size;
+    if (quality && quality !== "auto") {
+        body.quality = ({ "1k":"low", "2k":"medium", "4k":"high" })[quality] || quality;
+    }
+    if (input.extra && [true,"true"].includes(input.extra.transparentBackground)) {
+        body.background = "transparent";
+    }
+    const images = input.referenceImages || input.images || [];
+    const files = images.map((ref,index) => {
+        const source = typeof ref === "string" ? ref : ref.url || ref.value;
+        if (!source || !/^(data:image\/|https?:\/\/)/i.test(source)) throw Error("未解析到参考图片");
+        const mask = ref.role === "mask";
+        return {
+            fieldName: mask ? "mask" : "image",
+            filename: mask ? "mask.png" : "image-" + index + ".png",
+            source,
+            mimeType: ref.mimeType || ref.type || ""
+        };
+    });
     return {
         method: "POST",
-        path: "/images/generations",
+        path: files.length ? "/images/edits" : "/images/generations",
         headers: {},
-        body: {
-            model: ctx.model || "gpt-image-1",
-            prompt: ctx.prompt || "",
-            n: input.n || 1,
-            size: input.size || "1024x1024",
-            response_format: input.responseFormat || "b64_json"
-        }
+        multipart: files.length > 0,
+        files,
+        body
     };
 }
 
@@ -646,6 +670,18 @@ mod tests {
             .unwrap();
         assert_eq!(req.method, "POST");
         assert_eq!(req.path, "/images/generations");
+
+        let edit=img_plugin.build_submit_request(&json!({"model":"fixture","prompt":"编辑", "input":{
+            "config":{"quality":"2k","size":"1024x1536","count":1},
+            "referenceImages":[{"url":"data:image/png;base64,YQ=="},{"role":"mask","value":"data:image/png;base64,Yg=="}]
+        }})).unwrap();
+        assert!(edit.multipart);
+        assert_eq!(edit.path,"/images/edits");
+        assert_eq!(edit.files[0].field_name,"image");
+        assert_eq!(edit.files[1].field_name,"mask");
+        let body=edit.body.unwrap();
+        assert_eq!(body["size"],"1024x1536");
+        assert_eq!(body["quality"],"medium");
 
         let parsed = img_plugin
             .parse_submit_response(&json!({ "data": [{ "url": "https://cdn.example.invalid/a.png" }] }))

@@ -73,7 +73,7 @@ async fn get_resource(
 }
 
 /// 仅在存储明确关闭时落本地；无法读取配置时不能将上传误报为成功。
-async fn maybe_offload_to_r2(
+pub(crate) async fn maybe_offload_to_r2(
     data_dir: &std::path::Path,
     storage: &LocalResourceStore,
     workspace_id: &str,

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError } from "@/services/api/request";
 import { memberCreateGroup, memberDeleteGroup, memberGroups, memberInvitations, memberInvite, memberRenameGroup, memberRevokeInvitation, memberRoster, memberSetGroup, memberUpdate, type TeamSession } from "@/services/api/team-member";
 import { formatTeamPointUsage, type TeamGroup, type TeamGroupLink, type TeamInvitation, type TeamMember, type TeamPointUsage, type TeamRole } from "@/services/api/team";
+import { TeamMemberSkillGrants } from "./member-skill-grants";
 
 const roles = [{ value: "admin", label: "管理员" }, { value: "editor", label: "编辑成员" }, { value: "viewer", label: "查看成员" }];
 
@@ -62,7 +63,7 @@ export function TeamMemberAdmin({ auth, usage, onExpired }: { auth: TeamSession;
         okText: "删除分组", cancelText: "取消",
         onOk: () => run(() => memberDeleteGroup(auth.session, groupId)),
     });
-    return <section className="team-member-card team-member-management">
+    return <><section className="team-member-card team-member-management">
         <h2>团队管理</h2>
         <p className="team-member-muted">团队成员共用团队积分余额。</p>
         {error ? <Alert type="error" showIcon title={error} action={<Button size="small" disabled={busy} onClick={() => setRefresh(value => value + 1)}>刷新</Button>} /> : null}
@@ -100,5 +101,7 @@ export function TeamMemberAdmin({ auth, usage, onExpired }: { auth: TeamSession;
             </div>
             <div className="team-member-actions team-member-group-members">{members.map(item => <Checkbox key={item.id} checked={links.some(link => link.groupId === groupId && link.memberId === item.id)} disabled={busy || !groupId} onChange={event => void run(() => memberSetGroup(auth.session, groupId, item.id, event.target.checked))}>{item.displayName}</Checkbox>)}</div>
         </> : null}
-    </section>;
+    </section>
+    {auth.member.skillGrantMode === "member" && <TeamMemberSkillGrants auth={auth} members={members} onExpired={onExpired} />}
+    </>;
 }

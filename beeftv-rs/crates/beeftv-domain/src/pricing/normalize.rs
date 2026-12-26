@@ -235,12 +235,28 @@ fn audio(v: &Value, row: &mut Value) -> Result<Value> {
     Ok(json!([voice, format]))
 }
 
-pub fn upscale_modes() -> &'static [Value] {
-    static MODES: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(|| {
-        let mut rows: Vec<Value> = serde_json::from_str(include_str!(
+fn modes() -> &'static [Value] {
+    static ROWS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!(
             "../../../../../backend/internal/topaz/modes.json"
         ))
-        .expect("invalid bundled upscale modes");
+        .expect("invalid bundled upscale modes")
+    });
+    &ROWS
+}
+
+pub fn upscale_model_id(name: &str) -> Option<&'static str> {
+    modes().iter().find(|v| {
+        v["models"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|m| m == name))
+    })?["modelId"]
+        .as_str()
+}
+
+pub fn upscale_modes() -> &'static [Value] {
+    static MODES: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(|| {
+        let mut rows = modes().to_vec();
         for row in &mut rows {
             if let Some(fields) = row.as_object_mut() {
                 fields.remove("modelId");

@@ -28,6 +28,8 @@ test("团队分镜和技能授权经过真实画布与隔离后端", async () =>
             env: {
                 PATH: process.env.PATH || "", SystemRoot: process.env.SystemRoot || "", USERPROFILE: process.env.USERPROFILE || "", LOCALAPPDATA: process.env.LOCALAPPDATA || "", APPDATA: process.env.APPDATA || "",
                 TEMP: directory, TMP: directory, TMPDIR: directory, GOTMPDIR: directory, GOCACHE: process.env.STORYBOARD_FIXTURE_GO_CACHE || process.env.GOCACHE || join(directory, "go-cache"),
+                // Go 公开技能和本团队私有技能按团队共享。Rust 的逐成员授权单独使用真实成员回执验证。
+                STORYBOARD_SYNTHETIC_SKILL_MODE: "shared",
                 GOENV: "off", GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", TEAM_UNIFIED_FIXTURE_URL: `http://127.0.0.1:${address.port}`,
             },
             stdout: "pipe", stderr: "pipe",
