@@ -1,3 +1,5 @@
+mod support;
+
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
@@ -100,6 +102,14 @@ async fn canvas_workflows_operations_and_crud_lifecycle() {
         assert!(op["inputs"].is_array());
         assert!(op["fields"].is_array());
     }
+    let depth = ops.iter().find(|op| op["id"] == "video.depth").unwrap();
+    assert!(depth["unavailableReason"].as_str().unwrap().contains("运行时"));
+    let (st, message) = send_json(
+        &app, Method::POST, "/api/canvas-workflows/validate",
+        Some(json!({"definition":{"nodes":[{"id":"depth","mediaType":"video","role":"depth"}]}})),
+    ).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(message["msg"], depth["unavailableReason"]);
 
     // 2. 初始列表为空数组
     let (st, list_body) = send_json(&app, Method::GET, "/api/canvas-workflows", None).await;
@@ -273,7 +283,7 @@ async fn canvas_workflow_runs_idempotency_and_transitions() {
         &format!("/api/canvas-workflows/{wf_id}/runs"),
         Some(json!({
             "clientOperationId": "op-123",
-            "inputs": { "n1": { "text": "hello" } }
+            "inputs": {}
         })),
     )
     .await;
@@ -318,7 +328,13 @@ async fn canvas_workflow_runs_idempotency_and_transitions() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // cancel -> cancelled -> retry -> queued
+    // 未配置模型时原运行可能已经失败。单独建立可控的运行，避免取消与模型失败竞速。
+    let mut stale = repo::create_workflow_run_with_op(
+        db.pool(), &ws_id, None, &wf_id, 1, "取消测试".into(), def.to_string(),
+        json!({"steps":[{"nodeId":"gen1","status":"running"}],"outputs":[]}).to_string(),
+        "running".into(),
+    ).await.unwrap();
+    let run_id = stale.id.clone();
     let (st, cancelled) = send_json(
         &app,
         Method::POST,
@@ -328,6 +344,8 @@ async fn canvas_workflow_runs_idempotency_and_transitions() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cancelled["data"]["status"], "cancelled");
+    assert!(!repo::transition_workflow_run(db.pool(), &mut stale, "succeeded", "{}".into())
+        .await.unwrap());
 
     let (st, retried) = send_json(
         &app,
@@ -380,4 +398,131 @@ async fn canvas_workflow_runs_idempotency_and_transitions() {
     let (st, legacy_list) = send_json(&app, Method::GET, "/api/workflows", None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(legacy_list["data"].is_array());
+}
+
+#[tokio::test]
+async fn workflow_inputs_require_owned_resources_and_protect_only_references() {
+    let (app, db, owner) = setup_app().await;
+    let id = "clip-owned";
+    let source = repo::create_resource(db.pool(), &owner, repo::CreateResourceInput {
+        id: Some(id.into()), kind: "video".into(), provider: "local".into(),
+        object_key: format!("{owner}/{id}.mp4"), public_url: String::new(),
+        mime_type: "video/mp4".into(), size: 100, width: 32, height: 32, duration_ms: 1000,
+        etag: String::new(),
+    }).await.unwrap();
+    let create = |value: Value| send_json(&app, Method::POST, "/api/canvas-workflows",
+        Some(json!({"name":"测试","definition":{"nodes":[value]}})));
+    let (status, _) = create(json!({"id":"one","mediaType":"video","role":"constant","resourceId":"foreign"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = create(json!({"id":"one","mediaType":"text","role":"constant","text":id})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(repo::find_resource_references(db.pool(), &owner, id).await.unwrap().is_empty());
+    let (status, _) = create(json!({"id":"one","mediaType":"video","role":"constant","resourceId":source.id})).await;
+    assert_eq!(status, StatusCode::OK);
+    let refs = repo::find_resource_references(db.pool(), &owner, id).await.unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].entity_type, "canvas_workflow");
+    assert!(repo::find_resource_references(db.pool(), "other", id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn team_templates_are_scoped_and_do_not_create_unbilled_runs() {
+    use support::request;
+    let (app, token) = support::team_app().await;
+    let path = "/api/team/canvas-workflows";
+    let (_, listed) = request(&app, Method::GET, path, &token, None).await;
+    assert_eq!(listed["data"]["workflows"], json!([]), "{listed}");
+    let (status, saved) = request(&app, Method::POST, path, &token, Some(json!({
+        "name":"团队剪辑", "definition":{"nodes":[{"id":"video","mediaType":"video","role":"input"}]}
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let id = saved["data"]["id"].as_str().unwrap();
+    let (status, editor) = request(&app, Method::GET, &format!("{path}/{id}/editor"), &token, None).await;
+    assert_eq!(status, StatusCode::OK, "{editor}");
+    assert_eq!(editor["data"]["workflow"]["name"], "团队剪辑");
+    let response = app.clone().oneshot(Request::post(format!("{path}/{id}/runs"))
+        .header("Authorization",format!("Bearer {token}"))
+        .header("Content-Type","application/json")
+        .body(Body::from("{}")).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let (status, _) = request(&app, Method::GET, path, "", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+async fn sample_clip(db: &Database, owner: &str, title: &str, with_sound: bool) -> String {
+    let file = db.data_dir().join(format!("{title}.mp4"));
+    let mut ffmpeg = tokio::process::Command::new(beeftv_media::ffmpeg::resolve_ffmpeg().unwrap());
+    ffmpeg.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        if with_sound { "color=c=red:s=96x64:r=30:d=1" } else { "color=c=blue:s=64x96:r=25:d=1" }]);
+    if with_sound {
+        ffmpeg.args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac"]);
+    }
+    let status = ffmpeg.args(["-threads", "1", "-c:v", "libx264"]).arg(&file).status().await.unwrap();
+    assert!(status.success());
+    let bytes = tokio::fs::read(&file).await.unwrap();
+    let storage = LocalResourceStore::from_data_dir(db.data_dir());
+    let stored = storage.put_bytes(owner, title, None, Some("video/mp4"), &bytes).await.unwrap();
+    repo::create_resource(db.pool(), owner, repo::CreateResourceInput {
+        id: Some(title.into()), kind: stored.kind, provider: "local".into(),
+        object_key: stored.object_key, public_url: String::new(), mime_type: stored.mime_type,
+        size: stored.size, width: 0, height: 0, duration_ms: 0, etag: stored.etag,
+    }).await.unwrap().id
+}
+
+async fn wait_for_run(app: &Router, run: &Value) -> Value {
+    let path = format!("/api/canvas-workflow-runs/{}", run["data"]["id"].as_str().unwrap());
+    for _ in 0..500 {
+        let (_, response) = send_json(app, Method::GET, &path, None).await;
+        if !matches!(response["data"]["status"].as_str(), Some("running" | "queued")) {
+            return response["data"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("视频工作流超时");
+}
+
+#[tokio::test]
+#[ignore = "需要 FFmpeg、FFprobe 和 libx264"]
+async fn workflow_video_trim_and_merge_preserve_audio_and_edge_order() {
+    let (app, db, owner) = setup_app().await;
+    let red = sample_clip(&db, &owner, "red", true).await;
+    let blue = sample_clip(&db, &owner, "blue", false).await;
+    let def = json!({
+        "nodes": [
+            {"id":"a","role":"input","mediaType":"video"},
+            {"id":"b","role":"constant","mediaType":"video","resourceId":blue},
+            {"id":"trim","role":"operation","mediaType":"video","operationId":"video.trim",
+             "config":{"startSeconds":0.25,"endSeconds":0.75}},
+            {"id":"merge","role":"operation","mediaType":"video","operationId":"video.merge"}
+        ],
+        "edges":[
+            {"fromNodeId":"a","toNodeId":"trim","toPort":"video"},
+            {"fromNodeId":"trim","toNodeId":"merge","toPort":"videos","order":1},
+            {"fromNodeId":"b","toNodeId":"merge","toPort":"videos","order":0}
+        ],
+        "outputNodeIds":["merge"]
+    });
+    let (status, created) = send_json(&app, Method::POST, "/api/canvas-workflows",
+        Some(json!({"name":"视频剪辑与合并","definition":def}))).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let path = format!("/api/canvas-workflows/{}/runs", created["data"]["id"].as_str().unwrap());
+    let (status, _) = send_json(&app, Method::POST, &path,
+        Some(json!({"inputs":{"a":{"resourceId":"missing"}}}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, run) = send_json(&app, Method::POST, &path,
+        Some(json!({"inputs":{"a":{"resourceId":red}}}))).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let result = wait_for_run(&app, &run).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    let output_id = result["outputs"][0]["resourceId"].as_str().unwrap();
+    let row = repo::get_resource(db.pool(), &owner, output_id).await.unwrap().unwrap();
+    assert_eq!((row.width, row.height), (64, 96));
+    assert!(row.duration_ms.abs_diff(1500) <= 100, "{}", row.duration_ms);
+    let path = LocalResourceStore::from_data_dir(db.data_dir()).resolve_path(&row.object_key).unwrap();
+    let facts = beeftv_media::probe::probe_local(path).await.unwrap();
+    assert!(facts.has_audio && facts.has_video);
+    let refs = repo::find_resource_references(db.pool(), &owner, output_id).await.unwrap();
+    assert!(refs.iter().any(|item| item.entity_type == "canvas_workflow_run"));
+    assert!(!std::fs::read_dir(db.data_dir()).unwrap().flatten()
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(".workflow-")));
 }

@@ -231,7 +231,7 @@ pub async fn require_team_auth_middleware(
         if !state.rate_limiter.check(&bucket, state.security.relay_rpm) {
             return error_response(AppError::new(429, "中转请求过于频繁，请稍后重试"));
         }
-    } else if (method == Method::POST && matches!(norm, "/resources" | "/resources/upload"))
+    } else if (method == Method::POST && matches!(norm, "/resources" | "/resources/upload" | "/team/resources"))
         || ((method == Method::POST || method == Method::PUT)
             && norm.starts_with("/resources/uploads"))
     {
@@ -251,6 +251,16 @@ pub async fn require_team_auth_middleware(
         return error_response(AppError::unauthorized("请先登录团队账号"));
     };
     let secret_hash = password::sha256_hex(&token);
+    if norm.starts_with("/team/")
+        && !norm.starts_with("/team/account/")
+        && !norm.starts_with("/team/teams")
+    {
+        return match repo::resolve_member_session(state.db.pool(), &state.workspace_id, &secret_hash).await {
+            Ok(Some(_)) => next.run(req).await,
+            Ok(None) => error_response(AppError::unauthorized("请重新进入团队")),
+            Err(err) => error_response(AppError::internal(err)),
+        };
+    }
     let authed = repo::resolve_team_user_by_session_hash(state.db.pool(), &secret_hash)
         .await
         .ok()

@@ -16,7 +16,9 @@ mod routes_r2_storage;
 mod routes_resources;
 mod routes_settings_compat;
 mod routes_task_bind;
+mod routes_team_canvas;
 mod routes_team_collab;
+mod routes_team_media;
 mod routes_team_workspace;
 mod routes_workspace;
 mod workflow_executor;
@@ -741,6 +743,7 @@ fn build_cors_layer() -> CorsLayer {
             header::HeaderName::from_static("x-canvas-upstream-headers"),
             header::HeaderName::from_static("x-idempotency-key"),
             header::HeaderName::from_static("x-beeftv-session"),
+            header::HeaderName::from_static("x-dxtv-account"),
         ])
         .allow_credentials(true)
 }
@@ -783,6 +786,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes_folders::routes())
         .merge(routes_settings_compat::routes())
         .merge(routes_team_collab::routes())
+        .merge(routes_team_canvas::routes())
+        .merge(routes_team_media::routes())
         .merge(routes_team_workspace::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

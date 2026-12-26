@@ -477,24 +477,14 @@ async fn team_join_by_code(
     let view = team_detail_view(&state, &team, &user.id).await?;
     let member = repo::find_team_member_by_user(state.db.pool(), &team.id, &user.id)
         .await?
-        .map(|m| {
-            json!({
-                "id": m.id,
-                "teamId": m.team_id,
-                "login": m.login,
-                "displayName": m.display_name,
-                "role": ui_team_role(&m.role),
-                "active": m.active
-            })
-        })
-        .unwrap_or(Value::Null);
-    let session_str = issued_token.unwrap_or_default();
+        .ok_or_else(|| AppError::forbidden("未找到有效的团队成员"))?;
+    let member_token = crate::routes_team_workspace::issue_member_session(&state, &member).await?;
     let body = Json(ApiEnvelope::ok(json!({
         "team": view,
-        "member": member,
-        "session": session_str
+        "member": crate::routes_team_workspace::member_view(&member),
+        "session": member_token
     })));
-    if !req.login.trim().is_empty() && !session_str.is_empty() {
+    if !req.login.trim().is_empty() && let Some(session_str) = issued_token {
         let cookie = session_cookie_header(&session_str, is_https_request(&headers))?;
         Ok((StatusCode::OK, [(header::SET_COOKIE, cookie)], body).into_response())
     } else {
@@ -764,6 +754,8 @@ async fn create_team_invite_code(
     }
     let role = if req.role.trim() == "admin" && caller_role == "owner" {
         "admin"
+    } else if req.role.trim() == "viewer" {
+        "viewer"
     } else {
         "member"
     };
@@ -915,6 +907,8 @@ async fn mgmt_create_invitation(
 ) -> ApiResult<Value> {
     let role = if req.role.trim() == "admin" {
         "admin"
+    } else if req.role.trim() == "viewer" {
+        "viewer"
     } else {
         "member"
     };

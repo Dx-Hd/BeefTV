@@ -18,6 +18,9 @@ mod repo_refs;
 mod repo_resources;
 mod repo_settings;
 mod repo_team;
+mod repo_member_sessions;
+pub mod repo_team_canvas;
+pub mod repo_team_media;
 pub mod schema;
 
 use serde::Serialize;
@@ -328,7 +331,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let _v2 = repo::update_canvas_project(
+        let v2 = repo::update_canvas_project(
             pool,
             &ws.id,
             &canvas.id,
@@ -339,7 +342,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let restored = repo::restore_canvas_snapshot(pool, &ws.id, &canvas.id, &snap1.id)
+        let restored = repo::restore_canvas_snapshot(pool, &ws.id, &canvas.id, &snap1.id, v2.revision)
             .await
             .unwrap()
             .unwrap();

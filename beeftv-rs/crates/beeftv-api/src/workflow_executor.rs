@@ -1,8 +1,11 @@
 //! 画布工作流后台 DAG 拓扑执行器：将 `queued` 的运行记录按拓扑顺序分发至文本模型或 `TaskWorker`。
 
-use crate::AppState;
+#[path = "workflow_video.rs"]
+mod workflow_video;
+
+use crate::{routes_canvas_workflows::parse_run_state, AppState};
 use beeftv_core::crypto;
-use beeftv_db::{repo, repo::CreateTaskInput};
+use beeftv_db::{models::CanvasWorkflowRunRow, repo, repo::CreateTaskInput};
 use beeftv_providers::client::{
     stream_openai_chat_completions, ChatMessage, SafeHttpClient, TextGenerationRequest,
 };
@@ -14,9 +17,10 @@ use uuid::Uuid;
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_TASK_POLLS: usize = 600;
 
-pub(crate) fn spawn_workflow_run(state: AppState, run_id: String) {
+pub(crate) fn spawn_workflow_run(state: AppState, row: CanvasWorkflowRunRow) {
     tokio::spawn(async move {
-        if let Err(err) = execute_workflow_run(state, &run_id).await {
+        let run_id = row.id.clone();
+        if let Err(err) = execute_workflow_run(state, row).await {
             tracing::warn!(run_id = %run_id, error = %err, "workflow run executor terminated with error");
         }
     });
@@ -87,18 +91,6 @@ fn topo_order(definition: &Value) -> Result<Vec<Value>, String> {
     Ok(ordered)
 }
 
-fn parse_state_map(raw: &str) -> Map<String, Value> {
-    let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
-    let mut map = parsed.as_object().cloned().unwrap_or_default();
-    if !matches!(map.get("steps"), Some(Value::Array(_))) {
-        map.insert("steps".to_string(), json!([]));
-    }
-    if !matches!(map.get("outputs"), Some(Value::Array(_))) {
-        map.insert("outputs".to_string(), json!([]));
-    }
-    map
-}
-
 fn update_step_field(state_map: &mut Map<String, Value>, node_id: &str, patch: Map<String, Value>) {
     if let Some(steps) = state_map.get_mut("steps").and_then(Value::as_array_mut)
         && let Some(step) = steps
@@ -112,28 +104,25 @@ fn update_step_field(state_map: &mut Map<String, Value>, node_id: &str, patch: M
     }
 }
 
-async fn save_state(state: &AppState, run_id: &str, status: &str, state_map: &Map<String, Value>) -> bool {
-    let Ok(Some(cur)) =
-        repo::get_workflow_run(state.db.pool(), &state.workspace_id, run_id).await
-    else {
-        return false;
-    };
-    if matches!(cur.status.as_str(), "succeeded" | "failed" | "cancelled")
-        || cur.state_json.contains("\"waiting_selection\"")
-    {
-        return false;
-    }
-    if let Ok(json_str) = serde_json::to_string(&Value::Object(state_map.clone())) {
-        let _ = repo::update_workflow_run_state(
-            state.db.pool(),
-            &state.workspace_id,
-            run_id,
-            status,
-            &json_str,
-        )
-        .await;
-    }
-    true
+async fn save_state(
+    state: &AppState,
+    row: &mut CanvasWorkflowRunRow,
+    status: &str,
+    state_map: &Map<String, Value>,
+) -> Result<bool, String> {
+    let snapshot = serde_json::to_string(state_map).map_err(|_| "无法序列化工作流状态")?;
+    repo::transition_workflow_run(state.db.pool(), row, status, snapshot)
+        .await
+        .map_err(|_| "无法保存工作流状态".into())
+}
+
+async fn is_current(state: &AppState, row: &CanvasWorkflowRunRow) -> Result<bool, String> {
+    let current = repo::get_workflow_run(state.db.pool(), &state.workspace_id, &row.id)
+        .await
+        .map_err(|_| "无法核对工作流状态")?;
+    Ok(current.is_some_and(|r| {
+        r.status == row.status && r.updated_at == row.updated_at && r.state_json == row.state_json
+    }))
 }
 
 struct StepInputs {
@@ -143,11 +132,7 @@ struct StepInputs {
     ref_audios: Vec<Value>,
 }
 
-fn collect_step_inputs(
-    node: &Value,
-    edges: &[Value],
-    outputs: &HashMap<String, Value>,
-) -> StepInputs {
+fn collect_step_inputs(node: &Value, edges: &[Value], outputs: &HashMap<String, Value>) -> StepInputs {
     let node_id = node.get("id").and_then(Value::as_str).unwrap_or("");
     let cfg = node.get("config").or_else(|| node.get("params"));
     let mut prompt_parts: Vec<String> = Vec::new();
@@ -163,11 +148,18 @@ fn collect_step_inputs(
         let Some(upstream) = outputs.get(from_id) else {
             continue;
         };
-        if let Some(text) = upstream.get("text").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        if let Some(text) = upstream
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             prompt_parts.push(text.trim().to_string());
-        } else if let Some(url) = upstream.get("url").or_else(|| upstream.get("resourceId")).and_then(Value::as_str) {
-            let media_type = upstream.get("mediaType").and_then(Value::as_str).unwrap_or("image");
-            let entry = json!({ "url": url, "resourceId": upstream.get("resourceId").cloned().unwrap_or(Value::Null) });
+        } else if let Some(id) = upstream.get("resourceId").and_then(Value::as_str) {
+            let media_type = upstream
+                .get("mediaType")
+                .and_then(Value::as_str)
+                .unwrap_or("image");
+            let entry = json!({ "resourceId": id, "storageKey": format!("resource:{id}") });
             match media_type {
                 "video" => ref_videos.push(entry),
                 "audio" => ref_audios.push(entry),
@@ -200,8 +192,8 @@ async fn resolve_media_channel(
     let raw = tokio::fs::read_to_string(data_dir.join("model-config.json"))
         .await
         .map_err(|_| "未配置可用的模型渠道，请先在设置中配置对应模型".to_string())?;
-    let val: Value = serde_json::from_str(&raw)
-        .map_err(|_| "模型配置文件格式无效，请重新保存设置".to_string())?;
+    let val: Value =
+        serde_json::from_str(&raw).map_err(|_| "模型配置文件格式无效，请重新保存设置".to_string())?;
     let cfg = val.get("config").unwrap_or(&val);
     let channels = cfg
         .get("channels")
@@ -233,9 +225,10 @@ async fn resolve_media_channel(
             return cid == target;
         }
         if !clean_model.is_empty() {
-            let has_m = c.get("models").and_then(Value::as_array).is_some_and(|a| {
-                a.iter().any(|m| m.as_str().map(str::trim) == Some(clean_model))
-            });
+            let has_m = c
+                .get("models")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|m| m.as_str().map(str::trim) == Some(clean_model)));
             if has_m {
                 return true;
             }
@@ -255,10 +248,18 @@ async fn resolve_media_channel(
     if base_url.is_empty() {
         return Err("对应模型渠道缺少 baseUrl".to_string());
     }
-    let api_key = if let Some(enc) = ch_obj.get("apiKeyEncrypted").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    let api_key = if let Some(enc) = ch_obj
+        .get("apiKeyEncrypted")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         crypto::decrypt(data_dir, enc).map_err(|_| "模型渠道密钥解密失败".to_string())?
     } else {
-        ch_obj.get("apiKey").and_then(Value::as_str).unwrap_or("").to_string()
+        ch_obj
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
     };
     let provider = ch_obj
         .get("provider")
@@ -297,11 +298,12 @@ async fn execute_step_text(state: &AppState, prompt: &str) -> Result<Value, Stri
 
 async fn execute_step_media(
     state: &AppState,
-    run_id: &str,
+    row: &CanvasWorkflowRunRow,
     node: &Value,
     kind: &str,
     inputs: StepInputs,
 ) -> Result<Value, String> {
+    let run_id = &row.id;
     let StepInputs {
         prompt,
         ref_images,
@@ -318,8 +320,7 @@ async fn execute_step_media(
     let enc_key = if api_key.is_empty() {
         String::new()
     } else {
-        crypto::encrypt(state.db.data_dir(), &api_key)
-            .map_err(|_| "任务密钥加密失败".to_string())?
+        crypto::encrypt(state.db.data_dir(), &api_key).map_err(|_| "任务密钥加密失败".to_string())?
     };
 
     let task_input = json!({
@@ -344,7 +345,11 @@ async fn execute_step_media(
         &state.workspace_id,
         CreateTaskInput {
             project_id: String::new(),
-            client_operation_id: Some(format!("wf:{run_id}:{}:{}", node.get("id").and_then(Value::as_str).unwrap_or(""), Uuid::new_v4().simple())),
+            client_operation_id: Some(format!(
+                "wf:{run_id}:{}:{}",
+                node.get("id").and_then(Value::as_str).unwrap_or(""),
+                Uuid::new_v4().simple()
+            )),
             task_type: format!("canvas_{kind}"),
             prompt: prompt.to_string(),
             operation: format!("generate.{kind}"),
@@ -359,10 +364,7 @@ async fn execute_step_media(
 
     for _ in 0..MAX_TASK_POLLS {
         tokio::time::sleep(POLL_INTERVAL).await;
-        if let Ok(Some(cur_run)) =
-            repo::get_workflow_run(state.db.pool(), &state.workspace_id, run_id).await
-            && cur_run.status == "cancelled"
-        {
+        if !is_current(state, row).await? {
             let _ = repo::cancel_task(state.db.pool(), &state.workspace_id, &task.id).await;
             return Err("工作流已取消".to_string());
         }
@@ -411,30 +413,16 @@ async fn execute_step_media(
     Err("等待任务完成超时".to_string())
 }
 
-async fn execute_workflow_run(state: AppState, run_id: &str) -> Result<(), String> {
-    let Some(row) = repo::get_workflow_run(state.db.pool(), &state.workspace_id, run_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(());
-    };
-    if matches!(row.status.as_str(), "succeeded" | "failed" | "cancelled") {
-        return Ok(());
-    }
-
-    let definition: Value = serde_json::from_str(&row.definition_json).unwrap_or_else(|_| json!({}));
-    let edges = definition
-        .get("edges")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut state_map = parse_state_map(&row.state_json);
-
+async fn execute_workflow_run(state: AppState, mut row: CanvasWorkflowRunRow) -> Result<(), String> {
+    let definition: Value = serde_json::from_str(&row.definition_json).map_err(|_| "无法读取工作流定义")?;
+    let mut edges = definition["edges"].as_array().cloned().unwrap_or_default();
+    edges.sort_by_key(|e| e["order"].as_u64().unwrap_or(0));
+    let mut state_map = parse_run_state(&row.state_json);
     let ordered = match topo_order(&definition) {
         Ok(list) => list,
         Err(err) => {
             state_map.insert("error".to_string(), json!(err));
-            let _ = save_state(&state, run_id, "failed", &state_map).await;
+            let _ = save_state(&state, &mut row, "failed", &state_map).await?;
             return Ok(());
         }
     };
@@ -459,27 +447,19 @@ async fn execute_workflow_run(state: AppState, run_id: &str) -> Result<(), Strin
         }
     }
 
-        if !save_state(&state, run_id, "running", &state_map).await {
-            return Ok(());
-        }
+    if !save_state(&state, &mut row, "running", &state_map).await? {
+        return Ok(());
+    }
 
     for node in &ordered {
         let node_id = node.get("id").and_then(Value::as_str).unwrap_or("");
         if node_id.is_empty() || succeeded_ids.contains(node_id) {
             continue;
         }
-        if let Ok(Some(cur)) =
-            repo::get_workflow_run(state.db.pool(), &state.workspace_id, run_id).await
-            && cur.status == "cancelled"
-        {
-            return Ok(());
-        }
-
         let mut running_patch = Map::new();
         running_patch.insert("status".to_string(), json!("running"));
-        running_patch.remove("error");
         update_step_field(&mut state_map, node_id, running_patch);
-            if !save_state(&state, run_id, "running", &state_map).await {
+        if !save_state(&state, &mut row, "running", &state_map).await? {
             return Ok(());
         }
 
@@ -492,11 +472,11 @@ async fn execute_workflow_run(state: AppState, run_id: &str) -> Result<(), Strin
 
         let result = match op_id {
             "generate.text" => execute_step_text(&state, &inputs.prompt).await,
-            "generate.image" => execute_step_media(&state, run_id, node, "image", inputs).await,
-            "generate.video" => execute_step_media(&state, run_id, node, "video", inputs).await,
-            "generate.audio" => execute_step_media(&state, run_id, node, "audio", inputs).await,
-            "video.depth" | "video.trim" | "video.merge" => {
-                Err("当前云端服务暂未启用本地视频算子（仅桌面端支持）".to_string())
+            "generate.image" => execute_step_media(&state, &row, node, "image", inputs).await,
+            "generate.video" => execute_step_media(&state, &row, node, "video", inputs).await,
+            "generate.audio" => execute_step_media(&state, &row, node, "audio", inputs).await,
+            "video.trim" | "video.merge" => {
+                workflow_video::execute(&state, &row, node, &inputs.ref_videos).await
             }
             _ => Err(format!("不支持的工作流操作: {op_id}")),
         };
@@ -506,29 +486,25 @@ async fn execute_workflow_run(state: AppState, run_id: &str) -> Result<(), Strin
                 let mut ok_patch = Map::new();
                 ok_patch.insert("status".to_string(), json!("succeeded"));
                 ok_patch.insert("output".to_string(), out_val.clone());
-                if let Some(rid) = out_val.get("resourceId").filter(|v| !v.is_null()) {
-                    ok_patch.insert("resourceId".to_string(), rid.clone());
+                for key in ["resourceId", "text", "taskId"] {
+                    if let Some(value) = out_val.get(key).filter(|v| !v.is_null()) {
+                        ok_patch.insert(key.to_string(), value.clone());
+                    }
                 }
                 update_step_field(&mut state_map, node_id, ok_patch);
                 node_outputs.insert(node_id.to_string(), out_val);
                 succeeded_ids.insert(node_id.to_string());
-                    if !save_state(&state, run_id, "running", &state_map).await {
-            return Ok(());
-        }
-            }
-            Err(err_msg) => {
-                if let Ok(Some(cur)) =
-                    repo::get_workflow_run(state.db.pool(), &state.workspace_id, run_id).await
-                    && cur.status == "cancelled"
-                {
+                if !save_state(&state, &mut row, "running", &state_map).await? {
                     return Ok(());
                 }
+            }
+            Err(err_msg) => {
                 let mut fail_patch = Map::new();
                 fail_patch.insert("status".to_string(), json!("failed"));
                 fail_patch.insert("error".to_string(), json!(err_msg));
                 update_step_field(&mut state_map, node_id, fail_patch);
                 state_map.insert("error".to_string(), json!(err_msg));
-                let _ = save_state(&state, run_id, "failed", &state_map).await;
+                let _ = save_state(&state, &mut row, "failed", &state_map).await?;
                 return Ok(());
             }
         }
@@ -571,6 +547,6 @@ async fn execute_workflow_run(state: AppState, run_id: &str) -> Result<(), Strin
 
     state_map.insert("outputs".to_string(), Value::Array(final_outputs));
     state_map.remove("error");
-    let _ = save_state(&state, run_id, "succeeded", &state_map).await;
+    let _ = save_state(&state, &mut row, "succeeded", &state_map).await?;
     Ok(())
 }

@@ -1,31 +1,29 @@
 //! `/team` 独立登录门户（`team.html`）与内嵌团队空间（`TeamMemberPage`）补充兼容路由。
 
 use crate::{
-    ok,
+    ApiResult, AppState, ok,
     routes_team_collab::{
-        clear_session_cookie_header, extract_session_token, is_https_request, require_super_admin,
-        resolve_authed_user, session_cookie_header, team_user_view, ui_team_role,
+        extract_session_token, require_super_admin, resolve_authed_user, team_user_view,
+        ui_team_role,
     },
-    ApiResult, AppState,
 };
 use axum::{
-    extract::{Path, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
     Json, Router,
+    extract::{Path, State},
+    http::HeaderMap,
+    routing::{delete, get, post, put},
 };
-use beeftv_core::{password, ApiEnvelope, AppError};
+use beeftv_core::{AppError, password};
 use beeftv_db::{
     models::{TeamMemberRow, TeamRow},
-    repo::{self, CreateProjectInput},
+    repo,
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-fn member_view(m: &TeamMemberRow) -> Value {
+pub(crate) fn member_view(m: &TeamMemberRow) -> Value {
     json!({
         "id": m.id,
         "teamId": m.team_id,
@@ -36,26 +34,74 @@ fn member_view(m: &TeamMemberRow) -> Value {
     })
 }
 
+pub(crate) async fn issue_member_session(
+    state: &AppState,
+    member: &TeamMemberRow,
+) -> Result<String, AppError> {
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    repo::create_member_session(state.db.pool(), &member.id, &password::sha256_hex(&token))
+        .await
+        .map_err(AppError::internal)?;
+    Ok(token)
+}
+
 async fn resolve_active_team_and_member(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(TeamRow, TeamMemberRow), AppError> {
-    let user = resolve_authed_user(state, headers).await?;
-    let teams = repo::list_teams_for_user(state.db.pool(), &state.workspace_id, &user.id)
-        .await
-        .map_err(AppError::internal)?;
-    let team = teams
-        .into_iter()
-        .next()
-        .ok_or_else(|| AppError::not_found("当前账号尚未加入任何团队"))?;
-    let member = repo::find_team_member_by_user(state.db.pool(), &team.id, &user.id)
+    let token =
+        extract_session_token(headers).ok_or_else(|| AppError::unauthorized("请先进入团队"))?;
+    let member = repo::resolve_member_session(
+        state.db.pool(),
+        &state.workspace_id,
+        &password::sha256_hex(&token),
+    )
+    .await
+    .map_err(AppError::internal)?
+    .ok_or_else(|| AppError::unauthorized("团队会话已失效，请重新进入团队"))?;
+    let team = repo::get_team(state.db.pool(), &state.workspace_id, &member.team_id)
         .await
         .map_err(AppError::internal)?
-        .ok_or_else(|| AppError::forbidden("当前账号不是该团队成员"))?;
-    if !member.active {
-        return Err(AppError::forbidden("你的团队成员权限已被停用"));
-    }
+        .ok_or_else(|| AppError::forbidden("团队不存在或已无权访问"))?;
     Ok((team, member))
+}
+
+async fn scoped_workspace(
+    state: &AppState,
+    headers: &HeaderMap,
+    write: bool,
+    admin: bool,
+) -> Result<AppState, AppError> {
+    let (team, member) = resolve_active_team_and_member(state, headers).await?;
+    let permitted = match member.role.as_str() {
+        "owner" | "admin" => true,
+        "editor" | "member" => !admin,
+        "viewer" => !write && !admin,
+        _ => false,
+    };
+    if !permitted {
+        return Err(AppError::forbidden("当前团队角色无权执行该操作"));
+    }
+    // 与 Go 一致，团队文档的 user_id 为团队 ID，不能读写普通工作区。
+    Ok(AppState {
+        workspace_id: team.id,
+        ..state.clone()
+    })
+}
+
+pub(crate) async fn team_scope(
+    state: &AppState,
+    headers: &HeaderMap,
+    write: bool,
+) -> Result<AppState, AppError> {
+    scoped_workspace(state, headers, write, false).await
+}
+
+pub(crate) async fn team_admin_scope(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AppState, AppError> {
+    scoped_workspace(state, headers, true, true).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,7 +133,7 @@ async fn create_account_team(
     let member = repo::find_team_member_by_user(state.db.pool(), &team.id, &user.id)
         .await?
         .ok_or_else(|| AppError::new(500, "创建团队成员记录失败"))?;
-    let session = extract_session_token(&headers).unwrap_or_default();
+    let session = issue_member_session(&state, &member).await?;
     Ok(ok(json!({
         "team": { "id": team.id, "name": team.name },
         "member": member_view(&member),
@@ -114,7 +160,7 @@ async fn enter_account_team(
         .await?
         .filter(|m| m.active)
         .ok_or_else(|| AppError::forbidden("无权进入该团队"))?;
-    let session = extract_session_token(&headers).unwrap_or_default();
+    let session = issue_member_session(&state, &member).await?;
     Ok(ok(json!({
         "member": member_view(&member),
         "session": session
@@ -144,7 +190,7 @@ async fn join_account_team(
     let member = repo::find_team_member_by_user(state.db.pool(), &team.id, &user.id)
         .await?
         .ok_or_else(|| AppError::new(500, "读取团队成员失败"))?;
-    let session = extract_session_token(&headers).unwrap_or_default();
+    let session = issue_member_session(&state, &member).await?;
     Ok(ok(json!({
         "member": member_view(&member),
         "session": session
@@ -214,7 +260,9 @@ async fn patch_admin_user(
     let updated = repo::get_team_user(state.db.pool(), &user_id)
         .await?
         .ok_or_else(|| AppError::not_found("用户不存在"))?;
-    Ok(ok(json!({ "user": team_user_view(&state, &updated).await })))
+    Ok(ok(
+        json!({ "user": team_user_view(&state, &updated).await }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,9 +275,8 @@ struct TeamMemberLoginReq {
 
 async fn team_member_login(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<TeamMemberLoginReq>,
-) -> Result<Response, crate::ApiError> {
+) -> ApiResult<Value> {
     let login = req.login.trim();
     if login.is_empty() || req.password.is_empty() || req.team_id.trim().is_empty() {
         return Err(AppError::bad_request("团队编号、账号与密码不能为空").into());
@@ -253,32 +300,17 @@ async fn team_member_login(
         .await?
         .filter(|m| m.active)
         .ok_or_else(|| AppError::forbidden("该账号不是指定团队的有效成员"))?;
-    let raw_token = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
-    let token_hash = password::sha256_hex(&raw_token);
-    repo::create_team_user_session(state.db.pool(), &user.id, &token_hash).await?;
-    let cookie = session_cookie_header(&raw_token, is_https_request(&headers))?;
-    let body = Json(ApiEnvelope::ok(json!({
-        "member": member_view(&member),
-        "session": raw_token
-    })));
-    Ok((StatusCode::OK, [(header::SET_COOKIE, cookie)], body).into_response())
+    let session = issue_member_session(&state, &member).await?;
+    Ok(ok(
+        json!({ "member": member_view(&member), "session": session }),
+    ))
 }
 
-async fn team_member_logout(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, crate::ApiError> {
+async fn team_member_logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     if let Some(token) = extract_session_token(&headers) {
-        let token_hash = password::sha256_hex(&token);
-        let _ = repo::delete_team_user_session(state.db.pool(), &token_hash).await;
+        repo::delete_member_session(state.db.pool(), &password::sha256_hex(&token)).await?;
     }
-    let body = Json(ApiEnvelope::ok(json!({ "loggedOut": true })));
-    Ok((
-        StatusCode::OK,
-        [(header::SET_COOKIE, clear_session_cookie_header())],
-        body,
-    )
-        .into_response())
+    Ok(ok(json!({ "loggedOut": true })))
 }
 
 async fn team_member_me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
@@ -299,7 +331,7 @@ async fn team_dashboard_points(
 }
 
 async fn empty_array(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
-    let _ = resolve_authed_user(&state, &headers).await?;
+    resolve_active_team_and_member(&state, &headers).await?;
     Ok(ok(json!([])))
 }
 
@@ -307,170 +339,12 @@ async fn team_generation_capabilities(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Value> {
-    let _ = resolve_authed_user(&state, &headers).await?;
+    resolve_active_team_and_member(&state, &headers).await?;
     Ok(ok(json!({
         "batch": true,
         "advancedAudio": true,
         "advancedImage": true
     })))
-}
-
-async fn list_team_projects(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Value> {
-    let _ = resolve_authed_user(&state, &headers).await?;
-    let projects = repo::list_projects(state.db.pool(), &state.workspace_id, 200).await?;
-    let canvases = repo::list_canvas_projects(state.db.pool(), &state.workspace_id, 500).await?;
-    let items: Vec<Value> = projects
-        .into_iter()
-        .map(|p| {
-            let count = canvases.iter().filter(|c| c.project_id == p.id).count();
-            json!({
-                "id": p.id,
-                "name": p.name,
-                "status": if p.status == "archived" { "archived" } else { "active" },
-                "revision": p.revision,
-                "canvasCount": count
-            })
-        })
-        .collect();
-    Ok(ok(json!(items)))
-}
-
-#[derive(Debug, Deserialize)]
-struct NameReq {
-    name: String,
-}
-
-async fn create_team_project(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<NameReq>,
-) -> ApiResult<Value> {
-    let _ = resolve_authed_user(&state, &headers).await?;
-    let name = req.name.trim().to_string();
-    if name.is_empty() {
-        return Err(AppError::bad_request("项目名称不能为空").into());
-    }
-    let p = repo::create_project(
-        state.db.pool(),
-        &state.workspace_id,
-        CreateProjectInput {
-            name,
-            project_type: "short_drama".to_string(),
-            aspect_ratio: "16:9".to_string(),
-            source_type: "original".to_string(),
-            description: String::new(),
-            folder_id: String::new(),
-            cover_resource_id: String::new(),
-            style_preset_id: String::new(),
-            style_profile_json: "{}".to_string(),
-        },
-    )
-    .await?;
-    Ok(ok(json!({
-        "id": p.id,
-        "name": p.name,
-        "status": "active",
-        "revision": p.revision,
-        "canvasCount": 0
-    })))
-}
-
-async fn list_team_canvases(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Value> {
-    let _ = resolve_authed_user(&state, &headers).await?;
-    let rows = repo::list_canvas_projects(state.db.pool(), &state.workspace_id, 200).await?;
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|c| {
-            json!({
-                "id": c.id,
-                "title": c.title,
-                "projectId": c.project_id,
-                "revision": c.revision
-            })
-        })
-        .collect();
-    Ok(ok(json!(items)))
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateTeamCanvasDoc {
-    id: Option<String>,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    nodes: Value,
-    #[serde(default)]
-    connections: Value,
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateTeamCanvasReq {
-    document: CreateTeamCanvasDoc,
-}
-
-async fn create_team_canvas(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<CreateTeamCanvasReq>,
-) -> ApiResult<Value> {
-    let _ = resolve_authed_user(&state, &headers).await?;
-    let payload = json!({
-        "nodes": if req.document.nodes.is_array() { req.document.nodes } else { json!([]) },
-        "connections": if req.document.connections.is_array() { req.document.connections } else { json!([]) }
-    });
-    let row = repo::create_canvas_project(
-        state.db.pool(),
-        &state.workspace_id,
-        req.document.id,
-        req.document.title,
-        payload.to_string(),
-        String::new(),
-        String::new(),
-    )
-    .await?;
-    Ok(ok(json!({
-        "id": row.id,
-        "title": row.title,
-        "revision": row.revision
-    })))
-}
-
-async fn get_team_canvas(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> ApiResult<Value> {
-    let _ = resolve_authed_user(&state, &headers).await?;
-    let row = repo::get_canvas_project(state.db.pool(), &state.workspace_id, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("画布不存在"))?;
-    let parsed: Value = serde_json::from_str(&row.payload_json).unwrap_or_else(|_| json!({}));
-    Ok(ok(json!({
-        "id": row.id,
-        "title": row.title,
-        "projectId": row.project_id,
-        "revision": row.revision,
-        "nodes": parsed.get("nodes").cloned().unwrap_or_else(|| json!([])),
-        "connections": parsed.get("connections").cloned().unwrap_or_else(|| json!([]))
-    })))
-}
-
-async fn get_team_canvas_revision(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> ApiResult<Value> {
-    let _ = resolve_authed_user(&state, &headers).await?;
-    let row = repo::get_canvas_project(state.db.pool(), &state.workspace_id, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("画布不存在"))?;
-    Ok(ok(json!({ "revision": row.revision })))
 }
 
 async fn list_active_team_members(
@@ -584,21 +458,6 @@ pub fn routes() -> Router<AppState> {
             "/team/generation/capabilities",
             get(team_generation_capabilities),
         )
-        .route(
-            "/team/projects",
-            get(list_team_projects).post(create_team_project),
-        )
-        .route(
-            "/team/canvases",
-            get(list_team_canvases).post(create_team_canvas),
-        )
-        .route("/team/canvases/{id}", get(get_team_canvas))
-        .route(
-            "/team/canvases/{id}/revision",
-            get(get_team_canvas_revision),
-        )
-        .route("/team/assets", get(empty_array))
-        .route("/team/resources", get(empty_array))
         .route("/team/members", get(list_active_team_members))
         .route("/team/groups", get(list_active_team_groups))
         .route(

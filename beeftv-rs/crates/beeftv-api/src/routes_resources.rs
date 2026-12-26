@@ -27,7 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
-const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,28 +72,23 @@ async fn get_resource(
     Ok(ok(json!({ "resource": item })))
 }
 
-/// 流式 Multipart 上传（上限 512MB）：逐块落盘并计算 SHA-256 ETag。
-/// 若已启用 Cloudflare R2，则上传对象并移除本地副本（为 1核1G VPS 节省磁盘与带宽）。
-pub(crate) async fn maybe_offload_to_r2(
+/// 仅在存储明确关闭时落本地；无法读取配置时不能将上传误报为成功。
+async fn maybe_offload_to_r2(
     data_dir: &std::path::Path,
     storage: &LocalResourceStore,
     workspace_id: &str,
     resource_id: &str,
     stored: &StoredObject,
 ) -> Result<Option<(String, String, String, String)>, AppError> {
-    let cfg = match r2::load_config(data_dir) {
-        Ok(c) if c.enabled => c,
-        _ => return Ok(None),
-    };
+    let cfg = r2::load_config(data_dir).map_err(AppError::internal)?;
+    if !cfg.enabled {
+        return Ok(None);
+    }
     let r2_key = format!("beeftv/resources/{workspace_id}/{}", stored.object_key);
-    let bytes = tokio::fs::read(&stored.absolute_path)
-        .await
-        .map_err(AppError::internal)?;
     let client = SafeHttpClient::from_env().map_err(AppError::internal)?;
-    let (_obj_url, public_base_url) =
-        r2::upload_bytes(&client, &cfg, &r2_key, bytes, &stored.mime_type)
-            .await
-            .map_err(|e| AppError::new(502, e.to_string()))?;
+    let (_obj_url, public_base_url) = r2::upload_stored(&client, &cfg, &r2_key, stored)
+        .await
+        .map_err(|e| AppError::new(502, e.to_string()))?;
     let _ = storage.delete_object(&stored.object_key).await;
     let public_url = if public_base_url.is_empty() {
         format!("/api/resources/{resource_id}/content")
@@ -103,74 +98,106 @@ pub(crate) async fn maybe_offload_to_r2(
     Ok(Some((cfg.endpoint, cfg.bucket, r2_key, public_url)))
 }
 
-async fn upload_resource(
-    State(state): State<AppState>,
-    mut multipart: Multipart,
-) -> ApiResult<Value> {
-    let mut stored_opt = None;
-    let mut explicit_kind: Option<String> = None;
-    let mut explicit_width: Option<i64> = None;
-    let mut explicit_height: Option<i64> = None;
-    let mut explicit_duration_ms: Option<i64> = None;
-    let resource_id = Uuid::new_v4().to_string();
+async fn upload_resource(State(state): State<AppState>, multipart: Multipart) -> ApiResult<Value> {
+    let id = Uuid::new_v4().to_string();
+    let upload = read_upload(&state, multipart, &id, false).await?;
+    let row = upload.persist(&state, &id).await?;
+    Ok(ok(json!({ "resource": row })))
+}
 
+/// 上传的文件与其后出现的元数据一起提交；表单解析失败时由临时写入句柄清理。
+pub(crate) struct Upload {
+    pub stored: StoredObject,
+    pub width: i64,
+    pub height: i64,
+    pub duration_ms: i64,
+}
+
+impl Upload {
+    pub(crate) async fn persist(self, state: &AppState, id: &str) -> Result<ResourceRow, ApiError> {
+        let Self {
+            stored,
+            mut width,
+            mut height,
+            mut duration_ms,
+        } = self;
+        if matches!(stored.kind.as_str(), "video" | "audio" | "image")
+            && let Ok(meta) = probe::probe_local(&stored.absolute_path).await
+        {
+            if meta.width > 0 {
+                width = i64::from(meta.width);
+            }
+            if meta.height > 0 {
+                height = i64::from(meta.height);
+            }
+            if meta.duration_ms > 0 {
+                duration_ms = meta.duration_ms;
+            }
+        }
+        persist_resource(state, id, stored, width, height, duration_ms).await
+    }
+}
+
+pub(crate) async fn read_upload(
+    state: &AppState,
+    mut multipart: Multipart,
+    object_id: &str,
+    team: bool,
+) -> Result<Upload, ApiError> {
+    let mut file = None;
+    let mut kind = String::new();
+    let (mut width, mut height, mut duration_ms) = (0, 0, 0);
+    let mut total: usize = 0;
     while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|_| AppError::bad_request("无效的表单上传请求"))?
     {
         let name = field.name().unwrap_or_default().to_string();
-        if name == "kind" {
-            if let Ok(val) = field.text().await {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    explicit_kind = Some(trimmed.to_string());
+        if matches!(name.as_str(), "kind" | "width" | "height" | "durationMs") {
+            let mut raw = Vec::new();
+            while let Some(chunk) = field
+                .chunk()
+                .await
+                .map_err(|_| AppError::bad_request("上传参数读取失败"))?
+            {
+                if raw.len() + chunk.len() > 128 {
+                    return Err(AppError::bad_request("上传参数过长").into());
                 }
+                raw.extend_from_slice(&chunk);
             }
-            continue;
-        }
-        if name == "width" {
-            if let Ok(val) = field.text().await
-                && let Ok(parsed) = val.trim().parse::<i64>()
-                && parsed >= 0
+            let value = std::str::from_utf8(&raw)
+                .map_err(|_| AppError::bad_request("无效的上传参数"))?
+                .trim();
+            if name == "kind" {
+                kind = value.to_owned();
+            } else if let Ok(n) = value.parse::<i64>()
+                && n >= 0
             {
-                explicit_width = Some(parsed);
+                match name.as_str() {
+                    "width" => width = n,
+                    "height" => height = n,
+                    _ => duration_ms = n,
+                }
+            } else if team && !value.is_empty() {
+                return Err(AppError::bad_request("媒体尺寸或时长无效").into());
             }
             continue;
         }
-        if name == "height" {
-            if let Ok(val) = field.text().await
-                && let Ok(parsed) = val.trim().parse::<i64>()
-                && parsed >= 0
-            {
-                explicit_height = Some(parsed);
+        if name == "file" || (!team && file.is_none() && field.file_name().is_some()) {
+            if file.is_some() {
+                return Err(AppError::bad_request("每次只能上传一个文件").into());
             }
-            continue;
-        }
-        if name == "durationMs" {
-            if let Ok(val) = field.text().await
-                && let Ok(parsed) = val.trim().parse::<i64>()
-                && parsed >= 0
-            {
-                explicit_duration_ms = Some(parsed);
-            }
-            continue;
-        }
-        if name == "file" || (stored_opt.is_none() && field.file_name().is_some()) {
-            let file_name = field.file_name().map(ToOwned::to_owned);
-            let content_type = field.content_type().map(ToOwned::to_owned);
             let mut writer = state
                 .storage
                 .begin_stream_write(
                     &state.workspace_id,
-                    &resource_id,
-                    file_name.as_deref(),
-                    content_type.as_deref(),
+                    object_id,
+                    field.file_name(),
+                    field.content_type(),
                 )
                 .await
                 .map_err(AppError::internal)?;
-
-            let mut total: usize = 0;
             while let Some(chunk) = field
                 .chunk()
                 .await
@@ -180,62 +207,69 @@ async fn upload_resource(
                 if total > MAX_UPLOAD_BYTES {
                     return Err(AppError::new(413, "上传文件超过 512MB 上限").into());
                 }
-                writer.write_chunk(&chunk).await.map_err(AppError::internal)?;
+                writer
+                    .write_chunk(&chunk)
+                    .await
+                    .map_err(AppError::internal)?;
             }
-            stored_opt = Some(writer.finish().await.map_err(AppError::internal)?);
+            file = Some(writer);
         }
     }
 
-    let stored = stored_opt.ok_or_else(|| AppError::bad_request("缺少上传文件字段 file"))?;
-    let kind = explicit_kind.unwrap_or_else(|| stored.kind.clone());
+    let writer = file.ok_or_else(|| AppError::bad_request("缺少上传文件字段 file"))?;
+    if team && (total == 0 || !matches!(kind.as_str(), "image" | "video" | "audio" | "file")) {
+        return Err(AppError::bad_request("上传文件为空或媒体类型无效").into());
+    }
+    let mut stored = writer.finish().await.map_err(AppError::internal)?;
+    if !kind.is_empty() {
+        stored.kind = kind;
+    }
+    Ok(Upload {
+        stored,
+        width,
+        height,
+        duration_ms,
+    })
+}
 
-    let (probed_w, probed_h, probed_d) = if matches!(kind.as_str(), "video" | "audio" | "image") {
-        match probe::probe_local(&stored.absolute_path).await {
-            Ok(meta) => (meta.width as i64, meta.height as i64, meta.duration_ms),
-            Err(_) => (0, 0, 0),
-        }
-    } else {
-        (0, 0, 0)
-    };
-    let width = if probed_w > 0 {
-        probed_w
-    } else {
-        explicit_width.unwrap_or(0)
-    };
-    let height = if probed_h > 0 {
-        probed_h
-    } else {
-        explicit_height.unwrap_or(0)
-    };
-    let duration_ms = if probed_d > 0 {
-        probed_d
-    } else {
-        explicit_duration_ms.unwrap_or(0)
-    };
-
-    let r2_offload = maybe_offload_to_r2(
+pub(crate) async fn persist_resource(
+    state: &AppState,
+    id: &str,
+    stored: StoredObject,
+    width: i64,
+    height: i64,
+    duration_ms: i64,
+) -> Result<ResourceRow, ApiError> {
+    let offload = match maybe_offload_to_r2(
         state.db.data_dir(),
         &state.storage,
         &state.workspace_id,
-        &resource_id,
+        id,
         &stored,
     )
-    .await?;
-
-    let (provider, object_key, public_url) = match &r2_offload {
-        Some((_, _, r2_key, pub_url)) => ("s3".to_string(), r2_key.clone(), pub_url.clone()),
-        None => ("local".to_string(), stored.object_key.clone(), String::new()),
+    .await
+    {
+        Ok(offload) => offload,
+        Err(err) => {
+            let _ = state.storage.delete_object(&stored.object_key).await;
+            return Err(err.into());
+        }
     };
-
-    let row = match repo::create_resource(
+    let (provider, endpoint, bucket, object_key, public_url) = match &offload {
+        Some((endpoint, bucket, key, url)) => {
+            ("s3", endpoint.as_str(), bucket.as_str(), key, url.clone())
+        }
+        None => ("local", "", "", &stored.object_key, String::new()),
+    };
+    let result = repo::create_stored_resource(
         state.db.pool(),
         &state.workspace_id,
         CreateResourceInput {
-            id: Some(resource_id.clone()),
-            kind,
-            provider: provider.clone(),
+            id: Some(id.to_owned()),
+            kind: stored.kind,
+            provider: provider.to_owned(),
             object_key: object_key.clone(),
-            public_url: public_url.clone(),
+            public_url,
             mime_type: stored.mime_type,
             size: stored.size,
             width,
@@ -243,43 +277,23 @@ async fn upload_resource(
             duration_ms,
             etag: stored.etag,
         },
+        endpoint,
+        bucket,
     )
-    .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            if let Some((_, _, r2_key, _)) = &r2_offload {
-                if let (Ok(cfg), Ok(client)) = (
-                    r2::load_config(state.db.data_dir()),
-                    SafeHttpClient::from_env(),
-                ) {
-                    let _ = r2::delete_object(&client, &cfg, r2_key).await;
-                }
-            } else {
-                let _ = state.storage.delete_object(&stored.object_key).await;
+    .await;
+    if result.is_err() {
+        if offload.is_some() {
+            if let (Ok(cfg), Ok(client)) = (
+                r2::load_config(state.db.data_dir()),
+                SafeHttpClient::from_env(),
+            ) {
+                let _ = r2::delete_object(&client, &cfg, object_key).await;
             }
-            return Err(err.into());
+        } else {
+            let _ = state.storage.delete_object(object_key).await;
         }
-    };
-
-    let row = if let Some((endpoint, bucket, r2_key, pub_url)) = r2_offload {
-        repo::update_resource_storage(
-            state.db.pool(),
-            &state.workspace_id,
-            &resource_id,
-            "s3",
-            &endpoint,
-            &bucket,
-            &r2_key,
-            &pub_url,
-        )
-        .await?
-        .unwrap_or(row)
-    } else {
-        row
-    };
-
-    Ok(ok(json!({ "resource": row })))
+    }
+    Ok(result?)
 }
 
 fn parse_byte_range(range_hdr: &str, total_len: u64) -> Option<(u64, u64)> {
@@ -318,7 +332,17 @@ async fn get_resource_content(
     Query(query): Query<ResourceContentQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let row = repo::get_resource(state.db.pool(), &state.workspace_id, &id)
+    let proxy = query.proxy.as_deref().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    serve_resource(&state, &id, &headers, proxy).await
+}
+
+pub(crate) async fn serve_resource(
+    state: &AppState,
+    id: &str,
+    headers: &HeaderMap,
+    proxy: bool,
+) -> Result<Response, ApiError> {
+    let row = repo::get_resource(state.db.pool(), &state.workspace_id, id)
         .await?
         .ok_or_else(|| AppError::not_found("资源不存在"))?;
 
@@ -337,10 +361,7 @@ async fn get_resource_content(
             .get("sec-fetch-mode")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("cors"));
-        let proxy_mode = query
-            .proxy
-            .as_deref()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        let proxy_mode = proxy
             || (!has_custom_public_url && (row.kind == "image" || is_cors_fetch));
         if proxy_mode {
             let client = SafeHttpClient::from_env().map_err(AppError::internal)?;

@@ -9,7 +9,7 @@
 use beeftv_core::crypto;
 use beeftv_providers::{
     client::SafeHttpClient,
-    cloud_sign::{aws_uri_encode, hmac_sha256, sha256_hex, sign_aws_sigv4},
+    cloud_sign::{aws_uri_encode, hmac_sha256, sha256_hex, sign_aws_sigv4, sign_aws_sigv4_with_digest},
 };
 use chrono::{DateTime, Utc};
 use reqwest::{
@@ -432,6 +432,37 @@ pub async fn upload_bytes(
     bytes: Vec<u8>,
     content_type: &str,
 ) -> Result<(String, String), R2Error> {
+    let size = bytes.len() as u64;
+    let digest = sha256_hex(&bytes);
+    put_object(client, cfg, key, bytes.into(), size, digest, content_type).await
+}
+
+pub async fn upload_stored(
+    client: &SafeHttpClient,
+    cfg: &ReferenceStorageConfig,
+    key: &str,
+    stored: &crate::storage::StoredObject,
+) -> Result<(String, String), R2Error> {
+    let file = tokio::fs::File::open(&stored.absolute_path).await?;
+    let size = file.metadata().await?.len();
+    if i64::try_from(size).ok() != Some(stored.size) {
+        return Err(R2Error::Io(std::io::Error::other("上传前媒体长度已变化")));
+    }
+    put_object(
+        client, cfg, key, file.into(), size,
+        stored.etag.trim_matches('"').to_owned(), &stored.mime_type,
+    ).await
+}
+
+async fn put_object(
+    client: &SafeHttpClient,
+    cfg: &ReferenceStorageConfig,
+    key: &str,
+    body: reqwest::Body,
+    size: u64,
+    digest: String,
+    content_type: &str,
+) -> Result<(String, String), R2Error> {
     if !cfg.enabled {
         return Err(R2Error::Disabled);
     }
@@ -447,12 +478,16 @@ pub async fn upload_bytes(
         CONTENT_TYPE,
         HeaderValue::from_str(mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
-    sign_s3_request_headers("PUT", &url, &mut headers, &bytes, cfg, Utc::now())?;
+    sign_aws_sigv4_with_digest(
+        "PUT", &url, &mut headers, digest,
+        &cfg.access_key_id, &cfg.secret_access_key, "s3", &cfg.region, Utc::now(),
+    ).map_err(R2Error::InvalidConfig)?;
+    headers.insert(reqwest::header::CONTENT_LENGTH, HeaderValue::from(size));
 
     let resp = client
-        .send_json(Method::PUT, url.as_str(), headers, Some(bytes))
+        .put_object(&url, headers, body)
         .await
-        .map_err(|e| R2Error::Upstream(format!("上传对象存储失败: {e}")))?;
+        .map_err(|_| R2Error::Upstream("对象存储上传请求失败，请检查网络与存储端点".into()))?;
     let status = resp.status();
     if !status.is_success() {
         let err_body = resp.text().await.unwrap_or_default();
@@ -749,6 +784,13 @@ mod tests {
             .await
             .unwrap();
         assert!(delete_object(&client, &cfg, "beeftv/resources/u/hello.txt").await.unwrap());
+        let dir = std::env::temp_dir().join(format!("beeftv-upload-{}", uuid::Uuid::new_v4()));
+        let storage = crate::storage::LocalResourceStore::from_data_dir(&dir);
+        let payload = vec![0x42; 192 * 1024 + 1];
+        let stored = storage.put_bytes("u", "video", None, Some("video/mp4"), &payload).await.unwrap();
+        upload_stored(&client, &cfg, "media/video.mp4", &stored).await.unwrap();
+        assert_eq!(store.lock().unwrap().get("/test-bucket/media/video.mp4"), Some(&payload));
+        tokio::fs::remove_dir_all(dir).await.unwrap();
         server.abort();
     }
 }

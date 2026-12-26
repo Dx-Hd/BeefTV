@@ -821,3 +821,4 @@ pub use crate::repo_refs::*;
 pub use crate::repo_resources::*;
 pub use crate::repo_settings::*;
 pub use crate::repo_team::*;
+pub use crate::repo_member_sessions::*;

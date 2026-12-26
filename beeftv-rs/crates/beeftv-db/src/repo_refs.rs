@@ -75,6 +75,31 @@ pub async fn find_resource_references(
         });
     }
 
+    // 工作流历史版本和运行中间产物都可复用；按准确的资源字段匹配，忽略同名文本。
+    let workflows: Vec<(String, String, String)> = sqlx::query_as(
+        r#"WITH documents(kind, owner, name, body) AS (
+            SELECT 'canvas_workflow', id, name, definition_json FROM canvas_workflows WHERE user_id = ?1
+            UNION ALL
+            SELECT 'canvas_workflow', template_id, name, definition_json FROM canvas_workflow_revisions WHERE user_id = ?1
+            UNION ALL
+            SELECT 'canvas_workflow_run', id, template_name, state_json FROM canvas_workflow_runs WHERE user_id = ?1
+            UNION ALL
+            SELECT 'canvas_workflow_run', id, template_name, definition_json FROM canvas_workflow_runs WHERE user_id = ?1
+        )
+        SELECT DISTINCT kind, owner, COALESCE(name, '') FROM documents
+        WHERE instr(body, ?2) > 0 AND EXISTS (
+            SELECT 1 FROM json_tree(CASE WHEN json_valid(body) THEN body ELSE '{}' END)
+            WHERE (key = 'resourceId' AND atom = ?2) OR (key = 'storageKey' AND atom = 'resource:' || ?2)
+        )"#,
+    )
+    .bind(user_id)
+    .bind(resource_id)
+    .fetch_all(pool)
+    .await?;
+    for (kind, id, name) in workflows {
+        refs.push(EntityReference { entity_type: kind, entity_id: id, label: name });
+    }
+
     let assets: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, COALESCE(title, '') FROM assets \
          WHERE user_id = ? AND payload_json LIKE ? ESCAPE '\\'",

@@ -489,8 +489,9 @@ pub async fn restore_canvas_snapshot(
     user_id: &str,
     canvas_id: &str,
     snapshot_id: &str,
+    expected_revision: i64,
 ) -> Result<Option<CanvasProjectRow>, DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let snapshot = sqlx::query_as::<_, CanvasSnapshotRow>(
         "SELECT id, canvas_id, user_id, COALESCE(revision, 1) AS revision, \
          COALESCE(title, '') AS title, COALESCE(node_count, 0) AS node_count, \
@@ -527,6 +528,9 @@ pub async fn restore_canvas_snapshot(
     let Some(current) = current else {
         return Ok(None);
     };
+    if current.revision != expected_revision {
+        return Err(DbError::RevisionConflict { expected: expected_revision, actual: current.revision });
+    }
 
     let now = now_rfc3339();
     let (cur_nodes, cur_edges) = count_nodes_and_edges(&current.payload_json);

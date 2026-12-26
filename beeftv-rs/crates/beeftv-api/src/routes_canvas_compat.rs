@@ -10,10 +10,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use beeftv_core::AppError;
+use beeftv_core::{AppError, ErrorReason};
 use beeftv_db::{
     models::{CanvasProjectRow, CanvasSnapshotRow},
-    repo,
+    repo, DbError,
 };
 use chrono::{DateTime, Utc};
 use futures::stream::Stream;
@@ -26,6 +26,17 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt as _;
 use uuid::Uuid;
+
+pub(crate) fn canvas_write_error(err: DbError) -> crate::ApiError {
+    match err {
+        DbError::RevisionConflict { .. } => AppError::conflict(
+            "画布已有新版本，请保留本地草稿并加载最新版本",
+        )
+        .with_reason(ErrorReason::Custom("stale_revision".into()))
+        .into(),
+        other => other.into(),
+    }
+}
 
 fn canvas_events_bus() -> &'static broadcast::Sender<String> {
     static BUS: OnceLock<broadcast::Sender<String>> = OnceLock::new();
@@ -97,7 +108,7 @@ fn canvas_row_to_summary(row: &CanvasProjectRow) -> Value {
     })
 }
 
-fn snapshot_row_to_summary(row: &CanvasSnapshotRow) -> Value {
+pub(crate) fn snapshot_row_to_summary(row: &CanvasSnapshotRow) -> Value {
     let content_updated_at = if row.content_updated_at.trim().is_empty() {
         row.created_at.as_str()
     } else {
@@ -260,6 +271,7 @@ async fn put_canvas_project_compat(
     Json(req): Json<UpsertCanvasCompatRequest>,
 ) -> ApiResult<Value> {
     let doc = req.project.or(req.document);
+    let revision = req.expected_revision.or_else(|| doc.as_ref()?.get("revision")?.as_i64());
     let title = req.title.or_else(|| {
         doc.as_ref()
             .and_then(|d| d.get("title"))
@@ -278,11 +290,14 @@ async fn put_canvas_project_compat(
             &id,
             title,
             payload_json,
-            req.expected_revision,
+            revision,
         )
-        .await?
+        .await.map_err(canvas_write_error)?
         .ok_or_else(|| AppError::not_found("画布工程不存在"))?
     } else {
+        if revision.is_some_and(|value| value > 0) {
+            return Err(AppError::not_found("画布已删除，请保留本地草稿").into());
+        }
         repo::create_canvas_project(
             state.db.pool(),
             &state.workspace_id,
@@ -403,10 +418,13 @@ async fn get_canvas_history_snapshot(
 async fn restore_canvas_history_snapshot(
     State(state): State<AppState>,
     Path((id, snapshot_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
 ) -> ApiResult<Value> {
+    let revision = body["revision"].as_i64().filter(|v| *v > 0)
+        .ok_or_else(|| AppError::bad_request("请提供画布当前版本号"))?;
     let restored =
-        repo::restore_canvas_snapshot(state.db.pool(), &state.workspace_id, &id, &snapshot_id)
-            .await?
+        repo::restore_canvas_snapshot(state.db.pool(), &state.workspace_id, &id, &snapshot_id, revision)
+            .await.map_err(canvas_write_error)?
             .ok_or_else(|| AppError::not_found("画布或历史快照不存在"))?;
     notify_canvas_updated(&restored.id);
     Ok(ok(json!({
@@ -483,20 +501,15 @@ async fn execute_workspace_op(
             crate::routes_task_bind::op_canvas_task_bind(&state, op_id, &req.params).await
         }
         "canvas.document.commit" => {
-            let canvas_id = req
-                .params
-                .get("canvasId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
-            let expected_revision = expected_revision_from(&req.params);
+            let canvas_id = require_canvas_id(&req.params)?;
+            let expected_revision = req.params["expectedRevision"].as_i64()
+                .filter(|v| *v >= 0)
+                .ok_or_else(|| AppError::bad_request("请提供画布当前版本号"))?;
             let doc = req
                 .params
                 .get("document")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+                .filter(|value| value.is_object())
+                .ok_or_else(|| AppError::bad_request("请提供画布文档"))?;
             let title = doc
                 .get("title")
                 .and_then(Value::as_str)
@@ -513,8 +526,7 @@ async fn execute_workspace_op(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let payload_json =
-                serde_json::to_string(&doc).unwrap_or_else(|_| r#"{"nodes":[]}"#.to_string());
+            let payload_json = doc.to_string();
 
             let existing =
                 repo::get_canvas_project(state.db.pool(), &state.workspace_id, &canvas_id).await?;
@@ -525,11 +537,14 @@ async fn execute_workspace_op(
                     &canvas_id,
                     Some(title),
                     Some(payload_json),
-                    expected_revision,
+                    Some(expected_revision),
                 )
-                .await?
+                .await.map_err(canvas_write_error)?
                 .ok_or_else(|| AppError::not_found("画布工程不存在"))?
             } else {
+                if expected_revision > 0 {
+                    return Err(AppError::not_found("画布已删除，请保留本地草稿").into());
+                }
                 repo::create_canvas_project(
                     state.db.pool(),
                     &state.workspace_id,

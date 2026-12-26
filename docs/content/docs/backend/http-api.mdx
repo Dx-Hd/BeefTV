@@ -42,6 +42,20 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 
 `POST /assistant/chat` 的响应头 `X-Beeftv-Turn-Admission` 区分 `rejected`（尚未调用业务轮次入口）、`unknown`（已经尝试开始轮次）与 `admitted`（已创建轮次）。仅明确的 `rejected` 或尚未发送消息的签发失败可按未接纳处理；缺少标记、网络错误或接纳后的断流仍需读取回执与画布确认。凭据续签和 403 失效处理都不会自动重放消息。
 
+## Rust 托管版的团队画布与媒体
+
+下列路径使用 `/api` 前缀。账号登录后，通过 `POST /team/account/enter` 指定 `teamId`。创建、加入或进入团队均返回独立的成员会话。团队请求在 `Authorization` 中携带该成员的 Bearer 凭据。退出团队只结束该成员会话。升级后，已打开的团队页面如收到 401，请保留草稿并从账号页重新进入对应团队。
+
+| 操作 | 合同 |
+| --- | --- |
+| 项目与画布 | `/team/projects` 与 `/team/canvases` 支持列表和创建。画布列表只含预览节点，完整文档从 `GET /team/canvases/{id}` 读取。创建须提供 `document.id` 与初始 `document.revision = 0`。 |
+| 保存与归属 | `PUT /team/canvases/{id}` 提交 `revision` 和 `document`，在 `data.document` 回读保存结果。修改归属使用 `PUT /team/canvases/{id}/project`，传入 `revision` 和 `projectId`。管理员删除项目或画布须携带当前版本号。删除项目将其画布移出项目。 |
+| 版本保护 | `GET /team/canvases/{id}/history` 查看历史，`POST /team/canvases/{id}/history/{sid}/restore` 携带当前 `revision` 恢复。普通工作区的 `/canvas-projects/{id}/history/{sid}/restore` 同样检查版本。保存或恢复发现画布版本已变化时返回 HTTP 409 和 `stale_revision`。 |
+| 媒体 | `POST /team/resources` 接收带 `X-Idempotency-Key` 的 multipart 表单。同一团队内重传相同文件返回原资源，相同编号提交其他内容返回 409。`GET /team/resources/{id}/file` 校验归属后通过同源接口读取，支持 Range。 |
+| 素材 | `GET/POST /team/assets` 列出或登记素材。媒体素材通过 `data.storageKey` 引用本团队的 `resource:{id}`。`PATCH /team/assets/{id}` 用上次读取的 `teamRevision` 作为 `revision`。 |
+
+普通工作区的 `/canvas-workflows` 运行视频剪辑和合并时依赖 FFmpeg、FFprobe、H.264 与 AAC 编码器。未安装必要工具时，操作目录不提供对应选项。云端不提供深度动作捕捉。团队的 `/team/canvas-workflows` 支持模板保存、校验和读取，模板接口不提供普通工作区的直接执行入口。
+
 ## 核心路由组
 
 生成任务按协议的图片、视频、音频传输声明分别准备素材。自定义渠道可通过 `config.referenceMediaTransport` 覆盖对应类型，取值为 `auto`、`inline`、`url` 或 `link`；托管渠道不接受该覆盖。启用本地参考素材对象存储后，需要 URL 的本机资源在任务执行阶段上传，画布、创作页及其他后端任务入口共用同一流程。`link` 要求调用方提供现成链接，不自动上传。私有 S3 兼容桶将 `publicBaseURL` 留空，服务端为上传到 `beeftv/references/` 的对象签发一小时有效的 GET 链接，并实际读取文件前缀。只需要这个目录的上传和读取权限。显式填写的分发地址沿用原有读取方式。同地域云主机若将桶域名解析至链路本地网关，可把 S3 端点设为完整桶域名，并用服务环境变量 `CANVAS_PUBLIC_DNS_ROUTE=桶域名=公共DNS的IP` 为该域名单独选择公网解析。连接时校验公网地址和 TLS 证书。

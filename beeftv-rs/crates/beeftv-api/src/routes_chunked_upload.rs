@@ -11,8 +11,6 @@ use axum::{
     Json, Router,
 };
 use beeftv_core::AppError;
-use beeftv_db::repo::{self, CreateResourceInput};
-use beeftv_media::probe;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path as FsPath, PathBuf};
@@ -230,104 +228,18 @@ async fn complete_chunked_upload(
             .await
             .map_err(AppError::internal)?;
     }
-    let stored = writer.finish().await.map_err(AppError::internal)?;
-
-    let kind = if !meta.kind.is_empty() {
-        meta.kind.clone()
-    } else {
-        stored.kind.clone()
-    };
-
-    let (width, height, duration_ms) = if matches!(kind.as_str(), "video" | "audio" | "image") {
-        match probe::probe_local(&stored.absolute_path).await {
-            Ok(info) => (
-                if info.width > 0 {
-                    info.width as i64
-                } else {
-                    meta.width
-                },
-                if info.height > 0 {
-                    info.height as i64
-                } else {
-                    meta.height
-                },
-                if info.duration_ms > 0 {
-                    info.duration_ms
-                } else {
-                    meta.duration_ms
-                },
-            ),
-            Err(_) => (meta.width, meta.height, meta.duration_ms),
-        }
-    } else {
-        (meta.width, meta.height, meta.duration_ms)
-    };
-
-    let r2_offload = crate::routes_resources::maybe_offload_to_r2(
-        state.db.data_dir(),
-        &state.storage,
-        &state.workspace_id,
-        &resource_id,
-        &stored,
-    )
+    let mut stored = writer.finish().await.map_err(AppError::internal)?;
+    if !meta.kind.is_empty() {
+        stored.kind = meta.kind;
+    }
+    let resource = crate::routes_resources::Upload {
+        stored,
+        width: meta.width,
+        height: meta.height,
+        duration_ms: meta.duration_ms,
+    }
+    .persist(&state, &resource_id)
     .await?;
-
-    let (provider, object_key, public_url) = match &r2_offload {
-        Some((_, _, r2_key, pub_url)) => ("s3".to_string(), r2_key.clone(), pub_url.clone()),
-        None => ("local".to_string(), stored.object_key.clone(), String::new()),
-    };
-
-    let resource = match repo::create_resource(
-        state.db.pool(),
-        &state.workspace_id,
-        CreateResourceInput {
-            id: Some(resource_id.clone()),
-            kind,
-            provider,
-            object_key,
-            public_url,
-            mime_type: stored.mime_type,
-            size: stored.size,
-            width,
-            height,
-            duration_ms,
-            etag: stored.etag,
-        },
-    )
-    .await
-    {
-        Ok(row) => row,
-        Err(err) => {
-            if let Some((_, _, r2_key, _)) = &r2_offload {
-                if let (Ok(cfg), Ok(client)) = (
-                    beeftv_media::r2::load_config(state.db.data_dir()),
-                    beeftv_providers::client::SafeHttpClient::from_env(),
-                ) {
-                    let _ = beeftv_media::r2::delete_object(&client, &cfg, r2_key).await;
-                }
-            } else {
-                let _ = state.storage.delete_object(&stored.object_key).await;
-            }
-            return Err(err.into());
-        }
-    };
-
-    let resource = if let Some((endpoint, bucket, r2_key, pub_url)) = r2_offload {
-        repo::update_resource_storage(
-            state.db.pool(),
-            &state.workspace_id,
-            &resource_id,
-            "s3",
-            &endpoint,
-            &bucket,
-            &r2_key,
-            &pub_url,
-        )
-        .await?
-        .unwrap_or(resource)
-    } else {
-        resource
-    };
 
     let _ = fs::remove_dir_all(&dir).await;
     Ok(ok(json!({ "resource": resource })))

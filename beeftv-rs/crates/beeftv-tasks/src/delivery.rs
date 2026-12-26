@@ -91,6 +91,7 @@ pub async fn materialize_media_outputs(
             continue;
         };
 
+        drop(raw_bytes);
         let (width, height, duration_ms) = if out.width > 0 && out.height > 0 {
             (out.width, out.height, out.duration_ms)
         } else {
@@ -109,7 +110,7 @@ pub async fn materialize_media_outputs(
         let r2_offload = match r2::load_config(db.data_dir()) {
             Ok(cfg) if cfg.enabled => {
                 let r2_key = format!("beeftv/resources/{user_id}/{}", stored.object_key);
-                match r2::upload_bytes(http_client, &cfg, &r2_key, raw_bytes.clone(), &stored.mime_type).await {
+                match r2::upload_stored(http_client, &cfg, &r2_key, &stored).await {
                     Ok((_, pub_url)) => {
                         let _ = storage.delete_object(&stored.object_key).await;
                         let url = if pub_url.is_empty() {

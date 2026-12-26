@@ -50,8 +50,18 @@ struct ProbeFormat {
     duration: String,
 }
 
+/// 工作流只读取独立视频文件，不允许播放列表或拼接清单引用其他本地文件。
+pub const VIDEO_CONTAINERS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg,asf";
+
+pub async fn probe_video(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaToolError> {
+    probe_file(path.as_ref(), Some(VIDEO_CONTAINERS)).await
+}
+
 pub async fn probe_local(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaToolError> {
-    let path = path.as_ref();
+    probe_file(path.as_ref(), None).await
+}
+
+async fn probe_file(path: &Path, formats: Option<&str>) -> Result<MediaMetadata, MediaToolError> {
     let meta = std::fs::metadata(path).map_err(|_| MediaToolError::FileUnreadable)?;
     if !meta.is_file() {
         return Err(MediaToolError::FileUnreadable);
@@ -59,6 +69,10 @@ pub async fn probe_local(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaT
 
     let bin = resolve_ffprobe()?;
     let mut cmd = Command::new(bin);
+    cmd.kill_on_drop(true);
+    if let Some(formats) = formats {
+        cmd.args(["-format_whitelist", formats]);
+    }
     cmd.args([
         "-v",
         "error",

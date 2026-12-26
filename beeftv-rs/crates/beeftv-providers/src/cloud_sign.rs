@@ -132,6 +132,27 @@ pub fn sign_aws_sigv4(
     region_opt: &str,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
+    sign_aws_sigv4_with_digest(
+        method, url, headers, sha256_hex(body), access_key, secret_key, service, region_opt, now,
+    )
+}
+
+/// 媒体入库时已计算完整内容摘要，上传时复用以保持流式发送。
+#[allow(clippy::too_many_arguments)]
+pub fn sign_aws_sigv4_with_digest(
+    method: &str,
+    url: &Url,
+    headers: &mut HeaderMap,
+    payload_hash: String,
+    access_key: &str,
+    secret_key: &str,
+    service: &str,
+    region_opt: &str,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    if payload_hash.len() != 64 || !payload_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("无效的内容摘要".to_owned());
+    }
     let ak = access_key.trim();
     let sk = secret_key.trim();
     if ak.is_empty() || sk.is_empty() {
@@ -156,8 +177,6 @@ pub fn sign_aws_sigv4(
 
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date_stamp = now.format("%Y%m%d").to_string();
-    let payload_hash = sha256_hex(body);
-
     headers.insert(
         HeaderName::from_static("x-amz-date"),
         HeaderValue::from_str(&amz_date).map_err(|_| "无效的 x-amz-date 头".to_string())?,

@@ -338,6 +338,14 @@ const CORE_DDL: &[&str] = &[
     )"#,
     r#"CREATE INDEX IF NOT EXISTS idx_dxtv_team_user_sessions_user
         ON dxtv_team_user_sessions (user_id)"#,
+    r#"CREATE TABLE IF NOT EXISTS dxtv_team_sessions (
+        secret_hash TEXT PRIMARY KEY,
+        member_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_dxtv_team_sessions_member_id
+        ON dxtv_team_sessions (member_id)"#,
     r#"CREATE TABLE IF NOT EXISTS dxtv_team_members (
         id TEXT PRIMARY KEY,
         team_id TEXT NOT NULL,

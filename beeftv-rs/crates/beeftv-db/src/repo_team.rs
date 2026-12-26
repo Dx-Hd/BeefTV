@@ -534,9 +534,11 @@ pub async fn join_team_by_invite_hash(
     let Some(invite) = sqlx::query_as::<_, InviteRow>(
         "SELECT id, team_id, role, CAST(expires_at AS TEXT) AS expires_at, \
          CAST(revoked_at AS TEXT) AS revoked_at \
-         FROM dxtv_team_invitations WHERE secret_hash = ? LIMIT 1",
+         FROM dxtv_team_invitations WHERE secret_hash = ? AND used_at IS NULL \
+         AND team_id IN (SELECT id FROM dxtv_teams WHERE workspace_id = ?) LIMIT 1",
     )
     .bind(invite_secret_hash)
+    .bind(workspace_id)
     .fetch_optional(&mut *tx)
     .await?
     else {
@@ -546,9 +548,7 @@ pub async fn join_team_by_invite_hash(
     if invite.revoked_at.is_some() {
         return Ok(None);
     }
-    if let Ok(exp) = DateTime::parse_from_rfc3339(&invite.expires_at)
-        && exp.with_timezone(&Utc) <= Utc::now()
-    {
+    if !DateTime::parse_from_rfc3339(&invite.expires_at).is_ok_and(|exp| exp > Utc::now()) {
         return Ok(None);
     }
 
@@ -562,11 +562,7 @@ pub async fn join_team_by_invite_hash(
 
     let now_str = now_rfc3339();
     if existing.is_none() {
-        let safe_role = if invite.role == "admin" {
-            "admin"
-        } else {
-            "member"
-        };
+        let safe_role = invitation_role(&invite.role)?;
         sqlx::query(
             "INSERT INTO dxtv_team_members \
              (id, team_id, user_id, login, display_name, password_hash, role, active, login_failures, created_at, updated_at) \
@@ -743,6 +739,15 @@ pub async fn create_team_user_without_session(
     Ok(user)
 }
 
+fn invitation_role(role: &str) -> Result<&'static str, DbError> {
+    match role {
+        "admin" => Ok("admin"),
+        "viewer" => Ok("viewer"),
+        "member" | "editor" => Ok("member"),
+        _ => Err(DbError::Conflict("邀请的成员角色无效".into())),
+    }
+}
+
 pub async fn create_team_invitation(
     pool: &SqlitePool,
     team_id: &str,
@@ -754,7 +759,7 @@ pub async fn create_team_invitation(
     let now_str = now.to_rfc3339();
     let expires = (now + Duration::hours(ttl_hours.clamp(1, 720))).to_rfc3339();
     let id = Uuid::new_v4().to_string();
-    let safe_role = if role == "admin" { "admin" } else { "member" };
+    let safe_role = invitation_role(role)?;
     sqlx::query(
         "INSERT INTO dxtv_team_invitations \
          (id, team_id, secret_hash, role, expires_at, created_at) \
@@ -880,7 +885,11 @@ pub async fn update_team_user_active(
         .execute(pool)
         .await?;
     if !active {
-        sqlx::query("DELETE FROM dxtv_team_sessions WHERE member_id = ?")
+        sqlx::query("DELETE FROM dxtv_team_user_sessions WHERE user_id = ?")
+            .bind(user_id)
+            .execute(pool)
+            .await?;
+        sqlx::query("DELETE FROM dxtv_team_sessions WHERE member_id IN (SELECT id FROM dxtv_team_members WHERE user_id = ?)")
             .bind(user_id)
             .execute(pool)
             .await?;

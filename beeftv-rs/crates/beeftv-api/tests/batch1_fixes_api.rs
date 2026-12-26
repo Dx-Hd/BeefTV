@@ -168,6 +168,20 @@ async fn batch1_diagnostics_points_history_dedup_and_sse() {
     assert!(snap_detail["data"]["project"]["nodes"].is_array());
     assert!(snap_detail["data"]["document"].is_object());
 
+    for (path, body) in [
+        (format!("/api/canvas-projects/{canvas_id}/history/{snap_id}/restore"), json!({"revision": 1})),
+        ("/api/ops/canvas.document.commit".to_string(), json!({"params": {
+            "canvasId": canvas_id, "expectedRevision": 0, "document": {"nodes": []}
+        }})),
+    ] {
+        let (status, receipt) = send_json(&app, Method::POST, &path, Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{receipt}");
+        assert_eq!(receipt["reason"], "stale_revision");
+    }
+    let (_, latest) = send_json(&app, Method::GET, &format!("/api/canvas-projects/{canvas_id}"), None).await;
+    assert_eq!(latest["data"]["project"]["revision"], 2);
+    assert_eq!(latest["data"]["project"]["nodes"][0]["id"], "n1");
+
     // 4. GET /api/canvas-projects/{id}/events returns text/event-stream
     let sse_resp = app
         .clone()

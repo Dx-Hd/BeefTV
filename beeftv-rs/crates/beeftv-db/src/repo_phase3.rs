@@ -605,6 +605,37 @@ pub async fn create_workflow_run_with_op(
     Ok(row)
 }
 
+/// 状态、版本及原始快照必须仍与本次执行一致，避免取消或重试后旧执行器回写。
+pub async fn transition_workflow_run(
+    pool: &SqlitePool,
+    row: &mut CanvasWorkflowRunRow,
+    status: &str,
+    state_json: String,
+) -> Result<bool, DbError> {
+    let now = now_rfc3339();
+    let changed = sqlx::query(
+        "UPDATE canvas_workflow_runs SET status = ?, state_json = ?, updated_at = ? \
+         WHERE id = ? AND user_id = ? AND status = ? AND updated_at = ? AND state_json = ?",
+    )
+    .bind(status)
+    .bind(&state_json)
+    .bind(&now)
+    .bind(&row.id)
+    .bind(&row.user_id)
+    .bind(&row.status)
+    .bind(&row.updated_at)
+    .bind(&row.state_json)
+    .execute(pool)
+    .await?;
+    if changed.rows_affected() == 0 {
+        return Ok(false);
+    }
+    row.status = status.to_string();
+    row.state_json = state_json;
+    row.updated_at = now;
+    Ok(true)
+}
+
 pub async fn update_workflow_run_state(
     pool: &SqlitePool,
     user_id: &str,

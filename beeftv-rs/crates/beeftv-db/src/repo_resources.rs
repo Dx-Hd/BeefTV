@@ -10,7 +10,7 @@ fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
 
-const RESOURCE_SELECT: &str = "SELECT id, user_id, COALESCE(kind, '') AS kind, \
+pub(crate) const RESOURCE_SELECT: &str = "SELECT id, user_id, COALESCE(kind, '') AS kind, \
     COALESCE(status, 'ready') AS status, COALESCE(provider, 'local') AS provider, \
     COALESCE(endpoint, '') AS endpoint, COALESCE(bucket, '') AS bucket, \
     COALESCE(storage_setting_id, '') AS storage_setting_id, \
@@ -80,6 +80,17 @@ pub async fn create_resource(
     user_id: &str,
     input: CreateResourceInput,
 ) -> Result<ResourceRow, DbError> {
+    create_stored_resource(pool, user_id, input, "", "").await
+}
+
+/// 存储位置和 ready 状态一次提交，避免对象已经可见但存储配置仍为空。
+pub async fn create_stored_resource(
+    pool: &SqlitePool,
+    user_id: &str,
+    input: CreateResourceInput,
+    endpoint: &str,
+    bucket: &str,
+) -> Result<ResourceRow, DbError> {
     let now = now_rfc3339();
     let id = input
         .id
@@ -101,8 +112,8 @@ pub async fn create_resource(
         } else {
             input.provider
         },
-        endpoint: String::new(),
-        bucket: String::new(),
+        endpoint: endpoint.to_owned(),
+        bucket: bucket.to_owned(),
         storage_setting_id: String::new(),
         object_key: input.object_key,
         public_url,

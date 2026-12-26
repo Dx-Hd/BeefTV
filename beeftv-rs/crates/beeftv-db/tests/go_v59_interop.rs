@@ -144,7 +144,7 @@ async fn real_go_v59_108_table_bidirectional_interop() {
             actual: 2
         })
     ));
-    let restored = repo::restore_canvas_snapshot(pool, &ws.id, &canvas.id, &snap1.id)
+    let restored = repo::restore_canvas_snapshot(pool, &ws.id, &canvas.id, &snap1.id, v2.revision)
         .await
         .unwrap()
         .unwrap();

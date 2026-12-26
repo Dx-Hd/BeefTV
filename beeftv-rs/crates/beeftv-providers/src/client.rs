@@ -100,6 +100,25 @@ impl SafeHttpClient {
         Ok(builder.build()?)
     }
 
+    /// 已签名的对象上传不允许重定向，避免跨域转发凭据或重复消费流。
+    pub async fn put_object(
+        &self,
+        url: &Url,
+        headers: HeaderMap,
+        body: reqwest::Body,
+    ) -> Result<Response, ProviderClientError> {
+        let (host, addrs) = self.validate_and_resolve(url).await?;
+        let response = self.build_pinned_client(&host, &addrs)?
+            .put(url.clone())
+            .headers(headers)
+            .body(body)
+            .send().await?;
+        if response.status().is_redirection() {
+            return Err(ProviderClientError::InvalidRedirect);
+        }
+        Ok(response)
+    }
+
     /// 发送带安全校验、DNS Pinning 与跨 origin 凭据隔离的 HTTP 请求。
     pub async fn send_json(
         &self,
