@@ -135,6 +135,16 @@ Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并
 - 插件清单使用 `system_settings.plugin_registry`，平台和个人开关分别保存在 `plugin_platform_states`、`user_plugin_states`。个人加载失败按 `user_plugin_load_errors(user_id, plugin_id, revision, message, updated_at)` 记录，按版本隔离。执行插件时，`task_plugin_bindings(task_id, user_id, fingerprint)` 保存协议和请求目标的摘要。备份须覆盖 `plugin-packages`、`plugins`、`skill-packages`、个人工作区、密钥和素材。迁移后只从当前工作区根目录定位插件和技能，若缺少运行目录，可用摘要匹配的原始包重建。已存在但内容不同的目录保留并报告错误。
 - Rust 首读 Go 的 `local-model-config.json` 时用原工作区密钥解封，保留既有正版本号，把零版本初始化为 1，将来源摘要写入加密的 `model-config.json`。原配置和备份保留。若两个来源独立存在、迁入后原配置变化、仅剩备份或密钥不匹配，停止覆盖。不得让两个运行时同时写一个工作区。
 
+### Rust 个人资料、市场与团队评审
+
+- `style_profiles` 保存所属工作区、可复用的画风快照、收藏、使用时间和递增版本。`rs_style_preset_activity` 按工作区和预设 ID 记录内置画风的使用与收藏。删除素材前需核对画风和站点外观引用。
+- `prompt_templates` 以操作和版本区分模板。启动时仅为缺失的操作写入内置模板。个人改写和追加内容保存在 `user_prompt_customizations`，隐藏偏好保存在 `rs_hidden_prompt_templates`。两者均以工作区和操作区分。重置时清除这两项个人设置。
+- `system_settings` 中的 `canvas_document_limit_mb` 属于当前个人库，`runtime_policy.resource.storedFileGB` 提供容量统计的总额。文件计量按资源存储提供方、端点、桶和对象键去重。站点外观和能力开关读取站点库中的 `appearance`、`feature_availability`。
+- `operation_clients` 增加 `site_account_id`、`last_used_at`。托管凭据保存在站点主库，同时绑定站点账号和原工作区。只保存令牌摘要。撤销会清空摘要并写入撤销时间。历史本机文件凭据的撤销标志保存在同一张表，不会在重启后重新生效。
+- 技能市场用 `rs_skill_market_auth` 保存加密授权，`rs_skill_market_targets` 绑定投稿站点，`rs_skill_market_origins` 记录来源，`rs_skill_market_snapshots` 固定待确认稿件的归档，`rs_skill_market_cache` 保存有期限的目录副本。投稿沿用 `rs_skill_publish_plans`，上传与最终提交各自核对版本与回执。
+- `dxtv_team_art_critique_runs` 按团队和客户端运行号记录来源、画布版本、模型和应用结果。`dxtv_team_art_critique_stages` 按运行号和阶段名保存报价、请求摘要、发送状态和响应。阶段操作号、预扣单与任务都有唯一约束。已收回执可重读，发送状态不明时保留待核实的预扣。
+- 站点设置 `ark_private_assets` 加密保存方舟凭据。`ark_private_asset_bindings` 增加 `scope_key`、`resource_tag`、`sync_phase` 和 `sync_revision`。旧绑定、分组及资产归属分别在 `rs_ark_binding_history`、`rs_ark_groups` 和 `rs_ark_asset_owners`，取件票据摘要、限次和有效期在 `rs_ark_source_grants`，准备中的任务在 `rs_ark_preparations`。
+
 ### 本地模型配置加密
 
 `local-model-config.json` 和它的 `.bak` 使用 `schemaVersion: 2` 外层封装，`encryptedConfig` 为 AES-GCM 密文。解密后仍使用原有 provider state、revision 与助手默认授权记录；保存冲突校验保持不变。API Key、Secret Key 和自定义 Header 值不以明文保存在这些文件或持久任务输入中。明文旧配置可以读取，在下一次成功保存时连同备份迁移。

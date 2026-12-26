@@ -4,7 +4,7 @@ use crate::{ok, ApiResult, AppState};
 use axum::{
     extract::{Path, State},
     routing::{get, put},
-    Json, Router,
+    Json,
 };
 use beeftv_core::AppError;
 use beeftv_db::{models::LibraryFolderRow, repo};
@@ -180,8 +180,8 @@ async fn delete_project_folder(
     delete_scoped_folder(&state, "project", &id).await
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/canvas-folders",
             get(list_canvas_folders).post(create_canvas_folder),

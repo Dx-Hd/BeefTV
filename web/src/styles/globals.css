@@ -17586,10 +17586,11 @@ html:not(.dark) .creation-home .creation-user-message-copy-wrap { box-shadow: 0 
     min-width: 0;
     overflow: hidden;
     color: var(--user-ink, var(--foreground));
-    font-size: var(--fs-label);
-    font-weight: 620;
+    font-size: 12px;
+    line-height: 18px;
+    font-weight: 500;
     font-variant-numeric: tabular-nums;
-    letter-spacing: .01em;
+    letter-spacing: 0;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
@@ -17598,15 +17599,12 @@ html:not(.dark) .creation-home .creation-user-message-copy-wrap { box-shadow: 0 
 .app-user-workspace .app-workspace-sidebar-storage-total {
     flex: none;
     overflow: hidden;
-    color: color-mix(in srgb, var(--user-ink, var(--foreground)) 46%, transparent);
-    font-size: var(--fs-tiny);
+    color: var(--user-ink-muted);
+    font-size: 12px;
+    line-height: 18px;
     font-variant-numeric: tabular-nums;
     text-overflow: ellipsis;
     white-space: nowrap;
-}
-
-.app-user-workspace .app-workspace-sidebar-storage-remain {
-    line-height: 1;
 }
 
 .app-user-workspace .app-workspace-sidebar-storage-track {

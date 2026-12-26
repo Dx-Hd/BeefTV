@@ -7,7 +7,7 @@ use crate::{
     routes_team_workspace::resolve_active_team_and_member,
 };
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{Path, Query, State},
     http::HeaderMap,
     routing::{get, post},
@@ -145,8 +145,8 @@ async fn generation_capabilities(
     Ok(ok(json!({"batch":true,"advancedAudio":true,"advancedImage":true})))
 }
 
-pub fn routes() -> Router<AppState> {
-    let mut router = Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    let mut router = crate::ApiRoutes::new()
         .route("/media-upscale/capabilities", get(|| async {
             ok(json!({"modes":pricing::upscale_modes(),"maxVideoDurationMs":300000,"cloudProcessing":true}))
         }))

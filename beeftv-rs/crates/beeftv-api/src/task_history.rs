@@ -2,7 +2,7 @@
 use super::{TaskView, owned_task, view};
 use crate::{ApiError, ApiResult, AppState, ok};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue},
     response::{
@@ -236,8 +236,8 @@ async fn events(
     Ok(response)
 }
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
+pub(super) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/tasks/{id}/text-events", get(events))
         .route("/tasks/{id}/text-deltas", get(list).post(append))
         .route("/tasks/{id}/text-replay-complete", post(complete))

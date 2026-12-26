@@ -1,7 +1,7 @@
 //! 团队成员页和系统管理页使用同一套团队、成员及分组约束。
 use crate::{ApiResult, AppState, ok, routes_team_workspace::resolve_active_team_and_member};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, State},
     http::HeaderMap,
     routing::{delete, get, patch, put},
@@ -248,8 +248,8 @@ async fn revoke(
     Ok(ok(json!({"revoked":true})))
 }
 
-pub(super) fn routes() -> Router<AppState> {
-    let mut routes = Router::new();
+pub(super) fn routes() -> crate::ApiRoutes {
+    let mut routes = crate::ApiRoutes::new();
     for prefix in ["/team", "/teams/{id}"] {
         routes = routes
             .route(

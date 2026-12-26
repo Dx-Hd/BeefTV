@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{ApiError, ApiResult, AppState, ok, team_generation as tasks};
 use axum::{
-    Json, Router,
+    Json,
     body::Body,
     extract::{Query, State},
     http::HeaderMap,
@@ -408,8 +408,8 @@ async fn cancel(
     Ok(ok(json!({"state":"stopped"})))
 }
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
+pub(super) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/status", get(status))
         .route(
             "/sessions",

@@ -1652,7 +1652,7 @@ async fn frontend_pages_response_shapes_contract() {
     assert_eq!(added["data"]["skills"].as_array().unwrap().len(), 1);
     let mkt = read_json(
         app.clone()
-            .oneshot(Request::builder().uri("/api/skills/market/search").body(Body::empty()).unwrap())
+            .oneshot(Request::builder().uri("/api/skills/market/publish-plans").body(Body::empty()).unwrap())
             .await
             .unwrap(),
     )

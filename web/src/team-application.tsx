@@ -30,5 +30,8 @@ if (window.parent !== window && new URLSearchParams(window.location.search).get(
     window.addEventListener("message", receive);
     window.parent.postMessage({ type: "dxtv-team-canvas-ready" }, window.location.origin);
 } else {
+    void import("@/services/appearance-bootstrap")
+        .then(({ bootstrapTeamAppearance }) => bootstrapTeamAppearance())
+        .catch(() => console.warn("未能读取站点外观，继续使用默认登录页"));
     void import("@/pages/team/member-page").then(({ default: TeamMemberPage }) => root.render(<React.StrictMode>{providers(<TeamMemberPage standalone />)}</React.StrictMode>));
 }

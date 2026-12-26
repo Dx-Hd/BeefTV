@@ -41,7 +41,7 @@ async fn apply_meta(c: &mut SqliteConnection, user: &str, skill: &str, m: &Metad
     Ok(())
 }
 
-async fn activate(
+pub(super) async fn activate(
     c: &mut SqliteConnection,
     user: &str,
     pending: &Pending,

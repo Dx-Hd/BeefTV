@@ -117,10 +117,13 @@ pub(crate) async fn write_relation(
     let result=sqlx::query(&format!("UPDATE canvas_projects SET project_id=?1,updated_at=?2,revision=revision+1,
         payload_json={payload}
         WHERE user_id=?3 AND id=?4 AND json_valid(payload_json) AND json_type(payload_json)='object'"))
-        .bind(project).bind(stamp).bind(user).bind(canvas).execute(db).await?;
+        .bind(project).bind(stamp).bind(user).bind(canvas).execute(&mut *db).await?;
     if result.rows_affected() != 1 {
         return Err(DbError::Conflict("画布内容无效，未修改项目归属".into()));
     }
+    let bytes: i64 = sqlx::query_scalar("SELECT length(CAST(payload_json AS BLOB)) FROM canvas_projects WHERE user_id=? AND id=?")
+        .bind(user).bind(canvas).fetch_one(&mut *db).await?;
+    crate::repo_user_data::check_size(db, bytes as usize).await?;
     Ok(())
 }
 

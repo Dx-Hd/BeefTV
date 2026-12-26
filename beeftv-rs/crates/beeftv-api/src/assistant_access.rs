@@ -44,7 +44,7 @@ fn binding(s: &AppState, h: &HeaderMap) -> Result<String, ApiError> {
     }
 }
 
-fn same_origin(h: &HeaderMap, local: bool) -> bool {
+pub(crate) fn same_origin(h: &HeaderMap, local: bool) -> bool {
     let origin = value(h, "origin");
     if h.contains_key("sec-fetch-site") && value(h, "sec-fetch-site") == "cross-site" {
         return false;

@@ -1,13 +1,14 @@
-//! 官方算力连接只提供授权、目录与余额状态。连接改变不会触发任何推理任务。
+//! 官方算力的授权、目录、钱包与余额核对。连接改变不会触发任何推理任务。
 
 mod catalog;
 mod device;
+mod topup;
 #[cfg(test)]
 mod tests;
 
 use crate::{ApiResult, AppState, access::SystemModels, ok};
 use axum::{
-    Extension, Router,
+    Extension,
     extract::{Query, State},
     routing::{get, post},
 };
@@ -99,7 +100,12 @@ async fn call(
         }
         Ok((code, serde_json::from_slice(&data).unwrap_or(Value::Null)))
     };
-    tokio::time::timeout(Duration::from_secs(12), request)
+    let seconds = match path {
+        "/v1/beeftv/topup/checkout" => 20,
+        "/v1/beeftv/topup/info" => 15,
+        _ => 12,
+    };
+    tokio::time::timeout(Duration::from_secs(seconds), request)
         .await
         .map_err(|_| unavailable())?
 }
@@ -279,11 +285,12 @@ async fn models(State(app): State<AppState>, system: System) -> ApiResult<Value>
     Ok(ok(json!({"models":result["models"]})))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/beeftv/connection", get(status))
         .route("/beeftv/connection/start", post(start))
         .route("/beeftv/connection/cancel", post(cancel))
         .route("/beeftv/connection/disconnect", post(disconnect))
         .route("/beeftv/connection/models", post(models))
+        .merge(topup::routes())
 }

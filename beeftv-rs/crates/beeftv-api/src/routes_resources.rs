@@ -6,7 +6,6 @@ pub(crate) mod upload;
 
 use crate::{ApiError, ApiResult, AppState, DeletedPayload, ok};
 use axum::{
-    Router,
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -705,8 +704,8 @@ async fn delete_resource(
     Ok(ok(DeletedPayload { deleted: true }))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/resources",
             get(list_resources)

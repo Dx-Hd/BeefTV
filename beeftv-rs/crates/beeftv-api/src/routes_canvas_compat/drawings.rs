@@ -1,6 +1,6 @@
 use crate::{ApiResult, AppState, ok};
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, Path, State},
     routing::get,
 };
@@ -8,8 +8,8 @@ use beeftv_core::{AppError, ErrorReason};
 use beeftv_db::{DbError, repo_canvas::drawings};
 use serde_json::{Value, json};
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
+pub(super) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/canvas-projects/{id}/drawings", get(list))
         .route(
             "/canvas-projects/{id}/drawings/{drawing}",

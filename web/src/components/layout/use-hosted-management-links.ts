@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Coins, Settings2, Users } from "lucide-react";
+import { Coins, Plug, Settings2, Users } from "lucide-react";
 
 import { systemSettingsHref, systemSettingsTitles, teamManagementPath, teamPointManagementPath } from "@/lib/hosted-system-config";
 import { appQueryClient } from "@/lib/query-client";
@@ -27,6 +27,10 @@ export function useHostedManagementLinks(member?: TeamMember) {
         if (hasSystemConfigPermission(account, section)) {
             links.push({ id: `hosted:${section}`, title: systemSettingsTitles[section], to: systemSettingsHref(section), icon: section === "channels" ? Settings2 : Coins, reloadDocument: true });
         }
+    }
+    // 普通账号的个人工作台不挂载管理员账号菜单，由这里读取实际授权。
+    if (accountId && !member && !account?.user.isSuperAdmin && hasSystemConfigPermission(account, "agents")) {
+        links.push({ id: "agents", title: "MCP 连接", to: "/agents", icon: Plug, reloadDocument: false });
     }
     return links;
 }

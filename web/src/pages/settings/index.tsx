@@ -9,21 +9,23 @@ import { ChannelSettingsPane, channelValidationError, focusInvalidChannelField, 
 import { ModelDefaultGrid } from "./model-default-grid";
 import DiagnosticsPanel from "./diagnostics-panel";
 import { StorageSettingsPane } from "./storage-settings-pane";
+import { PromptPreferencesPane } from "./prompt-preferences-pane";
 import { DepthComponentsPanel } from "@/components/depth-components-panel";
 import { ReferenceStoragePane } from "./reference-storage-pane";
 import { getDesktopAppBinding } from "@/services/desktop-runtime";
+import { personalAccountId } from "@/services/api/request";
 import { isPersonalAccountWorkspace } from "@/lib/runtime-mode";
 import { systemSettingsHref, teamManagementPath } from "@/lib/hosted-system-config";
 import { PageHeader } from "@/components/layout/workspace-page";
 import { EmptyState } from "@/components/ui/product/empty-state";
-import { hasSystemConfigPermission, useTeamAccountSession } from "@/services/team-account-session";
+import { canViewDiagnostics, hasSystemConfigPermission, useTeamAccountSession } from "@/services/team-account-session";
 import { PointRatesPane } from "./point-rates-pane";
 import { TeamPane } from "./team-pane";
 
-type ConfigSectionKey = "channels" | "models" | "storage" | "points" | "team" | "diagnostics";
+type ConfigSectionKey = "channels" | "models" | "storage" | "points" | "team" | "diagnostics" | "prompts";
 
 export function isConfigSection(value: string | null): value is ConfigSectionKey {
-    return value === "channels" || value === "storage" || value === "points" || value === "team" || value === "diagnostics";
+    return value === "channels" || value === "storage" || value === "points" || value === "team" || value === "diagnostics" || value === "prompts";
 }
 
 export default function SettingsPage() {
@@ -81,6 +83,7 @@ export default function SettingsPage() {
     };
 
     const panes: Record<Exclude<ConfigSectionKey, "diagnostics">, ReactNode> = {
+        prompts: <SettingsPane><PromptPreferencesPane /></SettingsPane>,
         points: <PointRatesPane />,
         team: <TeamPane />,
         channels: (
@@ -131,14 +134,16 @@ export default function SettingsPage() {
     }
     if (hostedDestination) return null;
 
-    const requiredPermission = activeTab === "team"
+    const requiredPermission = activeTab === "team" || activeTab === "prompts" || (activeTab === "storage" && isPersonalAccountWorkspace())
         ? null
         : activeTab === "storage"
             ? "storage"
             : activeTab === "points"
                 ? "points"
                 : "channels";
-    const accessDenied = Boolean(account?.user && requiredPermission && !hasSystemConfigPermission(account, requiredPermission));
+    const accessDenied = activeTab === "diagnostics"
+        ? !canViewDiagnostics(account, Boolean(personalAccountId()))
+        : Boolean(account?.user && requiredPermission && !hasSystemConfigPermission(account, requiredPermission));
 
     return (
         <main className="settings-page app-workspace-page app-user-workspace app-section-page flex h-full min-h-0 flex-col text-foreground">
@@ -158,7 +163,7 @@ export default function SettingsPage() {
                                 <SettingsPane>
                                     <EmptyState
                                         title="暂无访问权限"
-                                        description="当前账号无权查看或修改此项系统配置，请联系最高权限账号在「团队管理」中授权。"
+                                        description={activeTab === "diagnostics" ? "仅最高管理员可查看站点诊断。" : "当前账号无权查看或修改此项系统配置，请联系最高权限账号在「团队管理」中授权。"}
                                     />
                                 </SettingsPane>
                             ) : panes[activeTab === "diagnostics" ? "channels" : activeTab]}

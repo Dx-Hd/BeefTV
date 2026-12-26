@@ -48,6 +48,13 @@ pub struct MigrationReport {
 }
 
 impl MigrationReport {
+    /// 可供 Rust 提供服务与能否作为 Go 库重新打开是两个判据。
+    pub fn runtime_ready(&self) -> bool {
+        self.rust_version == RUST_SCHEMA
+            && matches!(self.kind, Kind::Rust | Kind::GoCurrent)
+            && self.issues.is_empty()
+    }
+
     fn new(kind: Kind, current: i64, rust_version: i64, issues: Vec<String>) -> Self {
         let action = match kind {
             Kind::Empty => "initialize",

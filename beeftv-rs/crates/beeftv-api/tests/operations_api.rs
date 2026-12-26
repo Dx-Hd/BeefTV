@@ -37,7 +37,9 @@ type Headers = Vec<(&'static str, String)>;
 impl Workspace {
     async fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("beeftv-operation-test-{}", Uuid::new_v4()));
-        let db = Database::open(&DbConfig::from_data_dir(&dir)).await.unwrap();
+        let db = Database::open(&DbConfig::from_data_dir(&dir))
+            .await
+            .unwrap();
         db.ensure_core_tables().await.unwrap();
         beeftv_ops::ensure_owner_token(&dir).unwrap();
         let owner = std::fs::read_to_string(dir.join("agent_owner_token")).unwrap();
@@ -52,7 +54,11 @@ impl Workspace {
             plugin_registry.clone(),
             1,
         );
-        let agent = AgentRuntime::new(WorkspaceOps::new(db.clone(), user.clone(), Some(worker.clone())));
+        let agent = AgentRuntime::new(WorkspaceOps::new(
+            db.clone(),
+            user.clone(),
+            Some(worker.clone()),
+        ));
         let app = build_router(AppState {
             db: db.clone(),
             workspace_id: user.clone(),
@@ -64,11 +70,20 @@ impl Workspace {
             security: SecurityConfig::default(),
             rate_limiter: RateLimiter::new(),
         });
-        Self { db, user, app, owner }
+        Self {
+            db,
+            user,
+            app,
+            owner,
+        }
     }
     async fn send(&self, h: &[(&str, String)], path: &str, body: Option<Value>) -> (u16, Value) {
         let mut request = Request::builder()
-            .method(if body.is_some() { Method::POST } else { Method::GET })
+            .method(if body.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            })
             .uri(format!("/api/ops{path}"));
         for (key, value) in h {
             request = request.header(*key, value);
@@ -101,7 +116,10 @@ impl Workspace {
             .await;
         assert_eq!(code, 200, "{body}");
         vec![
-            ("x-beeftv-client", text(&body["data"]["client"], "id").to_owned()),
+            (
+                "x-beeftv-client",
+                text(&body["data"]["client"], "id").to_owned(),
+            ),
             (
                 "authorization",
                 format!("Bearer {}", text(&body["data"], "token")),
@@ -141,7 +159,9 @@ impl Workspace {
         json!(r)
     }
     async fn read(&self, id: &str) -> Value {
-        self.run(&[], "canvas.get", "", json!({"canvasId":id}), 200).await["result"]["canvas"].clone()
+        self.run(&[], "canvas.get", "", json!({"canvasId":id}), 200)
+            .await["result"]["canvas"]
+            .clone()
     }
     async fn store(&self, id: &str, bytes: &[u8], mime: &str) -> String {
         let storage = LocalResourceStore::from_data_dir(self.db.data_dir());
@@ -226,17 +246,30 @@ async fn catalog_uses_real_principals_and_validates_before_replay() {
     let readonly = w.client("read-only", "ask").await;
     let (_, all) = w.send(&client, "", None).await;
     let ops = all["data"]["ops"].as_array().unwrap();
-    assert_eq!(ops.len(), 53);
-    assert!(ops.iter().filter(|item| item["readOnly"] == false).all(|v| {
-        v["params"]["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("operationId"))
-    }));
+    assert_eq!(ops.len(), 49);
+    assert!(ops.iter().all(|v| !matches!(
+        text(v, "id"),
+        "conversation.message.attach"
+            | "skill.publish.prepare"
+            | "skill.publish.status"
+            | "skill.script.run"
+    )));
+    assert!(
+        ops.iter()
+            .filter(|item| item["readOnly"] == false)
+            .all(|v| {
+                v["params"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("operationId"))
+            })
+    );
     let (_, filtered) = w.send(&readonly, "", None).await;
     let visible = filtered["data"]["ops"].as_array().unwrap();
     assert!(
-        !visible.is_empty() && visible.len() < 53 && visible.iter().all(|op| op["readOnly"] == true)
+        !visible.is_empty()
+            && visible.len() < ops.len()
+            && visible.iter().all(|op| op["readOnly"] == true)
     );
     assert_eq!(w.send(&[], "/clients", None).await.0, 403);
     let (_, clients) = w.send(&w.owner(), "/clients", None).await;
@@ -278,7 +311,13 @@ async fn catalog_uses_real_principals_and_validates_before_replay() {
     assert_eq!(first["revision"], 1);
     assert_eq!(first["caller"], "external");
     let replay = w
-        .run(&client, "canvas.create", "first", json!({"canvasId":"c"}), 200)
+        .run(
+            &client,
+            "canvas.create",
+            "first",
+            json!({"canvasId":"c"}),
+            200,
+        )
         .await;
     assert_eq!(replay["replayed"], true);
     w.run(
@@ -289,10 +328,22 @@ async fn catalog_uses_real_principals_and_validates_before_replay() {
         409,
     )
     .await;
-    w.run(&readonly, "canvas.create", "first", json!({"canvasId":"c"}), 403)
-        .await;
-    w.run(&client, "canvas.get", "unwanted", json!({"canvasId":"c"}), 400)
-        .await;
+    w.run(
+        &readonly,
+        "canvas.create",
+        "first",
+        json!({"canvasId":"c"}),
+        403,
+    )
+    .await;
+    w.run(
+        &client,
+        "canvas.get",
+        "unwanted",
+        json!({"canvasId":"c"}),
+        400,
+    )
+    .await;
     let guide = w.run(&readonly, "agent.guide", "", json!({}), 200).await;
     assert_eq!(
         guide["result"]["contentHash"],
@@ -355,8 +406,13 @@ async fn concurrent_write_and_scoped_undo_keep_unrelated_manual_edits() {
     assert_eq!(writes["data"]["writes"].as_array().unwrap().len(), 1);
     assert!(!writes.to_string().contains("beforeDocument"));
     assert_eq!(writes["data"]["writes"][0]["revisionAfter"], 2);
+    let (_, foreign) = w.send(&other, "/external-writes?canvasId=c", None).await;
+    assert_eq!(foreign["data"]["writes"], json!([]));
     let undo = "/external-writes/add/undo";
-    assert_eq!(w.send(&other, undo, Some(json!({"canvasId":"c"}))).await.0, 403);
+    assert_eq!(
+        w.send(&other, undo, Some(json!({"canvasId":"c"}))).await.0,
+        403
+    );
     let result = w.send(&c, undo, Some(json!({"canvasId":"c"}))).await;
     assert_eq!(result.0, 200, "{}", result.1);
     assert_eq!(result.1["data"]["revision"], 4);
@@ -365,8 +421,14 @@ async fn concurrent_write_and_scoped_undo_keep_unrelated_manual_edits() {
     assert_eq!(doc["nodes"][0]["metadata"]["content"], "手改");
     assert_eq!(w.send(&c, undo, Some(json!({"canvasId":"c"}))).await.0, 409);
     assert_eq!(
-        w.run(&c, "canvas.external.write.list", "", json!({"canvasId":"c"}), 200)
-            .await["result"]["writes"][0]["undone"],
+        w.run(
+            &c,
+            "canvas.external.write.list",
+            "",
+            json!({"canvasId":"c"}),
+            200
+        )
+        .await["result"]["writes"][0]["undone"],
         true
     );
     w.run(
@@ -386,7 +448,11 @@ async fn concurrent_write_and_scoped_undo_keep_unrelated_manual_edits() {
     )
     .await;
     let error = w
-        .send(&c, "/external-writes/rename/undo", Some(json!({"canvasId":"c"})))
+        .send(
+            &c,
+            "/external-writes/rename/undo",
+            Some(json!({"canvasId":"c"})),
+        )
         .await;
     assert_eq!(error.0, 409);
     assert_eq!(error.1["reason"], "canvas_changed_since_write");

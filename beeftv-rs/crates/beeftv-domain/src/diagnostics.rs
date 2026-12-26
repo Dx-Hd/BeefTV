@@ -2,9 +2,17 @@
 //!
 //! 严格脱敏：仅输出计数、开关状态、版本与脱敏元信息，绝不包含 API 密钥或密文。
 
+mod bundle;
+pub use bundle::{Bundle, ExportRequest, SCHEMA_VERSION, collect};
+mod environment;
+mod files;
+mod probes;
+mod redaction;
+pub use environment::{Runtime, environment};
+pub use probes::{MediaProbe, StorageProbe, probe_media, probe_storage};
+
 use beeftv_core::AppError;
-use beeftv_db::{repo, Database, migration::MigrationReport};
-use beeftv_media::ffmpeg;
+use beeftv_db::{Database, migration::MigrationReport, repo_diagnostics};
 use beeftv_providers::plugin_runtime::PluginRegistry;
 use chrono::Utc;
 use serde::Serialize;
@@ -31,40 +39,39 @@ pub async fn build_diagnostics_report(
     user_id: &str,
     plugins: &PluginRegistry,
 ) -> Result<DiagnosticsReport, AppError> {
-    let schema = db.migration_report().await.map_err(AppError::internal)?;
-    let providers = repo::list_provider_settings(db.pool(), user_id)
-        .await
-        .map_err(AppError::internal)?;
-    let active_tasks = repo::list_tasks(db.pool(), user_id, None, true, 500)
-        .await
-        .map_err(AppError::internal)?;
-    let projects = repo::list_projects(db.pool(), user_id, 500)
-        .await
-        .map_err(AppError::internal)?;
-    let canvases = repo::list_canvas_projects(db.pool(), user_id, 500)
-        .await
-        .map_err(AppError::internal)?;
-    let resources = repo::list_resources(db.pool(), user_id, None, 500)
-        .await
-        .map_err(AppError::internal)?;
+    let (schema, totals, media) = tokio::join!(
+        db.migration_report(),
+        repo_diagnostics::totals(db.pool(), user_id),
+        probe_media()
+    );
+    let schema = schema.map_err(AppError::internal)?;
+    let totals = totals.map_err(AppError::internal)?;
+    let mask = redaction::Mask::new();
+    let builtins = PluginRegistry::with_builtins().list_manifests();
 
     Ok(DiagnosticsReport {
         generated_at: Utc::now().to_rfc3339(),
         runtime: "rust",
-        workspace_id: user_id.to_string(),
+        workspace_id: mask.id(user_id),
         schema,
-        ffmpeg_available: ffmpeg::resolve_ffmpeg().is_ok(),
-        ffprobe_available: ffmpeg::resolve_ffprobe().is_ok(),
+        ffmpeg_available: media.ffmpeg,
+        ffprobe_available: media.ffprobe,
         protocol_plugins: plugins
             .list_manifests()
             .into_iter()
-            .map(|m| m.id)
+            .map(|m| {
+                if builtins.iter().any(|b| b.id == m.id) {
+                    m.id
+                } else {
+                    mask.id(&m.id)
+                }
+            })
             .collect(),
-        provider_count: providers.len(),
-        active_task_count: active_tasks.len(),
-        project_count: projects.len(),
-        canvas_count: canvases.len(),
-        resource_count: resources.len(),
+        provider_count: totals.providers as usize,
+        active_task_count: totals.active as usize,
+        project_count: totals.projects as usize,
+        canvas_count: totals.canvases as usize,
+        resource_count: totals.resources as usize,
     })
 }
 
@@ -73,7 +80,7 @@ mod tests {
     use super::*;
     use crate::workflow::WorkflowService;
     use crate::{ArtCritiqueService, SkillService, TeamService};
-    use beeftv_db::repo::UpsertSkillInput;
+    use beeftv_db::repo::{self, UpsertSkillInput};
 
     #[tokio::test]
     async fn domain_services_and_diagnostics_roundtrip() {
@@ -120,16 +127,20 @@ mod tests {
         let team = TeamService::create(&db, &ws.id, "越界制作组".into(), 100)
             .await
             .unwrap();
-        let (updated_team, entry) =
-            TeamService::adjust_credits(&db, &ws.id, &team.id, beeftv_db::repo::TeamCreditChange {
+        let (updated_team, entry) = TeamService::adjust_credits(
+            &db,
+            &ws.id,
+            &team.id,
+            beeftv_db::repo::TeamCreditChange {
                 operation_id: "diagnostic-render",
                 actor_id: &ws.id,
                 delta: -30,
                 note: "渲染扣费",
                 expected_balance: Some(100),
-            })
-                .await
-                .unwrap();
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(updated_team.credit_balance, 70);
         assert_eq!(entry.amount, -30);
 
@@ -146,11 +157,14 @@ mod tests {
         .unwrap();
         assert_eq!(critique.score, 88);
 
-        let report =
-            build_diagnostics_report(&db, &ws.id, &PluginRegistry::with_builtins())
-                .await
-                .unwrap();
+        let report = build_diagnostics_report(&db, &ws.id, &PluginRegistry::with_builtins())
+            .await
+            .unwrap();
         assert_eq!(report.runtime, "rust");
-        assert!(report.protocol_plugins.contains(&"openai-images".to_string()));
+        assert!(
+            report
+                .protocol_plugins
+                .contains(&"openai-images".to_string())
+        );
     }
 }

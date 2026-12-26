@@ -269,6 +269,8 @@ pub(super) async fn insert_canvas(
     id: &str,
     document: &Value,
 ) -> Result<()> {
+    crate::repo_team_art::validate_nodes(None, &document["nodes"])
+        .map_err(|_| ProjectError::Conflict("请清除美术批改报告后再复制或导入画布"))?;
     let title = document["title"]
         .as_str()
         .filter(|s| !s.is_empty())

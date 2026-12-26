@@ -5,6 +5,7 @@ import { App } from "antd";
 
 mock.module("@/components/account-settings/account-settings-modal", () => ({ AccountSettingsModal: () => null }));
 mock.module("@/services/api/team-member", () => ({
+    changeTeamAccountPassword: async () => { throw new Error("unexpected password change in markup test"); },
     teamAccountMe: async () => { throw new Error("unexpected read in markup test"); },
     loginTeamAccount: async () => { throw new Error("unexpected login in markup test"); },
     registerTeamAccount: async () => { throw new Error("unexpected register in markup test"); },

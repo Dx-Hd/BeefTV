@@ -29,6 +29,7 @@ export type FeatureAvailability = {
     frontendModelsEnabled: boolean;
     pluginCenterEnabled: boolean;
     systemPluginsVisibleToUsers: boolean;
+    timelineTranscriptionEnabled?: boolean;
     configured?: boolean;
     updatedBy?: string;
     updatedAt?: string;
@@ -41,6 +42,7 @@ export const defaultFeatureAvailability: FeatureAvailability = {
     frontendModelsEnabled: false,
     pluginCenterEnabled: true,
     systemPluginsVisibleToUsers: true,
+    timelineTranscriptionEnabled: false,
 };
 
 type UserStore = {

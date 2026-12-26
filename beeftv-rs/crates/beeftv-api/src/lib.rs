@@ -3,6 +3,8 @@
 //! 所有接口挂载在 `/api` 前缀下，响应统一遵循 `{ code, data, msg, reason, details }` 信封。
 
 pub mod access;
+mod api_routes;
+use api_routes::ApiRoutes;
 mod account_credentials;
 mod assistant_access;
 mod routes_agent;
@@ -10,6 +12,7 @@ mod routes_assistant;
 mod routes_assistant_skills;
 mod routes_operations;
 mod routes_assets;
+mod routes_ark_private_assets;
 mod routes_creation;
 mod routes_ai_relay;
 mod routes_canvas_compat;
@@ -17,6 +20,12 @@ mod routes_canvas_workflows;
 mod routes_chunked_upload;
 mod routes_connection;
 mod routes_domain;
+mod routes_diagnostics;
+mod routes_features;
+mod routes_user_data;
+mod routes_team_art;
+mod routes_preferences;
+mod routes_skill_market;
 mod routes_skills;
 mod routes_folders;
 mod routes_plugins;
@@ -30,6 +39,7 @@ mod routes_providers;
 mod routes_r2_storage;
 mod routes_resources;
 mod routes_settings_compat;
+mod routes_status;
 mod routes_task_bind;
 mod routes_tasks;
 mod routes_timeline;
@@ -95,6 +105,8 @@ impl From<AppError> for ApiError {
 impl From<DbError> for ApiError {
     fn from(err: DbError) -> Self {
         match err {
+            DbError::CanvasTooLarge(_) => ApiError(AppError::new(413, err.to_string())
+                .with_reason(beeftv_core::ErrorReason::Custom("canvas_document_too_large".into()))),
             DbError::RevisionConflict { expected, actual } => ApiError(AppError::conflict(format!(
                 "内容版本已更新（期望 {expected}，当前 {actual}），请刷新后重试"
             ))),
@@ -122,12 +134,6 @@ impl IntoResponse for ApiError {
 }
 
 pub type ApiResult<T> = Result<Json<ApiEnvelope<T>>, ApiError>;
-
-#[derive(Serialize)]
-struct HealthPayload {
-    status: &'static str,
-    runtime: &'static str,
-}
 
 #[derive(Serialize)]
 struct SystemStatusPayload {
@@ -180,13 +186,6 @@ pub(crate) struct DeletedPayload {
 
 pub(crate) fn default_empty_json() -> String {
     "{}".to_string()
-}
-
-async fn health() -> ApiResult<HealthPayload> {
-    Ok(ok(HealthPayload {
-        status: "ok",
-        runtime: "rust",
-    }))
 }
 
 async fn system_status(State(state): State<AppState>) -> ApiResult<SystemStatusPayload> {
@@ -309,6 +308,7 @@ fn build_cors_layer() -> CorsLayer {
         .allow_origin(allow_origin)
         .allow_methods([
             Method::GET,
+            Method::HEAD,
             Method::POST,
             Method::PUT,
             Method::PATCH,
@@ -330,6 +330,11 @@ fn build_cors_layer() -> CorsLayer {
             header::HeaderName::from_static("x-beeftv-ui-session"),
             header::HeaderName::from_static("x-dxtv-account"),
             header::HeaderName::from_static("x-dxtv-personal-account"),
+        ])
+        .expose_headers([
+            header::CONTENT_DISPOSITION,
+            header::HeaderName::from_static("x-diagnostic-bundle-id"),
+            header::HeaderName::from_static("x-diagnostic-schema-version"),
         ])
         .allow_credentials(true)
 }
@@ -360,8 +365,8 @@ pub async fn build_application(state: AppState) -> Result<Router, AppError> {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let api_routes = Router::new()
-        .route("/health", get(health))
+    let api_routes = ApiRoutes::new()
+        .merge(routes_status::routes())
         .route("/system/status", get(system_status))
         .route("/workspace", get(get_workspace))
         .route(
@@ -375,6 +380,7 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(delete_canvas_project),
         )
         .merge(routes_assets::routes())
+        .merge(routes_ark_private_assets::routes())
         .merge(routes_creation::routes())
         .merge(routes_tasks::routes())
         .merge(routes_timeline::routes())
@@ -391,6 +397,12 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes_plugins::routes())
         .merge(routes_plugin_center::routes())
         .merge(routes_domain::routes())
+        .merge(routes_diagnostics::routes())
+        .merge(routes_features::routes())
+        .merge(routes_user_data::routes())
+        .merge(routes_team_art::routes())
+        .merge(routes_preferences::routes())
+        .merge(routes_skill_market::routes())
         .merge(routes_skills::routes())
         .merge(routes_connection::routes())
         .merge(routes_pricing::routes())
@@ -412,6 +424,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes_team_media::routes())
         .merge(routes_team_workspace::routes());
 
+    let (api_routes, _) = api_routes.finish(&state);
     let gateway = access::WorkspaceGateway::new(state, api_routes);
 
     Router::new()
@@ -420,5 +433,7 @@ pub fn build_router(state: AppState) -> Router {
             async move { gateway.dispatch(req).await }
         }))
         .layer(build_cors_layer())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|req: &axum::extract::Request| {
+            tracing::info_span!("api", method = %req.method())
+        }))
 }

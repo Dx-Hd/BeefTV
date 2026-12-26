@@ -16,7 +16,8 @@
 | 任务与结果交付 | Go `task/taskdelivery/taskbinding` | Tokio Worker 池 + `tokio::select!` 即时取消 + 远程媒体安全落盘/R2 卸载 + `task_text_delta` 持久回放 + `TaskOutcome` 投影 | `crates/beeftv-tasks` | 已加固 |
 | AI 助手与工具编排 | Bun + pi SDK (`agent-host/`) | 原生 Rust Durable 多轮工具编排（最多 6 步、`get_canvas_summary`/`list_*`/`get_task_status`/`list_skills`/`get_skill_instruction` 自动执行，`propose_*` 写操作强制进人工审批提案支持 `add_node`/`update_node`/`delete_node`/`create_task`、会话技能钉选注入 `/api/assistant/sessions/{id}/skills`） | `crates/beeftv-agent`, `crates/beeftv-ops` | 工具编排与技能上下文已验证 |
 | 1核1G VPS 部署套件 | Go cloud templates | `deploy/beeftv-rs.service`（`MemoryMax=512M`、`CANVAS_OFFICIAL_PLUGIN_DIR`）、`deploy/Caddyfile`、`deploy/nginx-beeftv-rs.conf`、`deploy/build-linux-bundle.sh`、`deploy/VPS_1C1G_GUIDE.md` | `deploy/` | 已就绪 |
-| 桌面宿主 / MCP / 发版 | Wails / Go MCP / `update-release` | 回环端口 CLI 原型（非 Tauri v2）、轻量 JSON-RPC MCP、SHA-256 发布清单 CLI | `apps/beeftv-desktop`, `crates/beeftv-mcp`, `apps/update-release` | 按需保留 |
+| 外部客户端 | Go MCP 与客户端授权 | 基于 stdio 的 JSON-RPC、远程工作区授权、按权限发现操作和业务接口、本地只读模式 | `crates/beeftv-mcp`、`crates/beeftv-api/src/routes_operations` | 手动配置 |
+| 桌面宿主与发版 | Wails、`update-release` | 回环端口 CLI 原型、SHA-256 发布清单 CLI | `apps/beeftv-desktop`、`apps/update-release` | 按需保留 |
 
 ## 2. 兼容红线与安全约束
 
@@ -27,7 +28,7 @@
 
 ## 3. 仍保留的边界
 
-- 管理员身份可以转移，原库仍由原账号使用。个人渠道不会自动发布到团队。团队模型由系统设置中的渠道、协议和积分费率共同决定。超分定价选项由 Go 和 Rust 共用 `backend/internal/topaz/modes.json`。目录、估算与流水核验可以独立使用，团队生成执行和超分执行仍须单独接入。
+- 管理员身份可以转移，原库仍由原账号使用。个人渠道不会自动发布到团队。团队模型由系统设置中的渠道、协议和积分费率共同决定。超分定价选项由 Go 和 Rust 共用 `backend/internal/topaz/modes.json`。团队生成、超分和美术评审均以服务端报价和计费回执为准，重复请求复用原单。
 - 官方连接使用固定来源的设备授权，任务执行和原单核对都校验受理时的连接。文本协议包括 Chat Completions、Responses、Claude 和 Gemini。上游取消由协议插件声明，未取得明确结果时保留未确认状态。
 
 - 启用账号认证时，首位管理员沿用原工作区，其他账号从独立个人工作区开始。升级前共享库中没有可靠归属的旧记录只在原工作区保留。全局渠道、对象存储、助手设置和积分分别授权。账号会话与团队成员会话分别签发，团队项目、素材、画布和工作流模板仍按所选团队隔离，查看者只读。

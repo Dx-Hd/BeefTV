@@ -7,7 +7,7 @@ use crate::{
     routes_team_workspace::{member_view, resolve_active_team_and_member},
 };
 use axum::{
-    Json, Router,
+    Json,
     extract::{
         OriginalUri, Path, Query, State,
         rejection::{JsonRejection, QueryRejection},
@@ -351,8 +351,8 @@ async fn resolve_cost(
     )))
 }
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
+pub(super) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/team/account/point-admin/teams", get(list_teams))
         .route("/team/account/point-admin/teams/{id}", get(team_detail))
         .route(

@@ -10,7 +10,6 @@ pub(crate) use plugins::{SkillSync, refresh_plugins, sync_plugins, validate_plug
 
 use crate::{ApiResult, AppState, ok};
 use axum::{
-    Router,
     extract::{Path, Query, State},
     http::Method,
     routing::{get, post},
@@ -21,13 +20,30 @@ use beeftv_db::{repo_skill_context::package, repo_skills as skills};
 use serde_json::{Value, json};
 
 use package::MAX_FILES;
+pub(crate) async fn market_archive(bytes: Vec<u8>) -> Result<skills::Files, AppError> {
+    tokio::task::spawn_blocking(move || {
+        let invalid = || AppError::conflict("市场技能包文件清单不符");
+        let files = zip::ZipArchive::new(std::io::Cursor::new(&bytes))
+            .map_err(|_| invalid())?
+            .file_names()
+            .filter(|n| !n.ends_with('/'))
+            .count();
+        let data = archive::unpack(bytes, "", None)?;
+        if files != data.len() {
+            return Err(invalid());
+        }
+        Ok(data)
+    })
+    .await
+    .map_err(AppError::internal)?
+}
 
 pub(crate) async fn seed(s: &AppState) -> Result<(), AppError> {
     skills::seed(&s.db, &s.workspace_id).await.map_err(error)
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/skills", get(list).post(write::create))
         .route(
             "/skills/install",

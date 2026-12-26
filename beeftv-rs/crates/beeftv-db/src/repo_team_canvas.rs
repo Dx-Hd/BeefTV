@@ -311,6 +311,14 @@ pub(crate) async fn save_canvas_tx(
             .fetch_optional(&mut *tx)
             .await?;
     check_revision(current, row.revision)?;
+    let document: serde_json::Value = serde_json::from_str(&row.payload_json)
+        .map_err(|_| DbError::Invalid("画布内容无效".into()))?;
+    if document["nodes"].as_array().is_some_and(|nodes| nodes.iter().any(|n| !n["metadata"]["artCritique"].is_null())) {
+        let previous: String = sqlx::query_scalar("SELECT payload_json FROM canvas_projects WHERE user_id=? AND id=?")
+            .bind(&row.user_id).bind(&row.id).fetch_one(&mut *tx).await?;
+        let prior = serde_json::from_str(&previous).map_err(|_| DbError::Conflict("原画布内容不可读".into()))?;
+        crate::repo_team_art::validate_nodes(Some(&prior), &document["nodes"])?;
+    }
     let now = Utc::now().to_rfc3339();
     if let Some(target) = project {
         if target == row.project_id {

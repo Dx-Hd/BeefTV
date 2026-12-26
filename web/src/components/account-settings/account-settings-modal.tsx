@@ -7,6 +7,8 @@ import { AppChangelogButton, APP_VERSION, formatAppVersionLabel } from "@/compon
 import { useBeefTVConnection } from "@/components/layout/beeftv-connection-provider";
 import { AppModal } from "@/components/ui/product/app-modal";
 import { useDesktopUpdate } from "@/hooks/use-desktop-update";
+import { personalAccountId } from "@/services/api/request";
+import { canViewDiagnostics, hasSystemConfigPermission, useTeamAccountSession } from "@/services/team-account-session";
 import { ModelDefaultGrid } from "@/pages/settings/model-default-grid";
 import { useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -26,6 +28,8 @@ export function AccountSettingsModal({ open, onClose }: { open: boolean; onClose
     const [active, setActive] = useState<Section>("account");
     const contentRef = useRef<HTMLElement>(null);
     const navigate = useNavigate();
+    const account = useTeamAccountSession();
+    const hosted = Boolean(personalAccountId());
     const config = useEffectiveConfig();
     const updateConfig = useConfigStore((state) => state.updateConfig);
     const theme = useThemeStore((state) => state.preference);
@@ -48,8 +52,10 @@ export function AccountSettingsModal({ open, onClose }: { open: boolean; onClose
                 {active === "account" ? <AccountBalancePane /> : null}
                 {active === "general" ? <>
                     <div className="account-setting-row"><h3>外观</h3><Segmented className="account-appearance-control" aria-label="外观模式" value={theme} options={[{ label: "浅色", value: "light" }, { label: "深色", value: "dark" }, { label: "跟随系统", value: "system" }]} onChange={(value) => setTheme(value)} /></div>
-                    <div className="account-setting-row"><div><h3>存储设置</h3><p>管理素材、缓存与本地存储位置</p></div><Button onClick={() => goTo("/settings?section=storage")}>打开</Button></div>
-                    <div className="account-setting-row"><div><h3>连接诊断</h3><p>检查模型渠道与请求记录</p></div><Button onClick={() => goTo("/settings?section=diagnostics")}>打开</Button></div>
+                    <div className="account-setting-row"><div><h3>存储设置</h3><p>{hosted ? "查看已用容量和单画布上限" : "管理素材、缓存与本地存储位置"}</p></div><Button onClick={() => goTo("/settings?section=storage")}>打开</Button></div>
+                    <div className="account-setting-row"><h3>提示词偏好</h3><Button aria-label="打开提示词偏好" onClick={() => goTo("/settings?section=prompts")}>打开</Button></div>
+                    {hosted && hasSystemConfigPermission(account, "agents") ? <div className="account-setting-row"><h3>外部工具连接</h3><Button aria-label="管理 MCP 客户端" onClick={() => goTo("/agents")}>管理</Button></div> : null}
+                    {canViewDiagnostics(account, hosted) ? <div className="account-setting-row"><div><h3>连接诊断</h3><p>检查模型渠道与请求记录</p></div><Button aria-label="打开连接诊断" onClick={() => goTo("/settings?section=diagnostics")}>打开</Button></div> : null}
                     <div className="account-setting-row"><div><h3>版本与更新日志</h3><p>{installedVersion ? `当前版本 ${installedVersion}，查看版本记录与第三方许可` : "查看版本记录与第三方许可"}</p></div><AppChangelogButton appearance="button" version={installedVersion} label="查看" /></div>
                 </> : null}
                 {active === "models" ? <>

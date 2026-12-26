@@ -9,6 +9,7 @@ mod usage;
 pub use history::{Correction, LedgerFilter, correct_grant, ledger};
 pub use schema::ensure_schema;
 pub use settlement::{CostFilter, generation_costs, resolve_generation};
+pub(crate) use settlement::{charge_fingerprint, finalize_art};
 pub use usage::{Availability, available, check_budget, member_usage, set_limit};
 
 use crate::{models::TeamPointEventRow, repo::MAX_POINTS};
@@ -124,6 +125,19 @@ impl Entry<'_> {
         }
         Ok(id)
     }
+}
+
+pub(crate) async fn reserve_art(
+    db: &mut SqliteConnection, team: &str, member: &str, charge: &str, points: i64,
+) -> Result<()> {
+    check_budget(db, team, member, points).await?;
+    change_balance(db, team, -points).await?;
+    Entry {
+        operation: &format!("generation-reserve:{charge}"),
+        kind: "reserve", actor: member, amount: -points, note: "",
+        member, charge, source: "", corrected: None,
+    }.record(db, team).await?;
+    Ok(())
 }
 
 #[derive(Serialize)]

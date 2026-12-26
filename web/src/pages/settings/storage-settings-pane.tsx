@@ -32,6 +32,8 @@ export function StorageSettingsPane() {
     const [savedCanvasLimit, setSavedCanvasLimit] = useState<number>(() => readLocalCanvasDocumentLimitMB());
     const [canvasLimitInput, setCanvasLimitInput] = useState<string>(() => String(readLocalCanvasDocumentLimitMB()));
     const [savingCanvasLimit, setSavingCanvasLimit] = useState(false);
+    const [readingCanvasLimit, setReadingCanvasLimit] = useState(true);
+    const [confirmedCanvasLimit, setConfirmedCanvasLimit] = useState(false);
     const [canvasLimitError, setCanvasLimitError] = useState("");
     const [autoDownloadGeneratedMedia, setAutoDownloadGeneratedMediaState] = useState<boolean>(() => getAutoDownloadGeneratedMedia());
     const [errorSummary, ...errorDetails] = error.split("\n\n");
@@ -42,6 +44,11 @@ export function StorageSettingsPane() {
             if (!active) return;
             setSavedCanvasLimit(limitMB);
             setCanvasLimitInput(String(limitMB));
+            setConfirmedCanvasLimit(true);
+        }).catch(() => {
+            if (active) setCanvasLimitError("未能读取服务端设置，输入框显示上次缓存或默认值");
+        }).finally(() => {
+            if (active) setReadingCanvasLimit(false);
         });
         if (hasNativeStorage) {
             void binding
@@ -59,6 +66,7 @@ export function StorageSettingsPane() {
     }, [binding, hasNativeStorage]);
 
     const applyCanvasLimit = async (rawValue: string) => {
+        if (savingCanvasLimit || readingCanvasLimit) return;
         const trimmed = rawValue.trim();
         const parsed = trimmed === "" ? Number.NaN : Number(trimmed);
         if (!Number.isInteger(parsed) || parsed < 0) {
@@ -72,6 +80,7 @@ export function StorageSettingsPane() {
         try {
             const next = await updateCanvasDocumentLimitMB(parsed);
             setSavedCanvasLimit(next);
+            setConfirmedCanvasLimit(true);
             setCanvasLimitInput(String(next));
             message.success(next === 0 ? "已设为不限制单画布容量" : `单画布容量上限已设为 ${next} MB`);
         } catch (err) {
@@ -194,7 +203,7 @@ export function StorageSettingsPane() {
                     </div>
                 </div>
                 <p className="text-sm leading-6 text-foreground/60">
-                    当前生效上限：{savedCanvasLimit === 0 ? "不限制" : `${savedCanvasLimit} MB`}（默认 {DEFAULT_CANVAS_DOCUMENT_LIMIT_MB} MB，填 0 表示不限制）。长剧多集或大图资产项目可按需自由调大，无需删节点腾空间。
+                    {readingCanvasLimit ? "正在读取上限" : confirmedCanvasLimit ? `当前上限为${savedCanvasLimit === 0 ? "不限制" : `${savedCanvasLimit} MB`}` : "服务端上限尚未确认"}（默认 {DEFAULT_CANVAS_DOCUMENT_LIMIT_MB} MB，填 0 表示不限制）。
                 </p>
                 <div className="storage-canvas-limit-field">
                     <label className="text-sm" htmlFor={canvasLimitId}>单画布容量上限（MB）</label>
@@ -206,12 +215,12 @@ export function StorageSettingsPane() {
                             value={canvasLimitInput}
                             onChange={(event) => setCanvasLimitInput(event.target.value)}
                             placeholder={`${DEFAULT_CANVAS_DOCUMENT_LIMIT_MB}（填 0 表示不限制）`}
-                            disabled={savingCanvasLimit}
+                            disabled={savingCanvasLimit || readingCanvasLimit}
                         />
-                        <Button type="primary" loading={savingCanvasLimit} onClick={() => void applyCanvasLimit(canvasLimitInput)}>
+                        <Button type="primary" disabled={readingCanvasLimit} loading={savingCanvasLimit} onClick={() => void applyCanvasLimit(canvasLimitInput)}>
                             保存容量设置
                         </Button>
-                        <Button disabled={savingCanvasLimit} onClick={() => void applyCanvasLimit("0")}>
+                        <Button disabled={savingCanvasLimit || readingCanvasLimit} onClick={() => void applyCanvasLimit("0")}>
                             不限制
                         </Button>
                     </div>

@@ -3,7 +3,7 @@ mod media;
 mod projection;
 
 use super::{
-    ApiError, ApiResult, AppError, AppState, DefaultBodyLimit, HeaderMap, Json, Path, Router,
+    ApiError, ApiResult, AppError, AppState, DefaultBodyLimit, HeaderMap, Json, Path,
     State, Value, get, json, ok, team_scope,
 };
 use crate::routes_team_workspace::resolve_active_team_and_member;
@@ -11,8 +11,8 @@ use axum::body::Bytes;
 use beeftv_db::repo_team_projects::{archive as db, drawings};
 use sha2::{Digest, Sha256};
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
+pub(super) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/team/canvases/{id}/drawings/{drawing}",
             get(read_drawing)

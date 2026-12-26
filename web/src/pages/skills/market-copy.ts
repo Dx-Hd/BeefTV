@@ -62,21 +62,13 @@ export function isPublicMarketSkillInstalled(
     item: Pick<PublicMarketSkill, "source" | "skillId" | "name">,
     skills: Array<Pick<Skill, "skillName" | "sourceType" | "sourceUrl" | "sourceSubdir" | "isAdded">>,
 ): boolean {
+    if (!item.source || !item.skillId) return false;
     const repoUrl = `https://github.com/${item.source}`.toLowerCase();
-    return skills.some((skill) => {
-        if (skill.sourceType === "builtin" && !skill.isAdded) return false;
-        if (
-            skill.sourceType === "github" &&
-            skill.sourceUrl?.toLowerCase() === repoUrl &&
-            (skill.sourceSubdir === item.skillId ||
-                Boolean(skill.sourceSubdir?.endsWith(`/${item.skillId}`)) ||
-                skill.skillName === item.name ||
-                skill.skillName === item.skillId)
-        ) {
-            return true;
-        }
-        return skill.skillName === item.name || skill.skillName === item.skillId;
-    });
+    return skills.some(skill =>
+        skill.sourceType === "github" &&
+        skill.sourceUrl?.toLowerCase() === repoUrl &&
+        (skill.sourceSubdir === item.skillId || Boolean(skill.sourceSubdir?.endsWith(`/${item.skillId}`))),
+    );
 }
 
 export function needsPublicationTargetCorrection(plan: Pick<PublishPlan, "submissionId" | "publicationTarget" | "marketSkillId" | "skillId" | "metadata">) {

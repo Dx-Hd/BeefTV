@@ -1,4 +1,5 @@
 import { http } from "@/services/api/request";
+import { launchWalletPage } from "@/services/wallet-window";
 
 let connectionEpoch = 0;
 export function getBeefTVConnectionEpoch() {
@@ -107,11 +108,12 @@ export function getBeefTVConnection(signal?: AbortSignal, options?: { refresh?: 
 }
 
 export function getBeefTVTopUpInfo(signal?: AbortSignal) {
-    return http.get<BeefTVTopUpInfo>("/beeftv/connection/topup/info", { signal });
+    return http.get<BeefTVTopUpInfo>("/beeftv/connection/topup/info", { signal, timeout: 18_000 });
 }
 
 export function startBeefTVTopUpCheckout(payload: BeefTVTopUpCheckoutRequest, signal?: AbortSignal) {
-    return http.post<BeefTVTopUpCheckoutResult>("/beeftv/connection/topup/checkout", payload, { signal, timeout: 25_000 });
+    return launchWalletPage(false, () =>
+        http.post<BeefTVTopUpCheckoutResult & { launchUrl?: string }>("/beeftv/connection/topup/checkout", payload, { signal, timeout: 25_000 }));
 }
 
 export function reconcileBeefTVTopUp(tradeNo: string, signal?: AbortSignal) {
@@ -135,7 +137,8 @@ export function disconnectBeefTVConnection(signal?: AbortSignal) {
 }
 
 export function openBeefTVWallet(signal?: AbortSignal) {
-    return http.post<{ opened: boolean }>("/beeftv/connection/open-wallet", {}, { signal });
+    return launchWalletPage(true, () =>
+        http.post<{ opened: boolean; launchUrl?: string }>("/beeftv/connection/open-wallet", {}, { signal }));
 }
 
 export function isBeefTVAuthenticated(summary: BeefTVConnectionSummary | null | undefined) {

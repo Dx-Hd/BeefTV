@@ -9,7 +9,7 @@
 
 use crate::{ApiError, ApiResult, AppState, ok};
 use axum::{
-    Json, Router,
+    Json,
     body::Bytes,
     extract::{Path, Query, State},
     http::HeaderMap,
@@ -456,8 +456,8 @@ async fn update_assistant_settings(
     Ok(ok(val))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/assistant/ui-session",
             post(crate::assistant_access::issue),

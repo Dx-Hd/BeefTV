@@ -12,7 +12,7 @@
 
 use crate::{ApiError, ApiResult, AppState, ok, routes_team_workspace::team_scope};
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{FromRequestParts, Path, Query, State},
     http::{Method, request::Parts},
     routing::{get, post},
@@ -634,8 +634,8 @@ async fn select_workflow_image(
     Err(AppError::conflict("工作流状态已变化，请重新核对").into())
 }
 
-fn template_routes() -> Router<AppState> {
-    Router::new()
+fn template_routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/canvas-workflow-operations", get(list_operations))
         .route(
             "/canvas-workflows",
@@ -651,7 +651,7 @@ fn template_routes() -> Router<AppState> {
         .route("/canvas-workflows/{id}/editor", get(get_workflow_editor))
 }
 
-pub fn routes() -> Router<AppState> {
+pub(crate) fn routes() -> crate::ApiRoutes {
     // 团队仅开放模板编辑。运行仍走单独的计费和权限流程。
     template_routes()
         .nest("/team", template_routes().layer(Extension(TeamTemplate)))

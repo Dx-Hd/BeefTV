@@ -12,6 +12,7 @@ import { PromptCodeEditor } from "@/components/prompt/prompt-code-editor";
 import {
     listUserPromptPreferences,
     resetUserPromptCustomization,
+    setPromptTemplateHidden,
     updateUserPromptCustomization,
     type UserPromptCustomization,
     type UserPromptPreference,
@@ -29,6 +30,7 @@ export function PromptPreferencesPane() {
     const { message, modal } = App.useApp();
     const [preferences, setPreferences] = useState<UserPromptPreference[]>([]);
     const [selectedOperation, setSelectedOperation] = useState("");
+    const [showHidden, setShowHidden] = useState(false);
     const [mode, setMode] = useState<CustomizationMode>("inherit");
     const [appendContent, setAppendContent] = useState("");
     const [rewriteContent, setRewriteContent] = useState("");
@@ -47,7 +49,9 @@ export function PromptPreferencesPane() {
             const result = await listUserPromptPreferences();
             if (reqId !== requestIdRef.current) return;
             setPreferences(result.preferences);
-            setSelectedOperation((current) => preferredOperation || current || result.preferences[0]?.definition.operation || "");
+            const visible = result.preferences.find((item) => !item.hidden);
+            if (!visible) setShowHidden(true);
+            setSelectedOperation((current) => preferredOperation || current || (visible || result.preferences[0])?.definition.operation || "");
         } catch (error) {
             if (reqId !== requestIdRef.current) return;
             const msg = error instanceof Error ? error.message : "读取提示词偏好失败";
@@ -60,7 +64,10 @@ export function PromptPreferencesPane() {
         }
     };
 
-    useEffect(() => { void reload(); }, []);
+    useEffect(() => {
+        void reload();
+        return () => { requestIdRef.current += 1; };
+    }, []);
 
     const selected = useMemo(() => preferences.find((item) => item.definition.operation === selectedOperation), [preferences, selectedOperation]);
     const savedMode = selected?.customization?.mode || "inherit";
@@ -95,7 +102,7 @@ export function PromptPreferencesPane() {
     }, [dirty]);
 
     const selectOperation = (operation: string) => {
-        if (operation === selectedOperation) return;
+        if (saving || operation === selectedOperation) return;
         if (!dirty) {
             setSelectedOperation(operation);
             return;
@@ -111,7 +118,7 @@ export function PromptPreferencesPane() {
     };
 
     const save = async () => {
-        if (!selected) return;
+        if (!selected || pendingWrites.current) return;
         const content = mode === "append" ? appendContent : mode === "rewrite" ? rewriteContent : "";
         if (mode !== "inherit" && !content.trim()) {
             message.warning("请填写个人提示词内容");
@@ -120,7 +127,7 @@ export function PromptPreferencesPane() {
         pendingWrites.current += 1;
         setSaving(true);
         try {
-            await updateUserPromptCustomization(selected.definition.operation, { mode, content });
+            await updateUserPromptCustomization(selected.definition.operation, { mode, content, baseTemplateId: selected.template?.id });
             await reload(selected.definition.operation);
             message.success("提示词偏好已保存");
         } catch (error) {
@@ -128,6 +135,27 @@ export function PromptPreferencesPane() {
         } finally {
             pendingWrites.current -= 1;
             setSaving(pendingWrites.current > 0);
+        }
+    };
+
+    const toggleHidden = async () => {
+        if (!selected || dirty || pendingWrites.current) return;
+        const hidden = !selected.hidden;
+        pendingWrites.current += 1;
+        setSaving(true);
+        try {
+            const result = await setPromptTemplateHidden(selectedOperation, hidden);
+            if (result.hidden !== hidden) throw new Error("当前后端不支持修改模板可见性");
+            const next = preferences.map((item) => item === selected ? { ...item, hidden } : item);
+            setPreferences(next);
+            const other = next.find((item) => !item.hidden);
+            if (!other) setShowHidden(true);
+            else if (hidden && !showHidden) setSelectedOperation(other.definition.operation);
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "模板显示设置未保存");
+        } finally {
+            pendingWrites.current -= 1;
+            setSaving(false);
         }
     };
 
@@ -177,20 +205,26 @@ export function PromptPreferencesPane() {
                     <div className="min-w-0 flex-1">
                          <label className="mb-2 block text-xs font-medium text-foreground/55">提示词模板</label>
                         <Select
-                             ariaLabel="提示词模板"
+                            ariaLabel="提示词模板"
+                            disabled={saving}
                             className="w-full max-w-md"
                             value={selectedOperation}
                             onChange={selectOperation}
-                            options={preferences.map((item) => ({
+                            options={preferences.filter((item) => showHidden || !item.hidden).map((item) => ({
                                 value: item.definition.operation,
-                                label: `${item.definition.category} · ${item.definition.label}${item.customization && item.customization.mode !== "inherit" ? " · 已定制" : ""}`,
+                                label: `${item.definition.category} · ${item.definition.label}${item.customization && item.customization.mode !== "inherit" ? " · 已定制" : ""}${item.hidden ? " · 已隐藏" : ""}`,
                             }))}
                         />
                     </div>
-                    <div className="flex shrink-0 flex-wrap gap-2">
+                    <div className="flex flex-wrap gap-2">
+                        {typeof selected.hidden === "boolean" ? <Button disabled={dirty || saving} onClick={() => void toggleHidden()}>{selected.hidden ? "取消隐藏" : "隐藏模板"}</Button> : null}
+                        {preferences.some((item) => item.hidden) ? <Button aria-pressed={showHidden} disabled={dirty || saving || preferences.every((item) => item.hidden)} onClick={() => {
+                            if (showHidden && selected.hidden) setSelectedOperation(preferences.find((item) => !item.hidden)!.definition.operation);
+                            setShowHidden(!showHidden);
+                        }}>{showHidden ? "仅显示可见" : "显示已隐藏"}</Button> : null}
                         <Button icon={<Undo2 className="size-4" />} disabled={!dirty || saving} onClick={() => restoreDraft()}>撤销修改</Button>
                         <Button icon={<RotateCcw className="size-4" />} disabled={!selected.customization || saving} onClick={reset}>恢复平台</Button>
-                        <Button type="primary" icon={<Save className="size-4" />} loading={saving} disabled={!dirty} onClick={() => void save()}>保存更改</Button>
+                        <Button type="primary" icon={<Save className="size-4" />} loading={saving} disabled={!dirty || !selected.template} onClick={() => void save()}>保存更改</Button>
                     </div>
                 </div>
 
@@ -204,7 +238,7 @@ export function PromptPreferencesPane() {
                         </div>
                         <p className="mt-1 text-xs leading-5 text-foreground/55">{selected.definition.description}</p>
                     </div>
-<SegmentedControl value={mode} options={modeOptions} onChange={(value) => setMode(value as CustomizationMode)} />
+                    <SegmentedControl value={mode} options={modeOptions} onChange={(value) => { if (!saving) setMode(value as CustomizationMode); }} />
                 </div>
             </header>
 
@@ -221,6 +255,7 @@ export function PromptPreferencesPane() {
                     {mode === "append" ? (
                         <Input.TextArea
                             className="min-h-96 resize-none"
+                            disabled={saving}
                             value={appendContent}
                             maxLength={12000}
                             showCount
@@ -231,7 +266,7 @@ export function PromptPreferencesPane() {
                         <div className="min-h-96 flex-1 overflow-hidden rounded-md bg-surface-active">
                             <PromptCodeEditor
                                 value={mode === "inherit" ? templateContent : rewriteContent}
-                                readOnly={mode === "inherit"}
+                                readOnly={mode === "inherit" || saving}
                                 ariaLabel={mode === "inherit" ? "平台提示词模板" : "个人提示词改写"}
                                 onChange={mode === "rewrite" ? setRewriteContent : undefined}
                             />

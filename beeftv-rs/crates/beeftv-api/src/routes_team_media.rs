@@ -6,7 +6,7 @@ use crate::{
     routes_team_workspace::team_scope,
 };
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, Multipart, Path, State},
     http::{HeaderMap, HeaderValue, header},
     response::Response,
@@ -321,8 +321,8 @@ async fn edit_asset(
     Ok(ok(asset_view(&payload)?))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/team/resources",
             get(list_media)

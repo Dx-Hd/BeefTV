@@ -1,8 +1,6 @@
 //! 个人助手技能的 UI 入口与统一操作。模型或外部客户端不能自己确认脚本。
-mod market;
 use crate::{ApiResult, AppState, assistant_access::require_ui, ok};
 use axum::{
-    Router,
     body::to_bytes,
     extract::{Path, Query, Request, State},
     http::HeaderMap,
@@ -154,8 +152,8 @@ async fn reject(
     decision(s, turn, id, read(req).await?, true).await
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/assistant/canvases/{canvas}/skill-context",
             get(current).post(change),
@@ -216,16 +214,16 @@ pub(crate) async fn operation(
         )
         .await
         .map_err(error),
-        "skill.publish.status" => publication::status(
-            db,
-            user,
-            params["canvasId"].as_str().ok_or_else(invalid)?,
-            params["planId"].as_str().ok_or_else(invalid)?,
-        )
-        .await
-        .map_err(error),
+        "skill.publish.status" => {
+            crate::routes_skill_market::status(
+                s,
+                params["canvasId"].as_str().ok_or_else(invalid)?,
+                params["planId"].as_str().ok_or_else(invalid)?,
+            )
+            .await
+        }
         "skill.market.search" | "skill.market.get" | "skill.market.file" => {
-            market::operation(op, params).await
+            crate::routes_skill_market::operation(s, op, params).await
         }
         _ => Err(AppError::not_found("未知技能操作")),
     }

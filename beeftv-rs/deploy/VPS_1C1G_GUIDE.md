@@ -132,6 +132,20 @@ GitHub Actions 的 Linux 发布包附带 `tools/beeftv-schema-migrate`。它只�
 
 从隔离的工作副本启动两次，核对管理员接口 `/api/system/status`、团队权限、项目、分镜、画布、资源及账务。核实 `schema.holds` 中的历史未完成项和原上游回执，避免重复生成或重复扣费。启用新服务前保留旧目录及启动配置。需要退回时先停止新服务，单独备份切换后的新增写入，再用旧版本与其配套的完整备份恢复。
 
+### 托管服务验收与可选渠道
+
+先用 `/api/health/live`、`/api/health/startup` 和 `/api/health/ready` 分别核对进程、启动和就绪。比对 `/api/system/version` 的 `build.commit` 和构建提交。登录、素材、任务与授权仍应在独立工作区验收，避免向正式库写入测试任务。站点的 Rust 接口说明由 `/api/openapi.yaml` 提供。
+
+方舟私有素材同步默认关闭。在托管站点启用前，配置 `CANVAS_PUBLIC_BASE_URL` 为方舟可访问的本站 HTTPS 根地址，包含实际对外端口，不附带 `/api`。最高管理员再通过 `/api/settings/ark-private-assets` 配置渠道。素材取件票据限定对象和有效期，不应把请求查询串记入代理访问日志。已绑定的私桶对象可使用临时签名地址。
+
+技能市场可通过 `BEEFTV_SKILLHUB_URL` 设置受信任的 HTTPS 服务。包内容和文件摘要在安装时检查。如需强制验签，配置 `BEEFTV_SKILLHUB_TRUSTED_KEYS` 的密钥 ID 到公钥的 JSON 映射并设置 `BEEFTV_SKILLHUB_REQUIRE_SIGNATURE=true`。签名或密钥无效时拒绝安装。
+
+### 外部 MCP 手动接入
+
+将发行包内的 `tools/beeftv-mcp` 放在运行外部工具的 Linux x86_64 电脑上，Windows 使用对应的 `beeftv-mcp.exe`。让工具能从 PATH 找到程序。网站的 MCP 页面需具备相应权限，先选择只读，生成后将一次性配置合并到客户端的私有设置。令牌使用 `BEEFTV_CLIENT_TOKEN` 环境变量传递，避免放入命令行、仓库或日志。重新启动外部工具并检查最近访问时间。读写权限允许调用生成工具，可能产生渠道费用。断开连接后同时删除该工具保存的旧配置。
+
+程序用 `--api-base` 和 `--client-id` 指定托管服务和登记标识。默认通过 `business.list` 和 `business.call` 按需发现和使用业务接口。`--read-only` 可进一步收紧权限。`--data-dir` 是独立的本地只读模式，不与远程参数混用。外部工具不需要访问 VPS 工作区文件或服务器登录凭据。
+
 ### 插件与技能联网
 
 技能的 GitHub 安装使用 `api.github.com` 和 `codeload.github.com`。只对勾选了自动更新的技能每 6 小时尝试一次同步。插件更新由管理员确认。可在服务端通过 `CANVAS_PLUGIN_NPM_REGISTRY`、`CANVAS_PLUGIN_CURATED_URL` 指定可信 HTTPS 插件源和精选目录。隔离验收使用的 `CANVAS_GITHUB_SKILL_TEST_SERVER` 仅允许 HTTP 回环地址，正常部署留空。托管服务不接受本机目录安装，不运行 npm 生命周期脚本或第三方 Node 供应商模块。

@@ -1,7 +1,7 @@
 //! 个人项目及章节工作区。基础信息与列表按需读取，完整制作记录由仓储聚合。
 use crate::{ApiResult, AppState, ok, routes_tasks};
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, Path, Query, State},
     routing::{delete, get, patch, post},
 };
@@ -271,8 +271,8 @@ async fn receipts(
     .await?))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/projects", get(list).post(create))
         .route(
             "/projects/{id}",

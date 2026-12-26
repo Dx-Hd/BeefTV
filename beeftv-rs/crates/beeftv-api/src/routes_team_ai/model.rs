@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{ApiError, ApiResult, AppState, ok, team_generation as tasks};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
@@ -466,8 +466,8 @@ async fn release(
     ))
 }
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
+pub(super) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/turns/{turn}/model/calls", get(calls))
         .route("/turns/{turn}/model/quote", post(proposal))
         .route(

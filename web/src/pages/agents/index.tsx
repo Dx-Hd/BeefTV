@@ -8,19 +8,23 @@ import { EmptyState } from "@/components/ui/product/empty-state";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { isNativeDesktopRuntime } from "@/lib/runtime-mode";
 import { connectAgentIntegration, disconnectAgentIntegration, listAgentClients, revokeAgentClient, type AgentClientKind, type AgentIntegration, type AgentIntegrationKind } from "@/services/api/agent-clients";
-import { ApiError } from "@/services/api/request";
+import { ApiError, personalAccountId } from "@/services/api/request";
 import { hasSystemConfigPermission, useTeamAccountSession } from "@/services/team-account-session";
 
-import { agentClientDisplayLabel, agentClientKindLabel, agentClientKinds, agentClientLastUsedLabel, agentClientModeLabel, agentIntegrationAction, agentIntegrationHint, agentIntegrationStatusLabel } from "./agent-client-presentation";
+import { agentClientDisplayLabel, agentClientKindLabel, agentClientKinds, agentClientLastUsedLabel, agentClientModeLabel, agentClientVerified, agentIntegrationAction, agentIntegrationHint, agentIntegrationStatusLabel } from "./agent-client-presentation";
 import { AgentConnectPanel } from "./agent-connect-panel";
 
-const AGENT_CLIENTS_QUERY_KEY = ["agent-clients"] as const;
-
 export default function AgentsPage() {
-    const { message } = App.useApp();
-    const copyText = useCopyText();
     const account = useTeamAccountSession();
     const accessDenied = Boolean(account?.user && !hasSystemConfigPermission(account, "agents"));
+    const scope = account?.user.id || personalAccountId() || "local";
+    // 切换账号时销毁仅显示一次的凭据，查询也按账号分区。
+    return <AgentsSettings key={scope} scope={scope} accessDenied={accessDenied} />;
+}
+
+function AgentsSettings({ scope, accessDenied }: { scope: string; accessDenied: boolean }) {
+    const { message } = App.useApp();
+    const copyText = useCopyText();
     const [connecting, setConnecting] = useState<AgentClientKind | null>(null);
     const [managing, setManaging] = useState<AgentClientKind | null>(null);
     const [setupBusy, setSetupBusy] = useState(false);
@@ -28,7 +32,7 @@ export default function AgentsPage() {
     const [integrationBusy, setIntegrationBusy] = useState<AgentIntegrationKind | null>(null);
 
     const clientsQuery = useQuery({
-        queryKey: AGENT_CLIENTS_QUERY_KEY,
+        queryKey: ["agent-clients", scope],
         queryFn: ({ signal }) => listAgentClients(signal),
         enabled: !accessDenied,
         retry: false,
@@ -39,8 +43,11 @@ export default function AgentsPage() {
     const unsupported = clientsQuery.error instanceof ApiError && clientsQuery.error.status === 404;
     const clients = clientsQuery.data?.clients || [];
     const cli = clientsQuery.data?.cli;
+    const hosted = cli?.requiresLocalInstall === true;
+    const verifiedIds = clientsQuery.error ? [] : clients.filter(agentClientVerified).map(client => client.id);
+    const canConnect = Boolean(cli?.available && !clientsQuery.error && !setupBusy && !revoking);
     // 一键接入只在本机桌面版出现；Web/服务端只保留手动配置。
-    const integrations = isNativeDesktopRuntime() ? clientsQuery.data?.integrations : undefined;
+    const integrations = !hosted && isNativeDesktopRuntime() ? clientsQuery.data?.integrations : undefined;
 
     const disconnect = async (id: string) => {
         setRevoking(id);
@@ -92,6 +99,11 @@ export default function AgentsPage() {
                 <EmptyState icon={Plug} title="当前版本还不支持" description="更新到新版本后就能在这里连接 Codex、Claude Code 和 Cursor。" />
             ) : (
                 <div className="agents-settings mt-4 pb-6">
+                    {hosted && cli?.available ? (
+                        <p className="mb-4 text-sm">
+                            请在运行外部工具的电脑上单独下载 <code>beeftv-mcp</code>，将程序所在目录加入 PATH，再手动添加连接配置。
+                        </p>
+                    ) : null}
                     {clientsQuery.isPending ? <p className="text-xs text-foreground/55">正在读取…</p> : null}
                     {clientsQuery.error ? (
                         <div role="alert" className="mb-4 text-sm">
@@ -114,7 +126,7 @@ export default function AgentsPage() {
                                 ? agentIntegrationStatusLabel(integration)
                                 : clientsQuery.isPending || clientsQuery.error
                                   ? "状态未知"
-                                  : registered.some((client) => client.lastUsedAt)
+                                  : registered.some(agentClientVerified)
                                     ? "已验证连接"
                                     : registered.length
                                       ? "等待连接"
@@ -152,7 +164,7 @@ export default function AgentsPage() {
                                             ) : (
                                                 <Button
                                                     aria-expanded={expanded}
-                                                    disabled={setupBusy || !cli?.available || clientsQuery.isPending || Boolean(clientsQuery.error)}
+                                                    disabled={setupBusy || (!expanded && !manualClients.length && !canConnect)}
                                                     onClick={() => {
                                                         if (expanded) {
                                                             setConnecting(null);
@@ -176,7 +188,7 @@ export default function AgentsPage() {
                                                     <div className="agent-registration-info">
                                                         <p className="text-sm font-medium break-words">{agentClientDisplayLabel(client)}</p>
                                                         <p className="text-xs text-foreground/55">
-                                                            {agentClientModeLabel(client.mode)} · 最近使用：{agentClientLastUsedLabel(client.lastUsedAt)}
+                                                            {agentClientModeLabel(client.mode, hosted)} · 最近使用：{agentClientLastUsedLabel(agentClientVerified(client) ? client.lastUsedAt : null)}
                                                         </p>
                                                     </div>
                                                     <Popconfirm
@@ -187,12 +199,13 @@ export default function AgentsPage() {
                                                         okButtonProps={{ danger: true }}
                                                         onConfirm={() => void disconnect(client.id)}
                                                     >
-                                                        <Button loading={revoking === client.id}>断开</Button>
+                                                        <Button disabled={Boolean(revoking || setupBusy || clientsQuery.error)} loading={revoking === client.id}>断开</Button>
                                                     </Popconfirm>
                                                 </div>
                                             ))}
                                             <Button
                                                 className="agent-add-connection mt-3"
+                                                disabled={!canConnect}
                                                 onClick={() => {
                                                     setManaging(null);
                                                     setConnecting(kind);
@@ -204,11 +217,12 @@ export default function AgentsPage() {
                                     ) : null}
                                     {connecting === kind ? (
                                         <AgentConnectPanel
-                                            key={kind}
+                                            key={`${kind}:${hosted}`}
                                             kind={kind}
+                                            hosted={hosted}
                                             onClose={() => setConnecting(null)}
                                             onConfigured={() => void clientsQuery.refetch()}
-                                            verifiedClientIds={clients.filter((client) => client.lastUsedAt).map((client) => client.id)}
+                                            verifiedClientIds={verifiedIds}
                                             onBusyChange={setSetupBusy}
                                         />
                                     ) : null}
@@ -218,10 +232,10 @@ export default function AgentsPage() {
                     </div>
                     {cli && !cli.available ? (
                         <p role="alert" className="mt-4 text-sm text-foreground/60">
-                            安装文件不完整，无法连接外部工具。请重新下载并完整解压 BeefTV。
+                            {hosted ? "当前服务暂不支持新建 MCP 连接。" : "安装文件不完整，无法连接外部工具。请重新下载并完整解压 BeefTV。"}
                         </p>
                     ) : null}
-                    {cli?.available ? (
+                    {cli?.available && cli.installCommand && !hosted ? (
                         <details className="agent-cli-details">
                             <summary>命令行工具</summary>
                             <div className="mt-3 flex flex-wrap items-center justify-between gap-3">

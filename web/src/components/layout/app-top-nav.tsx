@@ -4,6 +4,7 @@ import { PanelLeftOpen } from "lucide-react";
 
 import { ModelSetupGuide } from "@/components/layout/model-setup-guide";
 import { WorkspaceSidebarNav } from "@/components/layout/workspace-sidebar-nav";
+import { WorkspaceSidebarStorageMeter } from "@/components/layout/workspace-sidebar-storage-meter";
 import { readWorkspaceSidebarCollapsed, writeWorkspaceSidebarCollapsed } from "@/components/layout/workspace-sidebar-state";
 import { useDesktopUpdateBootstrap } from "@/hooks/use-desktop-update";
 import { cn } from "@/lib/utils";
@@ -94,16 +95,19 @@ export function AppWorkspaceShell({ children }: { children: ReactNode }) {
                                 desktopSidebarCollapsed && "is-collapsed",
                             )}
                         >
-                            <WorkspaceSidebarNav
-                                collapsed={desktopSidebarCollapsed}
-                                onNavigate={handleNavClick}
-                                onOpenSearch={() => setPaletteOpen(true)}
-                                onExpand={expandDesktopSidebar}
-                                onCollapse={() => {
-                                    setMobileSidebarExpanded(false);
-                                    collapseDesktopSidebar();
-                                }}
-                            />
+                            <div className="min-h-0 flex-1">
+                                <WorkspaceSidebarNav
+                                    collapsed={desktopSidebarCollapsed}
+                                    onNavigate={handleNavClick}
+                                    onOpenSearch={() => setPaletteOpen(true)}
+                                    onExpand={expandDesktopSidebar}
+                                    onCollapse={() => {
+                                        setMobileSidebarExpanded(false);
+                                        collapseDesktopSidebar();
+                                    }}
+                                />
+                            </div>
+                            <WorkspaceSidebarStorageMeter collapsed={desktopSidebarCollapsed} />
                         </aside>
                     ) : null}
 

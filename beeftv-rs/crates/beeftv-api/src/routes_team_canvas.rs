@@ -6,7 +6,7 @@ use crate::{
     routes_team_workspace::{team_admin_scope, team_scope},
 };
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::HeaderMap,
     routing::{get, patch, post, put},
@@ -261,6 +261,7 @@ async fn create_canvas(
     let title = take_title(&mut fields, "未命名画布".into())?;
     fields.entry("nodes").or_insert_with(|| json!([]));
     fields.entry("connections").or_insert_with(|| json!([]));
+    beeftv_db::repo_team_art::validate_nodes(None, &fields["nodes"])?;
     let data = encode_fields(&state, fields).await?;
     let row = repo::create_canvas_project(
         state.db.pool(),
@@ -428,8 +429,8 @@ async fn restore_snapshot(
     Ok(ok(json!({"project": summary(&saved)})))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/team/projects", get(list_projects).post(create_project))
         .route(
             "/team/projects/{id}",

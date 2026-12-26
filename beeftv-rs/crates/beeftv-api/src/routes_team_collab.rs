@@ -18,7 +18,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
-    Json, Router,
+    Json,
 };
 use beeftv_core::{password, ApiEnvelope, AppError};
 use beeftv_db::{
@@ -796,8 +796,8 @@ async fn mgmt_add_member(
     Ok(ok(json!(member)))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/team-entry", get(get_team_entry))
         .route("/teams", get(mgmt_list_teams).post(mgmt_create_team))
         .route(

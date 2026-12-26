@@ -107,13 +107,20 @@ pub(super) async fn track(
     Ok(())
 }
 
-pub async fn writes(pool: &SqlitePool, user: &str, canvas: &str) -> Result<Vec<Value>, DbError> {
+pub async fn writes(
+    pool: &SqlitePool,
+    user: &str,
+    canvas: &str,
+    client: &str,
+) -> Result<Vec<Value>, DbError> {
     sqlx::query_scalar::<_, String>(
         "SELECT public_json FROM operation_canvas_writes
-        WHERE user_id=?1 AND (?2='' OR canvas_id=?2) AND actor='external' ORDER BY rowid DESC LIMIT 50",
+        WHERE user_id=?1 AND (?2='' OR canvas_id=?2) AND actor='external'
+        AND (?3='' OR client_id=?3) ORDER BY rowid DESC LIMIT 50",
     )
     .bind(user)
     .bind(canvas)
+    .bind(client)
     .fetch_all(pool)
     .await?
     .iter()

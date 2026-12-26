@@ -171,6 +171,33 @@ Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可�
 
 管理员调用 `GET /system/status` 或 `GET /diagnostics` 可读到 `schema.kind`、`rustVersion`、`action`、`issues` 和 `holds`。其中 `ready` 表示满足 Go 结构要求。原生 Rust 库可以工作且没有 Go 迁移版本。迁入的旧任务、工作流、未决预扣分别按 `holds.tasks`、`holds.workflows`、`holds.charges` 统计，核实原单后再决定后续操作。
 
+### Rust 个人资料和渠道
+
+以下接口均以 `/api` 为前缀。登录后按账号选择工作区。系统配置授权与个人工作区的写权限分开校验。
+
+- `GET /resources/storage-usage` 返回已就绪文件去重后的 `usage.usedBytes`、`usage.totalBytes` 和 `canvasDocumentMB`。使用 PATCH 保存单画布上限，范围为 0 至 512 的整数，默认 64，每单位为 1 MiB。0 表示关闭文档大小限制，HTTP 正文仍有上限。保存、操作和恢复若超限会返回 413，保留原版本。降低上限不会删除现有文档。`GET /user-data/snapshot` 返回 `assets` 和 `projects` 中的个人素材记录和画布文档，不包含原始媒体字节。
+- `GET /style-profiles` 列出自定义画风和内置预设活动。POST 接收 `profileJson` 字符串，按 `/style-profiles/:id` 使用 PATCH 更新、DELETE 删除。编辑时携带 `expectedRevision`，冲突后重新加载。个人画风和 `/style-presets/:id` 都支持 `PATCH .../favorite` 与 `POST .../use`。项目中已采用的画风快照独立保留。
+- `GET /settings/prompt-templates` 返回模板定义、当前平台版本和个人设置。使用 `PATCH /settings/prompt-templates/:operation` 设置 `hidden` 或提交 `mode`、`content`、`baseTemplateId`。隐藏只影响列表。追加和改写按操作校验可用变量，项目原文和结构化输出要求由后端保留。DELETE 恢复默认内容和可见性。
+- 已配对的个人官方渠道可用 `POST /beeftv/connection/open-wallet`、`GET /beeftv/connection/topup/info` 打开钱包、读取余额和支付方式。POST 到 `/beeftv/connection/topup/checkout`，传 `paymentMethod` 和对应的 `amount` 或 `amountUsd`。重开原单传支付方式和 `tradeNo`，不重复传入金额。网页只跳转核验通过的 `launchUrl`。使用 `POST /beeftv/connection/topup/reconcile` 按原单号核对到账，余额取自上游回执，关闭支付页不表示成功。
+- 登录保护下的最高管理员可用 `GET` 和 `PUT /settings/ark-private-assets` 配置方舟素材库。密钥只写入，读取时显示配置状态。启用后可通过 `POST /resources/:id/ark-private-asset` 同步本账号的素材。生成任务复用已有绑定，审核中或重启后按原资产标识查询。短时取件地址 `GET /resources/:id/ark-source` 限定当前素材和有效票据，不能当成长期分享链接。
+
+### Rust 团队美术评审
+
+`/team/art-critique` 使用团队成员会话。用 GET 调用 `models`、`active` 和 `report`，用 POST 调用 `quote`、`submit`、`lookup`、`resume`、`cancel` 和 `apply`。按阶段报价并由成员确认，后台保留画布版本、来源图片摘要、操作号和计费回执。未发送的阶段可以恢复或取消。已发送且结果不明的阶段要先核实原单，不能重复扣费或直接退款。结果应用前检查来源、版本、报告和编辑权限，重放原应用请求返回既有回执。
+
+### Rust 外部客户端和技能市场
+
+- 网站账号需具备 `agents` 权限及有效的界面临时凭据。`GET /agent-clients` 列出当前账号连接，`POST /agent-clients` 以 `kind`、可选的 `label` 和 `mode` 创建，默认只读。仅这次响应返回令牌与手动配置。`DELETE /agent-clients/:id` 立即撤销后续访问。桌面一键接入仍走桌面端。
+- 外部工具使用 `X-Beeftv-Client` 和自身的 Bearer 凭据。每次访问都重新检查账号、权限及原工作区。用 `GET /ops` 和 `GET /business/tools` 发现当前权限对应的操作和 HTTP 工具。只读客户端不能提交生成或修改数据。业务写入传入 `X-Idempotency-Key`，新建任务的 `clientOperationId` 必须一致。生成工具标明 `submitsGeneration` 和 `cost`。外部工具只能查看自身的生成单与外部写入记录，不能签发客户端凭据、执行技能脚本或替界面确认投稿。
+- 技能市场使用 `/skills/market`。通过 GET 的 `search`、`catalog`、`public`、`releases/:id/:release` 和对应的 `file` 核对目录、版本和文件。通过 POST 的 `public/about`、`install`、`fork` 查看公开介绍、安装和复制。安装前核对来源、能力要求、版本和文件摘要。
+- `POST /skills/market/authorization/start` 发起设备授权，GET 和 DELETE 的 `authorization` 查询或断开授权。通过 `submissions` 查看稿件。`POST /skills/market/publish-plans` 准备稿件，GET 列表或单个计划查看进度。向 `publish-plans/:id/upload` 提交确认及 `archiveSha256` 只上传草稿。检查预览后，再向 `submit` 提交确认、`revision` 和 `previewDigest`。预览变化时先用 `refresh` 获取新版本。网络中断后按原计划核对进度，禁止自动确认。
+
+### Rust 运行状态和站点外观
+
+- `GET /health/live` 检查进程，`/health/startup` 检查启动，`/health/ready` 和 `/health` 检查数据库、迁移、存储和任务进程。排空中或依赖不可用时就绪接口返回 503。`GET /system/version` 返回构建信息和结构状态，这组接口中的 `schema.ready` 表示满足 Rust 运行要求，`goReady` 单列 Go 结构状态。公开的 `GET /openapi.yaml` 根据实际注册的路径和方法生成，业务调用仍须按对应权限认证。
+- 托管站点只允许最高管理员使用诊断。通过 `POST /diagnostics/environment` 检查环境，`POST /diagnostics/preview` 预览范围和采集状态，`POST /diagnostics/export` 下载脱敏 ZIP。缺少数据源时按未采集处理。目录检查不能证明远端对象存储或模型请求可用。
+- `GET /features` 和 `GET /workspace/bootstrap` 共用功能开关和当前工作区能力。登录前可读取 `GET /public/appearance` 和 `GET /public/appearance/assets/:slot`，槽位限定为 `logo`、`logo-dark`、`video` 和 `poster`。媒体支持 HEAD、条件请求和范围读取。仅最高管理员可通过 GET 和 PUT 的 `/appearance` 管理配置。管理员转移后，可保留或移除原站点已公开媒体，不能把原账号私有素材直接设为公开资源。
+
 ## 核心路由组
 
 生成任务按协议的图片、视频、音频传输声明分别准备素材。自定义渠道可通过 `config.referenceMediaTransport` 覆盖对应类型，取值为 `auto`、`inline`、`url` 或 `link`；托管渠道不接受该覆盖。启用本地参考素材对象存储后，需要 URL 的本机资源在任务执行阶段上传，画布、创作页及其他后端任务入口共用同一流程。`link` 要求调用方提供现成链接，不自动上传。私有 S3 兼容桶将 `publicBaseURL` 留空，服务端为上传到 `beeftv/references/` 的对象签发一小时有效的 GET 链接，并实际读取文件前缀。只需要这个目录的上传和读取权限。显式填写的分发地址沿用原有读取方式。同地域云主机若将桶域名解析至链路本地网关，可把 S3 端点设为完整桶域名，并用服务环境变量 `CANVAS_PUBLIC_DNS_ROUTE=桶域名=公共DNS的IP` 为该域名单独选择公网解析。连接时校验公网地址和 TLS 证书。

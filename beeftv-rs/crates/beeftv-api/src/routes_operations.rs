@@ -1,10 +1,12 @@
 //! Unified operations. Authorization and effect identity are checked before looking up any receipt.
 use crate::{
     ApiError, ApiResult, AppState, ok,
-    routes_canvas_compat::{canvas_row_to_frontend_project, canvas_write_error, notify_canvas_updated},
+    routes_canvas_compat::{
+        canvas_row_to_frontend_project, canvas_write_error, notify_canvas_updated,
+    },
 };
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, Path, Query, State},
     routing::{get, post},
 };
@@ -23,6 +25,10 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
 mod auth;
+mod business;
+mod clients;
+pub(crate) use business::BusinessWrite;
+pub(crate) use clients::{guard, hosted_actor};
 mod generation;
 mod media;
 mod queries;
@@ -59,8 +65,9 @@ fn db_error(err: DbError) -> ApiError {
     canvas_write_error(err)
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
+        .merge(clients::routes())
         .route("/ops", get(discover))
         .route("/ops/clients", get(auth::list).post(auth::register))
         .route("/ops/orders", get(list_orders))
@@ -72,14 +79,20 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn discover(actor: Actor) -> ApiResult<Value> {
-    Ok(ok(
-        json!({"ops":catalog::catalog(actor.read_only,actor.mode()),"readOnly":actor.read_only,
-        "client":actor.label,"caller":actor.kind,"approvalMode":actor.approval}),
-    ))
+    let mut ops = catalog::catalog(actor.read_only, actor.mode());
+    if actor.kind == "external" {
+        ops.retain(|op| business::available_op(&actor, text(op, "id")));
+    }
+    Ok(ok(json!({"ops":ops,"readOnly":actor.read_only,
+        "client":actor.label,"caller":actor.kind,"approvalMode":actor.approval})))
 }
 
 pub(crate) async fn orders(s: &AppState, canvas: &str) -> Result<Value> {
     Ok(db::list_orders(s.db.pool(), &s.workspace_id, canvas, "", 1, 50).await?)
+}
+
+fn client_id(a: &Actor) -> &str {
+    if a.kind == "external" { &a.id } else { "" }
 }
 
 async fn list_orders(
@@ -90,7 +103,16 @@ async fn list_orders(
     if actor.kind == "assistant" {
         return Err(issue(403, "scope_denied", "助手不能直接读取外部生成单"));
     }
-    Ok(ok(orders(&s, q.get("canvasId").map_or("", String::as_str)).await?))
+    Ok(ok(db::list_orders_for_client(
+        s.db.pool(),
+        &s.workspace_id,
+        q.get("canvasId").map_or("", String::as_str),
+        "",
+        1,
+        50,
+        client_id(&actor),
+    )
+    .await?))
 }
 
 async fn approve_order(
@@ -108,8 +130,8 @@ async fn approve_order(
     Ok(ok(approve(&s, &id, "", "").await?))
 }
 
-async fn writes(s: &AppState, canvas: &str) -> Result<Value> {
-    let rows = db::writes(s.db.pool(), &s.workspace_id, canvas).await?;
+async fn writes(s: &AppState, a: &Actor, canvas: &str) -> Result<Value> {
+    let rows = db::writes(s.db.pool(), &s.workspace_id, canvas, client_id(a)).await?;
     Ok(json!({"writes":rows,"items":rows}))
 }
 async fn external(
@@ -120,16 +142,29 @@ async fn external(
     if actor.kind == "assistant" {
         return Err(issue(403, "scope_denied", "助手不能读取外部操作记录"));
     }
-    Ok(ok(writes(&s, q.get("canvasId").map_or("", String::as_str)).await?))
+    Ok(ok(writes(
+        &s,
+        &actor,
+        q.get("canvasId").map_or("", String::as_str),
+    )
+    .await?))
 }
 
 pub(crate) async fn undo_turn(state: &AppState, turn: &str, canvas: &str) -> Result<Value> {
     if turn.trim().is_empty() || canvas.trim().is_empty() {
         return Err(issue(400, "missing_scope", "缺少画布和回合标识"));
     }
-    let (receipt, row) = db::undo(state.db.pool(), &state.workspace_id, canvas, "", turn, "", None)
-        .await
-        .map_err(db_error)?;
+    let (receipt, row) = db::undo(
+        state.db.pool(),
+        &state.workspace_id,
+        canvas,
+        "",
+        turn,
+        "",
+        None,
+    )
+    .await
+    .map_err(db_error)?;
     if let Some(row) = row {
         notify_canvas_updated(&row)
     }
@@ -146,14 +181,18 @@ async fn undo(
     if actor.read_only || actor.kind == "assistant" {
         return Err(issue(403, "permission_denied", "无权撤销外部写入"));
     }
-    let client = if actor.kind == "external" {
-        actor.id.as_str()
-    } else {
-        ""
-    };
-    let (result, row) = db::undo(s.db.pool(), &s.workspace_id, canvas, id, "", client, operation)
-        .await
-        .map_err(db_error)?;
+    let client = client_id(actor);
+    let (result, row) = db::undo(
+        s.db.pool(),
+        &s.workspace_id,
+        canvas,
+        id,
+        "",
+        client,
+        operation,
+    )
+    .await
+    .map_err(db_error)?;
     if let Some(row) = row {
         notify_canvas_updated(&row)
     }
@@ -188,7 +227,9 @@ async fn dispatch(
         .get_mut("params")
         .map(Value::take)
         .unwrap_or_else(|| json!({}));
-    Ok(ok(execute(&s, &actor, &op, text(&body, "opId"), params).await?))
+    Ok(ok(
+        execute(&s, &actor, &op, text(&body, "opId"), params).await?
+    ))
 }
 
 pub(crate) async fn execute_assistant(
@@ -211,10 +252,24 @@ pub(crate) async fn execute_assistant(
     } else {
         op_id.to_owned()
     };
-    execute(s, &Actor::assistant(s, turn, canvas).await?, op, &key, params).await
+    execute(
+        s,
+        &Actor::assistant(s, turn, canvas).await?,
+        op,
+        &key,
+        params,
+    )
+    .await
 }
 
 async fn execute(s: &AppState, a: &Actor, op: &str, top_id: &str, mut p: Value) -> Result<Value> {
+    if a.kind == "external" && !business::available_op(a, op) {
+        return Err(issue(
+            403,
+            "scope_denied",
+            "此操作需要当前助手轮次或界面确认",
+        ));
+    }
     let legacy = a.kind == "manual" && op == "canvas.node.create";
     let descriptor = catalog::descriptor(op);
     if !legacy && descriptor.is_none() {
@@ -242,12 +297,20 @@ async fn execute(s: &AppState, a: &Actor, op: &str, top_id: &str, mut p: Value) 
         queries::authorize_assistant(s, a, op, &p).await?;
     }
     let field = p.as_object_mut().unwrap().remove("operationId");
-    let param_id = field.as_ref().and_then(Value::as_str).unwrap_or_default().trim();
+    let param_id = field
+        .as_ref()
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
     if field.is_some() && param_id.is_empty() {
         return Err(issue(400, "invalid_params", "operationId 必须为非空字符串"));
     }
     if !param_id.is_empty() && !top_id.is_empty() && param_id != top_id {
-        return Err(issue(400, "operation_id_conflict", "opId 与 operationId 不一致"));
+        return Err(issue(
+            400,
+            "operation_id_conflict",
+            "opId 与 operationId 不一致",
+        ));
     }
     let mut id = if top_id.is_empty() { param_id } else { top_id }.to_owned();
     if readonly && !id.is_empty() {
@@ -287,7 +350,11 @@ async fn execute(s: &AppState, a: &Actor, op: &str, top_id: &str, mut p: Value) 
         if p["outputIndex"].as_i64().is_some_and(|v| v < 0)
             || id != format!("{prefix}:{task}:{target}:{slot}")
         {
-            return Err(issue(400, "effect_identity_mismatch", "绑定操作标识与目标不一致"));
+            return Err(issue(
+                400,
+                "effect_identity_mismatch",
+                "绑定操作标识与目标不一致",
+            ));
         }
         if op == "conversation.message.attach" {
             let mut response = crate::routes_creation::attach(s, id, &p)
@@ -319,9 +386,19 @@ async fn execute(s: &AppState, a: &Actor, op: &str, top_id: &str, mut p: Value) 
         return Ok(existing);
     }
     if op == "canvas.external.write.undo" {
-        return undo(s, a, required(&p, "writeOpId")?, text(&p, "canvasId"), Some(&key)).await;
+        return undo(
+            s,
+            a,
+            required(&p, "writeOpId")?,
+            text(&p, "canvasId"),
+            Some(&key),
+        )
+        .await;
     }
-    if matches!(op, "canvas.generation.submit" | "canvas.generation.regenerate") {
+    if matches!(
+        op,
+        "canvas.generation.submit" | "canvas.generation.regenerate"
+    ) {
         return generation::submit(s, a, &key, &p).await;
     }
     if !readonly
@@ -334,14 +411,15 @@ async fn execute(s: &AppState, a: &Actor, op: &str, top_id: &str, mut p: Value) 
         return Ok(prior);
     }
     let result = match op {
-        "canvas.external.write.list" => writes(s, text(&p, "canvasId")).await,
-        "canvas.generation.orders" => Ok(db::list_orders(
+        "canvas.external.write.list" => writes(s, a, text(&p, "canvasId")).await,
+        "canvas.generation.orders" => Ok(db::list_orders_for_client(
             s.db.pool(),
             &s.workspace_id,
             text(&p, "canvasId"),
             text(&p, "status"),
             p["page"].as_i64().unwrap_or(1),
             p["pageSize"].as_i64().unwrap_or(50),
+            client_id(a),
         )
         .await?),
         "canvas.generation.propose" => generation::propose(s, a, &key, &p).await,

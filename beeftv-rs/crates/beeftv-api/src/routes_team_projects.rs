@@ -4,7 +4,7 @@ pub(crate) use beeftv_providers::client::validate_json_keys;
 
 use crate::{ApiError, ApiResult, AppState, ok, routes_team_workspace::team_scope};
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::HeaderMap,
     routing::{get, patch, put},
@@ -309,8 +309,8 @@ async fn edit(
     .await?))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/team/projects/{id}/canvas-detail", get(detail))
         .route("/team/projects/{id}/units/{unit}", get(unit))
         .route("/team/projects/{id}/canvas-style", patch(style))

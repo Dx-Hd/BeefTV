@@ -3,6 +3,7 @@ import { Alert, App, Button, Input } from "antd";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { ApiError } from "@/services/api/request";
+import { appearanceLogoURL, useAppearanceStore } from "@/stores/use-appearance-store";
 import { systemSettingsPath, teamPointManagementPath } from "@/lib/hosted-system-config";
 import { TeamLedgerCanvas } from "./team-ledger-canvas";
 import { TeamPointAdministrationPage } from "./team-point-administration-page";
@@ -21,6 +22,16 @@ import "./member-page.css";
 const roles = { admin: "管理员", editor: "编辑成员", viewer: "查看成员" };
 
 type AuthMode = "account-login" | "register" | "login" | "join";
+
+function TeamBrand() {
+    const appearance = useAppearanceStore(state => state.appearance);
+    const logo = appearanceLogoURL(appearance, typeof document !== "undefined" && document.documentElement.classList.contains("dark") ? "dark" : "light");
+    const [failed, setFailed] = useState("");
+    return <div className="team-member-brand">
+        {appearance.logoConfigured && logo && failed !== logo && <img className="me-2 inline-block size-5 object-contain align-middle" alt="" src={logo} referrerPolicy="no-referrer" onError={() => setFailed(logo)} />}
+        {appearance.brandName} <span>团队空间</span>
+    </div>;
+}
 
 export default function TeamMemberPage({ standalone = false }: { standalone?: boolean }) {
     const [auth, setAuth] = useState<TeamSession>();
@@ -124,7 +135,7 @@ export default function TeamMemberPage({ standalone = false }: { standalone?: bo
     const accountMode = mode === "account-login" || mode === "register";
     return <main className="team-member-page team-member-auth">
         <div className="team-member-card team-member-login">
-            <div className="team-member-brand">DXTV <span>团队空间</span></div>
+            <TeamBrand />
             <h1>{mode === "register" ? "注册账号" : mode === "join" ? "加入团队" : mode === "login" ? "登录团队" : "登录"}</h1>
             <p className="team-member-muted">{mode === "register" ? "注册后即可使用个人工作台，也可创建或加入团队。" : mode === "account-login" ? "登录后使用个人工作台或管理团队。" : mode === "join" ? "使用管理员提供的一次性邀请码创建成员账号。" : "输入团队编号和成员账号。"}</p>
             {error ? <Alert type="error" showIcon title={error} /> : null}
@@ -209,7 +220,7 @@ function TeamAccountHome({ account, standalone, onEntered, onLeave, onExpired }:
 
     return <main className="team-member-page team-member-auth">
         <div className="team-member-card team-member-login">
-            <div className="team-member-brand">DXTV <span>团队空间</span></div>
+            <TeamBrand />
             <h1>你好，{account.user.displayName}</h1>
             <p className="team-member-muted">账号 {account.user.login} · 在个人工作区创作，或与团队协作。</p>
             {error ? <Alert type="error" showIcon title={error} /> : null}
@@ -500,7 +511,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
 
     return <main className="team-member-page">
         <header className="team-member-header">
-            <div><div className="team-member-brand">DXTV <span>团队空间</span></div><p className="team-member-muted">{auth.member.displayName} · {roles[auth.member.role]}</p></div>
+            <div><TeamBrand /><p className="team-member-muted">{auth.member.displayName} · {roles[auth.member.role]}</p></div>
             <div className="team-member-actions"><Button disabled={busy} onClick={() => setRefresh(value => value + 1)}>刷新</Button><Button disabled={busy} onClick={onLeave}>退出</Button></div>
         </header>
         <div className="team-member-content">

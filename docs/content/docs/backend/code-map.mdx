@@ -26,6 +26,11 @@ Wails / local dev
 - `beeftv-core/src/model_config/source.rs` 读取 Go 模型配置并核对来源。`beeftv-api/src/account_credentials.rs` 和 `beeftv-db/src/repo_member_sessions.rs` 区分网站账号与历史团队登录。
 - `beeftv-api/src/routes_skills`、`beeftv-db/src/repo_skills` 处理文件、技能版本和工作区持有状态。`beeftv-api/src/routes_plugin_center` 管理插件归档和前端资源，`beeftv-providers/src/plugin_runtime/catalog.rs` 管理执行侧协议及各账号可见的插件技能。
 
+- `beeftv-api/src/api_routes.rs` 在注册路由时保留路径和 HTTP 方法，`api_routes/openapi.rs` 生成服务说明。`routes_status.rs` 和 `routes_diagnostics.rs` 复用 `beeftv-domain/src/diagnostics` 的运行环境检查，`routes_features` 管理能力开关与公开外观。
+- `routes_operations/clients.rs` 和 `routes_operations/business.rs` 管理外部客户端权限及业务工具发现。独立程序入口在 `beeftv-mcp/src/main.rs`，远程调用在 `beeftv-mcp/src/remote`。`routes_skill_market` 负责目录、安装、授权及稿件确认。
+- `routes_user_data.rs`、`routes_preferences` 和 `beeftv-db/src/repo_project_context/prompts.rs` 处理容量、用户快照、风格和模板。`backend/internal/prompts/runtime_catalog.json` 与 `backend/internal/appearance/runtime_catalog.json` 由对应 Go 包导出并做一致性测试。
+- `routes_connection/topup.rs` 处理官方账户充值，`routes_team_art` 和 `beeftv-db/src/repo_team_art.rs` 执行分阶段评审及结算。`beeftv-tasks/src/worker/ark` 负责方舟素材的准备与恢复，控制面协议在 `beeftv-providers/src/ark_private_assets.rs`。
+
 ## 主要目录
 
 | 边界 | 位置 | 职责 |

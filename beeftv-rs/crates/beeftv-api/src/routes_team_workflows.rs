@@ -10,7 +10,7 @@ use crate::{
     team_generation,
 };
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::HeaderMap,
     routing::{get, post},
@@ -57,8 +57,8 @@ async fn member(state: &AppState, headers: &HeaderMap, write: bool) -> Result<Te
     Ok(member)
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/team/canvas-workflows/{id}/runs",
             get(runs::history).post(runs::start),

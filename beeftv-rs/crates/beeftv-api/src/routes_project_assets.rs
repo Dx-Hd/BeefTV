@@ -1,7 +1,7 @@
 //! 个人工作区下按项目授权的素材、候选和角色接口。
 use crate::{ApiResult, AppState, ok};
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, Path, Query, State},
     routing::{get, patch, post, put},
 };
@@ -135,8 +135,8 @@ async fn edit(s: AppState, p: String, id: String, change: Change, body: Value) -
     .await?))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/projects/{id}/assets",
             get(assets)

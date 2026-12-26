@@ -28,6 +28,14 @@ pub async fn find_resource_references(
     let mut refs = Vec::new();
     let pat = like_pattern(resource_id);
 
+    for slot in crate::repo_features::appearance_refs(pool, user_id, resource_id).await? {
+        refs.push(EntityReference {
+            entity_type: "appearance".into(),
+            entity_id: slot,
+            label: "站点外观".into(),
+        });
+    }
+
     let bound:Vec<(String,String,String)>=sqlx::query_as(
         "SELECT 'canvas_drawing',d.drawing_id,COALESCE(c.title,'') FROM canvas_drawings d
          JOIN canvas_projects c ON c.id=d.canvas_id AND c.user_id=d.user_id
@@ -41,7 +49,16 @@ pub async fn find_resource_references(
          WHERE a.user_id=?1 AND p.sample_resource_id=?2
          UNION SELECT 'shot_artifact',r.id,coalesce(s.title,'') FROM shot_artifacts r
          JOIN shots s ON s.id=r.shot_id AND s.project_id=r.project_id
-         JOIN projects p ON p.id=r.project_id WHERE p.user_id=?1 AND r.resource_id=?2",
+         JOIN projects p ON p.id=r.project_id WHERE p.user_id=?1 AND r.resource_id=?2
+         UNION SELECT 'style_profile',s.id,coalesce(s.name,'') FROM style_profiles s
+         WHERE s.user_id=?1 AND EXISTS(SELECT 1 FROM json_tree(CASE WHEN json_valid(s.profile_json) THEN s.profile_json ELSE '{}' END) jt
+             WHERE jt.type='text' AND (
+               (jt.path LIKE '%.referenceResourceIds' AND trim(jt.value)=?2)
+               OR ((jt.key IN ('coverUrl','sourceUrl','source') OR jt.path LIKE '%.referenceUrls')
+                   AND (trim(jt.value)='resource:'||?2
+                        OR instr(rtrim(jt.value)||'/', '/api/resources/'||?2||'/')>0
+                        OR instr(jt.value, '/api/resources/'||?2||'?')>0
+                        OR instr(jt.value, '/api/resources/'||?2||'#')>0))))",
     ).bind(user_id).bind(resource_id).fetch_all(pool).await?;
     for (entity_type, entity_id, label) in bound {
         refs.push(EntityReference {
@@ -131,7 +148,11 @@ pub async fn find_resource_references(
     .fetch_all(pool)
     .await?;
     for (kind, id, name) in workflows {
-        refs.push(EntityReference { entity_type: kind, entity_id: id, label: name });
+        refs.push(EntityReference {
+            entity_type: kind,
+            entity_id: id,
+            label: name,
+        });
     }
 
     let assets: Vec<(String, String)> = sqlx::query_as(
@@ -225,14 +246,26 @@ pub async fn find_asset_references(
 ) -> Result<Vec<EntityReference>, DbError> {
     let mut refs = Vec::new();
     let pat = like_pattern(asset_id);
-    let linked: Vec<(String,String,String)>=sqlx::query_as(
+    let linked: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT 'shot',s.id,coalesce(s.title,'') FROM shot_asset_references r
          JOIN asset_versions v ON v.id=r.asset_version_id JOIN shots s ON s.id=r.shot_id
          JOIN projects p ON p.id=s.project_id WHERE p.user_id=?1 AND v.asset_id=?2
          UNION SELECT 'asset_candidate',a.id,coalesce(a.name,'') FROM project_asset_candidates a
-         JOIN projects p ON p.id=a.project_id WHERE p.user_id=?1 AND a.resolved_asset_id=?2")
-        .bind(user_id).bind(asset_id).fetch_all(pool).await?;
-    refs.extend(linked.into_iter().map(|(entity_type,entity_id,label)|EntityReference{entity_type,entity_id,label}));
+         JOIN projects p ON p.id=a.project_id WHERE p.user_id=?1 AND a.resolved_asset_id=?2",
+    )
+    .bind(user_id)
+    .bind(asset_id)
+    .fetch_all(pool)
+    .await?;
+    refs.extend(
+        linked
+            .into_iter()
+            .map(|(entity_type, entity_id, label)| EntityReference {
+                entity_type,
+                entity_id,
+                label,
+            }),
+    );
     let projects:Vec<(String,String)>=sqlx::query_as(
         "SELECT p.id,COALESCE(p.name,'') FROM projects p JOIN project_asset_links l ON p.id=l.project_id
          WHERE p.user_id=? AND l.asset_id=?",

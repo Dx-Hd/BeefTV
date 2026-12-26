@@ -1,41 +1,15 @@
-//! 外观偏好（`system_settings`）、配音档案（`voice_profiles`）与连接状态兼容路由。
+//! 配音档案和当前运行时的接口说明。
 
-use crate::{ok, ApiResult, AppState};
+use crate::{ApiResult, AppState, ok};
 use axum::{
+    Json,
     extract::{Path, State},
-    http::{header, StatusCode},
-    response::{IntoResponse, Response},
     routing::{delete, get},
-    Json, Router,
 };
 use beeftv_core::AppError;
 use beeftv_db::repo::{self, CreateVoiceProfileInput};
 use serde::Deserialize;
-use serde_json::{json, Value};
-
-const APPEARANCE_KEY: &str = "appearance";
-
-async fn get_appearance(State(state): State<AppState>) -> ApiResult<Value> {
-    let raw = repo::get_system_setting(state.db.pool(), APPEARANCE_KEY).await?;
-    let val = raw
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    Ok(ok(val))
-}
-
-async fn put_appearance(
-    State(state): State<AppState>,
-    Json(payload): Json<Value>,
-) -> ApiResult<Value> {
-    if !payload.is_object() {
-        return Err(AppError::bad_request("外观配置必须是 JSON 对象").into());
-    }
-    let serialized = serde_json::to_string(&payload).map_err(AppError::internal)?;
-    repo::put_system_setting(state.db.pool(), APPEARANCE_KEY, &serialized, &state.workspace_id)
-        .await?;
-    Ok(ok(payload))
-}
+use serde_json::{Value, json};
 
 async fn list_voice_profiles(State(state): State<AppState>) -> ApiResult<Value> {
     Ok(ok(beeftv_db::repo_project_assets::voices(
@@ -110,24 +84,12 @@ async fn delete_voice_profile(
     Ok(ok(json!({ "id": id, "deleted": true })))
 }
 
-const OPENAPI_YAML: &[u8] = include_bytes!("../../../../backend/internal/handler/openapi.yaml");
-
-async fn get_openapi_yaml() -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/yaml; charset=utf-8")],
-        OPENAPI_YAML,
-    )
-        .into_response()
-}
-
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/openapi.yaml", get(get_openapi_yaml))
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
+        .route("/openapi.yaml", get(crate::api_routes::openapi::yaml))
         .route(
             "/voice-profiles",
             get(list_voice_profiles).post(create_voice_profile),
         )
         .route("/voice-profiles/{id}", delete(delete_voice_profile))
-        .route("/appearance", get(get_appearance).put(put_appearance))
 }

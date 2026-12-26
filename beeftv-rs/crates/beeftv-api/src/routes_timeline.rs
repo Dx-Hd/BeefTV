@@ -4,7 +4,7 @@ use crate::{
     routes_tasks::{TaskView, operation_id, view},
 };
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, State},
     routing::post,
 };
@@ -203,8 +203,8 @@ async fn transcribe(State(s): State<AppState>, Json(body): Json<Value>) -> ApiRe
     };
     submit(&s, task, input).await
 }
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/timeline/render-plan", post(plan))
         .route("/timeline/renders", post(render))
         .route("/timeline/transcriptions", post(transcribe))

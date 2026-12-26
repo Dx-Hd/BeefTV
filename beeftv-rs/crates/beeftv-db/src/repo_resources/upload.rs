@@ -85,6 +85,18 @@ pub async fn resource_by_upload_key(
     .await?)
 }
 
+pub async fn resource_lock_keys(
+    pool: &SqlitePool,
+    user: &str,
+    ids: &[&str],
+) -> Result<Vec<String>, DbError> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(sqlx::query_scalar("SELECT coalesce(upload_key,id) FROM resources WHERE user_id=? AND id IN (SELECT value FROM json_each(?))")
+        .bind(user).bind(serde_json::json!(ids).to_string()).fetch_all(pool).await?)
+}
+
 pub async fn resource_upload_key(
     pool: &SqlitePool,
     user: &str,

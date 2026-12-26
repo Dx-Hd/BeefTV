@@ -10,7 +10,7 @@ use axum::{
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::Response,
     routing::{any, post},
-    Json, Router,
+    Json,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use beeftv_core::AppError;
@@ -689,9 +689,9 @@ async fn get_channel_request_urls(Json(req): Json<ChannelRequestUrlsInput>) -> A
     Ok(ok(json!({ "catalog": catalog, "text": text })))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route(
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
+        .any(
             "/ai/custom",
             any(proxy_custom_relay).layer(DefaultBodyLimit::max(MAX_RELAY_REQUEST_BYTES)),
         )

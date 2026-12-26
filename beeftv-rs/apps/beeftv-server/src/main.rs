@@ -83,7 +83,12 @@ async fn main() -> Result<()> {
 
     let text_replay = TextReplayHub::new();
     let storage = LocalResourceStore::from_data_dir(&cli.data_dir);
-    let worker = spawn_task_worker(
+    let spawn_worker = if require_auth {
+        beeftv_tasks::worker::spawn_hosted_task_worker
+    } else {
+        spawn_task_worker
+    };
+    let worker = spawn_worker(
         db.clone(),
         text_replay.clone(),
         storage.clone(),

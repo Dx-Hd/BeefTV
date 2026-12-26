@@ -172,7 +172,7 @@ fn at(path: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn config_permission(path: &str) -> Option<&'static str> {
+pub(crate) fn config_permission(path: &str) -> Option<&'static str> {
     match path {
         "/workspace/model-config"
         | "/workspace/model-config/capability"
@@ -189,6 +189,7 @@ fn config_permission(path: &str) -> Option<&'static str> {
         "/assistant/settings" => Some("agents"),
         "/media-upscale/capabilities" => Some("points"),
         _ if at(path, "/settings/providers") => Some("channels"),
+        "/settings/ark-private-assets" => Some("storage"),
         _ if at(path, "/settings/reference-storage") => Some("storage"),
         _ if path.starts_with("/settings/")
             && (path.ends_with("point-rates")
@@ -231,12 +232,24 @@ fn workspace_router(routes: Router<AppState>, s: AppState) -> Router {
     });
     routes
         .layer(axum::middleware::from_fn_with_state(
+            s.clone(),
+            crate::routes_user_data::canvas_body,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             sync,
             crate::routes_skills::refresh_plugins,
         ))
         .layer(axum::middleware::from_fn_with_state(
             s.clone(),
+            crate::routes_features::guard,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            s.clone(),
             crate::assistant_access::guard,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            s.clone(),
+            crate::routes_operations::guard,
         ))
         .with_state(s)
 }
@@ -328,11 +341,12 @@ impl WorkspaceGateway {
         let storage = LocalResourceStore::from_data_dir(&dir);
         let text_replay = TextReplayHub::new();
         let plugin_registry = root.plugin_registry.for_user(id);
-        let worker = root.worker.spawn_peer(
+        let worker = root.worker.spawn_peer_for_account(
             db.clone(),
             text_replay.clone(),
             storage.clone(),
             plugin_registry.clone(),
+            id,
         );
         let agent = AgentRuntime::new(WorkspaceOps::new(
             db.clone(),
@@ -358,6 +372,8 @@ impl WorkspaceGateway {
 
     async fn select(&self, req: &mut Request) -> Result<Router, AppError> {
         let root = &self.0.root;
+        req.extensions_mut()
+            .insert(crate::routes_features::Site(root.db.clone()));
         let path = req.uri().path().to_owned();
         let path = path.as_str();
         let normalized = path
@@ -365,6 +381,16 @@ impl WorkspaceGateway {
             .filter(|p| p.starts_with('/'))
             .unwrap_or(path);
         security::check_rate(root, req, normalized)?;
+        if root.security.require_auth && req.headers().contains_key("x-beeftv-client") {
+            let account = crate::routes_operations::hosted_actor(root, req).await?;
+            req.extensions_mut().insert(account.clone());
+            return if account.owns_primary {
+                root.plugin_registry.bind_primary_once(&account.id);
+                Ok(self.0.primary.clone())
+            } else {
+                self.personal_router(&account.id).await
+            };
+        }
         if !root.security.require_auth || security::is_public_api_path(req.method(), path) {
             return Ok(self.0.primary.clone());
         }
@@ -385,6 +411,9 @@ impl WorkspaceGateway {
         // 中转请求的 Authorization 属于模型上游，不能代替本地账号。
         let account = Account::from_headers(&root.db, req.headers(), site_bearer(req)).await?;
         account.check_binding(req, team)?;
+        if at(path, "/agent-clients") {
+            account.require("agents")?;
+        }
         if account.owns_primary {
             root.plugin_registry.bind_primary_once(&account.id);
         }
@@ -437,7 +466,7 @@ impl WorkspaceGateway {
             }
             return Ok(self.0.primary.clone());
         }
-        if at(path, "/settings") {
+        if at(path, "/settings") && !at(path, "/settings/prompt-templates") {
             let permission =
                 config_permission(path).ok_or_else(|| AppError::forbidden("未授权的系统设置"))?;
             account.require(permission)?;
@@ -455,7 +484,8 @@ impl WorkspaceGateway {
             }
             return Err(AppError::forbidden("仅系统管理员可更改已安装的插件"));
         }
-        if at(path, "/system")
+        if path == "/appearance"
+            || at(path, "/system")
             || at(path, "/diagnostics")
             || (path == "/assistant/host/restart" && !account.is_admin)
         {
@@ -473,11 +503,12 @@ impl WorkspaceGateway {
     }
 
     pub async fn dispatch(&self, mut req: Request) -> Result<Response, Infallible> {
+        let public_asset = security::public_appearance_asset(req.method(), req.uri().path());
         let mut response = match self.select(&mut req).await {
             Ok(router) => router.oneshot(req).await?,
             Err(err) => ApiError(err).into_response(),
         };
-        if self.0.root.security.require_auth {
+        if self.0.root.security.require_auth && !(public_asset && response.status().is_success()) {
             response.headers_mut().insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("private, no-store"),

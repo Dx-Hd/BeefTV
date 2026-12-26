@@ -1,4 +1,4 @@
-import { Coins, HardDrive, Home, Plug, Plus, Settings2, Users } from "lucide-react";
+import { Coins, HardDrive, Home, Plug, Plus, Settings2, TextQuote, Users } from "lucide-react";
 import type { ComponentType } from "react";
 
 import { navigationTools, type NavigationToolSlug } from "@/constant/navigation-tools";
@@ -37,13 +37,14 @@ export function buildWorkspaceNav(
     hostedLinks: WorkspaceNavItem[] = [],
 ): { groups: WorkspaceNavGroup[]; footer: WorkspaceNavItem[] } {
     const canChannels = hasSystemConfigPermission(account, "channels");
-    const canStorage = hasSystemConfigPermission(account, "storage");
+    const canStorage = personal || hasSystemConfigPermission(account, "storage");
     const canPoints = !personal && hasSystemConfigPermission(account, "points");
     const canAgents = !personal && hasSystemConfigPermission(account, "agents");
     const systemItems: WorkspaceNavItem[] = [
         ...hostedLinks,
         ...(personal || canChannels ? [{ id: "settings:channels", title: personal ? "个人模型服务" : "模型配置", icon: Settings2, to: "/settings?section=channels" }] : []),
-        ...(canStorage ? [{ id: "settings:storage", title: "存储设置", icon: HardDrive, to: "/settings?section=storage" }] : []),
+        ...(personal ? [{ id: "settings:prompts", title: "提示词偏好", icon: TextQuote, to: "/settings?section=prompts" }] : []),
+        ...(canStorage ? [{ id: "settings:storage", title: personal ? "个人存储" : "存储设置", icon: HardDrive, to: "/settings?section=storage" }] : []),
         ...(canPoints ? [{ id: "settings:points", title: "积分定价", icon: Coins, to: "/settings?section=points" }] : []),
         ...(personal ? [] : [{ id: "settings:team", title: "团队管理", icon: Users, to: "/settings?section=team" }]),
         ...(canAgents ? [{ id: "agents", title: `${brandName} MCP`, icon: Plug, to: "/agents" }] : []),

@@ -1,6 +1,7 @@
 use super::*;
 use crate::security::{RateLimiter, SecurityConfig};
 use axum::{
+    Router,
     Json,
     body::{Body, Bytes, to_bytes},
     http::{Request, StatusCode, Uri},
@@ -18,6 +19,7 @@ use std::{
 };
 use tower::ServiceExt;
 use uuid::Uuid;
+mod wallet;
 
 const KEY: &str = "fixture-key-is-private";
 const DEVICE: &str = "opaque-authorization-";
@@ -51,6 +53,9 @@ async fn serve(
         assert_eq!(headers[AUTHORIZATION], format!("Bearer {KEY}"));
     } else {
         assert!(!headers.contains_key(AUTHORIZATION));
+    }
+    if path.starts_with("/v1/beeftv/topup/") {
+        return wallet::serve(&up.origin, method, path, &json);
     }
     let code = format!("{DEVICE}{}", up.issued);
     if path.starts_with("/api/oauth/device/") {
@@ -258,6 +263,7 @@ async fn exercise(origin: &str) {
     assert_eq!(connection::resolve(&dir).unwrap().api_key, KEY);
     let view = invoke(&system, "?refresh=1", true).await;
     assert_eq!(view["balanceCny"], "9.12");
+    wallet::verify(&dir, origin, &app).await;
     let catalog = cached_catalog(&dir).unwrap().unwrap();
     let fingerprints = current_fingerprints(&dir).unwrap();
     assert_eq!(catalog["connectionFingerprint"], fingerprints.0);

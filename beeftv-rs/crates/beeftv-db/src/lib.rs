@@ -11,6 +11,9 @@ pub mod models;
 pub mod repo;
 mod repo_agent;
 pub mod repo_assets;
+pub mod repo_user_data;
+pub mod repo_diagnostics;
+pub mod repo_features;
 pub mod repo_canvas;
 pub mod repo_creation;
 mod repo_bindings;
@@ -40,6 +43,11 @@ pub mod repo_operations;
 pub mod repo_turns;
 pub mod repo_plugins;
 pub mod repo_skills;
+pub mod repo_styles;
+pub mod repo_prompts;
+pub mod repo_ark_private_assets;
+pub mod repo_team_art;
+pub mod repo_skill_market;
 pub mod schema;
 
 use serde::Serialize;
@@ -55,6 +63,8 @@ pub const CURRENT_SCHEMA_VERSION: i64 = 59;
 
 #[derive(Debug, Error)]
 pub enum DbError {
+    #[error("画布数据超过 {0} MB，请压缩内容、上传媒体到素材库或调整单画布容量")]
+    CanvasTooLarge(i64),
     #[error("数据库 IO 错误: {0}")]
     Io(#[from] std::io::Error),
     #[error("SQLx 错误: {0}")]
@@ -176,6 +186,10 @@ impl Database {
 
     pub async fn migration_report(&self) -> Result<migration::MigrationReport, DbError> {
         migration::classify(&mut *self.pool.acquire().await?).await
+    }
+
+    pub async fn can_query(&self) -> bool {
+        matches!(sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&self.pool).await, Ok(1))
     }
 }
 

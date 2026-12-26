@@ -2,7 +2,7 @@
 mod runs;
 use crate::{ApiResult, AppState, ok};
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, Path, Query, State},
     routing::{get, post},
 };
@@ -96,7 +96,7 @@ pub(crate) async fn attach(s: &AppState, op: String, params: &Value) -> ApiResul
     Ok(ok(receipt))
 }
 
-pub fn routes() -> Router<AppState> {
+pub(crate) fn routes() -> crate::ApiRoutes {
     runs::routes()
         .route("/creation-conversations", get(list))
         .route("/creation-conversations/import", post(import))

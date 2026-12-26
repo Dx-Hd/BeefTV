@@ -17,7 +17,12 @@ fn go_digest(raw: &str) -> String {
     hex::encode(Sha256::digest(wire.as_bytes()))
 }
 
-async fn charge_fingerprint(db: &mut SqliteConnection, row: &Review) -> Result<String> {
+pub(crate) async fn charge_fingerprint(
+    db: &mut SqliteConnection,
+    id: &str,
+    team: &str,
+    member: &str,
+) -> Result<String> {
     let (raw,skill,character):(String,String,String)=sqlx::query_as(
         "SELECT json_object(
           'ID',id,'TeamID',team_id,'MemberID',member_id,'TaskID',task_id,
@@ -36,7 +41,7 @@ async fn charge_fingerprint(db: &mut SqliteConnection, row: &Review) -> Result<S
           'ConfigRevision',config_revision,'CanvasRevision',canvas_revision),
           media_skill_proof_hash,media_character_proof_hash
          FROM dxtv_team_generation_charges WHERE id=? AND team_id=? AND member_id=?",
-    ).bind(&row.charge.id).bind(&row.charge.team_id).bind(&row.charge.member_id).fetch_one(db).await?;
+    ).bind(id).bind(team).bind(member).fetch_one(db).await?;
     let mut hash = go_digest(&raw);
     for (key, value) in [("Skill", skill), ("Character", character)] {
         if !value.is_empty() {
@@ -170,7 +175,7 @@ pub(super) async fn verdict(
     let Some(receipt) = receipt else {
         return Ok(None);
     };
-    if receipt.charge_fingerprint != charge_fingerprint(db, row).await?
+    if receipt.charge_fingerprint != charge_fingerprint(db, &c.id, &c.team_id, &c.member_id).await?
         || (transcription && !valid_quote(db, row, &receipt).await?)
     {
         return Ok(None);

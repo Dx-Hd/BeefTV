@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, State},
     http::HeaderMap,
     routing::{get, post, put},
@@ -354,8 +354,8 @@ async fn list_active_team_members(
     Ok(ok(json!(items)))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/team/account/teams", post(create_account_team))
         .route("/team/account/enter", post(enter_account_team))
         .route("/team/account/join", post(join_account_team))

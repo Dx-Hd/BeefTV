@@ -1,30 +1,47 @@
-//! 本机 MCP（Model Context Protocol）JSON-RPC 2.0 Stdio 服务器与 CLI 契约
-//! （1:1 替代原 `backend/cmd/beeftv`）。
+//! JSON-RPC stdio with separate, explicit local and authenticated HTTP modes.
+mod protocol;
+pub mod remote;
 
 use beeftv_core::AppError;
 use beeftv_ops::WorkspaceOps;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-#[derive(Debug, Parser)]
-#[command(name = "beeftv-mcp", about = "BeefTV local MCP stdio server")]
+#[derive(Parser)]
+#[command(name = "beeftv-mcp", about = "BeefTV MCP 标准输入输出服务")]
 pub struct McpCli {
-    #[arg(long, env = "CANVAS_BACKEND_DATA_DIR", default_value = "../.local/project-workbench-debug")]
-    pub data_dir: PathBuf,
+    /// 以只读方式打开已有的本地工作区
+    #[arg(long, required_unless_present = "api_base", conflicts_with = "api_base")]
+    pub data_dir: Option<PathBuf>,
+    /// 以 /api 结尾的可信 HTTPS 服务地址。本机回环可用 HTTP
+    #[arg(long, requires = "client_id")]
+    pub api_base: Option<String>,
+    /// 已登记的外部客户端 ID，令牌仅从环境变量 BEEFTV_CLIENT_TOKEN 读取
+    #[arg(long, requires = "api_base")]
+    pub client_id: Option<String>,
+    /// 进一步限制为只读工具
+    #[arg(long)]
+    pub read_only: bool,
+    /// 将每个已授权业务接口单独注册为工具，默认使用 business.list 和 business.call
+    #[arg(long, requires = "api_base")]
+    pub all_business_tools: bool,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
     #[serde(default)]
     pub jsonrpc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "rpc_id")]
     pub id: Option<Value>,
     pub method: String,
     #[serde(default)]
     pub params: Value,
+}
+
+fn rpc_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(de).map(Some)
 }
 
 #[derive(Debug, Serialize)]
@@ -108,52 +125,8 @@ pub fn tool_definitions() -> Value {
     })
 }
 
-/// 分发单条 MCP JSON-RPC 2.0 请求。
 pub async fn handle_rpc(ops: &WorkspaceOps, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
-    let id = req.id?;
-
-    match req.method.as_str() {
-        "initialize" => Some(JsonRpcResponse::ok(
-            id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "serverInfo": { "name": "beeftv-mcp", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": { "tools": {} }
-            }),
-        )),
-        "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
-        "tools/list" => Some(JsonRpcResponse::ok(id, tool_definitions())),
-        "tools/call" => {
-            let name = req
-                .params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let args = req
-                .params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-
-            match dispatch_tool(ops, name, &args).await {
-                Ok(data) => Some(JsonRpcResponse::ok(
-                    id,
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&data).unwrap_or_default()
-                        }]
-                    }),
-                )),
-                Err(err) => Some(JsonRpcResponse::err(id, -32000, err.public_message())),
-            }
-        }
-        other => Some(JsonRpcResponse::err(
-            id,
-            -32601,
-            format!("method not found: {other}"),
-        )),
-    }
+    protocol::Server::Local(ops).handle(req).await
 }
 
 async fn dispatch_tool(ops: &WorkspaceOps, name: &str, args: &Value) -> Result<Value, AppError> {
@@ -185,33 +158,12 @@ async fn dispatch_tool(ops: &WorkspaceOps, name: &str, args: &Value) -> Result<V
     }
 }
 
-/// 以 Stdio 逐行 JSON-RPC 模式运行 MCP 服务循环。
 pub async fn run_stdio_loop(ops: WorkspaceOps) -> std::io::Result<()> {
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin).lines();
+    protocol::Server::Local(&ops).stdio().await
+}
 
-    while let Some(line) = reader.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed: Result<JsonRpcRequest, _> = serde_json::from_str(trimmed);
-        let resp = match parsed {
-            Ok(req) => handle_rpc(&ops, req).await,
-            Err(e) => {
-                tracing::warn!(%e, "invalid json-rpc request line");
-                Some(JsonRpcResponse::err(Value::Null, -32700, "Parse error"))
-            }
-        };
-        if let Some(reply) = resp {
-            let mut out = serde_json::to_string(&reply).unwrap_or_default();
-            out.push('\n');
-            stdout.write_all(out.as_bytes()).await?;
-            stdout.flush().await?;
-        }
-    }
-    Ok(())
+pub async fn run_remote_loop(remote: remote::Remote) -> std::io::Result<()> {
+    protocol::Server::Remote(&remote).stdio().await
 }
 
 #[cfg(test)]

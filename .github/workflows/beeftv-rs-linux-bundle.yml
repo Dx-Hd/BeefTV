@@ -9,6 +9,11 @@ on:
       - "beeftv-rs/**"
       - "backend/cmd/beeftv-schema-migrate/**"
       - "backend/internal/database/**"
+      - "backend/internal/prompts/**"
+      - "backend/internal/appearance/**"
+      - "backend/internal/environment/**"
+      - "backend/internal/skills/**"
+      - "backend/internal/team/art_critique*.json"
       - "backend/internal/model/**"
       - "backend/go.mod"
       - "backend/go.sum"
@@ -66,7 +71,7 @@ jobs:
         run: |
           (
             cd backend
-            go test -mod=readonly ./cmd/beeftv-schema-migrate ./internal/database
+            go test -mod=readonly ./cmd/beeftv-schema-migrate ./internal/database ./internal/prompts ./internal/appearance
             CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/beeftv-schema-migrate" ./cmd/beeftv-schema-migrate
           )
           python3 beeftv-rs/crates/beeftv-db/tests/run_go_migration.py --cli "$RUNNER_TEMP/beeftv-schema-migrate"
@@ -74,6 +79,8 @@ jobs:
 
       - name: Build Linux amd64 release bundle
         run: |
+          export BEEFTV_BUILD_COMMIT="$GITHUB_SHA"
+          export BEEFTV_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           export BEEFTV_MIGRATION_TOOL="$RUNNER_TEMP/beeftv-schema-migrate"
           sed -i 's/\r$//' beeftv-rs/deploy/build-linux-bundle.sh
           bash beeftv-rs/deploy/build-linux-bundle.sh

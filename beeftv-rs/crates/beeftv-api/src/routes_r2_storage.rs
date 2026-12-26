@@ -7,7 +7,7 @@ use crate::{ok, ApiResult, AppState};
 use axum::{
     extract::State,
     routing::{get, post},
-    Json, Router,
+    Json,
 };
 use beeftv_core::AppError;
 use beeftv_media::r2::{self, PublicReferenceStorageConfig, ReferenceStorageConfig};
@@ -48,8 +48,8 @@ async fn test_reference_storage(State(state): State<AppState>) -> ApiResult<Valu
     Ok(ok(json!({ "tested": true })))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/settings/reference-storage",
             get(get_reference_storage).put(save_reference_storage),

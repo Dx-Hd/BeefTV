@@ -97,6 +97,22 @@ fn key_path(data_dir: &Path) -> PathBuf {
     data_dir.join(KEY_FILENAME)
 }
 
+/// 读取已有授权文件前只核对权限，不能自动收紧后就当成可信来源。
+pub fn verify_private_file(path: &Path) -> Result<(), CryptoError> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(CryptoError::NotRegularFile);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(CryptoError::NotRegularFile);
+        }
+    }
+    check_private_permissions(path)
+}
+
 fn read_key(path: &Path) -> Result<[u8; KEY_LEN], CryptoError> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(CryptoError::NotRegularFile);

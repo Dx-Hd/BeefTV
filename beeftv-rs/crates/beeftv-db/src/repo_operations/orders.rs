@@ -129,12 +129,23 @@ pub async fn list_orders(
     page: i64,
     size: i64,
 ) -> Result<Value, DbError> {
+    list_orders_for_client(pool, user, canvas, status, page, size, "").await
+}
+pub async fn list_orders_for_client(
+    pool: &SqlitePool,
+    user: &str,
+    canvas: &str,
+    status: &str,
+    page: i64,
+    size: i64,
+    client: &str,
+) -> Result<Value, DbError> {
     let page = page.clamp(1, 1000000);
     let size = if size <= 0 { 50 } else { size.min(100) };
     // A historical Go authorization cannot authorize a Rust submission. Keep
     // only the user-visible summary in list results, outside the approval store.
     let filter = "FROM (
-        SELECT id,canvas_id,status,order_json,created_at FROM operation_generation_orders WHERE user_id=?1
+        SELECT id,canvas_id,status,order_json,created_at FROM operation_generation_orders WHERE user_id=?1 AND (?4='' OR (actor='external' AND client_id=?4))
         UNION ALL
         SELECT substr(a.op_id,18),a.payload_hash,
             CASE WHEN a.status='order:submitted' THEN 'submitted' ELSE 'rejected' END,
@@ -150,7 +161,7 @@ pub async fn list_orders(
                      JOIN tasks t ON t.id=i.value AND t.user_id=a.user_id WHERE i.type='text'),
                 'createdAt',a.created_at,'updatedAt',a.updated_at),
             a.created_at
-        FROM agent_op_records a WHERE a.user_id=?1 AND a.op='canvas.generation.order'
+        FROM agent_op_records a WHERE ?4='' AND a.user_id=?1 AND a.op='canvas.generation.order'
         AND substr(a.op_id,1,17)='generation-order:' AND length(a.op_id)>17
         AND a.status IN ('order:submitted','order:pending','order:approved')
         AND CASE WHEN json_valid(a.result_json) THEN json_extract(a.result_json,'$.canvasId')=a.payload_hash ELSE 0 END
@@ -161,14 +172,16 @@ pub async fn list_orders(
         .bind(user)
         .bind(canvas)
         .bind(status)
+        .bind(client)
         .fetch_one(&mut *tx)
         .await?;
     let data = sqlx::query_scalar::<_, String>(&format!(
-        "SELECT order_json {filter} ORDER BY created_at DESC,id LIMIT ?4 OFFSET ?5"
+        "SELECT order_json {filter} ORDER BY created_at DESC,id LIMIT ?5 OFFSET ?6"
     ))
     .bind(user)
     .bind(canvas)
     .bind(status)
+    .bind(client)
     .bind(size)
     .bind((page - 1) * size)
     .fetch_all(&mut *tx)
@@ -219,9 +232,14 @@ pub async fn submit_order(
     }
     let turn = record_row.try_get::<&str, _>("turn_id")?;
     let canvas = record_row.try_get::<&str, _>("canvas_id")?;
-    let mut accepted = saved["submittedNodeIds"].as_array().cloned().unwrap_or_default();
+    let mut accepted = saved["submittedNodeIds"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     if saved != *order || jobs.is_empty() || jobs.len() > 8 {
-        return Err(DbError::Conflict("生成单状态或目标已变化，请重新确认".into()));
+        return Err(DbError::Conflict(
+            "生成单状态或目标已变化，请重新确认".into(),
+        ));
     }
     if let Some((cid, _)) = continuation {
         let allowed=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM rs_assistant_continuations
@@ -295,13 +313,19 @@ pub async fn submit_order(
         }
         let prior = meta["taskId"].as_str().unwrap_or_default();
         if !prior.is_empty() {
-            let status =
-                sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE user_id=? AND id=?")
-                    .bind(&op.user)
-                    .bind(prior)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if !regenerate || !matches!(status.as_deref(), Some("failed" | "cancelled" | "succeeded")) {
+            let status = sqlx::query_scalar::<_, String>(
+                "SELECT status FROM tasks WHERE user_id=? AND id=?",
+            )
+            .bind(&op.user)
+            .bind(prior)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if !regenerate
+                || !matches!(
+                    status.as_deref(),
+                    Some("failed" | "cancelled" | "succeeded")
+                )
+            {
                 return Err(DbError::Conflict(
                     "目标节点已有原任务，请核对状态后按原地重做流程提交".into(),
                 ));
@@ -321,7 +345,13 @@ pub async fn submit_order(
                 meta.as_object_mut().unwrap().remove(key);
             }
         }
-        ensure_owned_references(&mut tx, &op.user, &Value::Null, &parse(&request.input_json)?).await?;
+        ensure_owned_references(
+            &mut tx,
+            &op.user,
+            &Value::Null,
+            &parse(&request.input_json)?,
+        )
+        .await?;
         let operation = format!("proposal:{proposal}:{node_id}");
         request.client_operation_id = Some(operation.clone());
         if sqlx::query_scalar::<_, bool>(

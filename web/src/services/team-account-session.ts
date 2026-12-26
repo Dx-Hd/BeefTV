@@ -49,6 +49,10 @@ export function hasSystemConfigPermission(
     return Array.isArray(account.user.permissions) && account.user.permissions.includes(key);
 }
 
+export function canViewDiagnostics(account: Pick<TeamAccountSession, "user"> | undefined, hosted: boolean): boolean {
+    return !hosted || Boolean(account?.user.isSuperAdmin);
+}
+
 export function markAccountSession(active: boolean) {
     try {
         if (active) localStorage.setItem(accountSessionMarker, "1");

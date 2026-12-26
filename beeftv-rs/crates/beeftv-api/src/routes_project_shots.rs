@@ -1,7 +1,6 @@
 //! 项目镜头的写入沿用当前工作区身份。详情和章节工作区共用同一个镜头读模型。
 use crate::{ApiError, ApiResult, AppState, ok};
 use axum::{
-    Router,
     body::to_bytes,
     extract::{Path, Request, State},
     routing::{delete, post, put},
@@ -120,8 +119,8 @@ async fn replace(
     .map_err(conflict)?))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/projects/{id}/shots", post(save))
         .route("/projects/{id}/units/{unit_id}/shots", put(replace))
         .route("/projects/{id}/shots/{shot_id}/revisions", post(revise))

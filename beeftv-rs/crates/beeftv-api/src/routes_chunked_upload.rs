@@ -4,7 +4,6 @@ use crate::{
     routes_resources::{MAX_UPLOAD_BYTES, Upload, upload},
 };
 use axum::{
-    Router,
     body::to_bytes,
     extract::{Path, Request, State},
     http::HeaderMap,
@@ -364,8 +363,8 @@ async fn complete(State(s): State<AppState>, Path(id): Path<String>) -> ApiResul
         .await
         .map_err(AppError::internal)?
 }
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/resources/uploads", post(start))
         .route("/resources/uploads/{id}/chunks/{index}", put(put_chunk))
         .route("/resources/uploads/{id}/complete", post(complete))

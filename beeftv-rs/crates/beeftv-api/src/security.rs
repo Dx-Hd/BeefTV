@@ -162,14 +162,29 @@ fn client_key_from_headers(headers: &HeaderMap) -> String {
     "local".to_string()
 }
 
+pub(crate) fn public_appearance_asset(method: &Method, path: &str) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && path.strip_prefix("/public/appearance/assets/").is_some_and(|slot|
+            beeftv_db::repo_features::SLOTS.iter().any(|(name, _)| *name == slot))
+}
+
 pub(crate) fn is_public_api_path(method: &Method, norm: &str) -> bool {
+    if public_appearance_asset(method, norm)
+        || (matches!(*method, Method::GET | Method::HEAD) && norm == "/public/appearance") {
+        return true;
+    }
     if method == Method::OPTIONS {
+        return true;
+    }
+    if method == Method::GET
+        && matches!(norm.split('/').collect::<Vec<_>>().as_slice(), ["", "resources", id, "ark-source"] if !id.is_empty())
+    {
+        // 短时取件由处理器核对绑定的账号、资源和限次票据。
         return true;
     }
     matches!(
         (method, norm),
-        (&Method::GET, "/health")
-            | (&Method::GET, "/openapi.yaml")
+        (&Method::GET | &Method::HEAD, "/health" | "/health/live" | "/health/ready" | "/health/startup" | "/system/version" | "/openapi.yaml")
             | (&Method::POST, "/team/register")
             | (&Method::POST, "/team/account/login")
             | (&Method::POST, "/team/account/logout")
@@ -182,6 +197,20 @@ pub(crate) fn is_public_api_path(method: &Method, norm: &str) -> bool {
 pub(crate) fn check_rate(state: &AppState, req: &Request, norm: &str) -> Result<(), AppError> {
     let method = req.method();
     let client_ip = client_key_from_headers(req.headers());
+    let wallet_rate = match (method, norm) {
+        (&Method::GET, "/beeftv/connection/topup/info")
+        | (&Method::POST, "/beeftv/connection/topup/reconcile") => Some(60),
+        (&Method::POST, "/beeftv/connection/topup/checkout") => Some(20),
+        (&Method::GET, "/beeftv/connection") if req.uri().query().is_some_and(|query| {
+            url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == "refresh" && v == "1")
+        }) => Some(30),
+        _ => None,
+    };
+    if let Some(rate) = wallet_rate
+        && !state.rate_limiter.check(&format!("wallet:{norm}:{client_ip}"), rate)
+    {
+        return Err(AppError::new(429, "账户请求过于频繁，请稍后重试"));
+    }
 
     // 即使在本地模式也对高频入口做宽松限流保护
     if method == Method::POST

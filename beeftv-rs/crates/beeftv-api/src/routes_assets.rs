@@ -1,7 +1,7 @@
 //! 工作区素材库接口。分页读取完整素材，未分页时仅返回同步所需的摘要。
 use crate::{ApiResult, AppState, default_empty_json, ok};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, Query, State},
     routing::{get, patch, post},
 };
@@ -325,8 +325,8 @@ async fn delete_asset(
     Ok(ok(json!({"id":id,"deleted":true})))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/assets", get(list_assets).post(create_asset))
         .route("/assets/batch", post(lookup_assets_batch))
         .route("/assets/folder", patch(move_assets_folder))

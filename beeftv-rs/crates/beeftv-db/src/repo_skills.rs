@@ -10,7 +10,10 @@ use uuid::Uuid;
 
 mod builtin;
 mod library;
+mod market;
+pub use builtin::default_ids;
 pub use builtin::seed;
+pub use market::{fork_market, install_market};
 mod mutate;
 pub use mutate::{
     Metadata, Source, Sync, Update, auto_updates, delete, edit, install, rollback, sync_result,

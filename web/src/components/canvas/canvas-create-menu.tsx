@@ -44,14 +44,15 @@ export function CanvasCreateMenu({ commands, layout = "grid", title = "添加节
         <div>
             <header className="flex min-h-7 items-center justify-between gap-2 border-b pb-2" style={{ borderColor: theme.toolbar.border }}>
                 <h2 className="font-semibold leading-none" style={{ fontSize: "var(--fs-caption)" }}>{title}</h2>
-                {layout !== "list" && projectCommands.map((command) => (
+                {projectCommands.map((command) => (
                     <button
                         key={command.id}
                         type="button"
                         data-onboarding={command.label === "图片" ? "image-option" : undefined}
                         className="inline-flex h-6 min-w-0 items-center gap-1 rounded-[var(--dock-item-radius)] px-1.5 font-medium outline-none transition-colors hover:bg-black/5 focus-visible:ring-2 dark:hover:bg-white/8 [&_svg]:size-3"
                         style={{ color: theme.node.muted, fontSize: "var(--fs-tiny)", "--tw-ring-color": theme.node.muted } as CSSProperties}
-                        title={command.label}
+                        title={command.disabledReason || command.label}
+                        disabled={Boolean(command.disabledReason)}
                         onMouseDown={(event) => event.stopPropagation()}
                         onClick={command.onClick}
                     >

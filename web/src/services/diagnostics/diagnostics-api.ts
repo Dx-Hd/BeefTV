@@ -43,12 +43,12 @@ export type DiagnosticDownload = {
 };
 
 export function previewDiagnosticBundle(input: DiagnosticExportInput) {
-    return http.post<DiagnosticPreview>("/diagnostics/preview", input);
+    return http.post<DiagnosticPreview>("/diagnostics/preview", input, { timeout: 30_000 });
 }
 
 export async function exportDiagnosticBundle(input: DiagnosticExportInput): Promise<DiagnosticDownload> {
     try {
-        const response = await http.raw<Blob>({ method: "post", url: "/diagnostics/export", data: input, responseType: "blob" });
+        const response = await http.raw<Blob>({ method: "post", url: "/diagnostics/export", data: input, responseType: "blob", timeout: 90_000 });
         return {
             blob: response.data,
             bundleId: readHeader(response.headers, "x-diagnostic-bundle-id") || "",

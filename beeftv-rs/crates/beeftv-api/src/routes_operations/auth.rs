@@ -41,7 +41,7 @@ impl Actor {
     }
 }
 
-fn header<'a>(h: &'a HeaderMap, key: &str) -> &'a str {
+pub(super) fn header<'a>(h: &'a HeaderMap, key: &str) -> &'a str {
     h.get(key)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
@@ -66,14 +66,15 @@ pub(crate) fn owner_matches(s: &AppState, headers: &HeaderMap) -> bool {
     }
     let path = s.db.data_dir().join("agent_owner_token");
     std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 4096)
-        && std::fs::read_to_string(path).is_ok_and(|expected| constant_time_eq(expected.trim(), token))
+        && std::fs::read_to_string(path)
+            .is_ok_and(|expected| constant_time_eq(expected.trim(), token))
 }
 
-fn bad_client() -> ApiError {
-    issue(403, "unknown_client", "本机客户端身份未登记、已撤销或凭据错误")
+pub(super) fn bad_client() -> ApiError {
+    issue(403, "unknown_client", "客户端身份未登记、已撤销或凭据错误")
 }
 
-async fn find_client(s: &AppState, h: &HeaderMap) -> Result<Actor, ApiError> {
+pub(super) fn credentials(h: &HeaderMap) -> Result<(&str, &str)> {
     let id = header(h, "x-beeftv-client");
     let bearer = header(h, "authorization")
         .strip_prefix("Bearer ")
@@ -81,11 +82,32 @@ async fn find_client(s: &AppState, h: &HeaderMap) -> Result<Actor, ApiError> {
         .filter(|s| !s.is_empty())
         .ok_or_else(bad_client)?;
     if id.is_empty()
+        || id.len() > 128
+        || bearer.len() > 4096
+        || [
+            "x-beeftv-owner",
+            "x-beeftv-session",
+            "x-beeftv-agent-token",
+            "x-beeftv-agent-turn",
+            "x-beeftv-turn-id",
+            "x-beeftv-assistant-host",
+            "x-beeftv-assistant-turn",
+            "x-beeftv-ui-session",
+            "x-dxtv-personal-account",
+            "x-dxtv-account",
+        ]
+        .iter()
+        .any(|k| h.contains_key(*k))
         || h.get_all("authorization").iter().count() != 1
         || h.get_all("x-beeftv-client").iter().count() != 1
     {
         return Err(bad_client());
     }
+    Ok((id, bearer))
+}
+
+async fn find_client(s: &AppState, h: &HeaderMap) -> Result<Actor, ApiError> {
+    let (id, bearer) = credentials(h)?;
     let active = registrations(s, Some(id))
         .await?
         .into_iter()
@@ -94,15 +116,26 @@ async fn find_client(s: &AppState, h: &HeaderMap) -> Result<Actor, ApiError> {
     if !constant_time_eq(text(&active, "tokenHash"), &sha256_hex(bearer)) {
         return Err(bad_client());
     }
-    let mode = text(&active, "mode");
-    let approval = text(&active, "approvalMode");
-    if !matches!(mode, "read-write" | "read-only") || !matches!(approval, "caller" | "ask" | "auto") {
+    external_actor(
+        id,
+        text(&active, "label"),
+        text(&active, "mode"),
+        text(&active, "approvalMode"),
+    )
+}
+
+pub(super) fn external_actor(id: &str, label: &str, mode: &str, approval: &str) -> Result<Actor> {
+    if label.is_empty() {
+        return Err(bad_client());
+    }
+    if !matches!(mode, "read-write" | "read-only") || !matches!(approval, "caller" | "ask" | "auto")
+    {
         return Err(bad_client());
     }
     Ok(Actor {
         kind: "external",
         id: id.to_owned(),
-        label: text(&active, "label").into(),
+        label: label.into(),
         approval: approval.into(),
         read_only: mode == "read-only",
         turn: String::new(),
@@ -112,23 +145,11 @@ async fn find_client(s: &AppState, h: &HeaderMap) -> Result<Actor, ApiError> {
 }
 
 pub(crate) async fn client_readonly(s: &AppState, h: &HeaderMap) -> Result<bool, ApiError> {
-    if [
-        "x-beeftv-owner",
-        "x-beeftv-agent-token",
-        "x-beeftv-agent-turn",
-        "x-beeftv-assistant-host",
-        "x-beeftv-assistant-turn",
-    ]
-    .iter()
-    .any(|key| h.contains_key(*key))
-    {
-        return Err(bad_client());
-    }
     Ok(find_client(s, h).await?.read_only)
 }
 
-async fn registrations(s: &AppState, id: Option<&str>) -> Result<Vec<Value>, ApiError> {
-    let mut clients = db::clients(s.db.pool(), &s.workspace_id, id).await?;
+pub(super) async fn registrations(s: &AppState, id: Option<&str>) -> Result<Vec<Value>, ApiError> {
+    let mut clients = db::clients::clients(s.db.pool(), &s.workspace_id, "", id).await?;
     let path = s.db.data_dir().join("agent_clients.json");
     if tokio::fs::symlink_metadata(&path)
         .await
@@ -136,8 +157,10 @@ async fn registrations(s: &AppState, id: Option<&str>) -> Result<Vec<Value>, Api
     {
         let bytes = tokio::fs::read(path).await.map_err(AppError::internal)?;
         let rows: Vec<Value> = serde_json::from_slice(&bytes).map_err(|_| bad_client())?;
+        let revoked = db::clients::revoked_ids(s.db.pool(), &s.workspace_id).await?;
         for item in rows {
             if !item["revokedAt"].is_null()
+                || revoked.iter().any(|k| item["id"] == k.as_str())
                 || id.is_some_and(|k| item["id"] != k)
                 || clients.iter().any(|v| v["id"] == item["id"])
             {
@@ -169,7 +192,7 @@ async fn registrations(s: &AppState, id: Option<&str>) -> Result<Vec<Value>, Api
     Ok(clients)
 }
 
-fn local(parts: &Parts) -> bool {
+pub(super) fn local(parts: &Parts) -> bool {
     if parts.headers.get_all("host").iter().count() > 1
         || parts.headers.get_all("origin").iter().count() > 1
         || header(&parts.headers, "sec-fetch-site") == "cross-site"
@@ -212,6 +235,9 @@ fn local(parts: &Parts) -> bool {
 impl FromRequestParts<AppState> for Actor {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, s: &AppState) -> Result<Self, Self::Rejection> {
+        if let Some(actor) = parts.extensions.get::<Self>() {
+            return Ok(actor.clone());
+        }
         let h = &parts.headers;
         let has_client = h.contains_key("x-beeftv-client");
         let host = h.contains_key("x-beeftv-agent-token") || h.contains_key("x-beeftv-agent-turn");
@@ -221,10 +247,18 @@ impl FromRequestParts<AppState> for Actor {
             || h.contains_key("x-beeftv-turn-id")
             || [host, owner, has_client].iter().filter(|v| **v).count() > 1
         {
-            return Err(issue(403, "permission_denied", "不能混用客户端、宿主或回合身份"));
+            return Err(issue(
+                403,
+                "permission_denied",
+                "不能混用客户端、宿主或回合身份",
+            ));
         }
         if (host || owner || has_client || !s.security.require_auth) && !local(parts) {
-            return Err(issue(403, "permission_denied", "非本机操作请求或来源不可信"));
+            return Err(issue(
+                403,
+                "permission_denied",
+                "非本机操作请求或来源不可信",
+            ));
         }
         if host {
             let (turn, canvas, _) = crate::assistant_access::turn_scope(s, h).await?;
@@ -257,8 +291,25 @@ pub(super) async fn register(
     Json(input): Json<Value>,
 ) -> ApiResult<Value> {
     if !actor.owner() {
-        return Err(issue(403, "owner_required", "登记外部客户端需要本机 owner 凭据"));
+        return Err(issue(
+            403,
+            "owner_required",
+            "登记外部客户端需要本机 owner 凭据",
+        ));
     }
+    let (client, token) = new_client(input, false)?;
+    db::clients::add_client(
+        s.db.pool(),
+        &s.workspace_id,
+        "",
+        &client,
+        &sha256_hex(&token),
+    )
+    .await?;
+    Ok(ok(json!({"client":client,"token":token})))
+}
+
+pub(super) fn new_client(input: Value, manual: bool) -> Result<(Value, String)> {
     if !input.is_object()
         || ["kind", "mode", "approvalMode", "label"]
             .iter()
@@ -267,6 +318,7 @@ pub(super) async fn register(
         return Err(AppError::bad_request("客户端登记参数格式错误").into());
     }
     let mode = match text(&input, "mode") {
+        "" if manual => "read-only",
         "" | "read-write" => "read-write",
         "read-only" => "read-only",
         _ => return Err(AppError::bad_request("客户端权限无效").into()),
@@ -274,12 +326,13 @@ pub(super) async fn register(
     let approval = match text(&input, "approvalMode") {
         "" | "caller" => "caller",
         "ask" => "ask",
-        "auto" => "auto",
+        "auto" if !manual => "auto",
         _ => return Err(AppError::bad_request("审批方式无效").into()),
     };
     let kind = match text(&input, "kind") {
-        k @ ("codex" | "claude" | "claude-desktop" | "cursor") => k,
-        _ => "other",
+        k @ ("codex" | "claude" | "claude-desktop" | "cursor" | "other") => k,
+        _ if !manual => "other",
+        _ => return Err(AppError::bad_request("客户端类型无效").into()),
     };
     let label = if text(&input, "label").is_empty() {
         kind
@@ -291,14 +344,17 @@ pub(super) async fn register(
     }
     let id = Uuid::new_v4().simple().to_string();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let client = json!({"id":id,"mode":mode,"kind":kind,"approvalMode":approval,"label":label,"createdAt":chrono::Utc::now().to_rfc3339()});
-    db::add_client(s.db.pool(), &s.workspace_id, &client, &sha256_hex(&token)).await?;
-    Ok(ok(json!({"client":client,"token":token})))
+    let client = json!({"id":id,"mode":mode,"kind":kind,"approvalMode":approval,"label":label,"createdAt":chrono::Utc::now().to_rfc3339(),"lastUsedAt":null});
+    Ok((client, token))
 }
 
 pub(super) async fn list(State(s): State<AppState>, actor: Actor) -> ApiResult<Value> {
     if !actor.owner() {
-        return Err(issue(403, "owner_required", "查看客户端需要本机 owner 凭据"));
+        return Err(issue(
+            403,
+            "owner_required",
+            "查看客户端需要本机 owner 凭据",
+        ));
     }
     Ok(ok(json!({"clients":registrations(&s,None).await?})))
 }

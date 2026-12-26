@@ -9,6 +9,7 @@ import { clearVideoPreviewCache } from "@/services/api/resources";
 import { AppModal } from "@/components/ui/product/app-modal";
 import { getDesktopAppBinding } from "@/services/desktop-runtime";
 import { EnvironmentChecks } from "./environment-checks";
+import { diagnosticsSummary } from "./diagnostics-summary";
 
 type DiagnosticsPanelProps = {
     taskId?: string;
@@ -42,6 +43,7 @@ export default function DiagnosticsPanel({ taskId, projectId, open, onClose }: D
         if (!open) return;
         let cancelled = false;
         setLoadingPreview(true);
+        setPreview(null);
         void buildInput(range, undefined, taskId, projectId).then(previewDiagnosticBundle)
             .then((result) => {
                 if (!cancelled) setPreview(result);
@@ -107,9 +109,9 @@ export default function DiagnosticsPanel({ taskId, projectId, open, onClose }: D
                         />
                     </div>
                     <p className="mt-3 text-xs leading-5 text-foreground/55" aria-live="polite">
-                        {loadingPreview ? "正在读取日志…" : preview ? `包含 ${preview.taskCount} 个生成任务、${preview.apiCallCount} 次媒体请求${preview.assistantTurnCount === undefined ? "" : `、${preview.assistantTurnCount} 轮助手记录`}及前端日志。` : "暂时无法读取记录数量，可继续尝试导出。"}
+                        {loadingPreview ? "正在读取日志…" : preview ? diagnosticsSummary(preview) : "暂时无法读取记录数量，可继续尝试导出。"}
                     </p>
-                    {preview && (preview.willTruncate || Object.values(preview.collectors || {}).some(collector => collector.status !== "complete")) ? <p className="mt-1 text-xs leading-5 text-foreground/55" role="status">部分记录缺失或已达保留上限，诊断包会注明缺失范围；无法保证还原全部经过。</p> : null}
+                    {preview && (preview.willTruncate || Object.values(preview.collectors || {}).some(collector => collector.status !== "complete")) ? <p className="mt-1 text-xs leading-5 text-foreground/55" role="status">部分记录缺失或已达保留上限，诊断包会注明采集范围。</p> : null}
                 </div>
                 {openUpdateLogs ? <div>
                     <div className="flex flex-wrap items-center justify-between gap-3">

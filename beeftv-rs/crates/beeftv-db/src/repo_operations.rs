@@ -3,6 +3,7 @@ use crate::{DbError, models::CanvasProjectRow, repo_canvas};
 use chrono::Utc;
 use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection, SqlitePool};
+pub mod clients;
 mod history;
 pub use history::{undo, writes};
 mod orders;
@@ -31,30 +32,7 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), DbError> {
             updated_at TEXT NOT NULL,PRIMARY KEY(user_id,id))",
         "CREATE INDEX IF NOT EXISTS idx_operation_orders_recent ON operation_generation_orders(user_id,canvas_id,status,created_at DESC)"
     ] {sqlx::query(sql).execute(pool).await?;}
-    Ok(())
-}
-
-pub async fn add_client(
-    pool: &SqlitePool,
-    user: &str,
-    client: &Value,
-    hash: &str,
-) -> Result<(), DbError> {
-    sqlx::query(
-        "INSERT INTO operation_clients(user_id,id,label,kind,mode,approval_mode,token_hash,created_at)
-        VALUES (?,?,?,?,?,?,?,?)",
-    )
-    .bind(user)
-    .bind(client["id"].as_str())
-    .bind(client["label"].as_str())
-    .bind(client["kind"].as_str())
-    .bind(client["mode"].as_str())
-    .bind(client["approvalMode"].as_str())
-    .bind(hash)
-    .bind(client["createdAt"].as_str())
-    .execute(pool)
-    .await?;
-    Ok(())
+    clients::ensure_schema(pool).await
 }
 
 pub async fn turn_mode(
@@ -81,28 +59,6 @@ pub async fn linked_asset(
         JOIN project_asset_links l ON l.project_id=p.id JOIN assets a ON a.id=l.asset_id AND a.user_id=c.user_id
         WHERE c.user_id=? AND c.id=? AND a.id=? AND a.status<>'archived')")
         .bind(user).bind(canvas).bind(asset).fetch_one(pool).await?)
-}
-
-pub async fn clients(pool: &SqlitePool, user: &str, id: Option<&str>) -> Result<Vec<Value>, DbError> {
-    let rows = sqlx::query(
-        "SELECT id,label,kind,mode,approval_mode,token_hash,created_at FROM operation_clients
-        WHERE user_id=?1 AND revoked_at IS NULL AND (?2 IS NULL OR id=?2) ORDER BY created_at DESC",
-    )
-    .bind(user)
-    .bind(id)
-    .fetch_all(pool)
-    .await?;
-    rows.iter()
-        .map(|row| {
-            let s = |name: &str| row.try_get::<&str, _>(name);
-            let mut detail = json!({"id":s("id")?,"label":s("label")?,"kind":s("kind")?,
-          "mode":s("mode")?,"approvalMode":s("approval_mode")?,"createdAt":s("created_at")?});
-            if id.is_some() {
-                detail["tokenHash"] = json!(s("token_hash")?)
-            }
-            Ok(detail)
-        })
-        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -141,17 +97,23 @@ async fn lookup(db: &mut SqliteConnection, op: &Operation) -> Result<Option<Valu
     .fetch_optional(&mut *db)
     .await?
     else {
-        let paid = matches!(op.op.as_str(), "canvas.generation.submit" | "canvas.generation.regenerate");
-        if paid && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM agent_op_records
+        let paid = matches!(
+            op.op.as_str(),
+            "canvas.generation.submit" | "canvas.generation.regenerate"
+        );
+        if paid
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM agent_op_records
               WHERE user_id=?1 AND (op_id=?2 OR op_id='generation-order:go-'||?2))",
-        )
-        .bind(&op.user)
-        .bind(&op.id)
-        .fetch_one(db)
-        .await?
+            )
+            .bind(&op.user)
+            .bind(&op.id)
+            .fetch_one(db)
+            .await?
         {
-            return Err(DbError::Conflict("此操作标识已有旧版生成回执，已阻止重复提交".into()));
+            return Err(DbError::Conflict(
+                "此操作标识已有旧版生成回执，已阻止重复提交".into(),
+            ));
         }
         return Ok(None);
     };
@@ -203,7 +165,11 @@ pub async fn claim(pool: &SqlitePool, op: &Operation) -> Result<Option<Value>, D
     Ok(None)
 }
 
-pub async fn finish(pool: &SqlitePool, op: &Operation, result: Option<&Value>) -> Result<(), DbError> {
+pub async fn finish(
+    pool: &SqlitePool,
+    op: &Operation,
+    result: Option<&Value>,
+) -> Result<(), DbError> {
     let changed=sqlx::query(if result.is_some(){
         "UPDATE operation_receipts SET result_json=?4 WHERE user_id=?1 AND op_id=?2 AND request_hash=?3 AND result_json IS NULL"
     }else{

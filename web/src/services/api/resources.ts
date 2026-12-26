@@ -2,7 +2,7 @@ import { waitForRetryDelay } from "@/lib/retry-delay";
 import { isLocalRuntimeMode } from "@/lib/runtime-mode";
 import { createClientId } from "@/lib/client-id";
 import { isResourceUrlForBase, ownedResourceIdFromMediaRefForBase, resourceIdFromStorageKey, teamResourceFileUrl } from "@/lib/resource-reference";
-import { http, apiBaseURL, ApiError, personalResourceUrl, type HttpRequestConfig } from "@/services/api/request";
+import { http, apiBaseURL, ApiError, personalAccountId, personalResourceUrl, type HttpRequestConfig } from "@/services/api/request";
 import { startOperation } from "@/stores/use-operation-progress";
 import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
 
@@ -91,9 +91,14 @@ export const DEFAULT_CANVAS_DOCUMENT_LIMIT_MB = 64;
 export const MAX_CANVAS_DOCUMENT_LIMIT_MB = 512;
 const CANVAS_DOCUMENT_LIMIT_STORAGE_KEY = "beeftv-canvas-document-limit-mb";
 
+function canvasLimitStorageKey() {
+    const account = personalAccountId();
+    return account ? `${CANVAS_DOCUMENT_LIMIT_STORAGE_KEY}:${account}` : CANVAS_DOCUMENT_LIMIT_STORAGE_KEY;
+}
+
 export function readLocalCanvasDocumentLimitMB(): number {
     try {
-        const raw = typeof localStorage !== "undefined" ? localStorage.getItem(CANVAS_DOCUMENT_LIMIT_STORAGE_KEY) : null;
+        const raw = typeof localStorage !== "undefined" ? localStorage.getItem(canvasLimitStorageKey()) : null;
         if (raw !== null && raw.trim() !== "") {
             const parsed = Number(raw);
             if (Number.isInteger(parsed) && parsed >= 0 && parsed <= MAX_CANVAS_DOCUMENT_LIMIT_MB) return parsed;
@@ -104,52 +109,43 @@ export function readLocalCanvasDocumentLimitMB(): number {
     return DEFAULT_CANVAS_DOCUMENT_LIMIT_MB;
 }
 
+function recordCanvasLimit(limit: unknown) {
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0 || limit > MAX_CANVAS_DOCUMENT_LIMIT_MB) {
+        throw new Error("服务器未返回有效的画布容量上限");
+    }
+    try {
+        localStorage.setItem(canvasLimitStorageKey(), String(limit));
+    } catch {
+        // 缓存不可用不影响服务端回执。
+    }
+    return limit;
+}
+
 export async function getAccountFileStorageUsage() {
     const data = await http.get<{ usage: AccountFileStorageUsage; canvasDocumentMB?: number }>("/resources/storage-usage");
-    if (typeof data.canvasDocumentMB === "number" && Number.isInteger(data.canvasDocumentMB) && data.canvasDocumentMB >= 0) {
-        try {
-            localStorage.setItem(CANVAS_DOCUMENT_LIMIT_STORAGE_KEY, String(data.canvasDocumentMB));
-        } catch {
-            // Ignore storage write failures.
-        }
+    if (!Number.isSafeInteger(data.usage?.usedBytes) || data.usage.usedBytes < 0 || !Number.isSafeInteger(data.usage.totalBytes) || data.usage.totalBytes <= 0) {
+        throw new Error("服务器未返回有效的容量统计");
     }
+    if (data.canvasDocumentMB !== undefined) recordCanvasLimit(data.canvasDocumentMB);
     return data.usage;
 }
 
 export async function getCanvasDocumentLimitMB(): Promise<number> {
-    try {
-        const data = await http.get<{ usage?: AccountFileStorageUsage; canvasDocumentMB?: number }>("/resources/storage-usage");
-        if (typeof data?.canvasDocumentMB === "number" && Number.isInteger(data.canvasDocumentMB) && data.canvasDocumentMB >= 0) {
-            try {
-                localStorage.setItem(CANVAS_DOCUMENT_LIMIT_STORAGE_KEY, String(data.canvasDocumentMB));
-            } catch {
-                // Ignore storage write failures.
-            }
-            return data.canvasDocumentMB;
-        }
-    } catch {
-        // Offline or fixture harness without /api/resources/storage-usage: fall back to last confirmed local value.
-    }
-    return readLocalCanvasDocumentLimitMB();
+    const data = await http.get<{ canvasDocumentMB?: number }>("/resources/storage-usage");
+    return recordCanvasLimit(data.canvasDocumentMB);
 }
 
 export async function updateCanvasDocumentLimitMB(canvasDocumentMB: number): Promise<number> {
-    const normalized = Math.trunc(canvasDocumentMB);
-    if (!Number.isFinite(normalized) || normalized < 0 || normalized > MAX_CANVAS_DOCUMENT_LIMIT_MB) {
+    if (!Number.isInteger(canvasDocumentMB) || canvasDocumentMB < 0 || canvasDocumentMB > MAX_CANVAS_DOCUMENT_LIMIT_MB) {
         throw new Error(`单画布容量上限请填写 0（不限制）或 1–${MAX_CANVAS_DOCUMENT_LIMIT_MB} 之间的整数（MB）`);
     }
-    const data = await http.patch<{ canvasDocumentMB?: number }>("/resources/storage-usage", { canvasDocumentMB: normalized });
-    const persisted = typeof data?.canvasDocumentMB === "number" ? data.canvasDocumentMB : normalized;
-    try {
-        localStorage.setItem(CANVAS_DOCUMENT_LIMIT_STORAGE_KEY, String(persisted));
-    } catch {
-        // Ignore storage write failures.
-    }
-    return persisted;
+    const data = await http.patch<{ canvasDocumentMB?: number }>("/resources/storage-usage", { canvasDocumentMB });
+    if (data.canvasDocumentMB !== canvasDocumentMB) throw new Error("服务器没有确认保存本次画布上限");
+    return recordCanvasLimit(data.canvasDocumentMB);
 }
 
 export async function syncResourceToArkPrivateAsset(id: string) {
-    const data = await http.post<{ sync: ArkPrivateAssetSync }>(`/resources/${encodeURIComponent(id)}/ark-private-asset`);
+    const data = await http.post<{ sync: ArkPrivateAssetSync }>(`/resources/${encodeURIComponent(id)}/ark-private-asset`, undefined, { timeout: 240_000 });
     return data.sync;
 }
 

@@ -1,21 +1,16 @@
-//! Phase 3 业务域 HTTP 路由：工作流（`/workflows`）、技能市场、审校（`/critiques`）、诊断（`/diagnostics`）。
+//! Phase 3 业务域 HTTP 路由：工作流（`/workflows`）、审校（`/critiques`）。
 
 use crate::{ApiResult, AppState, ListQuery, default_empty_json, ok};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, Query, State},
-    routing::{get, post},
+    routing::get,
 };
 use beeftv_db::models::{
     ArtCritiqueRow, CanvasWorkflowRevisionRow, CanvasWorkflowRow, CanvasWorkflowRunRow,
 };
-use beeftv_domain::{
-    ArtCritiqueService,
-    diagnostics::{DiagnosticsReport, build_diagnostics_report},
-    workflow::WorkflowService,
-};
+use beeftv_domain::{ArtCritiqueService, workflow::WorkflowService};
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,26 +132,6 @@ async fn trigger_workflow_run(
     Ok(ok(run))
 }
 
-async fn market_search_empty() -> ApiResult<Value> {
-    Ok(ok(json!({ "items": [], "total": 0 })))
-}
-
-async fn market_public_empty() -> ApiResult<Value> {
-    Ok(ok(json!({ "items": [], "total": 0, "fallback": false })))
-}
-
-async fn market_public_about_empty() -> ApiResult<Value> {
-    Ok(ok(json!({ "about": {} })))
-}
-
-async fn market_auth_disconnected() -> ApiResult<Value> {
-    Ok(ok(json!({ "connected": false })))
-}
-
-async fn market_items_empty() -> ApiResult<Value> {
-    Ok(ok(json!({ "items": [] })))
-}
-
 async fn list_critiques(
     State(state): State<AppState>,
     Query(query): Query<CritiqueQuery>,
@@ -184,47 +159,8 @@ async fn create_critique(
     Ok(ok(item))
 }
 
-async fn get_diagnostics(State(state): State<AppState>) -> ApiResult<DiagnosticsReport> {
-    let report =
-        build_diagnostics_report(&state.db, &state.workspace_id, &state.plugin_registry).await?;
-    Ok(ok(report))
-}
-
-async fn post_diagnostics_environment(
-    State(state): State<AppState>,
-    _body: Option<Json<Value>>,
-) -> ApiResult<Value> {
-    let schema = state.db.schema_status().await?;
-    Ok(ok(json!({
-        "checkedAt": chrono::Utc::now().to_rfc3339(),
-        "os": std::env::consts::OS,
-        "arch": std::env::consts::ARCH,
-        "catalog": {
-            "repository": "beeftv-rs",
-            "revision": env!("CARGO_PKG_VERSION"),
-            "cases": []
-        },
-        "checks": [
-            {
-                "id": "database",
-                "title": "SQLite 数据库",
-                "status": "pass",
-                "detail": format!("已连接，迁移版本 {}", schema.current),
-                "cases": []
-            },
-            {
-                "id": "storage",
-                "title": "资源存储",
-                "status": "pass",
-                "detail": "本地资源存储已就绪",
-                "cases": []
-            }
-        ]
-    })))
-}
-
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/workflows", get(list_workflows).post(create_workflow))
         .route(
             "/workflows/{id}/versions",
@@ -234,22 +170,5 @@ pub fn routes() -> Router<AppState> {
             "/workflows/{id}/runs",
             get(list_workflow_runs).post(trigger_workflow_run),
         )
-        .route("/skills/market/search", get(market_search_empty))
-        .route("/skills/market/public", get(market_public_empty))
-        .route(
-            "/skills/market/public/about",
-            post(market_public_about_empty),
-        )
-        .route(
-            "/skills/market/authorization",
-            get(market_auth_disconnected),
-        )
-        .route("/skills/market/publish-plans", get(market_items_empty))
-        .route("/skills/market/submissions", get(market_items_empty))
         .route("/critiques", get(list_critiques).post(create_critique))
-        .route("/diagnostics", get(get_diagnostics))
-        .route(
-            "/diagnostics/environment",
-            post(post_diagnostics_environment),
-        )
 }

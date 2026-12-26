@@ -55,15 +55,16 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), DbError> {
     Ok(())
 }
 
+pub(crate) const SELECT:&str="SELECT id,user_id,coalesce(project_id,'') project_id,coalesce(library_folder_id,'') library_folder_id,
+        coalesce(title,'') title,coalesce(payload_json,'{}') payload_json,revision,
+        CAST(created_at AS TEXT) created_at,CAST(updated_at AS TEXT) updated_at FROM canvas_projects";
+
 pub(crate) async fn read_in(
     db: &mut SqliteConnection,
     user: &str,
     id: &str,
 ) -> Result<Option<CanvasProjectRow>, DbError> {
-    Ok(sqlx::query_as("SELECT id,user_id,coalesce(project_id,'') project_id,coalesce(library_folder_id,'') library_folder_id,
-        coalesce(title,'') title,coalesce(payload_json,'{}') payload_json,revision,
-        CAST(created_at AS TEXT) created_at,CAST(updated_at AS TEXT) updated_at
-        FROM canvas_projects WHERE id=? AND user_id=?")
+    Ok(sqlx::query_as(&format!("{SELECT} WHERE id=? AND user_id=?"))
         .bind(id).bind(user).fetch_optional(db).await?)
 }
 
@@ -123,6 +124,7 @@ pub async fn create_in(
     parse_document(&row.payload_json)?;
     row.payload_json =
         repo_project_context::align_payload(db, row.payload_json, &row.project_id).await?;
+    crate::repo_user_data::check_size(db, row.payload_json.len()).await?;
     row.revision = 1;
     if row.created_at.is_empty() {
         row.created_at = Utc::now().to_rfc3339()
@@ -293,7 +295,9 @@ pub async fn save_in(
                 folder_check(db, user, &folder).await?
             }
         }
-        repo_project_context::align_payload(db, payload, &before.project_id).await?
+        let aligned = repo_project_context::align_payload(db, payload, &before.project_id).await?;
+        crate::repo_user_data::check_size(db, aligned.len()).await?;
+        aligned
     } else {
         before.payload_json.clone()
     };

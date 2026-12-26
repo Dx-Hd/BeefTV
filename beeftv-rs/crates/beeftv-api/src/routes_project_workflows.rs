@@ -1,7 +1,7 @@
 //! 个人项目制作步骤、原任务产物登记与画布制作上下文。
 use crate::{ApiError, ApiResult, AppState, ok};
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, Path, Query, State},
     routing::{get, patch, post},
 };
@@ -162,8 +162,8 @@ async fn attach(
     .await?))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/projects/{id}/workflows",
             post(create).layer(DefaultBodyLimit::max(64 << 10)),

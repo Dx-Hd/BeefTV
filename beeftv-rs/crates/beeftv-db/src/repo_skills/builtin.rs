@@ -37,6 +37,21 @@ struct Builtin {
     default_added: bool,
 }
 
+pub fn default_ids() -> Result<&'static [String]> {
+    static IDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    if let Some(ids) = IDS.get() {
+        return Ok(ids);
+    }
+    let items: Vec<Builtin> = serde_json::from_slice(DEFINITIONS).map_err(|_| invalid())?;
+    Ok(IDS.get_or_init(|| {
+        items
+            .into_iter()
+            .filter(|s| s.default_added)
+            .map(|s| s.skill_id)
+            .collect()
+    }))
+}
+
 fn stamp(ms: i64) -> Result<String> {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|time| time.to_rfc3339())

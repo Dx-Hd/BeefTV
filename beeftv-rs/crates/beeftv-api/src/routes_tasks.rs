@@ -2,7 +2,7 @@
 
 use crate::{ApiError, ApiResult, AppState, ListQuery, ok, routes_plugins::CreateTaskBindingSpec};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, Query, State},
     routing::{get, post},
 };
@@ -331,6 +331,7 @@ fn task_bindings(req: &mut CreateTaskRequest) -> Result<Vec<CreateTaskBindingInp
 
 async fn create_task(
     State(state): State<AppState>,
+    external: Option<axum::Extension<crate::routes_operations::BusinessWrite>>,
     Json(mut req): Json<CreateTaskRequest>,
 ) -> ApiResult<TaskView> {
     req.project_id = req.project_id.trim().to_owned();
@@ -356,6 +357,9 @@ async fn create_task(
         return Err(AppError::bad_request("两个 clientOperationId 不一致").into());
     }
     let key = top.or(nested);
+    if let Some(axum::Extension(write))=external && key.as_deref()!=Some(write.0.as_str()){
+        return Err(AppError::bad_request("外部任务标识必须与请求操作号一致").into());
+    }
     if !input["metadata"].is_null() && !input["metadata"].is_object() {
         return Err(AppError::bad_request("任务 metadata 必须是对象").into());
     }
@@ -490,8 +494,8 @@ async fn logs(
     ))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/by-operation/{id}", get(by_operation))
         .route("/tasks/{id}", get(get_task))

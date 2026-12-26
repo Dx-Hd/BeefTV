@@ -3,13 +3,15 @@ import { describe, expect, test } from "bun:test";
 import { assistantModelOptions, normalizeAssistantModel, resolveAssistantModel } from "@/lib/assistant-model";
 import { agentClientLastUsedLabel, agentClientModeLabel, agentClientModeSummary, agentClientSetupBlock, agentIntegrationAction, agentIntegrationHint, agentIntegrationStatusLabel } from "@/pages/agents/agent-client-presentation";
 import { connectAgentIntegration, createAgentClient, disconnectAgentIntegration, listAgentClients, revokeAgentClient, type AgentIntegration } from "@/services/api/agent-clients";
-import { ApiError, apiClient } from "@/services/api/request";
+import { ApiError, apiBaseURL, apiClient, configureApiRuntime } from "@/services/api/request";
 import { createModelChannel, defaultConfig, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
 
 type Recorded = { method?: string; url?: string; data?: unknown };
 
 async function withStubbedApi<T>(envelope: unknown, status: number, run: (recorded: Recorded[]) => Promise<T>) {
     const original = apiClient.request;
+    const previousBase = apiBaseURL;
+    configureApiRuntime("http://127.0.0.1:41172/api");
     const recorded: Recorded[] = [];
     apiClient.request = (async (config: Recorded) => {
         recorded.push({ method: config.method, url: config.url, data: config.data });
@@ -22,6 +24,7 @@ async function withStubbedApi<T>(envelope: unknown, status: number, run: (record
         return await run(recorded);
     } finally {
         apiClient.request = original;
+        configureApiRuntime(previousBase);
     }
 }
 

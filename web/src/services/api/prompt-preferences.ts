@@ -33,6 +33,7 @@ export type UserPromptCustomization = {
 };
 
 export type UserPromptPreference = {
+    hidden?: boolean;
     definition: PromptOperationDefinition;
     template: PromptTemplate | null;
     customization?: UserPromptCustomization;
@@ -43,8 +44,12 @@ export function listUserPromptPreferences() {
     return http.get<{ preferences: UserPromptPreference[] }>("/settings/prompt-templates");
 }
 
-export function updateUserPromptCustomization(operation: string, input: Pick<UserPromptCustomization, "mode" | "content">) {
+export function updateUserPromptCustomization(operation: string, input: Pick<UserPromptCustomization, "mode" | "content"> & { baseTemplateId?: string }) {
     return http.patch<{ customization: UserPromptCustomization }>(`/settings/prompt-templates/${encodeURIComponent(operation)}`, input);
+}
+
+export function setPromptTemplateHidden(operation: string, hidden: boolean) {
+    return http.patch<{ hidden?: boolean }>(`/settings/prompt-templates/${encodeURIComponent(operation)}`, { hidden });
 }
 
 export function resetUserPromptCustomization(operation: string) {

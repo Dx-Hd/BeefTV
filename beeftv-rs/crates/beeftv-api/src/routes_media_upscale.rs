@@ -4,7 +4,7 @@ use crate::{
     routes_tasks::{self, TaskView, view},
 };
 use axum::{
-    Json, Router,
+    Json,
     extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     routing::post,
 };
@@ -258,8 +258,8 @@ async fn recover(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult
     Ok(ok(view(task)))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/media-upscale/estimate", post(estimate))
         .route("/media-upscale/tasks", post(create))
         .route("/media-upscale/tasks/{id}/recover", post(recover))

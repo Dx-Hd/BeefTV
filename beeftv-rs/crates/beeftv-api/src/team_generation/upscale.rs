@@ -306,8 +306,8 @@ async fn state(s: AppState, h: HeaderMap, id: String, action: &str) -> ApiResult
     });
     Ok(ok(data))
 }
-pub(super) fn routes() -> Router<AppState> {
-    let mut router=Router::new().route("/team/upscale/capabilities",get(|State(s):State<AppState>,h:HeaderMap|async move{
+pub(super) fn routes() -> crate::ApiRoutes {
+    let mut router=crate::ApiRoutes::new().route("/team/upscale/capabilities",get(|State(s):State<AppState>,h:HeaderMap|async move{
         actor(&s,&h,false).await?;
         Ok::<_,ApiError>(ok(json!({"modes":pricing::upscale_modes(),"supportedSourceTypes":TYPES,"videoAvailable":ffmpeg::resolve_ffprobe().is_ok()})))
     }));

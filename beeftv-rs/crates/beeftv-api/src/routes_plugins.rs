@@ -2,7 +2,7 @@
 
 use crate::{ApiResult, AppState, ok};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, State},
     routing::{get, post},
 };
@@ -134,8 +134,8 @@ async fn list_canvas_bindings(
     Ok(ok(items))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/plugins/protocols", get(list_protocol_plugins))
         .route("/plugins/protocols/test", post(test_protocol_plugin))
         .route(

@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { WorkspaceSidebarStorageMeter } from "../src/components/layout/workspace-sidebar-storage-meter";
 
-import { accountStorageMeter } from "../src/lib/account-storage-usage";
+import { accountStorageMeter, accountFileStorageUsageQueryKey } from "../src/lib/account-storage-usage";
 import { http } from "../src/services/api/request";
 import {
     DEFAULT_CANVAS_DOCUMENT_LIMIT_MB,
@@ -54,24 +57,36 @@ describe("account storage meter", () => {
 });
 
 describe("workspace sidebar storage meter", () => {
-    test("keeps the reusable storage meter available but hides it in the local product chrome", () => {
-        const sidebar = readFileSync(resolve(import.meta.dir, "../src/components/layout/workspace-sidebar-nav.tsx"), "utf8");
-        const meter = readFileSync(resolve(import.meta.dir, "../src/components/layout/workspace-sidebar-storage-meter.tsx"), "utf8");
-        const css = readFileSync(resolve(import.meta.dir, "../src/styles/globals.css"), "utf8");
-        const productCss = readFileSync(resolve(import.meta.dir, "../src/styles/workspace-product.css"), "utf8");
-
-        expect(sidebar).not.toContain("WorkspaceSidebarStorageMeter");
-        expect(meter).toContain("HardDrive");
-        expect(meter).toContain("app-workspace-sidebar-storage-icon");
-        expect(meter).toContain("meter.usedLabel");
-        expect(meter).toContain("meter.remainingLabel");
-        expect(meter).toContain("meter.totalLabel");
-        expect(meter).toContain('to="/assets"');
-        expect(css).toContain(".app-workspace-sidebar-storage-icon");
-        expect(css).toMatch(/\.app-workspace-sidebar-storage-used\s*\{[^}]*font-variant-numeric:\s*tabular-nums/s);
-        expect(css).toContain(".app-workspace-sidebar-storage.is-warn");
-        expect(css).toContain(".app-workspace-sidebar-storage.is-critical");
-        expect(productCss).toContain(".app-user-workspace.app-product-workspace .app-workspace-sidebar-storage { display:none; }");
+    test("keeps local chrome unchanged and shows only the signed-in account's measured usage", () => {
+        const client = new QueryClient();
+        client.setQueryData([...accountFileStorageUsageQueryKey, "a"], { usedBytes: 2 * GB, totalBytes: 10 * GB });
+        client.setQueryData([...accountFileStorageUsageQueryKey, "b"], { usedBytes: 8 * GB, totalBytes: 10 * GB });
+        const prev = Object.getOwnPropertyDescriptor(globalThis, "document");
+        let active = "";
+        const render = (collapsed: boolean) => renderToStaticMarkup(createElement(
+            QueryClientProvider, { client }, createElement(MemoryRouter, {}, createElement(WorkspaceSidebarStorageMeter, { collapsed })),
+        ));
+        try {
+            Object.defineProperty(globalThis, "document", { configurable: true, value: {
+                querySelector: () => active ? { content: active } : null,
+            } });
+            expect(render(false)).toBe("");
+            active = "a";
+            const normal = render(false);
+            expect(normal).toContain('href="/assets"');
+            expect(normal).toContain("已用 2.0 GB");
+            expect(normal).toContain("剩余 8.0 GB");
+            expect(normal).toContain('role="progressbar"');
+            active = "b";
+            const compact = render(true);
+            expect(compact).toContain("已用 8.0 GB");
+            expect(compact).toContain("is-warn");
+            expect(compact).toContain("is-collapsed");
+        } finally {
+            client.clear();
+            if (prev) Object.defineProperty(globalThis, "document", prev);
+            else Reflect.deleteProperty(globalThis, "document");
+        }
     });
 
     test("persists custom single-canvas capacity limit only after backend PATCH succeeds", async () => {
@@ -102,6 +117,7 @@ describe("workspace sidebar storage meter", () => {
             failPatch = false;
             expect(await updateCanvasDocumentLimitMB(0)).toBe(0);
             expect(readLocalCanvasDocumentLimitMB()).toBe(0);
+            await expect(updateCanvasDocumentLimitMB(1.5)).rejects.toThrow("单画布容量上限");
             await expect(updateCanvasDocumentLimitMB(-1)).rejects.toThrow("单画布容量上限");
             await expect(updateCanvasDocumentLimitMB(9999)).rejects.toThrow("单画布容量上限");
         } finally {

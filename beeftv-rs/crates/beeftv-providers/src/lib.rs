@@ -1,5 +1,6 @@
 //! 模型供应商与协议适配层：对应原 `provider`、`protocol`、`outbound`、`channelurl`、`modelcatalog`、`pricing`。
 
+pub mod ark_private_assets;
 pub mod channelurl;
 pub mod capability;
 pub mod client;

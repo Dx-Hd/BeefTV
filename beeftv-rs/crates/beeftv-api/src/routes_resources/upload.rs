@@ -8,10 +8,29 @@ use tokio::sync::{Mutex, MutexGuard};
 
 static LOCKS: [Mutex<()>; 128] = [const { Mutex::const_new(()) }; 128];
 
-pub(crate) async fn lock(state: &AppState, key: &str) -> MutexGuard<'static, ()> {
+fn lock_slot(state: &AppState, key: &str) -> usize {
     let mut h = DefaultHasher::new();
     (&state.workspace_id, key).hash(&mut h);
-    LOCKS[h.finish() as usize % LOCKS.len()].lock().await
+    h.finish() as usize % LOCKS.len()
+}
+
+pub(crate) async fn lock(state: &AppState, key: &str) -> MutexGuard<'static, ()> {
+    LOCKS[lock_slot(state, key)].lock().await
+}
+
+pub(crate) async fn lock_resources(
+    state: &AppState,
+    ids: &[&str],
+) -> Result<Vec<MutexGuard<'static, ()>>, ApiError> {
+    let keys = repo::resource_lock_keys(state.db.pool(), &state.workspace_id, ids).await?;
+    // 不同操作号可能在同一把锁上。按实际锁槽去重和排序，避免相互等待或重复加锁。
+    let slots: std::collections::BTreeSet<_> =
+        keys.iter().map(|key| lock_slot(state, key)).collect();
+    let mut guards = Vec::with_capacity(slots.len());
+    for slot in slots {
+        guards.push(LOCKS[slot].lock().await);
+    }
+    Ok(guards)
 }
 
 pub(crate) fn identity(headers: &HeaderMap, body: &str) -> Result<Option<String>, AppError> {

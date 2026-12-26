@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
 mod receipts;
+pub(crate) use receipts::charge_fingerprint;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -296,6 +297,23 @@ async fn sync_failure(
         .bind(format!("{prefix}.taskError")).bind(&t.error).bind(format!("{prefix}.taskErrorCode")).bind(&t.error_code)
         .bind(Utc::now().to_rfc3339()).bind(&c.team_id).bind(&c.canvas_id).execute(db).await?;
     Ok(())
+}
+
+// Only the review-specific send token or a still-unsent reservation may settle
+// this category. The generic media reconciliation deliberately excludes it.
+pub(crate) async fn finalize_art(
+    db: &mut SqliteConnection, team: &str, member: &str, charge: &str, refund: bool,
+) -> Result<()> {
+    let mut row = sqlx::query_as::<_, Review>(&format!(
+        "{REVIEW} AND c.id=? AND c.member_id=? AND c.kind='art-critique' AND c.status='reserved'"
+    ))
+    .bind(team).bind(charge).bind(member).fetch_optional(&mut *db).await?
+    .ok_or(LedgerError::Review)?;
+    if row.migration_hold {
+        return Err(LedgerError::Review);
+    }
+    let status = if refund { "refunded" } else { "settled" };
+    finalize(db, &mut row.charge, status, &format!("generation-{status}:{charge}"), member, "").await
 }
 
 async fn automatic(db: &mut SqliteConnection, row: &mut Review) -> Result<bool> {

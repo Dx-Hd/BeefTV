@@ -2,7 +2,7 @@ import { create } from "zustand";
 
 import { resolveEmbeddedAssetUrl } from "@/lib/embedded-runtime";
 import type { PublicAppearance } from "@/services/api/appearance";
-import { applySkinTheme, DEFAULT_CLASSIC_SKIN, normalizeSkinDefinition } from "@/lib/skin-themes";
+import { applySkinTheme, DEFAULT_CLASSIC_SKIN, normalizeSkinDefinition, SKIN_COMPONENT_NUMBER_FIELDS } from "@/lib/skin-themes";
 
 export const DEFAULT_PUBLIC_APPEARANCE: PublicAppearance = {
     schemaVersion: 7,
@@ -45,15 +45,22 @@ export const useAppearanceStore = create<AppearanceStore>((set) => ({
 }));
 
 export function normalizePublicAppearance(value?: Partial<PublicAppearance> | null): PublicAppearance {
-    const brandName = String(value?.brandName || "").trim();
+    const brandName = normalizeAppearanceCopy(value?.brandName, "").replace(/\n/g, " ").slice(0, 80);
     const brandSlug = normalizeBrandSlug(value?.brandSlug);
     const authHeroTitle = normalizeAppearanceCopy(value?.authHeroTitle, DEFAULT_PUBLIC_APPEARANCE.authHeroTitle);
     const authHeroDescription = normalizeAppearanceCopy(value?.authHeroDescription, DEFAULT_PUBLIC_APPEARANCE.authHeroDescription, true);
-    const customVideo = Boolean(value?.authVideoConfigured);
-    const customLogo = Boolean(value?.logoConfigured);
-    const customDarkLogo = Boolean(value?.darkLogoConfigured);
-    const logoUrl = customLogo ? safeAppearanceURL(value?.logoUrl, DEFAULT_PUBLIC_APPEARANCE.logoUrl) : DEFAULT_PUBLIC_APPEARANCE.logoUrl;
-    const darkLogoUrl = customDarkLogo ? safeAppearanceURL(value?.darkLogoUrl, logoUrl) : customLogo ? logoUrl : DEFAULT_PUBLIC_APPEARANCE.darkLogoUrl;
+    const primary = value?.logoConfigured === true ? appearanceAsset(value.logoUrl, ["logo", "logo-dark"]) : "";
+    const secondary = value?.darkLogoConfigured === true ? appearanceAsset(value.darkLogoUrl, ["logo-dark"]) : "";
+    const video = value?.authVideoConfigured === true ? appearanceAsset(value.authVideoUrl, ["video"]) : "";
+    const poster = value?.authVideoPosterConfigured === true ? appearanceAsset(value.authVideoPosterUrl, ["poster"]) : "";
+    const customLogo = Boolean(primary || secondary);
+    const logoUrl = primary || secondary || DEFAULT_PUBLIC_APPEARANCE.logoUrl;
+    const darkLogoUrl = secondary || logoUrl;
+    const skin = normalizeSkinDefinition(value?.activeSkin);
+    const activeSkin = SKIN_COMPONENT_NUMBER_FIELDS.every(({ key, min, max }) => {
+        const n = skin.tokens.components[key];
+        return Number.isInteger(n) && n >= min && n <= max;
+    }) ? skin : DEFAULT_CLASSIC_SKIN;
     const resolvedBrandName = brandName || DEFAULT_PUBLIC_APPEARANCE.brandName;
     const seoTitle = normalizeAppearanceCopy(value?.seoTitle, resolvedBrandName);
     const seoDescription = normalizeAppearanceCopy(value?.seoDescription, `${resolvedBrandName}，面向 AI 影视与短剧创作的工作台。`, true);
@@ -62,7 +69,7 @@ export function normalizePublicAppearance(value?: Partial<PublicAppearance> | nu
     const icpFilingNumber = normalizeAppearanceCopy(value?.icpFilingNumber, "", true);
     return {
         ...DEFAULT_PUBLIC_APPEARANCE,
-        ...value,
+        updatedAt: typeof value?.updatedAt === "string" ? value.updatedAt : undefined,
         schemaVersion: 7,
         brandName: resolvedBrandName,
         brandSlug,
@@ -71,23 +78,23 @@ export function normalizePublicAppearance(value?: Partial<PublicAppearance> | nu
         logoUrl,
         darkLogoUrl,
         logoFrameEnabled: customLogo ? value?.logoFrameEnabled !== false : DEFAULT_PUBLIC_APPEARANCE.logoFrameEnabled,
-        authVideoUrl: safeAppearanceURL(value?.authVideoUrl, DEFAULT_PUBLIC_APPEARANCE.authVideoUrl),
-        authVideoPosterUrl: safeAppearanceURL(value?.authVideoPosterUrl, customVideo ? "" : DEFAULT_PUBLIC_APPEARANCE.authVideoPosterUrl),
+        authVideoUrl: video || DEFAULT_PUBLIC_APPEARANCE.authVideoUrl,
+        authVideoPosterUrl: poster || (video ? "" : DEFAULT_PUBLIC_APPEARANCE.authVideoPosterUrl),
         authVideoAutoplay: value?.authVideoAutoplay !== false,
-        skinId: normalizeSkinDefinition(value?.activeSkin).id,
-        activeSkin: normalizeSkinDefinition(value?.activeSkin),
+        skinId: activeSkin.id,
+        activeSkin,
         seoTitle,
         seoDescription,
         seoKeywords,
         footerCopyright,
-        icpFilingEnabled: Boolean(value?.icpFilingEnabled && icpFilingNumber),
+        icpFilingEnabled: value?.icpFilingEnabled === true && Boolean(icpFilingNumber),
         icpFilingNumber,
-        logoConfigured: Boolean(value?.logoConfigured),
-        darkLogoConfigured: Boolean(value?.darkLogoConfigured),
-        authVideoConfigured: customVideo,
-        authVideoPosterConfigured: Boolean(value?.authVideoPosterConfigured),
-        configured: Boolean(value?.configured),
-        revision: String(value?.revision || DEFAULT_PUBLIC_APPEARANCE.revision),
+        logoConfigured: customLogo,
+        darkLogoConfigured: Boolean(secondary),
+        authVideoConfigured: Boolean(video),
+        authVideoPosterConfigured: Boolean(poster),
+        configured: value?.configured === true,
+        revision: typeof value?.revision === "string" && value.revision ? value.revision : DEFAULT_PUBLIC_APPEARANCE.revision,
     };
 }
 
@@ -169,15 +176,8 @@ function normalizeBrandSlug(value: unknown) {
     return /^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$/.test(candidate) ? candidate : DEFAULT_PUBLIC_APPEARANCE.brandSlug;
 }
 
-function safeAppearanceURL(value: unknown, fallback: string) {
-    const candidate = String(value || "").trim();
-    if (!candidate) return fallback;
-    if (candidate.startsWith("/") && !candidate.startsWith("//")) return candidate;
-    try {
-        const parsed = new URL(candidate);
-        if (parsed.protocol === "https:") return parsed.toString();
-    } catch {
-        // Invalid or unsafe asset locations fall back to the bundled appearance.
-    }
-    return fallback;
+function appearanceAsset(value: unknown, slots: string[]) {
+    if (typeof value !== "string") return "";
+    const slot = /^\/api\/public\/appearance\/assets\/(logo|logo-dark|video|poster)(?:\?v=[a-zA-Z0-9_-]{1,128})?$/.exec(value)?.[1];
+    return slot && slots.includes(slot) ? value : "";
 }

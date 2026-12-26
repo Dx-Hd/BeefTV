@@ -22,7 +22,7 @@ pub async fn summaries(pool: &SqlitePool, user: &str) -> Result<Value, DbError> 
     Ok(json!({"assets":items}))
 }
 
-const FIELDS:&str="a.id,a.user_id,COALESCE(a.folder_id,'') folder_id,COALESCE(a.kind,'') kind,
+pub(crate) const FIELDS:&str="a.id,a.user_id,COALESCE(a.folder_id,'') folder_id,COALESCE(a.kind,'') kind,
     COALESCE(a.category,'other') category,COALESCE(a.status,'draft') status,
     COALESCE(a.primary_version_id,'') primary_version_id,COALESCE(a.title,'') title,
     COALESCE(a.payload_json,'{}') payload_json,CAST(a.created_at AS TEXT) created_at,CAST(a.updated_at AS TEXT) updated_at";

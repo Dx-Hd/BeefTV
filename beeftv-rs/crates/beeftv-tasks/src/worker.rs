@@ -1,15 +1,18 @@
 //! 后台任务队列。只允许新任务提交，已受理原单和未完成交付单独恢复。
 
+pub mod ark;
 mod channel;
 mod managed;
 pub mod team_media;
-pub mod transcription;
 mod timeline;
+pub mod transcription;
 pub use managed::bind_managed_task;
 mod cancellation;
 #[cfg(test)]
 mod fixtures;
 mod recovery;
+mod runtime;
+pub use runtime::{TaskWorkerHandle, spawn_hosted_task_worker, spawn_task_worker};
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
@@ -25,198 +28,14 @@ use beeftv_providers::media_protocol::{
 use beeftv_providers::plugin_runtime::PluginRegistry;
 use beeftv_providers::text_protocol::{TextRequest, TextResult};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Notify, RwLock, Semaphore, watch};
+use tokio::sync::watch;
 
 use channel::{
     ResolvedTaskProvider, hydrate_reference_media_urls, normalize_task_mode, resolve_task_provider,
 };
-
-#[derive(Clone)]
-pub struct TaskWorkerHandle {
-    notify: Arc<Notify>,
-    cancellation_notify: Arc<Notify>,
-    cancellations: Arc<RwLock<HashMap<String, watch::Sender<bool>>>>,
-    shutdown_tx: watch::Sender<bool>,
-    permits: Arc<Semaphore>,
-}
-
-impl TaskWorkerHandle {
-    /// 不同账号拥有独立队列和取消信号，同一后端进程共用生成并发额度。
-    pub fn spawn_peer(
-        &self,
-        db: Database,
-        text_replay: TextReplayHub,
-        storage: LocalResourceStore,
-        plugin_registry: PluginRegistry,
-    ) -> Self {
-        spawn_worker(
-            db,
-            text_replay,
-            storage,
-            plugin_registry,
-            self.permits.clone(),
-        )
-    }
-
-    pub fn notify(&self) {
-        self.notify.notify_one();
-    }
-
-    pub async fn cancel(&self, task_id: &str) {
-        let guard = self.cancellations.read().await;
-        if let Some(tx) = guard.get(task_id) {
-            let _ = tx.send(true);
-        }
-        self.cancellation_notify.notify_one();
-    }
-
-    pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
-        self.notify.notify_waiters();
-    }
-}
-
-pub fn spawn_task_worker(
-    db: Database,
-    text_replay: TextReplayHub,
-    storage: LocalResourceStore,
-    plugin_registry: PluginRegistry,
-    concurrency: usize,
-) -> TaskWorkerHandle {
-    spawn_worker(
-        db,
-        text_replay,
-        storage,
-        plugin_registry,
-        Arc::new(Semaphore::new(concurrency.max(1))),
-    )
-}
-
-fn spawn_worker(
-    db: Database,
-    text_replay: TextReplayHub,
-    storage: LocalResourceStore,
-    plugin_registry: PluginRegistry,
-    permits: Arc<Semaphore>,
-) -> TaskWorkerHandle {
-    let notify = Arc::new(Notify::new());
-    let cancellations: Arc<RwLock<HashMap<String, watch::Sender<bool>>>> =
-        Arc::new(RwLock::new(HashMap::new()));
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-
-    let handle = TaskWorkerHandle {
-        notify: Arc::clone(&notify),
-        cancellation_notify: Arc::new(Notify::new()),
-        cancellations: Arc::clone(&cancellations),
-        shutdown_tx,
-        permits: permits.clone(),
-    };
-
-    tokio::spawn(cancellation::run(
-        db.clone(),
-        plugin_registry.clone(),
-        handle.cancellation_notify.clone(),
-        shutdown_rx.clone(),
-    ));
-    tokio::spawn(async move {
-        let mut cleanup_deadline = tokio::time::Instant::now();
-        if let Ok(requeued) = repo::requeue_interrupted_tasks(db.pool()).await
-            && requeued > 0
-        {
-            tracing::info!(requeued, "requeued interrupted running tasks on startup");
-        }
-
-        let http_client = match SafeHttpClient::from_env() {
-            Ok(c) => Arc::new(c),
-            Err(err) => {
-                tracing::error!(%err, "failed to initialize safe outbound http client");
-                return;
-            }
-        };
-
-        loop {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            if cleanup_deadline <= tokio::time::Instant::now() {
-                recovery::prune_expired(&db).await;
-                if repo::prune_task_deltas(db.pool()).await.is_err() {
-                    tracing::warn!("文本回放清理失败");
-                }
-                cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(6 * 3600);
-            }
-
-            let permit = tokio::select! {
-                biased;
-                _ = shutdown_rx.changed() => break,
-                permit = permits.clone().acquire_owned() => match permit {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                }
-            };
-
-            match repo::claim_next_queued_task(db.pool()).await {
-                Ok(Some(task)) => {
-                    let db_clone = db.clone();
-                    let replay_clone = text_replay.clone();
-                    let storage_clone = storage.clone();
-                    let registry_clone = plugin_registry.clone();
-                    let client_clone = Arc::clone(&http_client);
-                    let cancel_map = Arc::clone(&cancellations);
-                    let mut stopped = shutdown_rx.clone();
-
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let (cancel_tx, cancel_rx) = watch::channel(false);
-                        {
-                            let mut guard = cancel_map.write().await;
-                            guard.insert(task.id.clone(), cancel_tx.clone());
-                        }
-
-                        tokio::select! {
-                            biased;
-                            _ = stopped.changed() => {}
-                            _ = execute_task(
-                                db_clone, replay_clone, storage_clone, registry_clone,
-                                client_clone, task.clone(), cancel_rx,
-                            ) => {}
-                        }
-
-                        let mut guard = cancel_map.write().await;
-                        if guard
-                            .get(&task.id)
-                            .is_some_and(|current| current.same_channel(&cancel_tx))
-                        {
-                            guard.remove(&task.id);
-                        }
-                    });
-                }
-                Ok(None) => {
-                    drop(permit);
-                    tokio::select! {
-                        _ = notify.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                        _ = shutdown_rx.changed() => break,
-                    }
-                }
-                Err(err) => {
-                    drop(permit);
-                    tracing::error!(%err, "failed to claim queued task");
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                        _ = shutdown_rx.changed() => break,
-                    }
-                }
-            }
-        }
-    });
-
-    handle
-}
 
 enum TaskOutcome {
     Text(TextResult),
@@ -262,14 +81,17 @@ async fn transcribe(
     storage: &LocalResourceStore,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<(), TaskRunError> {
-    if task.task_type == "team_transcription" || (task.task_type=="timeline_transcription" && task.provider=="beeftv"){
+    if task.task_type == "team_transcription"
+        || (task.task_type == "timeline_transcription" && task.provider == "beeftv")
+    {
         if task.attempts > 1 {
             return Err(TaskRunError::failed(
                 "SUBMISSION_UNKNOWN",
                 "未重复提交云端识别请求",
             ));
         }
-        if task.task_type=="team_transcription" && execution(db, task).await?.2 != "transcription" {
+        if task.task_type == "team_transcription" && execution(db, task).await?.2 != "transcription"
+        {
             return Err(TaskRunError::failed("REQUEST_NOT_SENT", "转写回执不匹配"));
         }
     }
@@ -284,6 +106,7 @@ async fn transcribe(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_task(
     db: Database,
     text_replay: TextReplayHub,
@@ -292,14 +115,20 @@ async fn execute_task(
     http_client: Arc<SafeHttpClient>,
     task: TaskRow,
     mut cancel_rx: watch::Receiver<bool>,
+    ark: Option<ark::Host>,
 ) {
     let input: Value = serde_json::from_str(&task.input_json).unwrap_or(Value::Null);
     let kind = normalize_task_mode(&task.task_type, &input);
     let production = !task.task_type.starts_with("team_")
-        && [input.get("workflowStepId"), input["metadata"].get("workflowStepId")]
-            .into_iter().flatten().any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()));
+        && [
+            input.get("workflowStepId"),
+            input["metadata"].get("workflowStepId"),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()));
     let result = if task.task_type == "timeline_render" {
-        timeline::run(&db,&task,&input,&storage,&mut cancel_rx).await
+        timeline::run(&db, &task, &input, &storage, &mut cancel_rx).await
     } else if matches!(
         task.task_type.as_str(),
         "team_transcription" | "team_local_transcription" | "timeline_transcription"
@@ -318,6 +147,7 @@ async fn execute_task(
             &kind,
             input,
             &mut cancel_rx,
+            ark.as_ref(),
         )
         .await
         {
@@ -362,7 +192,11 @@ async fn execute_task(
         recovery::discard(&db, &task).await;
     }
     reconcile_team(&db, &task).await;
-    if production && beeftv_db::repo_project_workflows::capture_task(db.pool(), &task.user_id, &task.id).await.is_err() {
+    if production
+        && beeftv_db::repo_project_workflows::capture_task(db.pool(), &task.user_id, &task.id)
+            .await
+            .is_err()
+    {
         tracing::warn!("制作步骤关联尚未写入，保留原任务供项目回读时核对");
     }
     text_replay
@@ -381,6 +215,7 @@ async fn dispatch(
     kind: &str,
     mut input: Value,
     cancel_rx: &mut watch::Receiver<bool>,
+    ark: Option<&ark::Host>,
 ) -> Result<TaskOutcome, TaskRunError> {
     let media = matches!(kind, "image" | "video" | "audio");
     let accepted = !task.provider_request_id.trim().is_empty();
@@ -425,25 +260,52 @@ async fn dispatch(
     }
     let provider = resolve_task_provider(db, task, &input).await?;
     let selected = provider.plugin_id.as_deref().or_else(|| {
-        (!media).then(|| input.pointer("/config/apiFormat").and_then(Value::as_str).unwrap_or_default())
+        (!media).then(|| {
+            input
+                .pointer("/config/apiFormat")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        })
     });
-    if !accepted
-        && let Some(reason) = selected.and_then(|id| plugin_registry.blocked_reason(id))
-    {
+    if !accepted && let Some(reason) = selected.and_then(|id| plugin_registry.blocked_reason(id)) {
         return Err(TaskRunError::failed("REQUEST_NOT_SENT", &reason));
     }
-    if media && (task.task_type.starts_with("team_") || team_media::is_personal_upscale(task))
-        && provider.provider_label == "beeftv" {
+    if media
+        && (task.task_type.starts_with("team_") || team_media::is_personal_upscale(task))
+        && provider.provider_label == "beeftv"
+    {
         return team_media::run(db, storage, task, &provider, kind, &input, cancel_rx).await;
     }
-    let client = provider.client(http_client)?;
-    let http_client = &client;
     if provider.model.trim().is_empty() {
         return Err(TaskRunError::failed(
             "MODEL_NOT_CONFIGURED",
             "未指定模型且渠道没有默认模型",
         ));
     }
+    let mut client = provider.client(http_client)?;
+    if !accepted && kind == "video" {
+        if provider.plugin_id.as_deref().is_some_and(|id| {
+            beeftv_providers::ark_private_assets::video(id, &provider.base_url)
+                && plugin_registry.get(id).is_none()
+        }) {
+            return Err(TaskRunError::failed(
+                "REQUEST_NOT_SENT",
+                "未找到对应的方舟视频协议，未上传素材",
+            ));
+        }
+        let synced = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Err(TaskRunError::Cancelled),
+            prepared = ark::video::prepare(ark, db, task, &provider, &mut input) => prepared
+                .map_err(|e| TaskRunError::failed("REQUEST_NOT_SENT", e.public_message()))?,
+        };
+        if synced {
+            client = client
+                .for_origin(&provider.base_url)
+                .map_err(|_| TaskRunError::failed("REQUEST_NOT_SENT", "方舟生成服务地址无效"))?;
+        }
+    }
+    let http_client = &client;
     let stage = if accepted { "polling" } else { "submitting" };
     match repo::update_task_progress(db.pool(), &task.id, stage, task.progress, None).await {
         Ok(true) => {}

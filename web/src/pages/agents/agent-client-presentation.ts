@@ -1,4 +1,4 @@
-import type { AgentClient, AgentClientKind, AgentClientMode, AgentClientSetup, AgentIntegration, AgentIntegrationKind } from "@/services/api/agent-clients";
+import type { AgentClient, AgentClientKind, AgentClientMode, AgentClientRegistration, AgentClientSetup, AgentIntegration, AgentIntegrationKind } from "@/services/api/agent-clients";
 
 export const agentClientKinds: AgentClientKind[] = ["codex", "claude", "claude-desktop", "cursor", "other"];
 
@@ -36,18 +36,22 @@ export function agentClientKindSummary(kind: AgentClientKind) {
     return kindSummaries[kind];
 }
 
-export function agentClientModeLabel(mode: AgentClientMode | string) {
+export function agentClientModeLabel(mode: AgentClientMode | string, hosted = false) {
+    if (hosted) return mode === "read-only" ? "只读" : mode === "read-write" ? "读写" : "权限未知";
     return modeLabels[mode as AgentClientMode] || modeLabels["read-only"];
 }
 
-export function agentClientModeSummary(mode: AgentClientMode) {
+export function agentClientModeSummary(mode: AgentClientMode, hosted = false) {
+    if (hosted) return mode === "read-only"
+        ? "允许工具读取当前工作区的内容，不能修改或提交生成任务。"
+        : "允许工具修改、删除工作区内容和提交生成任务。生成按所选渠道计费，请在外部工具中确认每次付费操作。";
     return modeSummaries[mode];
 }
 
 export type AgentClientSetupBlock = {
     /** 待粘贴的整段内容；凭证只存在于这里，页面不再单独展示。 */
     text: string;
-    format: "command" | "json";
+    format: "command" | "json" | "toml";
     instruction: string;
 };
 
@@ -74,6 +78,53 @@ export function agentClientSetupBlock(setup: AgentClientSetup | undefined): Agen
     if (!text) return null;
     const format: "command" | "json" = text === command ? "command" : "json";
     return { text, format, instruction: format === "command" ? COMMAND_INSTRUCTION : configInstructions[setup.kind] || configInstructions.other };
+}
+
+const hostedInstructions: Record<AgentClientKind, string> = {
+    codex: "将下方 TOML 合并到 Codex 的 ~/.codex/config.toml，再重启 Codex。",
+    claude: "在 Claude Code 的用户配置中合并下方 mcpServers 项，保留已有服务，然后重启 Claude Code。",
+    "claude-desktop": "打开 Claude Desktop 的设置 → 开发者 → 编辑配置，合并 mcpServers 中的 beefTV 项，保留已有服务，再完全退出并重新打开 Claude。",
+    cursor: "将 mcpServers 中的 beefTV 项合并到 ~/.cursor/mcp.json，再启用该服务。",
+    other: "将 mcpServers 中的 beefTV 项合并到所用工具的 MCP 配置，再启用该服务。",
+};
+
+/** 只展示当前站点签发给本次客户端的配置，令牌只能作为环境变量传入。 */
+export function hostedAgentSetup(
+    registration: AgentClientRegistration,
+    kind: AgentClientKind,
+    mode: AgentClientMode,
+    site: string,
+    apiBase: string,
+): AgentClientSetupBlock | null {
+    const { client, setup, token } = registration;
+    if (!client || client.kind !== kind || client.mode !== mode || typeof client.id !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/u.test(client.id)) return null;
+    if (!setup?.json || setup.kind !== kind || setup.command || typeof token !== "string" || !/^[!-~]{1,4096}$/u.test(token)) return null;
+    try {
+        const origin = new URL(site);
+        const api = new URL(apiBase, origin);
+        const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(api.hostname);
+        if (api.origin !== origin.origin || (api.protocol !== "https:" && !(loopback && api.protocol === "http:"))) return null;
+        if (api.username || api.password || api.search || api.hash || !api.pathname.endsWith("/api")) return null;
+        const server = JSON.parse(setup.json)?.mcpServers?.beefTV;
+        const args = ["--api-base", api.href, "--client-id", client.id];
+        if (server?.command !== "beeftv-mcp" || JSON.stringify(server.args) !== JSON.stringify(args)
+            || server.env?.BEEFTV_CLIENT_TOKEN !== token || args.some(arg => arg.includes(token))) return null;
+        // 重建允许的字段，避免复制无关启动项、环境变量或可执行命令。
+        const env = { BEEFTV_CLIENT_TOKEN: token };
+        const text = kind === "codex"
+            ? ['[mcp_servers.beefTV]', 'command = "beeftv-mcp"', `args = ${JSON.stringify(args)}`, "", "[mcp_servers.beefTV.env]", `BEEFTV_CLIENT_TOKEN = ${JSON.stringify(token)}`].join("\n")
+            : JSON.stringify({ mcpServers: { beefTV: { command: "beeftv-mcp", args, env } } }, null, 2);
+        return { text, format: kind === "codex" ? "toml" : "json", instruction: hostedInstructions[kind] };
+    } catch {
+        // 解析失败的原文可能含有令牌，不能回显或进入日志。
+        return null;
+    }
+}
+
+export function agentClientVerified(client: AgentClient) {
+    const usedAt = Date.parse(client.lastUsedAt ?? "");
+    const createdAt = Date.parse(client.createdAt);
+    return Number.isFinite(usedAt) && usedAt > 0 && (!Number.isFinite(createdAt) || usedAt >= createdAt);
 }
 
 const MINUTE = 60_000;

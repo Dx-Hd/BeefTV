@@ -2,7 +2,7 @@
 
 use crate::{ApiResult, AppState, DeletedPayload, default_empty_json, ok};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, State},
     routing::{delete, get},
 };
@@ -170,8 +170,8 @@ async fn delete_provider_setting(
     Ok(ok(DeletedPayload { deleted }))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/settings/providers",
             get(list_provider_settings).post(upsert_provider_setting),

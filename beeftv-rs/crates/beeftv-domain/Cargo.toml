@@ -10,6 +10,7 @@ beeftv-media.workspace = true
 beeftv-providers.workspace = true
 beeftv-tasks.workspace = true
 chrono.workspace = true
+fs2 = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

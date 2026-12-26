@@ -101,7 +101,10 @@ pub async fn grants(pool: &SqlitePool, user_id: &str) -> Result<Vec<String>, DbE
     }
 }
 
-async fn admin_settings(conn: &mut SqliteConnection, actor: &str) -> Result<Value, DbError> {
+pub(crate) async fn admin_settings(
+    conn: &mut SqliteConnection,
+    actor: &str,
+) -> Result<Value, DbError> {
     let cfg = settings(conn).await?;
     if administrator(conn, &cfg).await?.as_deref() != Some(actor) {
         return Err(DbError::Conflict("管理员身份已变更，请刷新后重试".into()));

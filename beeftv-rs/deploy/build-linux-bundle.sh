@@ -10,14 +10,15 @@ TAR_PATH="${ROOT_DIR}/beeftv-rs/beeftv-rs-linux-amd64.tar.gz"
 echo "[1/4] Building React frontend (web/dist)..."
 (cd "${ROOT_DIR}/web" && bun install --frozen-lockfile && bun run build)
 
-echo "[2/4] Building Rust server (release)..."
-(cd "${ROOT_DIR}/beeftv-rs" && cargo build --locked --release -p beeftv-server)
+echo "[2/4] Building Rust server and standalone MCP client (release)..."
+(cd "${ROOT_DIR}/beeftv-rs" && cargo build --locked --release -p beeftv-server -p beeftv-mcp)
 
 echo "[3/4] Assembling bundle..."
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}/bin" "${OUT_DIR}/web" "${OUT_DIR}/plugin-packages" "${OUT_DIR}/deploy"
 cp "${ROOT_DIR}/beeftv-rs/target/release/beeftv-server" "${OUT_DIR}/bin/beeftv-server"
 chmod +x "${OUT_DIR}/bin/beeftv-server"
+install -D -m 0755 "${ROOT_DIR}/beeftv-rs/target/release/beeftv-mcp" "${OUT_DIR}/tools/beeftv-mcp"
 cp -r "${ROOT_DIR}/web/dist" "${OUT_DIR}/web/dist"
 cp -r "${ROOT_DIR}/plugin-packages/." "${OUT_DIR}/plugin-packages/"
 cp -r "${ROOT_DIR}/beeftv-rs/deploy/." "${OUT_DIR}/deploy/"

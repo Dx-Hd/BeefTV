@@ -256,8 +256,8 @@ async fn dispatch(
     };
     Ok(ok(runs::change(pool, user, &id, change).await?))
 }
-pub(super) fn routes() -> Router<AppState> {
-    let mut routes = Router::new()
+pub(super) fn routes() -> crate::ApiRoutes {
+    let mut routes = crate::ApiRoutes::new()
         .route("/creation-runs", get(list_runs).post(create_run))
         .route("/creation-runs/{id}", get(get_run).patch(dispatch))
         .route("/creation-runs/{id}/canvas-snapshot", get(snapshot));

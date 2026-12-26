@@ -1,4 +1,6 @@
-import { http } from "@/services/api/request";
+import { isNativeDesktopRuntime } from "@/lib/runtime-mode";
+import { ensureAgentUiSession, resetAgentUiSession } from "./agent-assistant";
+import { ApiError, http, type HttpRequestConfig } from "./request";
 
 /** 外部编辑器/CLI 接入 BeefTV 画布的客户端类型。 */
 export type AgentClientKind = "codex" | "claude" | "claude-desktop" | "cursor" | "other";
@@ -35,6 +37,8 @@ export type AgentClientCli = {
     path: string;
     available: boolean;
     installCommand: string;
+    /** 托管服务支持连接，外部工具所在电脑仍需另行安装程序。 */
+    requiresLocalInstall?: boolean;
 };
 
 export type AgentClientList = {
@@ -45,8 +49,7 @@ export type AgentClientList = {
 };
 
 /**
- * 接入指引由后端生成：codex / claude 返回单条 `command`，cursor / other 返回 `json`。
- * 凭证只嵌在这段文本里，接口不再单独返回可展示的明文。
+ * 桌面端按客户端类型返回命令或配置。托管服务仅返回配置，令牌通过环境变量提供。
  */
 export type AgentClientSetup = {
     kind: AgentClientKind;
@@ -61,16 +64,31 @@ export type AgentClientRegistration = {
     setup: AgentClientSetup;
 };
 
+async function manual<T>(send: (config: HttpRequestConfig) => Promise<T>): Promise<T> {
+    if (isNativeDesktopRuntime()) return send({});
+    const ticket = await ensureAgentUiSession();
+    try {
+        return await send({ headers: { "X-Beeftv-Ui-Session": ticket } });
+    } catch (error) {
+        // 登记可能已生效。只更换下次操作的票据，不能重放创建或撤销。
+        if (error instanceof ApiError && error.reason === "assistant_ui_session_expired") resetAgentUiSession();
+        throw error;
+    }
+}
+
 export function listAgentClients(signal?: AbortSignal) {
-    return http.get<AgentClientList>("/agent-clients", { signal });
+    return manual(config => http.get<AgentClientList>("/agent-clients", { ...config, signal }));
 }
 
-export function createAgentClient(body: { kind: AgentClientKind; label?: string }) {
-    return http.post<AgentClientRegistration>("/agent-clients", { kind: body.kind, ...(body.label ? { label: body.label } : {}) });
+export function createAgentClient(body: { kind: AgentClientKind; mode?: AgentClientMode; label?: string }, signal?: AbortSignal) {
+    const payload = { kind: body.kind, ...(body.mode ? { mode: body.mode } : {}), ...(body.label ? { label: body.label } : {}) };
+    return manual(config => http.post<AgentClientRegistration>("/agent-clients", payload, { ...config, signal }));
 }
 
-export function revokeAgentClient(id: string) {
-    return http.delete<{ revoked: boolean }>(`/agent-clients/${encodeURIComponent(id)}`);
+export async function revokeAgentClient(id: string) {
+    const result = await manual(config => http.delete<{ revoked: boolean }>(`/agent-clients/${encodeURIComponent(id)}`, config));
+    if (result?.revoked !== true) throw new Error("未能确认连接已断开，请刷新后核对");
+    return result;
 }
 
 /** 桌面版一键接入：后端负责写入用户级配置和画布技能。 */

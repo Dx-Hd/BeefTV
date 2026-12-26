@@ -6,7 +6,7 @@ use crate::{
     routes_team_workspace::resolve_active_team_and_member,
 };
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, State},
     http::HeaderMap,
     routing::{get, post},
@@ -433,8 +433,8 @@ async fn status(
     });
     Ok(ok(out))
 }
-pub fn routes() -> Router<AppState> {
-    let mut router = Router::new();
+pub(crate) fn routes() -> crate::ApiRoutes {
+    let mut router = crate::ApiRoutes::new();
     for (path, confirm, batch) in [
         ("quote", false, false),
         ("submit", true, false),

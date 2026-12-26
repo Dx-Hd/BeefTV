@@ -4,7 +4,7 @@
 
 use crate::{ApiResult, AppState, ok};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, Query, State},
     response::sse::{Event, KeepAlive, Sse},
     routing::{get, post},
@@ -389,8 +389,8 @@ async fn canvas_project_events(
     ))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .merge(drawings::routes())
         .route(
             "/canvas-projects",

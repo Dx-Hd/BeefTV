@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { canInstallMarketRelease, marketInstallationState, releaseUnsupportedReasons } from "../src/pages/skills/market-copy";
+import { canInstallMarketRelease, isPublicMarketSkillInstalled, marketInstallationState, releaseUnsupportedReasons } from "../src/pages/skills/market-copy";
 
 const release = { skillId: "market-one", releaseId: "release-two", versionLabel: "2.0.0" };
 const installed = { skillId: "local-one", sourceType: "market", sourceRef: "market-one", sourceCommit: "release-two", version: "2.0.0", isAdded: true };
@@ -39,4 +39,26 @@ test("market install gate blocks while installed state is loading, errored, alre
     expect(canInstallMarketRelease({ installedLoading: false, installedError: "无法读取安装状态", installation: "install", unsupportedReasons: [] })).toBe(false);
     expect(canInstallMarketRelease({ installedLoading: false, installedError: "", installation: "installed", unsupportedReasons: [] })).toBe(false);
     expect(canInstallMarketRelease({ installedLoading: false, installedError: "", installation: "install", unsupportedReasons: ["请先更新 BeefTV，再安装这个技能"] })).toBe(false);
+});
+
+test("public directory installation is identified by repository and path, never the display name", () => {
+    const item = { source: "demo/tools", skillId: "outline", name: "分镜" };
+    const actual = { skillName: "分镜", sourceType: "github", sourceUrl: "https://github.com/Demo/Tools", sourceSubdir: "skills/outline", isAdded: false };
+    expect(isPublicMarketSkillInstalled(item, [{ ...actual, skillName: "已改名" }])).toBe(true);
+    expect(isPublicMarketSkillInstalled(item, [{ ...actual, sourceType: "markdown" }])).toBe(false);
+    expect(isPublicMarketSkillInstalled(item, [{ ...actual, sourceType: "market" }])).toBe(false);
+    expect(isPublicMarketSkillInstalled(item, [{ ...actual, sourceUrl: "https://github.com/other/tools" }])).toBe(false);
+    expect(isPublicMarketSkillInstalled(item, [{ ...actual, sourceSubdir: "skills/other" }])).toBe(false);
+    expect(isPublicMarketSkillInstalled(item, [{ ...actual, sourceSubdir: "" }])).toBe(false);
+});
+
+test("remote release identity follows upgrades and manual rollback without changing the local ID", () => {
+    const remote = { skillId: "demo", releaseId: "second", versionLabel: "2" };
+    const local = { skillId: "local", sourceType: "market", sourceRef: "demo", sourceCommit: "first", version: "1", isAdded: true };
+    const updated = { ...local, sourceCommit: "second", version: "2" };
+    const restored = { ...updated, sourceCommit: "first", version: "1" };
+    expect(marketInstallationState(remote, [local])).toBe("update");
+    expect(marketInstallationState(remote, [updated])).toBe("installed");
+    expect(marketInstallationState(remote, [restored])).toBe("update");
+    expect(marketInstallationState({ ...remote, releaseId: "first", versionLabel: "1" }, [restored])).toBe("installed");
 });

@@ -2,7 +2,7 @@
 
 use crate::{ApiResult, AppState, ok};
 use axum::{
-    Json, Router,
+    Json,
     extract::State,
     routing::{get, post},
 };
@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 async fn workspace_bootstrap(
     State(state): State<AppState>,
     account: Option<axum::Extension<crate::access::Account>>,
+    site: Option<axum::Extension<crate::routes_features::Site>>,
 ) -> ApiResult<Value> {
+    let availability =
+        crate::routes_features::availability(&state, site.as_deref(), account.as_deref()).await?;
     let ws_id = state.workspace_id.clone();
     let user = if let Some(axum::Extension(a)) = account {
         json!({"id":a.id, "username":a.login, "displayName":a.display_name,
@@ -26,7 +29,7 @@ async fn workspace_bootstrap(
         "profile": "local",
         "capabilities": {
             "localAssets": true,
-            "providerCalls": true,
+            "providerCalls": availability.provider_calls,
             "backendResources": true
         },
         "workspace": {
@@ -42,11 +45,7 @@ async fn workspace_bootstrap(
             "maxUploadBytes": 536_870_912_u64,
             "maxCanvasProjects": 500
         },
-        "features": {
-            "pluginCenterEnabled": true,
-            "teamWorkspaceEnabled": true,
-            "agentEnabled": true
-        }
+        "features": availability.features
     })))
 }
 
@@ -134,8 +133,8 @@ async fn normalize_capability(Json(req): Json<Value>) -> ApiResult<Value> {
     })))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/workspace/bootstrap", get(workspace_bootstrap))
         .route(
             "/workspace/model-config",

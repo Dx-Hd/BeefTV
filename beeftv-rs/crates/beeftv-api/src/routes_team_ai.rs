@@ -9,7 +9,7 @@ mod storyboard;
 mod tools;
 use crate::{ApiResult, AppState, ok, routes_team_workspace::resolve_active_team_and_member};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, State},
     http::HeaderMap,
     routing::{get, post},
@@ -155,8 +155,8 @@ async fn validate_request(
     Ok(response)
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .merge(generation::routes())
         .nest(
             "/team/assistant",
@@ -178,5 +178,5 @@ pub fn routes() -> Router<AppState> {
         .layer(axum::extract::DefaultBodyLimit::max(
             8 * 1024 * 1024 + 16 * 1024,
         ))
-        .route_layer(axum::middleware::from_fn(validate_request))
+        .map_router(|router| router.route_layer(axum::middleware::from_fn(validate_request)))
 }

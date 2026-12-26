@@ -8,7 +8,7 @@ use super::{
 use crate::{ApiError, ApiResult, AppState, ok, routes_canvas_compat::notify_canvas_updated};
 use ai::assistant::{self as db, Turn};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, Query, State},
     http::HeaderMap,
     routing::{get, post},
@@ -517,8 +517,8 @@ async fn tools(
     Ok(ok(result))
 }
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
+pub(super) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/capabilities", get(capabilities))
         .route("/turns", post(begin))
         .route("/turns/{turn}", get(info))

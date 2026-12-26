@@ -3,7 +3,7 @@ use super::storyboard;
 use super::{ai, canvas, member, valid_id};
 use crate::{ApiResult, AppState, ok, team_generation as tasks};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, State},
     http::HeaderMap,
     routing::{get, post},
@@ -236,8 +236,8 @@ async fn task(s: AppState, h: HeaderMap, task_id: String, action: &str) -> ApiRe
     Ok(ok(status))
 }
 
-pub(super) fn routes() -> Router<AppState> {
-    Router::new()
+pub(super) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/team/text-generation/quote",
             post(|State(s), h, Json(b)| quote(s, h, b, false)),

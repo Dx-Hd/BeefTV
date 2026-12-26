@@ -5,8 +5,7 @@ import { useAccountFileStorageUsage } from "@/hooks/use-account-file-storage-usa
 import { accountStorageMeter } from "@/lib/account-storage-usage";
 import { cn } from "@/lib/utils";
 import { preloadWorkspaceRoute } from "@/lib/workspace-route-modules";
-import { useUserStore } from "@/stores/use-user-store";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
+import { personalAccountId } from "@/services/api/request";
 
 function StorageGlyph() {
     return (
@@ -17,12 +16,13 @@ function StorageGlyph() {
 }
 
 export function WorkspaceSidebarStorageMeter({ collapsed }: { collapsed: boolean }) {
+    return personalAccountId() ? <AccountStorageMeter collapsed={collapsed} /> : null;
+}
+
+function AccountStorageMeter({ collapsed }: { collapsed: boolean }) {
     const query = useAccountFileStorageUsage();
-    const storageMode = useUserStore((state) => state.storageMode);
-    const user = useUserStore((state) => state.user);
-    const localMode = isLocalWorkspaceMode() || storageMode === "local" || user?.username === "local";
     const meter = accountStorageMeter(query.data);
-    const usedText = query.data ? `${localMode ? "本地已用" : "已用"} ${meter.usedLabel}` : query.isError ? "容量暂不可用" : "正在统计容量";
+    const usedText = query.data ? `已用 ${meter.usedLabel}` : query.isError ? "容量暂不可用" : "正在统计容量";
     const remainingText = query.data ? (meter.full ? "容量已满" : `剩余 ${meter.remainingLabel}`) : "";
     const totalText = query.data ? `共 ${meter.totalLabel}` : "";
     const summary = query.data ? `${usedText}，${remainingText}，${totalText}` : usedText;
@@ -72,8 +72,8 @@ export function WorkspaceSidebarStorageMeter({ collapsed }: { collapsed: boolean
                 query.data?.usedBytes ? "has-usage" : null,
                 query.isPending && !query.data && "is-pending",
             )}
-            title={`${summary}。${localMode ? "统计浏览器本地素材" : "包含素材文件和创作会话附件"}`}
-            aria-label={`${localMode ? "本地存储" : "账号容量"}，${summary}`}
+            title={`${summary}。包含素材文件和创作会话附件`}
+            aria-label={`账号容量，${summary}`}
             aria-busy={query.isPending && !query.data}
             onFocus={() => preloadWorkspaceRoute("/assets")}
             onPointerEnter={() => preloadWorkspaceRoute("/assets")}

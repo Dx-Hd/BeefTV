@@ -8,7 +8,7 @@ mod snapshot;
 
 use crate::{ApiError, ApiResult, AppState, access::Account, ok};
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{Path, Query, State},
     http::header,
     response::{IntoResponse, Response},
@@ -155,15 +155,50 @@ impl Data {
     }
 }
 
-async fn list(State(s): State<AppState>, account: Identity) -> ApiResult<Value> {
+async fn list(
+    State(s): State<AppState>,
+    account: Identity,
+    show_system: Option<Extension<crate::routes_features::ListSystemPlugins>>,
+) -> ApiResult<Value> {
     let data = Data::read(&s, account).await?;
     let user = data.user();
     let plugins: Vec<_> = data
         .index
         .records
         .values()
-        .filter(|r| r.visible(&data.actor))
-        .map(|r| user.view(r))
+        .filter_map(|r| {
+            if r.visible(&data.actor) {
+                return Some(user.view(r));
+            }
+            // 显式允许显示的系统项只供浏览。不要下发协议请求模板、配置、入口和文件信息。
+            if show_system.is_none() || !(r.trusted() || r.source == "uploaded") {
+                return None;
+            }
+            let label = |s: &str| s.len() <= 160 && !s.is_empty() && safe_error(s) == s;
+            let name = if label(r.name()) { r.name() } else { &r.id };
+            let version = if label(r.version()) { r.version() } else { "" };
+            let providers: Vec<_> = r
+                .providers()
+                .iter()
+                .filter_map(|p| {
+                    let id = strval(&p["id"]);
+                    let capabilities: Vec<_> = items(&p["capabilities"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|v| matches!(*v, "image" | "video" | "audio" | "text"))
+                        .collect();
+                    valid_id(id).then(|| json!({"id":id,"label":id,"capabilities":capabilities}))
+                })
+                .collect();
+            let view = user.view(r);
+            Some(json!({
+                "manifest":{"apiVersion":"beeftv.plugin/v2","id":r.id,"name":name,
+                    "version":version,"description":"","permissions":[],"trusted":false,
+                    "contributes":{"providers":providers}},
+                "source":r.source,"management":view["management"],"status":view["status"],
+                "fileName":"","package":"","sha256":"","installedAt":"","updatedAt":""
+            }))
+        })
         .collect();
     Ok(ok(json!({"plugins":plugins,"states":data.states()})))
 }
@@ -521,8 +556,8 @@ async fn report(
     ))
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route(
             "/plugins",
             get(list)

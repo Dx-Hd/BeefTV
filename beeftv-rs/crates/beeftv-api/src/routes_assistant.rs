@@ -6,7 +6,7 @@ mod runtime;
 
 use crate::{ApiError, ApiResult, AppState, assistant_access, ok, routes_operations};
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, Query, State},
     http::HeaderMap,
     routing::{get, post},
@@ -200,8 +200,8 @@ pub(crate) fn resume(s: AppState) {
     });
 }
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
+pub(crate) fn routes() -> crate::ApiRoutes {
+    crate::ApiRoutes::new()
         .route("/assistant/chat", post(chat::chat))
         .route("/assistant/steer", post(chat::steer))
         .route("/assistant/turns/{turn}/undo", post(undo))
