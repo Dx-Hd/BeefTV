@@ -5,6 +5,8 @@ import { App } from "antd";
 import { createModelChannel, useConfigStore } from "@/stores/use-config-store";
 import { navigateToSettings } from "@/lib/settings-navigation";
 import { initializeClientDiagnostics, setDiagnosticUserScope } from "@/services/diagnostics/client-diagnostics";
+import { personalAccountId } from "@/services/api/request";
+import { canViewDiagnostics } from "@/services/team-account-session";
 import { fetchPluginRuntimeState, setUserPluginEnabled } from "@/services/api/plugins";
 import { usePluginStore } from "@/stores/use-plugin-store";
 import { useAssetStore } from "@/stores/use-asset-store";
@@ -35,6 +37,7 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
     const localMediaCleanupScope = useRef("");
     const updateStartupConfirmed = useRef(false);
     const environmentScope = useRef("");
+    const serverChecks = canViewDiagnostics(user?.role === "admin", Boolean(personalAccountId()));
 
     useEffect(() => {
         let stopped = false, pending = false;
@@ -56,7 +59,7 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
         if (!userId || !localMode || environmentScope.current === userId) return;
         environmentScope.current = userId;
         const controller = new AbortController();
-        void runStartupEnvironmentCheck(controller.signal).then((report) => {
+        void runStartupEnvironmentCheck(controller.signal, serverChecks).then((report) => {
             if (useUserStore.getState().user?.id === userId && report?.checks.some((check) => check.status === "error" || check.status === "warning")) {
                 message.warning("环境检查发现可能影响创作的问题，可在设置的问题诊断中查看。", 8);
             }
@@ -65,7 +68,7 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
             controller.abort();
             if (environmentScope.current === userId) environmentScope.current = "";
         };
-    }, [localMode, userId, message]);
+    }, [localMode, userId, message, serverChecks]);
 
     useEffect(() => {
         if (!localMode) return;

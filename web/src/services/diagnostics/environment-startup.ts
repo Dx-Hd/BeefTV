@@ -4,13 +4,16 @@ import { browserCapabilities, browserChecks, probeBrowserStorage } from "./brows
 
 // One non-blocking attempt per authenticated workspace. Failures remain visible
 // in diagnostics; startup never waits for repairs or retries in a loop.
-export async function runStartupEnvironmentCheck(signal?: AbortSignal) {
+export async function runStartupEnvironmentCheck(signal?: AbortSignal, serverChecks = true) {
     try {
-        const [native, browser] = await Promise.allSettled([checkEnvironment(true, signal), probeBrowserStorage(signal)]);
+        const [native, browser] = await Promise.allSettled([
+            serverChecks ? checkEnvironment(true, signal) : Promise.resolve(undefined),
+            probeBrowserStorage(signal),
+        ]);
         if (signal?.aborted) return undefined;
-        const report: EnvironmentReport = native.status === "fulfilled" ? native.value : {
+        const report: EnvironmentReport = native.status === "fulfilled" && native.value ? native.value : {
             checkedAt: new Date().toISOString(), os: "browser", arch: "unknown", catalog: { repository: "", revision: "", cases: [] },
-            checks: [{ id: "check-unavailable", title: "本地服务检查", status: "unknown", detail: "启动环境检查未完成，可在问题诊断中重新检查。", cases: [] }],
+            checks: !serverChecks ? [] : [{ id: "check-unavailable", title: "本地服务检查", status: "unknown", detail: "启动环境检查未完成，可在问题诊断中重新检查。", cases: [] }],
         };
         const checks = [...report.checks, ...browserChecks({ ...browserCapabilities(), ...(browser.status === "fulfilled" ? browser.value : {}) })];
         for (const check of checks) {

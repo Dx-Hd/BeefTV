@@ -55,7 +55,7 @@ export function AccountSettingsModal({ open, onClose }: { open: boolean; onClose
                     <div className="account-setting-row"><div><h3>存储设置</h3><p>{hosted ? "查看已用容量和单画布上限" : "管理素材、缓存与本地存储位置"}</p></div><Button onClick={() => goTo("/settings?section=storage")}>打开</Button></div>
                     <div className="account-setting-row"><h3>提示词偏好</h3><Button aria-label="打开提示词偏好" onClick={() => goTo("/settings?section=prompts")}>打开</Button></div>
                     {hosted && hasSystemConfigPermission(account, "agents") ? <div className="account-setting-row"><h3>外部工具连接</h3><Button aria-label="管理 MCP 客户端" onClick={() => goTo("/agents")}>管理</Button></div> : null}
-                    {canViewDiagnostics(account, hosted) ? <div className="account-setting-row"><div><h3>连接诊断</h3><p>检查模型渠道与请求记录</p></div><Button aria-label="打开连接诊断" onClick={() => goTo("/settings?section=diagnostics")}>打开</Button></div> : null}
+                    {canViewDiagnostics(account?.user.isSuperAdmin, hosted) ? <div className="account-setting-row"><div><h3>连接诊断</h3><p>检查模型渠道与请求记录</p></div><Button aria-label="打开连接诊断" onClick={() => goTo("/settings?section=diagnostics")}>打开</Button></div> : null}
                     <div className="account-setting-row"><div><h3>版本与更新日志</h3><p>{installedVersion ? `当前版本 ${installedVersion}，查看版本记录与第三方许可` : "查看版本记录与第三方许可"}</p></div><AppChangelogButton appearance="button" version={installedVersion} label="查看" /></div>
                 </> : null}
                 {active === "models" ? <>

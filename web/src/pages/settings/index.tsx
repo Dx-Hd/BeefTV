@@ -142,7 +142,7 @@ export default function SettingsPage() {
                 ? "points"
                 : "channels";
     const accessDenied = activeTab === "diagnostics"
-        ? !canViewDiagnostics(account, Boolean(personalAccountId()))
+        ? !canViewDiagnostics(account?.user.isSuperAdmin, Boolean(personalAccountId()))
         : Boolean(account?.user && requiredPermission && !hasSystemConfigPermission(account, requiredPermission));
 
     return (

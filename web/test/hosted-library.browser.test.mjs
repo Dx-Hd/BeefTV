@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright";
 
 // Only point this at a disposable, empty Rust workspace allowing two test registrations.
@@ -12,7 +13,26 @@ function button(scope, name) {
 
 async function openWorkspace(browser, displayName) {
     const context = await browser.newContext({ viewport: { width: 1450, height: 955 }, serviceWorkers: "block" });
-    await context.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    const requests = { bootstrap: 0, diagnostic: 0, saves: 0, covers: 0, peak: 0 };
+    await context.route("**/*", async route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname === "/api/workspace/bootstrap") requests.bootstrap++;
+        if (url.pathname === "/api/diagnostics/environment") requests.diagnostic++;
+        if (url.pathname.startsWith("/api/settings/prompt-templates/") && route.request().method() === "PATCH") {
+            requests.saves++;
+            // 服务已经写入。推迟原回执，验证跨洋链路上等待确认期间不会补发。
+            const response = await route.fetch({ maxRedirects: 0 });
+            await delay(4500);
+            return route.fulfill({ response });
+        }
+        if (url.pathname.startsWith("/short-drama-styles/")) {
+            requests.peak = Math.max(requests.peak, ++requests.covers);
+            await delay(160);
+            requests.covers--;
+        }
+        return route.continue();
+    });
     const response = await context.request.post(origin + "/api/team/register", {
         data: { login: "library-" + randomUUID().slice(0, 8), password: randomUUID(), displayName },
     });
@@ -22,7 +42,7 @@ async function openWorkspace(browser, displayName) {
     page.setDefaultTimeout(15000);
     const errors = [];
     page.on("pageerror", error => errors.push(error.name));
-    return { page, errors, user, request: context.request, headers: { Authorization: "Bearer " + session } };
+    return { page, errors, user, requests, request: context.request, headers: { Authorization: "Bearer " + session } };
 }
 
 async function openPage(page, path, marker) {
@@ -43,7 +63,7 @@ async function perform(page, method, prefix, action) {
     return result.data;
 }
 
-async function checkStyles({ page, headers, request }) {
+async function checkStyles({ page, headers, request, requests }) {
     const canvas = await request.post(origin + "/api/canvas/projects", {
         headers, data: { id: "style-validation", title: "测试画布" },
     });
@@ -53,6 +73,8 @@ async function checkStyles({ page, headers, request }) {
     await page.getByText("添加节点", { exact: true }).first().click();
     await perform(page, "GET", "style-profiles", () => page.getByText("项目画风", { exact: true }).first().click());
     const picker = page.locator(".canvas-style-center-shell");
+    await picker.locator(".style-center-card-cover img[src]").first().evaluate(image => image.decode());
+    assert.ok(requests.peak > 0 && requests.peak <= 2, "仅为可见画风加载有限数量的预览图");
     await button(picker, "复制并编辑").first().click();
     await page.getByPlaceholder(/东方志怪/).fill("账户画风检查");
     const { profile } = await perform(page, "POST", "style-profiles", () => button(page, "保存到我的风格").click());
@@ -63,10 +85,12 @@ async function checkStyles({ page, headers, request }) {
     assert.equal((await result.json()).data.profiles.find(item => item.id === profile.id)?.favorite, true);
 }
 
-async function checkPreferences({ page }) {
+async function checkPreferences({ page, requests }) {
     const hide = button(page, "隐藏模板");
     await openPage(page, "/settings?section=prompts", hide);
+    assert.equal(requests.bootstrap, 1);
     await perform(page, "PATCH", "settings/prompt-templates/", () => hide.click());
+    assert.equal(requests.saves, 1);
     await page.reload();
     await button(page, "显示已隐藏").waitFor();
     const limit = page.getByLabel("单画布容量上限（MB）");
@@ -133,6 +157,8 @@ test("托管工作区的画风、模板、容量与外部客户端遵循当前�
         await openPage(page, "/settings?section=storage", link);
         await link.click();
         await button(page.locator('[data-agent-client-kind="codex"]'), "连接").waitFor();
+        assert.ok(admin.requests.diagnostic > 0);
+        assert.equal(member.requests.diagnostic, 0);
         assert.deepEqual([...admin.errors, ...member.errors], []);
     } finally {
         await browser.close();
