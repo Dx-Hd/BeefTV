@@ -60,6 +60,19 @@ async fn fixture_request(root: &str) {
     assert_eq!(code, StatusCode::CONFLICT, "{e}");
     assert_eq!(e["reason"], "plugin_integrity_failed");
     let path = format!("/api/plugins/{ID}/files/app.js");
+    let versioned_url = format!(
+        "/api/plugins/{ID}/files/_v/{}.0/app.js",
+        before.as_str().unwrap()
+    );
+    let read_revision = || {
+        Request::get(&versioned_url)
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _, bytes) = raw(&router, read_revision()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"export const version='1.0.0'");
     let (status, _, bytes) = raw(
         &router,
         Request::get(&path)
@@ -73,6 +86,8 @@ async fn fixture_request(root: &str) {
     let (code, v) = request(&router, Method::POST, &update, &admin, Some(json!({}))).await;
     assert_eq!(code, StatusCode::OK, "{v}");
     assert_ne!(before, v["data"]["plugin"]["manifest"]["revision"]);
+    assert_eq!(raw(&router, read_revision()).await.0, StatusCode::CONFLICT);
+    assert_eq!(v["data"]["plugin"]["manifest"]["versionedFiles"], true);
     assert_eq!(v["data"]["plugin"]["manifest"]["version"], "1.1.0");
     download_matches(
         &router,

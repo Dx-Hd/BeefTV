@@ -4,7 +4,7 @@ set -euo pipefail
 # BeefTV 全量热备份脚本
 # 覆盖：主 SQLite 库、所有个人工作区 SQLite 库、.settings-key、加密配置文件（local-model-config.json* /
 # reference-storage.json / beeftv-connection.json / agent_config.json）、agent-clients/、
-# skill-packages/、workspace-outputs/、pending-media/、plugin-packages/、assistant-turns/、skill-market/ 与本地素材 resources/。
+# skill-packages/、workspace-outputs/、pending-media/、plugin-packages/、plugins/、assistant-turns/、skill-market/ 与本地素材 resources/。
 
 DATA_DIR="${CANVAS_BACKEND_DATA_DIR:-/opt/beeftv/data}"
 BACKUP_DIR="${CANVAS_BACKUP_DIR:-/opt/beeftv/backups}"
@@ -89,6 +89,23 @@ copy_workspace_artifacts() {
     done
     shopt -u nullglob
 
+    # Go 目录包可能没有原始归档，Rust 则同时保存原始包和可加载的目录。
+    # 保留工作区内的常规文件，避免还原时把链接带到另一个工作区或主机。
+    local plugin_dir="${src_dir}/plugins"
+    if [[ -e "${plugin_dir}" || -L "${plugin_dir}" ]]; then
+        if [[ ! -d "${plugin_dir}" || -L "${plugin_dir}" ]]; then
+            echo "Expected a regular workspace plugin directory" >&2
+            return 1
+        fi
+        cp -Rp "${plugin_dir}" "${dst_dir}/plugins"
+        local unsafe
+        unsafe="$(find "${dst_dir}/plugins" ! -type f ! -type d -print -quit)"
+        if [[ -n "${unsafe}" ]]; then
+            echo "Workspace plugins contain links or special files" >&2
+            return 1
+        fi
+    fi
+
     local state_dir
     for state_dir in agent-clients skill-packages workspace-outputs pending-media plugin-packages assistant-turns; do
         if [[ -d "${src_dir}/${state_dir}" ]]; then
@@ -155,6 +172,8 @@ WORKSPACE_OUTPUTS_PRESENT=false
 if has_state_dir "workspace-outputs"; then WORKSPACE_OUTPUTS_PRESENT=true; fi
 PLUGIN_PACKAGES_PRESENT=false
 if has_state_dir "plugin-packages"; then PLUGIN_PACKAGES_PRESENT=true; fi
+PLUGINS_PRESENT=false
+if has_state_dir "plugins"; then PLUGINS_PRESENT=true; fi
 
 cat > "${STAGE_DIR}/manifest.json" <<EOF
 {
@@ -166,8 +185,9 @@ cat > "${STAGE_DIR}/manifest.json" <<EOF
   "skillPackagesIncluded": ${SKILL_PACKAGES_PRESENT},
   "workspaceOutputsIncluded": ${WORKSPACE_OUTPUTS_PRESENT},
   "pluginPackagesIncluded": ${PLUGIN_PACKAGES_PRESENT},
+  "pluginsIncluded": ${PLUGINS_PRESENT},
   "resourcesIncluded": $( [[ "${INCLUDE_RESOURCES}" != "false" ]] && echo "true" || echo "false" ),
-  "notes": "Includes SQLite databases, encryption .settings-key files, encrypted provider/storage JSON configs, agent-clients, skill-packages, workspace-outputs, pending-media, plugin-packages, assistant-turns, skill-market, and local resources when enabled."
+  "notes": "Includes SQLite databases, encryption .settings-key files, encrypted provider/storage JSON configs, agent-clients, skill-packages, workspace-outputs, pending-media, plugin-packages, plugins, assistant-turns, skill-market, and local resources when enabled."
 }
 EOF
 

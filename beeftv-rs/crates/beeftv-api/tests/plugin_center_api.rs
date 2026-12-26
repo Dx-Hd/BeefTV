@@ -2,6 +2,8 @@
 mod market;
 #[path = "plugin_center_api/personal.rs"]
 mod personal;
+#[path = "plugin_center_api/restore.rs"]
+mod restore;
 #[allow(dead_code)]
 mod support;
 use axum::{

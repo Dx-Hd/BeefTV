@@ -36,6 +36,7 @@ type PluginStore = {
     installations: StoredInstallation[];
     runtimeStatuses: Record<string, string>;
     pluginStates: Record<string, PluginState>;
+    clientRevisions: Record<string, string>;
     ensurePlugin: (manifest: PluginManifest | PluginManifestV2) => void;
     syncBackendPlugins: (plugins: BackendPluginEntry[], states: Record<string, PluginState>) => void;
     setRuntimeStatuses: (statuses: Record<string, string>) => void;
@@ -51,7 +52,8 @@ function now() {
 }
 
 function sameManifestRevision(a: PluginManifest | PluginManifestV2, b: PluginManifest | PluginManifestV2) {
-    return a.version === b.version && a.revision === b.revision && a.trusted === b.trusted;
+    return a.version === b.version && a.revision === b.revision && a.trusted === b.trusted
+        && a.client === b.client && a.versionedFiles === b.versionedFiles;
 }
 
 function fallbackManifest(pluginId: string): PluginManifest | PluginManifestV2 {
@@ -75,6 +77,7 @@ export const usePluginStore = create<PluginStore>()(
             installations: [],
             runtimeStatuses: {},
             pluginStates: {},
+            clientRevisions: {},
             ensurePlugin: (manifest) => {
                 set((state) => {
                     const current = state.installations.find((item) => item.manifest.id === manifest.id);
@@ -111,7 +114,10 @@ export const usePluginStore = create<PluginStore>()(
                                 : { manifest, fromBackend: true, enabled, config: {}, installedAt: timestamp, updatedAt: timestamp },
                         );
                     }
-                    return { hydrated: true, pluginStates: states, runtimeStatuses, installations: [...installations.values()] };
+                    // 目录确认只在当前页面有效。重开页面时，持久化的旧开关不能触发导入。
+                    const clientRevisions = Object.fromEntries(plugins.filter(item => item.manifest.client)
+                        .map(({ manifest }) => [manifest.id, manifest.revision || manifest.version]));
+                    return { hydrated: true, pluginStates: states, clientRevisions, runtimeStatuses, installations: [...installations.values()] };
                 });
                 notifyLifecycle();
             },

@@ -26,6 +26,7 @@ type Loading = { entry?: string; cancelled: boolean; promise: Promise<boolean> }
 const loading = new Map<string, Loading>();
 /** 每个已激活插件加载的入口地址；从文件夹重新安装后地址变了，就要换成新代码。 */
 const loadedEntries = new Map<string, string>();
+const importAttempts = new Map<string, number>();
 const failedEntries = new Map<string, string>();
 
 /** 地址带上安装内容的指纹（没有时用版本号），同版本重新安装也会加载新模块而不是浏览器缓存里的旧模块。 */
@@ -33,7 +34,12 @@ function clientEntryFor(pluginId: string, manifest?: PluginManifest | PluginMani
     const cleanClient = manifest?.client ? manifest.client.replace(/^\.\//, "").replace(/^\/+/, "") : "";
     if (!cleanClient) return undefined;
     const revision = manifest?.revision || manifest?.version || "";
-    return `/api/plugins/${encodeURIComponent(pluginId)}/files/${cleanClient}?v=${encodeURIComponent(revision)}`;
+    const root = `/api/plugins/${encodeURIComponent(pluginId)}/files`;
+    if (manifest?.versionedFiles && /^[0-9a-f]{64}$/.test(revision)) {
+        // 失败的 import 会被同页浏览器记住，显式重试时让相对依赖也换用新地址。
+        return `${root}/_v/${revision}.${importAttempts.get(pluginId) ?? 0}/${cleanClient}`;
+    }
+    return `${root}/${cleanClient}?v=${encodeURIComponent(revision)}`;
 }
 
 function resolveModuleActivator(
@@ -240,6 +246,7 @@ export function deactivateClientPlugin(pluginId: string): void {
 
 export function deactivateAllClientPlugins(): void {
     failedEntries.clear();
+    importAttempts.clear();
     for (const pluginId of new Set([...activeCleanups.keys(), ...loading.keys()])) {
         deactivateClientPlugin(pluginId);
     }
@@ -313,7 +320,9 @@ export function syncActiveClientPlugins(changedPluginId?: string): void {
     const installationsById = new Map(storeState.installations.map((inst) => [inst.manifest.id, inst]));
 
     if (changedPluginId) {
-        failedEntries.delete(changedPluginId);
+        if (failedEntries.delete(changedPluginId)) {
+            importAttempts.set(changedPluginId, (importAttempts.get(changedPluginId) ?? 0) + 1);
+        }
         const inst = installationsById.get(changedPluginId);
         const localEnabled = inst ? inst.enabled : false;
         if (!isPluginEffectivelyEnabled(changedPluginId, localEnabled)) {
@@ -338,7 +347,9 @@ export function syncActiveClientPlugins(changedPluginId?: string): void {
         const inst = installationsById.get(pluginId);
         const manifest = plugin?.manifest ?? inst?.manifest;
         const localEnabled = inst ? inst.enabled : false;
-        const effective = Boolean(inst || plugin) && isPluginEffectivelyEnabled(pluginId, localEnabled);
+        const confirmed = !manifest?.client || plugin?.setup
+            || storeState.clientRevisions[pluginId] === (manifest.revision || manifest.version);
+        const effective = Boolean(inst || plugin) && confirmed && isPluginEffectivelyEnabled(pluginId, localEnabled);
         const pending = loading.get(pluginId);
         if (pending && (!effective || pending.entry !== clientEntryFor(pluginId, manifest))) {
             pending.cancelled = true;

@@ -3,6 +3,7 @@ mod archive;
 mod install;
 mod market;
 mod record;
+mod restore;
 mod snapshot;
 
 use crate::{ApiError, ApiResult, AppState, access::Account, ok};
@@ -326,7 +327,23 @@ async fn file(
 ) -> std::result::Result<Response, ApiError> {
     let data = Data::read(&s, account).await?;
     let r = data.index.get(&id)?;
-    let name = archive::relative(&path)
+    // 版本目录使同一页面更新时，ES 模块相对导入的 JS、样式等也切换到新包。
+    let relative = if let Some(scoped) = path.strip_prefix("_v/") {
+        let (version, rest) = scoped.split_once('/').ok_or_else(missing)?;
+        let (revision, attempt) = version.split_once('.').ok_or_else(missing)?;
+        if revision != r.package_sha256 || attempt.parse::<u32>().is_err() {
+            return Err(err(
+                409,
+                "plugin_revision_conflict",
+                "插件版本已变更，请刷新后重试",
+            )
+            .into());
+        }
+        rest
+    } else {
+        &path
+    };
+    let name = archive::relative(relative)
         .map_err(|_| err(400, "plugin_file_path_invalid", "插件文件路径不合法"))?;
     if !r.visible(&data.actor)
         || r.retired
@@ -335,7 +352,7 @@ async fn file(
         return Err(AppError::forbidden("当前账号未启用该插件").into());
     }
     let content_type = mime(name)?;
-    let dir = snapshot::package_dir(s.db.data_dir(), &bundled(&s), r)
+    let dir = restore::package_dir(s.db.data_dir(), &bundled(&s), r)
         .map_err(|_| err(404, "plugin_file_not_found", "插件未提供资源目录"))?;
     let bytes = archive::read(&dir, name, 16 << 20)
         .map_err(|_| err(404, "plugin_file_not_found", "插件资源不存在"))?;
@@ -386,9 +403,9 @@ async fn toggle(s: AppState, account: Identity, id: String, on: bool) -> ApiResu
     ready(&s).await?;
     let _guard = s.plugin_registry.lock_changes().await;
     let mut index = Index::load(&s.db).await?;
-    if let Some(r) = index.records.get(&id) {
+    if let Some(r) = index.records.get_mut(&id) {
         if on {
-            index.validate_disk(s.db.data_dir(), &bundled(&s), r)?;
+            restore::reconcile(s.db.data_dir(), &bundled(&s), r, false)?;
             if let Some(package) = r.skill_package() {
                 crate::routes_skills::validate_plugin(package).await?;
             }
@@ -467,10 +484,10 @@ async fn report(
         safe_error(&q.error)
     };
     if data.actor.admin && (!s.security.require_auth || strval(&r.manifest["client"]).is_empty()) {
-        if message.is_empty() {
-            data.index.validate_disk(s.db.data_dir(), &bundled(&s), r)?;
-        }
         let r = data.index.records.get_mut(&id).ok_or_else(missing)?;
+        if message.is_empty() {
+            restore::reconcile(s.db.data_dir(), &bundled(&s), r, false)?;
+        }
         r.load_error = message;
         r.updated_at = chrono::Utc::now().to_rfc3339();
         data.index.reset = Some(id.clone());

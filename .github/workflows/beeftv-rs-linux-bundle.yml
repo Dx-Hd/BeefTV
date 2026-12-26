@@ -12,6 +12,9 @@ on:
       - "backend/internal/model/**"
       - "backend/go.mod"
       - "backend/go.sum"
+      - "deploy/cloud/backup-sqlite.sh"
+      - "deploy/cloud/restore-backup.sh"
+      - "deploy/cloud/test-workspace-backup.py"
       - "web/**"
       - "plugin-packages/**"
       - ".github/workflows/beeftv-rs-linux-bundle.yml"
@@ -67,6 +70,7 @@ jobs:
             CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/beeftv-schema-migrate" ./cmd/beeftv-schema-migrate
           )
           python3 beeftv-rs/crates/beeftv-db/tests/run_go_migration.py --cli "$RUNNER_TEMP/beeftv-schema-migrate"
+          python3 deploy/cloud/test-workspace-backup.py
 
       - name: Build Linux amd64 release bundle
         run: |

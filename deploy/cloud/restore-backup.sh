@@ -136,15 +136,18 @@ while IFS= read -r -d '' market_file; do
     chmod 600 "${market_file}"
 done < <(find "${TARGET_DIR}" -type f -path "*/skill-market/*" -print0)
 
-DB_COUNT=0
-while IFS= read -r -d '' db_file; do
-    check_sqlite_integrity "${db_file}"
-    DB_COUNT=$((DB_COUNT + 1))
-done < <(find "${TARGET_DIR}" -type f -name "open_ai_canvas.db" -print0 | LC_ALL=C sort -z)
-
-if [[ ${DB_COUNT} -eq 0 ]]; then
-    echo "No open_ai_canvas.db found after restore" >&2
+# 插件和素材可以包含任意命名的文件。只检查备份契约定义的工作区主库。
+if [[ ! -f "${TARGET_DIR}/open_ai_canvas.db" ]]; then
+    echo "No main open_ai_canvas.db found after restore" >&2
     exit 1
+fi
+check_sqlite_integrity "${TARGET_DIR}/open_ai_canvas.db"
+DB_COUNT=1
+if [[ -d "${TARGET_DIR}/personal-workspaces" ]]; then
+    while IFS= read -r -d '' db_file; do
+        check_sqlite_integrity "${db_file}"
+        DB_COUNT=$((DB_COUNT + 1))
+    done < <(find "${TARGET_DIR}/personal-workspaces" -mindepth 2 -maxdepth 2 -type f -name "open_ai_canvas.db" -print0 | LC_ALL=C sort -z)
 fi
 
 echo "Restore verified cleanly: databases=${DB_COUNT}, target=${TARGET_DIR}"

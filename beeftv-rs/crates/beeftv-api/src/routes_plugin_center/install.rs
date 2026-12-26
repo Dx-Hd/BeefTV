@@ -100,15 +100,9 @@ impl Staged {
         }
         let plugins = snapshot::directory(data, "plugins")?;
         let parent = snapshot::directory(&plugins, &r.id)?;
-        let dir = parent.join(&r.package_sha256);
-        if !dir.exists() {
-            let stage = parent.join(format!(".stage-{}", uuid::Uuid::new_v4()));
-            self.dir = Some(stage.clone());
-            source.files.write_to(&stage)?;
-            fs::rename(&stage, &dir).map_err(AppError::internal)?;
+        let (dir, created) = source.files.materialize(&parent, &r.package_sha256, true)?;
+        if created {
             self.dir = Some(dir.clone());
-        } else if Files::read_dir(&dir)?.entries != source.files.entries {
-            return Err(invalid());
         }
         r.package_dir = dir.to_string_lossy().into_owned();
         r.skill_dirs = skills.iter().map(|s| dir.join(s)).collect();

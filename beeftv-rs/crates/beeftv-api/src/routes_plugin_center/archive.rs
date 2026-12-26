@@ -27,6 +27,10 @@ pub(super) fn extension(bytes: &[u8]) -> &'static str {
 }
 
 pub(super) fn relative(path: &str) -> Result<&str> {
+    checked_path(path, false)
+}
+
+fn checked_path(path: &str, include_dotfiles: bool) -> Result<&str> {
     let clean = path.strip_prefix("./").unwrap_or(path);
     if clean.is_empty()
         || clean.len() > 768
@@ -36,7 +40,9 @@ pub(super) fn relative(path: &str) -> Result<&str> {
         || clean.split('/').any(|s| {
             let lower = s.to_ascii_lowercase();
             s.is_empty()
-                || s.starts_with('.')
+                || s == "."
+                || s == ".."
+                || (!include_dotfiles && s.starts_with('.'))
                 || s.trim() != s
                 || s.ends_with('.')
                 || matches!(lower.as_str(), "node_modules" | ".git")
@@ -92,10 +98,25 @@ fn read_file(reader: impl Read, max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn regular(path: &Path) -> Result<fs::Metadata> {
+pub(super) fn regular(path: &Path) -> Result<fs::Metadata> {
     let meta = fs::symlink_metadata(path).map_err(|_| invalid())?;
     if meta.is_symlink() || (!meta.is_dir() && !meta.is_file()) {
         return Err(invalid());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Directory junctions are reparse points even when not marked as symlinks.
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(invalid());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.is_file() && meta.nlink() != 1 {
+            return Err(invalid());
+        }
     }
     Ok(meta)
 }
@@ -131,6 +152,12 @@ pub(super) struct Files {
     names: BTreeSet<String>,
     total: usize,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tree {
+    Source,
+    Installed,
+    Go,
+}
 impl Files {
     /// 目录来源没有原始归档。只将校验过的插件文件写入可再次安装的 npm 包。
     pub fn pack(&self) -> Result<Vec<u8>> {
@@ -156,7 +183,9 @@ impl Files {
         Ok(bytes)
     }
     fn add(&mut self, name: &str, reader: impl Read) -> Result<()> {
-        let name = relative(name)?;
+        self.add_checked(relative(name)?, reader)
+    }
+    fn add_checked(&mut self, name: &str, reader: impl Read) -> Result<()> {
         if self.entries.len() >= ITEMS || !self.names.insert(name.to_lowercase()) {
             return Err(invalid());
         }
@@ -256,6 +285,14 @@ impl Files {
     }
 
     pub fn read_dir(root: &Path) -> Result<Self> {
+        Self::scan(root, Tree::Source)
+    }
+
+    pub fn read_go(root: &Path) -> Result<Self> {
+        Self::scan(root, Tree::Go)
+    }
+
+    fn scan(root: &Path, mode: Tree) -> Result<Self> {
         let mut files = Self::default();
         let mut todo = vec![root.to_path_buf()];
         regular(root)?;
@@ -271,24 +308,30 @@ impl Files {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .ok_or_else(invalid)?;
-                if name == ".git" || name == "node_modules" {
+                let meta = regular(&path)?;
+                if mode != Tree::Installed
+                    && meta.is_dir()
+                    && matches!(name, ".git" | "node_modules")
+                {
                     continue;
                 }
-                let meta = regular(&path)?;
+                if name.contains('\\') {
+                    return Err(invalid());
+                }
                 let rel = path
                     .strip_prefix(root)
                     .map_err(|_| invalid())?
                     .to_str()
                     .ok_or_else(invalid)?
                     .replace('\\', "/");
-                if name.starts_with('.') {
+                if mode == Tree::Source && name.starts_with('.') {
                     continue;
                 }
-                relative(&rel)?;
+                checked_path(&rel, mode == Tree::Go)?;
                 if meta.is_dir() {
                     todo.push(path);
                 } else {
-                    files.add(&rel, fs::File::open(&path).map_err(|_| invalid())?)?;
+                    files.add_checked(&rel, fs::File::open(&path).map_err(|_| invalid())?)?;
                 }
             }
         }
@@ -307,8 +350,45 @@ impl Files {
         hex::encode(hash.finalize())
     }
 
-    pub fn write_to(&self, dir: &Path) -> Result<()> {
-        fs::create_dir(dir).map_err(AppError::internal)?;
+    /// 安装与恢复使用同一套内容寻址规则。已有版本只校验，不覆盖或合并。
+    pub fn materialize(
+        &self,
+        parent: &Path,
+        digest: &str,
+        create: bool,
+    ) -> Result<(PathBuf, bool)> {
+        if digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || !regular(parent)?.is_dir()
+        {
+            return Err(invalid());
+        }
+        let dir = parent.join(digest);
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => {
+                if Self::scan(&dir, Tree::Installed)?.entries != self.entries {
+                    return Err(invalid());
+                }
+                return Ok((dir, false));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {}
+            Err(_) => return Err(invalid()),
+        }
+        let stage = parent.join(format!(".stage-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&stage).map_err(AppError::internal)?;
+        if let Err(e) = self.write_to(&stage).and_then(|_| {
+            if fs::symlink_metadata(&dir).is_ok() {
+                return Err(invalid());
+            }
+            fs::rename(&stage, &dir).map_err(AppError::internal)
+        }) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+        Ok((dir, true))
+    }
+
+    fn write_to(&self, dir: &Path) -> Result<()> {
         for (name, data) in &self.entries {
             let path = dir.join(relative(name)?);
             fs::create_dir_all(path.parent().ok_or_else(invalid)?).map_err(AppError::internal)?;
@@ -343,7 +423,11 @@ impl Files {
             }
             if strval(&m["name"]).is_empty() {
                 let display_name = strval(&m["displayName"]);
-                m["name"] = json!(if display_name.is_empty() { name } else { display_name });
+                m["name"] = json!(if display_name.is_empty() {
+                    name
+                } else {
+                    display_name
+                });
             }
             for f in ["version", "description", "author"] {
                 if m[f].is_null() {

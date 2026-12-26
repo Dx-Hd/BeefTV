@@ -10,16 +10,16 @@ import { chromium } from "playwright";
 // 仅使用本次测试专用的空工作区，首个注册账号需要能安装和管理测试插件。
 const origin = process.env.SKILL_FIXTURE_URL;
 
-function testPackage() {
+function testPackage(version = "1.0.0") {
     const dir = mkdtempSync(join(tmpdir(), "beeftv-browser-plugin-"));
     try {
         const root = join(dir, "package");
         mkdirSync(root);
         writeFileSync(join(root, "package.json"), JSON.stringify({
-            name: "beeftv-plugin-browser-test", version: "1.0.0",
+            name: "beeftv-plugin-browser-test", version,
             beeftv: { name: "场记板测试", client: "./main.js" },
         }));
-        writeFileSync(join(root, "version.js"), "export const version = '1.0.0'");
+        writeFileSync(join(root, "version.js"), `export const version = ${JSON.stringify(version)}`);
         writeFileSync(join(root, "main.js"), [
             "import {version} from './version.js'",
             "export function activate() {",
@@ -83,15 +83,52 @@ test("技能入口、详情、原始文件和同源网页插件实际加载、�
         const disable = page.getByLabel("场记板测试，当前已启用，点击停用");
         await disable.waitFor();
         await dismissIntro();
+        const disabled = page.waitForResponse(r => r.url().endsWith("/beeftv-plugin-browser-test/disable"));
         await disable.click();
+        assert.equal((await disabled).status(), 200);
         await page.locator("body:not([data-beef-test-plugin])").waitFor();
+        let earlyLoads = 0;
+        const countEarly = r => { if (r.url().includes("/beeftv-plugin-browser-test/files/")) earlyLoads++; };
+        page.on("request", countEarly);
         await page.reload();
         const enable = page.getByLabel("场记板测试，当前已停用，点击启用");
         await enable.waitFor();
         await dismissIntro();
         assert.equal(await page.locator("body").getAttribute("data-beef-test-plugin"), null);
-        await enable.click();
-        await page.locator("body[data-beef-test-plugin='1.0.0']").waitFor();
+        // 用户刷新时列表仍为停用，服务器完成启用后这份旧列表才返回。
+        const refresh = page.getByLabel("刷新插件", { exact: true });
+        let hold;
+        let unblock;
+        const held = new Promise(resolve => { hold = resolve; });
+        const resume = new Promise(resolve => { unblock = resolve; });
+        await page.route("**/api/plugins", async route => {
+            const previous = await route.fetch();
+            hold();
+            await resume;
+            await route.fulfill({ response: previous });
+        }, { times: 1 });
+        await refresh.click();
+        await held;
+        page.off("request", countEarly);
+        assert.equal(earlyLoads, 0);
+        try {
+            const enabled = page.waitForResponse(r => r.url().endsWith("/beeftv-plugin-browser-test/enable"));
+            await enable.click();
+            assert.equal((await enabled).status(), 200);
+            await page.locator("body[data-beef-test-plugin='1.0.0']").waitFor();
+        } finally {
+            unblock();
+        }
+        await page.waitForFunction(() => !document.querySelector('[aria-label="刷新插件"]')?.disabled);
+        await disable.waitFor();
+        assert.equal(await page.locator("body").getAttribute("data-beef-test-plugin"), "1.0.0");
+
+        // 新版仅改变相对导入文件的内容，浏览器不能沿用上一版本的模块。
+        await post("/plugins", { headers, multipart: {
+            file: { name: "web.tgz", mimeType: "application/gzip", buffer: testPackage("1.1.0") },
+        } });
+        await refresh.click();
+        await page.locator("body[data-beef-test-plugin='1.1.0']").waitFor();
         await page.goto(origin + "/skills/reference");
         await page.waitForURL(origin + "/");
         assert.deepEqual(errors, []);

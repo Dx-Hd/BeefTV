@@ -181,11 +181,16 @@ impl Record {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.manifest["enabled"] = json!(enabled);
         self.updated_at = chrono::Utc::now().to_rfc3339();
-        self.load_error.clear();
+        if enabled {
+            self.load_error.clear();
+        }
     }
     pub fn view(&self, error: &str, available: bool) -> Value {
         let mut manifest = self.manifest.clone();
         manifest["revision"] = json!(self.package_sha256);
+        if !strval(&manifest["client"]).is_empty() {
+            manifest["versionedFiles"] = json!(true);
+        }
         manifest["trusted"] = json!(self.trusted());
         if let Some(obj) = manifest.as_object_mut() {
             obj.remove("enabled");

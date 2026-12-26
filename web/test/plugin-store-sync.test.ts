@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { PLUGIN_API_VERSION, type PluginManifestV2 } from "../src/lib/plugins/plugin-types";
 import { usePluginStore } from "../src/stores/use-plugin-store";
-import { setPluginActivation } from "../src/services/plugin-sync";
+import { setPluginActivation, syncPluginsFromBackend } from "../src/services/plugin-sync";
 import { http } from "../src/services/api/request";
 import type { PluginState } from "../src/services/api/plugins";
 
@@ -12,6 +12,50 @@ function manifest(id: string, version = "1.0.0"): PluginManifestV2 {
 describe("syncBackendPlugins", () => {
     beforeEach(() => {
         usePluginStore.setState({ installations: [], pluginStates: {}, runtimeStatuses: {} });
+    });
+
+    test("a late disabled snapshot cannot undo a completed activation", async () => {
+        const pluginId = "demo";
+        const state: PluginState = { pluginId, platformAvailable: true, userEnabled: true, userConfigured: true, effectiveEnabled: true, canToggle: true, canConfigure: false };
+        const snapshot = (effectiveEnabled: boolean) => ({
+            plugins: [{ manifest: manifest(pluginId) }],
+            states: { demo: { ...state, effectiveEnabled } },
+        });
+        let reply!: (result: ReturnType<typeof snapshot>) => void;
+        const stale = new Promise<ReturnType<typeof snapshot>>(resolve => { reply = resolve; });
+        const read = spyOn(http, "get").mockImplementationOnce(() => stale).mockResolvedValue(snapshot(true));
+        const write = spyOn(http, "post").mockResolvedValue({ state });
+        try {
+            const loading = syncPluginsFromBackend();
+            await setPluginActivation(pluginId, true, "system");
+            const values: boolean[] = [];
+            const stop = usePluginStore.subscribe(store => values.push(store.pluginStates.demo.effectiveEnabled));
+            try {
+                reply(snapshot(false));
+                expect((await loading).states.demo.effectiveEnabled).toBe(true);
+                expect(values).not.toContain(false);
+                expect(usePluginStore.getState().installations.find(item => item.manifest.id === pluginId)?.enabled).toBe(true);
+            } finally { stop(); }
+        } finally {
+            write.mockRestore();
+            read.mockRestore();
+        }
+    });
+
+    test("a prior list cannot reinstall a removed plugin after a newer refresh", async () => {
+        const prior = { plugins: [{ manifest: manifest("removed") }], states: {} };
+        const fresh = { plugins: [], states: {} };
+        let reply!: (result: typeof prior) => void;
+        const delayed = new Promise<typeof prior>(resolve => { reply = resolve; });
+        const read = spyOn(http, "get").mockImplementationOnce(() => delayed).mockResolvedValue(fresh);
+        try {
+            const first = syncPluginsFromBackend();
+            const second = syncPluginsFromBackend();
+            expect(await second).toEqual(fresh);
+            reply(prior);
+            expect(await first).toEqual(fresh);
+            expect(usePluginStore.getState().installations).toEqual([]);
+        } finally { read.mockRestore(); }
     });
 
     test("writes the whole list at once, however many plugins there are", () => {

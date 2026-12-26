@@ -88,9 +88,11 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
     useEffect(() => {
         if (!userId || localMode || !pluginStoreHydrated) return;
         let cancelled = false;
+        const initial = usePluginStore.getState().pluginStates;
+        const isCurrent = () => !cancelled && useUserStore.getState().user?.id === userId && usePluginStore.getState().pluginStates === initial;
         void appQueryClient.fetchQuery({ queryKey: ["plugin-runtime", userId], queryFn: fetchPluginRuntimeState, staleTime: 30_000 })
             .then(async (runtime) => {
-                if (cancelled || useUserStore.getState().user?.id !== userId) return;
+                if (!isCurrent()) return;
                 const states = { ...runtime.states };
                 const legacyEnabledIds = usePluginStore
                     .getState()
@@ -104,13 +106,13 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
                         console.warn("迁移用户插件启用状态失败，已保留服务端状态", error);
                     }
                 }
-                if (!cancelled && useUserStore.getState().user?.id === userId) {
+                if (isCurrent()) {
                     setRuntimeStatuses({});
                     setPluginStates(states);
                 }
             })
             .catch(() => {
-                if (!cancelled) {
+                if (isCurrent()) {
                     setRuntimeStatuses({});
                     setPluginStates({});
                 }

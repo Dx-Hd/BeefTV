@@ -100,15 +100,24 @@ sudo openssl rand -base64 32 | sudo tee /root/.beeftv-backup.pass > /dev/null
 sudo chmod 600 /root/.beeftv-backup.pass
 
 # 加入 crontab 每天凌晨 3 点备份（复用仓库 backup-sqlite.sh）
-# 0 3 * * * CANVAS_BACKUP_PASSPHRASE_FILE=/root/.beeftv-backup.pass /opt/beeftv/deploy/backup-sqlite.sh /opt/beeftv/data /opt/beeftv/backups
+# 0 3 * * * CANVAS_BACKEND_DATA_DIR=/opt/beeftv/data CANVAS_BACKUP_DIR=/opt/beeftv/backups CANVAS_BACKUP_PASSPHRASE_FILE=/root/.beeftv-backup.pass /opt/beeftv/deploy/backup-sqlite.sh
 ```
 请定期把 `/opt/beeftv/backups/*.enc` 同步到异地存储，并离线保管 `/root/.beeftv-backup.pass`（丢失 `.settings-key` 将无法解密渠道与 R2 密钥）。
+
+备份脚本将主工作区和个人工作区的 `plugin-packages/`、`plugins/` 和 `skill-packages/` 一并保存。`manifest.json` 的 `pluginsIncluded` 表示包含插件运行目录。备份遇到插件目录链接或特殊文件时会停止。恢复脚本只对主库和各个人工作区的主库执行 SQLite 完整性检查。恢复前先校验归档并准备空目录。
+
+```bash
+CANVAS_BACKUP_PASSPHRASE_FILE=/root/.beeftv-backup.pass \
+  bash deploy/restore-backup.sh "$ARCHIVE" "$EMPTY_RECOVERY_DIR"
+```
+
+恢复后从新目录校验原包、运行目录、网页模块和技能文件。旧备份若缺少运行目录，只有保留可核验原包时才能重建。原包缺失、摘要不符或旧脚本需要重新授权时，应由管理员核对来源后处理。启动恢复副本前要使新目录属于服务账号，并隔离旧服务与上游网络。
 
 ## 6. 从旧版 Go 工作区迁入
 
 GitHub Actions 的 Linux 发布包附带 `tools/beeftv-schema-migrate`。它只用于离线副本，不参与日常启动，Rust 原生库无需运行此工具。要在编译机自行构建，可在 `backend/` 执行 `CGO_ENABLED=1 go build -mod=readonly -trimpath -o beeftv-schema-migrate ./cmd/beeftv-schema-migrate`，手工打包时把 `BEEFTV_MIGRATION_TOOL` 设为对应 Linux 可执行文件的绝对路径。编译 Rust 时保留仓库中的 `backend/internal/skills/seed/skills.json`。
 
-1. 停止旧服务及写入程序，备份原程序和完整数据目录。保留 `.settings-key`、配置、个人工作区、资源、技能归档、插件文件及助手会话旁文件。另行保存对象存储中的实际内容。确认能够解密、恢复后，在新目录准备保留相对路径和权限的工作副本。
+1. 停止旧服务及写入程序，备份原程序和完整数据目录。保留 `.settings-key`、配置、个人工作区、资源、技能归档、插件原包和运行目录及助手会话旁文件。另行保存对象存储中的实际内容。确认能够解密、恢复后，在新目录准备保留相对路径和权限的工作副本。
 2. 为每个工作区从一致的备份生成关闭状态的 SQLite 单文件。若仍有 `-wal`、`-shm` 或 `-journal`，先从包含它们的完整副本用 SQLite 备份命令生成新单文件，保留原日志。输出使用一个不存在的文件，目标目录须支持同卷硬链接。
 3. 以下示例假定 `cold/open_ai_canvas.db` 是已核对的冷备单库，`trial` 是准备好的工作目录，里面尚无同名数据库。
 

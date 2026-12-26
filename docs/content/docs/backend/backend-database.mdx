@@ -132,7 +132,7 @@ Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并
 - 首次导入时，`rs_legacy_holds(kind, owner_id, identity, original_state)` 按归属和原编号隔离待处理任务、工作流及预扣账单。重启或重放旧批次、操作号不会自动生成新请求。原始回执和账务仍可核对。历史授权不自动转换为新的审批。恢复应使用切换前的完整目录及原程序。
 - 原有 Go 网站账号继续使用既有 bcrypt 凭据验证，修改密码后使用 Rust 当前格式。无网站账号关联的历史成员只可凭原团队编号和原成员口令进入该团队。网站会话与成员会话互不通用，时间格式无效的登录锁和过期记录拒绝放行。
 - `skills`、`skill_versions`、`skill_files` 和 `user_skill_states` 延续原主键。Rust 用 `rs_skill_seed_state(user_id, skill_id, created_at)` 记录初始化，避免重启覆盖编辑、移除或停用选择。新库沿用 Go 预制的 36 项技能，其中 3 项默认加入。Rust 安装包及解压总量各限 200 MiB，最多 16,384 个条目，文本预览上限 512 KiB。读取会复核清单、文件和整包摘要。缺件时，仅从可核实的原内容修复，无法验证的多文件包需回退可读版本或重新安装。
-- 插件清单使用 `system_settings.plugin_registry`，平台和个人开关分别保存在 `plugin_platform_states`、`user_plugin_states`。个人加载失败按 `user_plugin_load_errors(user_id, plugin_id, revision, message, updated_at)` 记录，按版本隔离。执行插件时，`task_plugin_bindings(task_id, user_id, fingerprint)` 保存协议和请求目标的摘要。备份须覆盖 `plugin-packages`、`skill-packages`、个人工作区、密钥和素材。
+- 插件清单使用 `system_settings.plugin_registry`，平台和个人开关分别保存在 `plugin_platform_states`、`user_plugin_states`。个人加载失败按 `user_plugin_load_errors(user_id, plugin_id, revision, message, updated_at)` 记录，按版本隔离。执行插件时，`task_plugin_bindings(task_id, user_id, fingerprint)` 保存协议和请求目标的摘要。备份须覆盖 `plugin-packages`、`plugins`、`skill-packages`、个人工作区、密钥和素材。迁移后只从当前工作区根目录定位插件和技能，若缺少运行目录，可用摘要匹配的原始包重建。已存在但内容不同的目录保留并报告错误。
 - Rust 首读 Go 的 `local-model-config.json` 时用原工作区密钥解封，保留既有正版本号，把零版本初始化为 1，将来源摘要写入加密的 `model-config.json`。原配置和备份保留。若两个来源独立存在、迁入后原配置变化、仅剩备份或密钥不匹配，停止覆盖。不得让两个运行时同时写一个工作区。
 
 ### 本地模型配置加密

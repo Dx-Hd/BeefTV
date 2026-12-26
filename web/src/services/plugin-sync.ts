@@ -11,11 +11,30 @@ export async function setPluginActivation(pluginId: string, enabled: boolean, sc
     return next;
 }
 
-// The backend registry decides which plugins are installed and enabled. Every
-// route follows it through the plugin store, so plugin canvas nodes render even
-// when the plugin center was never opened in this window.
-export async function syncPluginsFromBackend() {
-    const result = await fetchPlugins();
+type PluginList = Awaited<ReturnType<typeof fetchPlugins>>;
+let latestRead: Promise<PluginList> | undefined;
+let reads = 0;
+
+// 页面和工作区外壳会同时加载插件。较早的读取跟随新的结果，不把旧清单交还给页面。
+// 如果其间启停、上报或账号变化已经写回状态，重新向后端核实。
+export async function syncPluginsFromBackend(): Promise<PluginList> {
+    const initial = usePluginStore.getState().pluginStates;
+    const read: Promise<PluginList> = fetchPlugins().then(result => {
+        if (latestRead && latestRead !== read) return latestRead;
+        if (initial !== usePluginStore.getState().pluginStates) return syncPluginsFromBackend();
+        applyPluginList(result);
+        return result;
+    });
+    latestRead = read;
+    reads += 1;
+    try {
+        return await read;
+    } finally {
+        if (--reads === 0) latestRead = undefined;
+    }
+}
+
+function applyPluginList(result: PluginList) {
     const plugins = (result.plugins || []).map((item) => ({
         manifest: {
             ...item.manifest,
@@ -24,5 +43,4 @@ export async function syncPluginsFromBackend() {
         enabled: result.states?.[item.manifest.id]?.effectiveEnabled ?? item.status === "enabled",
     }));
     usePluginStore.getState().syncBackendPlugins(plugins, result.states || {});
-    return result;
 }

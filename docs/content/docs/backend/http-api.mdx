@@ -163,7 +163,7 @@ Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可�
 | 安装和版本 | `POST /skills/install` 接受 multipart 的 `file`，支持 Markdown 和 ZIP。`POST /skills/install/github` 使用公开仓库 `url`，可带 `ref`、`subdir`、`autoUpdate`。`POST /skills/:id/sync` 主动同步，失败时保留本地版本。`GET /skills/market/versions/:id` 和 `POST /skills/market/rollback` 管理本地版本，回退传入 `skillId` 和 `versionId` |
 | 包内文件 | 在 `/skills/:id` 后使用 GET 的 `/files`、`/file?path=…`、`/file/raw?path=…`、`/bundle` 和 `/search?q=…`。原始文件直接返回字节，搜索返回路径、行号及摘要。原始文件链接只在同源附加当前页面的 `account`，仍需有效会话。其余请求使用普通绑定头 |
 | 插件管理 | `GET /plugins`、`/plugins/status`、`/plugins/catalog`、`/plugins/packages/enabled` 提供插件清单、状态、协议目录和已启用客户端。管理员可 `POST /plugins` 上传归档，或 `POST /plugins/install` 按 `source` 安装。服务器托管模式禁止使用主机本地路径 |
-| 插件文件 | `GET /plugins/:id/package` 返回可下载的原包或归档，未保存归档的内置项返回 404。`GET /plugins/:id/files/*path` 仅提供当前账号可见且已启用包的网页资源。同源浏览器加载模块、样式及 `/plugins/market/` 下的 `curated`、`search`、`readme` 时允许使用有效站点 Cookie，显式账号不一致仍拒绝 |
+| 插件文件 | `GET /plugins/:id/package` 返回可下载的原包或归档，未保存归档的内置项返回 404。`GET /plugins/:id/files/*path` 仅提供当前账号可见且已启用包的网页资源。若清单声明 `versionedFiles`，使用 `files/_v/版本摘要.重试序号/相对路径` 加载，使入口和相对依赖保持同一版本。旧版本 URL 返回 409。同源浏览器加载模块、样式及 `/plugins/market/` 下的 `curated`、`search`、`readme` 时允许使用有效站点 Cookie，显式账号不一致仍拒绝 |
 | 插件更新 | `GET /plugins/updates` 区分新版、确认已最新和无法比较的来源。管理员按 ID 调用 `POST /plugins/:id/update`，可带 `registry` 和确认时的 `expectedRevision`。版本冲突或包校验失败保留原安装。服务端可用 `updateSource` 标出本机、远程或注册表来源，隐藏绝对路径和完整 URL。删除使用 `DELETE /plugins/:id` |
 | 插件开关 | 管理员用 `POST /plugins/:id/enable` 或 `/disable` 管理平台状态。个人开关用 `PUT /plugins/:id/activation`，传入 `enabled`。加载错误用 `POST /plugins/:id/load-error`，传入 `error` 和当前 `revision`，迟到的旧版本报告返回 409 |
 

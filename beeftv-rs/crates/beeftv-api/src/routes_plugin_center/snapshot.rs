@@ -36,11 +36,14 @@ impl Record {
 
 pub(super) fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
     archive::relative(name)?;
+    if name.contains('/') || !archive::regular(parent)?.is_dir() {
+        return Err(invalid());
+    }
     let path = parent.join(name);
-    if !path.exists() {
+    if matches!(fs::symlink_metadata(&path),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
         fs::create_dir(&path).map_err(AppError::internal)?;
     }
-    if !path.is_dir() || path.is_symlink() {
+    if !archive::regular(&path)?.is_dir() {
         return Err(invalid());
     }
     path.canonicalize().map_err(AppError::internal)
@@ -50,7 +53,7 @@ pub(super) fn save_blob(data: &Path, bytes: &[u8]) -> Result<(String, bool)> {
     let root = directory(data, "plugin-packages")?;
     let name = format!("{}.{}", archive::hash(bytes), archive::extension(bytes));
     let path = root.join(&name);
-    if path.exists() {
+    if fs::symlink_metadata(&path).is_ok() {
         if archive::read(&root, &name, archive::MAX_PACKAGE)? != bytes {
             return Err(invalid());
         }
@@ -77,7 +80,7 @@ pub(super) fn blob(data: &Path, r: &Record) -> Result<Vec<u8>> {
     }
     let bytes = archive::read(
         &directory(data, "plugin-packages")?,
-        file_name(&r.package_path),
+        restore::blob_name(r)?,
         archive::MAX_PACKAGE,
     )
     .map_err(|_| err(404, "plugin_package_missing", "归档不存在"))?;
@@ -85,27 +88,6 @@ pub(super) fn blob(data: &Path, r: &Record) -> Result<Vec<u8>> {
         return Err(err(409, "plugin_package_changed", "插件包校验未通过"));
     }
     Ok(bytes)
-}
-
-pub(super) fn package_dir(data: &Path, bundled: &Path, r: &Record) -> Result<PathBuf> {
-    let dir = Path::new(&r.package_dir);
-    if r.package_dir.is_empty() || dir.is_symlink() {
-        return Err(invalid());
-    }
-    let root = if r.trusted() && BUNDLED.contains(&r.id.as_str()) {
-        bundled.join(&r.id)
-    } else {
-        directory(data, "plugins")?.join(&r.id)
-    };
-    if root.is_symlink() {
-        return Err(invalid());
-    }
-    let root = root.canonicalize().map_err(|_| invalid())?;
-    let real = dir.canonicalize().map_err(|_| invalid())?;
-    if !real.starts_with(&root) || !real.is_dir() {
-        return Err(invalid());
-    }
-    Ok(real)
 }
 
 fn raw_builtin(p: &ProtocolPlugin) -> Value {
@@ -182,7 +164,7 @@ impl Index {
             .map_err(db_error)?;
         let bytes: std::borrow::Cow<'_, [u8]> = match previous.as_deref() {
             Some(raw) => raw.as_bytes().into(),
-            None if db.data_dir().join("plugin_registry.json").exists() => {
+            None if fs::symlink_metadata(db.data_dir().join("plugin_registry.json")).is_ok() => {
                 archive::read(db.data_dir(), "plugin_registry.json", 64 << 20)?.into()
             }
             None => b"[]".as_slice().into(),
@@ -252,10 +234,13 @@ impl Index {
     ) -> Result<()> {
         let mut shipped = BTreeSet::new();
         let mut scan = vec![];
-        if bundled.is_dir() {
+        if !bundled.as_os_str().is_empty() && fs::symlink_metadata(bundled).is_ok() {
+            if !archive::regular(bundled)?.is_dir() {
+                return Err(invalid());
+            }
             for file in fs::read_dir(bundled).map_err(AppError::internal)? {
                 let file = file.map_err(AppError::internal)?;
-                if file.file_type().map_err(AppError::internal)?.is_symlink() {
+                if archive::regular(&file.path()).is_err() {
                     continue;
                 }
                 scan.push(file.path());
@@ -267,7 +252,9 @@ impl Index {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
-            let record = if BUNDLED.contains(&basename) && path.join("package.json").is_file() {
+            let record = if BUNDLED.contains(&basename)
+                && archive::regular(&path.join("package.json")).is_ok_and(|m| m.is_file())
+            {
                 let dir = path.canonicalize().map_err(AppError::internal)?;
                 let files = Files::read_dir(&dir)?;
                 let (manifest, skills) = files.descriptor(true)?;
@@ -279,7 +266,9 @@ impl Index {
                 r.package_spec = basename.to_string();
                 r.skill_dirs = skills.iter().map(|s| dir.join(s)).collect();
                 r
-            } else if path.join("manifest.json").is_file() || basename.ends_with(".beeftv-plugin") {
+            } else if archive::regular(&path.join("manifest.json")).is_ok_and(|m| m.is_file())
+                || basename.ends_with(".beeftv-plugin")
+            {
                 let (manifest, bytes) = if path.is_dir() {
                     let raw = archive::read(&path, "manifest.json", 512 << 10)?;
                     let m = archive::json_file(&raw)?;
@@ -344,7 +333,9 @@ impl Index {
         }
         for entry in fs::read_dir(&root).map_err(AppError::internal)? {
             let dir = entry.map_err(AppError::internal)?.path();
-            if !dir.is_dir() || dir.is_symlink() || !dir.join("manifest.json").is_file() {
+            if !archive::regular(&dir).is_ok_and(|meta| meta.is_dir())
+                || !archive::regular(&dir.join("manifest.json")).is_ok_and(|m| m.is_file())
+            {
                 continue;
             }
             let raw = archive::json_file(&archive::read(&dir, "manifest.json", 512 << 10)?)?;
@@ -368,43 +359,6 @@ impl Index {
             let mut record = Record::new(manifest, "package", Files::read_dir(&dir)?.digest())?;
             record.package_dir = dir.to_string_lossy().into_owned();
             self.records.insert(record.id.clone(), record);
-        }
-        Ok(())
-    }
-
-    pub fn validate_disk(&self, data: &Path, bundled: &Path, r: &Record) -> Result<()> {
-        let saved = if !r.package_path.is_empty() {
-            Some(blob(data, r)?)
-        } else {
-            None
-        };
-        if !r.package_dir.is_empty() {
-            let dir = package_dir(data, bundled, r)?;
-            let files = Files::read_dir(&dir)?;
-            if r.package_path.is_empty()
-                && !r.package_sha256.is_empty()
-                && files.digest() != r.package_sha256
-            {
-                return Err(invalid());
-            }
-            if let Some(bytes) = saved {
-                let original = if archive::extension(&bytes) == "tgz" {
-                    Files::tar(&bytes, "")?
-                } else {
-                    Files::zip(&bytes)?
-                };
-                if files.entries != original.entries {
-                    return Err(invalid());
-                }
-            }
-            for d in &r.skill_dirs {
-                if d.is_symlink()
-                    || !d.is_dir()
-                    || !d.canonicalize().map_err(|_| invalid())?.starts_with(&dir)
-                {
-                    return Err(invalid());
-                }
-            }
         }
         Ok(())
     }
@@ -442,18 +396,12 @@ impl Index {
             }
             self.migrated = true;
         }
-        let bad: Vec<_> = self
-            .records
-            .values()
-            .filter(|r| self.validate_disk(db.data_dir(), bundled, r).is_err())
-            .map(|r| r.id.clone())
-            .collect();
-        for id in bad {
-            if let Some(r) = self.records.get_mut(&id) {
-                r.load_error = "插件包缺失或内容已变化，请重新安装".into();
-            }
-        }
         for r in self.records.values_mut() {
+            if restore::reconcile(db.data_dir(), bundled, r, true).is_err() {
+                r.skill_dirs.clear();
+                r.load_error = "插件包缺失或内容已变化，请重新安装".into();
+                continue;
+            }
             if r.load_error.is_empty()
                 && let Some(package) = r.skill_package()
                 && crate::routes_skills::validate_plugin(package)
@@ -503,7 +451,10 @@ impl Index {
                 next.add_skills(package);
             }
             if !r.manifest["entry"].is_null() && !r.package_dir.is_empty() {
-                let dir = package_dir(db.data_dir(), bundled, r)?;
+                if !enabled {
+                    continue;
+                }
+                let dir = restore::package_dir(db.data_dir(), bundled, r)?;
                 next.insert(legacy_script(&dir, &r.manifest)?);
                 continue;
             }
