@@ -75,7 +75,35 @@ async fn send_json(app: &Router, method: Method, uri: &str, body: Option<Value>)
 
 #[tokio::test]
 async fn batch2_asset_upsert_folder_move_and_get_envelope() {
-    let (app, _ops) = setup_env().await;
+    let (app, ops) = setup_env().await;
+    let media = repo::create_resource(
+        ops.db().pool(),
+        ops.workspace_id(),
+        repo::CreateResourceInput {
+            id: None,
+            kind: "image".into(),
+            provider: "local".into(),
+            object_key: "fixture/hero.png".into(),
+            public_url: String::new(),
+            mime_type: "image/png".into(),
+            size: 200,
+            width: 12,
+            height: 18,
+            duration_ms: 0,
+            etag: "fixture".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let (status, folder) = send_json(
+        &app,
+        Method::POST,
+        "/api/asset-folders",
+        Some(json!({"name":"角色"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{folder}");
+    let folder_id = folder["data"]["folder"]["id"].as_str().unwrap();
 
     let (st, put_res) = send_json(
         &app,
@@ -83,11 +111,13 @@ async fn batch2_asset_upsert_folder_move_and_get_envelope() {
         "/api/assets/char-hero-1",
         Some(json!({
             "asset": {
+                "id": "char-hero-1",
                 "kind": "image",
                 "category": "character",
                 "status": "confirmed",
                 "title": "林晚",
-                "data": { "storageKey": "resource:r1" }
+                "tags": [], "coverUrl": "",
+                "data": { "storageKey": format!("resource:{}",media.id), "mimeType":"image/png","width":12,"height":18,"bytes":200 }
             }
         })),
     )
@@ -104,16 +134,16 @@ async fn batch2_asset_upsert_folder_move_and_get_envelope() {
         &app,
         Method::PATCH,
         "/api/assets/folder",
-        Some(json!({ "assetIds": ["char-hero-1"], "folderId": "folder-cast" })),
+        Some(json!({ "assetIds": ["char-hero-1"], "folderId": folder_id })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(move_res["data"]["folderId"], "folder-cast");
+    assert_eq!(move_res["data"]["folderId"], folder_id);
     assert_eq!(move_res["data"]["assetIds"], json!(["char-hero-1"]));
 
     let (st, list_res) = send_json(&app, Method::GET, "/api/assets?page=1&pageSize=20", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(list_res["data"]["assets"][0]["folderId"], "folder-cast");
+    assert_eq!(list_res["data"]["assets"][0]["folderId"], folder_id);
     assert_eq!(list_res["data"]["categoryCounts"]["character"], 1);
 }
 

@@ -272,17 +272,41 @@ pub async fn delete_library_folder(
     scope: &str,
     id: &str,
 ) -> Result<bool, DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let rows_affected = match scope {
         "canvas" => {
-            sqlx::query(
-                "UPDATE canvas_projects SET library_folder_id = '' \
-                 WHERE user_id = ? AND library_folder_id = ?",
+            let deleted: Option<bool> = sqlx::query_scalar(
+                "SELECT deleted_at IS NOT NULL FROM canvas_library_folders WHERE id=? AND user_id=?",
+            )
+            .bind(id)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if deleted != Some(false) {
+                return Ok(deleted.is_some());
+            }
+            let ids = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM canvas_projects WHERE user_id=? AND library_folder_id=? ORDER BY id",
             )
             .bind(user_id)
             .bind(id)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
+            for canvas in ids {
+                let payload:String=sqlx::query_scalar(
+                    "SELECT json_set(payload_json,'$.folderId','') FROM canvas_projects WHERE id=? AND user_id=?"
+                ).bind(&canvas).bind(user_id).fetch_one(&mut *tx).await?;
+                crate::repo_canvas::save_in(
+                    &mut tx,
+                    user_id,
+                    &canvas,
+                    None,
+                    Some(payload),
+                    None,
+                    "save",
+                )
+                .await?;
+            }
             let now = now_rfc3339();
             sqlx::query(
                 "UPDATE canvas_library_folders SET deleted_at = ?, updated_at = ? \
@@ -329,15 +353,6 @@ pub async fn delete_library_folder(
 
 // ---------- Canvas Snapshots & Restore (Go `canvas_snapshots.canvas_id`) ----------
 
-const MAX_SNAPSHOTS_PER_CANVAS: i64 = 50;
-
-fn count_nodes_and_edges(payload_json: &str) -> (i64, i64) {
-    // 轻量统计，避免在 beeftv-db 中强制引入完整文档结构
-    let nodes = payload_json.matches("\"id\"").count() as i64;
-    let edges = payload_json.matches("\"fromNodeId\"").count() as i64;
-    (nodes, edges)
-}
-
 pub async fn create_canvas_snapshot(
     pool: &SqlitePool,
     user_id: &str,
@@ -347,86 +362,23 @@ pub async fn create_canvas_snapshot(
     payload_json: String,
     reason: &str,
 ) -> Result<CanvasSnapshotRow, DbError> {
-    let now = now_rfc3339();
-    let (node_count, connection_count) = count_nodes_and_edges(&payload_json);
-    let payload_bytes = payload_json.len() as i64;
-    let row = CanvasSnapshotRow {
-        id: Uuid::new_v4().to_string(),
-        canvas_id: canvas_id.to_string(),
-        user_id: user_id.to_string(),
-        revision,
-        title,
-        node_count,
-        connection_count,
-        payload_bytes,
-        payload_json,
-        reason: if reason.trim().is_empty() {
-            "auto".to_string()
-        } else {
-            reason.trim().to_string()
-        },
-        content_updated_at: now.clone(),
-        created_at: now,
-    };
-
-    let mut tx = pool.begin().await?;
-    // 对齐 Go UNIQUE(canvas_id, revision)：同版本重新打快照时覆盖记录并保留最新 reason/时间。
-    sqlx::query(
-        "INSERT INTO canvas_snapshots \
-         (id, canvas_id, user_id, revision, title, node_count, connection_count, \
-          payload_bytes, payload_json, reason, content_updated_at, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(canvas_id, revision) DO UPDATE SET \
-         title = excluded.title, node_count = excluded.node_count, \
-         connection_count = excluded.connection_count, payload_bytes = excluded.payload_bytes, \
-         payload_json = excluded.payload_json, reason = excluded.reason, \
-         content_updated_at = excluded.content_updated_at, created_at = excluded.created_at",
-    )
-    .bind(&row.id)
-    .bind(&row.canvas_id)
-    .bind(&row.user_id)
-    .bind(row.revision)
-    .bind(&row.title)
-    .bind(row.node_count)
-    .bind(row.connection_count)
-    .bind(row.payload_bytes)
-    .bind(&row.payload_json)
-    .bind(&row.reason)
-    .bind(&row.content_updated_at)
-    .bind(&row.created_at)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "DELETE FROM canvas_snapshots \
-         WHERE user_id = ? AND canvas_id = ? \
-         AND id NOT IN ( \
-             SELECT id FROM canvas_snapshots \
-             WHERE user_id = ? AND canvas_id = ? \
-             ORDER BY revision DESC, created_at DESC LIMIT ? \
-         )",
-    )
-    .bind(user_id)
-    .bind(canvas_id)
-    .bind(user_id)
-    .bind(canvas_id)
-    .bind(MAX_SNAPSHOTS_PER_CANVAS)
-    .execute(&mut *tx)
-    .await?;
-
-    let persisted_id: String = sqlx::query_scalar(
-        "SELECT id FROM canvas_snapshots WHERE canvas_id = ? AND revision = ? AND user_id = ?",
-    )
-    .bind(canvas_id)
-    .bind(revision)
-    .bind(user_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = crate::repo_canvas::read_in(&mut tx, user_id, canvas_id)
+        .await?
+        .ok_or_else(|| DbError::NotFound("画布不存在".into()))?;
+    if row.revision != revision {
+        return Err(DbError::RevisionConflict {
+            expected: revision,
+            actual: row.revision,
+        });
+    }
+    if row.payload_json != payload_json {
+        return Err(DbError::Conflict("画布内容已变更".into()));
+    }
+    let snap =
+        crate::repo_canvas::snapshot_in(&mut tx, &row, &title, reason.trim(), &now_rfc3339()).await?;
     tx.commit().await?;
-
-    let mut out = row;
-    out.id = persisted_id;
-    Ok(out)
+    Ok(snap)
 }
 
 pub async fn list_canvas_snapshots(
@@ -483,7 +435,6 @@ pub async fn get_canvas_snapshot(
     Ok(row)
 }
 
-/// 事务化恢复画布快照：先备份当前版本快照，再原子递增 revision 写回画布与恢复后快照。
 pub async fn restore_canvas_snapshot(
     pool: &SqlitePool,
     user_id: &str,
@@ -492,130 +443,27 @@ pub async fn restore_canvas_snapshot(
     expected_revision: i64,
 ) -> Result<Option<CanvasProjectRow>, DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let snapshot = sqlx::query_as::<_, CanvasSnapshotRow>(
-        "SELECT id, canvas_id, user_id, COALESCE(revision, 1) AS revision, \
-         COALESCE(title, '') AS title, COALESCE(node_count, 0) AS node_count, \
-         COALESCE(connection_count, 0) AS connection_count, \
-         COALESCE(payload_bytes, 0) AS payload_bytes, \
-         COALESCE(payload_json, '{}') AS payload_json, \
-         COALESCE(reason, 'auto') AS reason, \
-         CAST(COALESCE(content_updated_at, created_at) AS TEXT) AS content_updated_at, \
-         CAST(created_at AS TEXT) AS created_at \
-         FROM canvas_snapshots \
-         WHERE id = ? AND user_id = ? AND canvas_id = ?",
+    let snapshot: Option<(String,String)> = sqlx::query_as(
+        "SELECT title,payload_json FROM canvas_snapshots WHERE id=? AND user_id=? AND canvas_id=?",
     )
     .bind(snapshot_id)
     .bind(user_id)
     .bind(canvas_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(mut snapshot) = snapshot else {
+    let Some((title, payload)) = snapshot else {
         return Ok(None);
     };
-
-    let current = sqlx::query_as::<_, CanvasProjectRow>(
-        "SELECT id, user_id, COALESCE(project_id, '') AS project_id, \
-         COALESCE(library_folder_id, '') AS library_folder_id, \
-         COALESCE(title, '') AS title, COALESCE(payload_json, '{}') AS payload_json, \
-         COALESCE(revision, 1) AS revision, \
-         CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at \
-         FROM canvas_projects WHERE id = ? AND user_id = ?",
+    let updated = crate::repo_canvas::save_in(
+        &mut tx,
+        user_id,
+        canvas_id,
+        Some(title),
+        Some(payload),
+        Some(expected_revision),
+        "before_restore",
     )
-    .bind(canvas_id)
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
     .await?;
-    let Some(current) = current else {
-        return Ok(None);
-    };
-    if current.revision != expected_revision {
-        return Err(DbError::RevisionConflict { expected: expected_revision, actual: current.revision });
-    }
-
-    snapshot.payload_json = crate::repo_project_context::align_payload(
-        &mut tx, snapshot.payload_json, &current.project_id,
-    ).await?;
-    let now = now_rfc3339();
-    let (cur_nodes, cur_edges) = count_nodes_and_edges(&current.payload_json);
-    sqlx::query(
-        "INSERT INTO canvas_snapshots \
-         (id, canvas_id, user_id, revision, title, node_count, connection_count, \
-          payload_bytes, payload_json, reason, content_updated_at, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'before_restore', ?, ?) \
-         ON CONFLICT(canvas_id, revision) DO UPDATE SET \
-         title = excluded.title, payload_json = excluded.payload_json, \
-         reason = 'before_restore', created_at = excluded.created_at",
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(canvas_id)
-    .bind(user_id)
-    .bind(current.revision)
-    .bind(&current.title)
-    .bind(cur_nodes)
-    .bind(cur_edges)
-    .bind(current.payload_json.len() as i64)
-    .bind(&current.payload_json)
-    .bind(&now)
-    .bind(&now)
-    .execute(&mut *tx)
-    .await?;
-
-    let next_rev = current.revision + 1;
-    let res = sqlx::query(
-        "UPDATE canvas_projects SET title = ?, payload_json = ?, revision = ?, updated_at = ? \
-         WHERE id = ? AND user_id = ? AND revision = ?",
-    )
-    .bind(&snapshot.title)
-    .bind(&snapshot.payload_json)
-    .bind(next_rev)
-    .bind(&now)
-    .bind(canvas_id)
-    .bind(user_id)
-    .bind(current.revision)
-    .execute(&mut *tx)
-    .await?;
-    if res.rows_affected() == 0 {
-        return Err(DbError::RevisionConflict {
-            expected: current.revision,
-            actual: current.revision + 1,
-        });
-    }
-
-    let (rest_nodes, rest_edges) = count_nodes_and_edges(&snapshot.payload_json);
-    sqlx::query(
-        "INSERT INTO canvas_snapshots \
-         (id, canvas_id, user_id, revision, title, node_count, connection_count, \
-          payload_bytes, payload_json, reason, content_updated_at, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'restored', ?, ?) \
-         ON CONFLICT(canvas_id, revision) DO UPDATE SET \
-         title = excluded.title, payload_json = excluded.payload_json, \
-         reason = 'restored', created_at = excluded.created_at",
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(canvas_id)
-    .bind(user_id)
-    .bind(next_rev)
-    .bind(&snapshot.title)
-    .bind(rest_nodes)
-    .bind(rest_edges)
-    .bind(snapshot.payload_json.len() as i64)
-    .bind(&snapshot.payload_json)
-    .bind(&now)
-    .bind(&now)
-    .execute(&mut *tx)
-    .await?;
-
-    let updated = CanvasProjectRow {
-        id: current.id,
-        user_id: current.user_id,
-        project_id: current.project_id,
-        library_folder_id: current.library_folder_id,
-        title: snapshot.title,
-        payload_json: snapshot.payload_json,
-        revision: next_rev,
-        created_at: current.created_at,
-        updated_at: now,
-    };
     tx.commit().await?;
-    Ok(Some(updated))
+    Ok(updated)
 }

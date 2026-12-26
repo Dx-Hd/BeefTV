@@ -2,7 +2,7 @@
 //!
 //! 仅允许检查已存在的本地普通文件，使用 `-protocol_whitelist file,pipe` 防止容器触发外网请求。
 
-use crate::ffmpeg::{resolve_ffprobe, MediaToolError};
+use crate::ffmpeg::{MediaToolError, resolve_ffprobe};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
@@ -12,6 +12,8 @@ use tokio::process::Command;
 #[serde(rename_all = "camelCase")]
 pub struct MediaMetadata {
     pub format_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub video_codec: String,
     pub width: i32,
     pub height: i32,
     pub duration_ms: i64,
@@ -33,6 +35,8 @@ struct ProbeStream {
     #[serde(default)]
     codec_type: String,
     #[serde(default)]
+    codec_name: String,
+    #[serde(default)]
     width: i32,
     #[serde(default)]
     height: i32,
@@ -51,7 +55,8 @@ struct ProbeFormat {
 }
 
 /// 工作流只读取独立视频文件，不允许播放列表或拼接清单引用其他本地文件。
-pub const VIDEO_CONTAINERS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg,asf";
+pub const VIDEO_CONTAINERS: &str =
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg,asf";
 
 pub async fn probe_video(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaToolError> {
     probe_file(path.as_ref(), Some(VIDEO_CONTAINERS)).await
@@ -79,7 +84,7 @@ async fn probe_file(path: &Path, formats: Option<&str>) -> Result<MediaMetadata,
         "-protocol_whitelist",
         "file,pipe",
         "-show_entries",
-        "stream=codec_type,width,height,avg_frame_rate,duration:format=duration,format_name",
+        "stream=codec_type,codec_name,width,height,avg_frame_rate,duration:format=duration,format_name",
         "-of",
         "json",
     ])
@@ -118,6 +123,9 @@ pub fn parse_probe_json(bytes: &[u8]) -> Result<MediaMetadata, MediaToolError> {
             facts.has_audio = true;
         }
         if stream.codec_type == "video" {
+            if !facts.has_video {
+                facts.video_codec = stream.codec_name;
+            }
             facts.has_video = true;
             if facts.width == 0 {
                 facts.width = stream.width;
@@ -166,7 +174,11 @@ pub fn parse_duration_ms(raw: &str) -> i64 {
     let Ok(seconds) = raw.trim().parse::<f64>() else {
         return 0;
     };
-    if seconds <= 0.0 || seconds.is_nan() || seconds.is_infinite() || seconds >= (i64::MAX as f64) / 1000.0 {
+    if seconds <= 0.0
+        || seconds.is_nan()
+        || seconds.is_infinite()
+        || seconds >= (i64::MAX as f64) / 1000.0
+    {
         return 0;
     }
     (seconds * 1000.0).round() as i64

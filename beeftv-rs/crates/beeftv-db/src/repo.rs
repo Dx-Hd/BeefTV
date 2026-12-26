@@ -93,48 +93,26 @@ pub async fn create_canvas_project(
     project_id: String,
     library_folder_id: String,
 ) -> Result<CanvasProjectRow, DbError> {
-    let now = now_rfc3339();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    if !project_id.is_empty() {
-        crate::repo_project_context::active(&mut tx,user_id,&project_id).await?;
-        crate::repo_project_context::touch(&mut tx,user_id,&project_id).await?;
-    }
-    let payload_json = crate::repo_project_context::align_payload(&mut tx,payload_json,&project_id).await?;
-    let row = CanvasProjectRow {
-        id: id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().to_string()),
-        user_id: user_id.to_string(),
-        project_id,
-        library_folder_id,
-        title,
-        payload_json,
-        revision: 1,
-        created_at: now.clone(),
-        updated_at: now,
-    };
-
-    sqlx::query(
-        "INSERT INTO canvas_projects \
-         (id, user_id, project_id, library_folder_id, title, payload_json, revision, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    crate::repo_canvas::create(
+        pool,
+        CanvasProjectRow {
+            id: id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            user_id: user_id.to_string(),
+            project_id,
+            library_folder_id,
+            title,
+            payload_json,
+            revision: 1,
+            created_at: now_rfc3339(),
+            updated_at: String::new(),
+        },
+        false,
     )
-    .bind(&row.id)
-    .bind(&row.user_id)
-    .bind(&row.project_id)
-    .bind(&row.library_folder_id)
-    .bind(&row.title)
-    .bind(&row.payload_json)
-    .bind(row.revision)
-    .bind(&row.created_at)
-    .bind(&row.updated_at)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(row)
+    .await
 }
 
-/// 原子乐观锁更新画布工程：当指定 `expected_revision` 时直接在 SQL `WHERE` 子句中校验版本，杜绝 TOCTOU 竞争。
 pub async fn update_canvas_project(
     pool: &SqlitePool,
     user_id: &str,
@@ -143,34 +121,34 @@ pub async fn update_canvas_project(
     payload_json: Option<String>,
     expected_revision: Option<i64>,
 ) -> Result<Option<CanvasProjectRow>, DbError> {
-    let payload = crate::repo_project_context::payload_sql("?2", "project_id");
-    let updated = sqlx::query_as::<_, CanvasProjectRow>(&format!(
-        "UPDATE canvas_projects SET title = COALESCE(?1,title),
-         payload_json = COALESCE({payload}, payload_json),
-         revision = revision + 1, updated_at = ?3
-         WHERE id = ?4 AND user_id = ?5 AND (?6 IS NULL OR revision = ?6)
-         RETURNING id,user_id,coalesce(project_id,'') project_id,coalesce(library_folder_id,'') library_folder_id,
-          coalesce(title,'') title,coalesce(payload_json,'{{}}') payload_json,revision,
-          CAST(created_at AS TEXT) created_at,CAST(updated_at AS TEXT) updated_at"
-    )).bind(title).bind(payload_json).bind(now_rfc3339()).bind(id).bind(user_id)
-    .bind(expected_revision).fetch_optional(pool).await?;
-    if updated.is_none() && let Some(expected)=expected_revision && let Some(row)=get_canvas_project(pool,user_id,id).await?{
-        return Err(DbError::RevisionConflict{expected,actual:row.revision})
-    }
-    Ok(updated)
+    crate::repo_canvas::save(
+        pool,
+        user_id,
+        id,
+        title,
+        payload_json,
+        expected_revision,
+        "automatic",
+    )
+    .await
 }
 
-pub async fn delete_canvas_project(
-    pool: &SqlitePool,
-    user_id: &str,
-    id: &str,
-) -> Result<bool, DbError> {
+pub async fn delete_canvas_project(pool: &SqlitePool, user_id: &str, id: &str) -> Result<bool, DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let Some(project) = sqlx::query_scalar::<_,String>("SELECT coalesce(project_id,'') FROM canvas_projects WHERE id=? AND user_id=?")
-        .bind(id).bind(user_id).fetch_optional(&mut *tx).await? else { return Ok(false) };
-    if !project.is_empty(){
-        crate::repo_project_context::touch(&mut tx,user_id,&project).await?;
+    let Some(project) = sqlx::query_scalar::<_, String>(
+        "SELECT coalesce(project_id,'') FROM canvas_projects WHERE id=? AND user_id=?",
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(false);
+    };
+    if !project.is_empty() {
+        crate::repo_project_context::touch(&mut tx, user_id, &project).await?;
     }
+    crate::repo_canvas::drawings::tombstone(&mut tx, user_id, id, None).await?;
     sqlx::query("DELETE FROM canvas_snapshots WHERE canvas_id = ? AND user_id = ?")
         .bind(id)
         .bind(user_id)
@@ -289,95 +267,7 @@ pub async fn delete_asset(pool: &SqlitePool, user_id: &str, id: &str) -> Result<
     Ok(res.rows_affected() > 0)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn upsert_asset(
-    pool: &SqlitePool,
-    user_id: &str,
-    id: &str,
-    kind: String,
-    category: String,
-    status: String,
-    title: String,
-    folder_id: String,
-    primary_version_id: String,
-    payload_json: String,
-) -> Result<AssetRow, DbError> {
-    let now = now_rfc3339();
-    let category = if category.trim().is_empty() {
-        "other".to_string()
-    } else {
-        category
-    };
-    let status = if status.trim().is_empty() {
-        "confirmed".to_string()
-    } else {
-        status
-    };
-
-    sqlx::query(
-        "INSERT INTO assets \
-         (id, user_id, folder_id, kind, category, status, primary_version_id, title, payload_json, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(id) DO UPDATE SET \
-         folder_id = excluded.folder_id, \
-         kind = excluded.kind, \
-         category = excluded.category, \
-         status = excluded.status, \
-         primary_version_id = excluded.primary_version_id, \
-         title = excluded.title, \
-         payload_json = excluded.payload_json, \
-         updated_at = excluded.updated_at \
-         WHERE assets.user_id = excluded.user_id",
-    )
-    .bind(id)
-    .bind(user_id)
-    .bind(&folder_id)
-    .bind(&kind)
-    .bind(&category)
-    .bind(&status)
-    .bind(&primary_version_id)
-    .bind(&title)
-    .bind(&payload_json)
-    .bind(&now)
-    .bind(&now)
-    .execute(pool)
-    .await?;
-
-    get_asset(pool, user_id, id)
-        .await?
-        .ok_or_else(|| DbError::Conflict("素材 ID 已被其他工作区占用".to_string()))
-}
-
-pub async fn move_assets_folder(
-    pool: &SqlitePool,
-    user_id: &str,
-    asset_ids: &[String],
-    folder_id: &str,
-) -> Result<Vec<String>, DbError> {
-    let now = now_rfc3339();
-    let mut tx = pool.begin().await?;
-    let mut moved = Vec::new();
-    for raw_id in asset_ids {
-        let id = raw_id.trim();
-        if id.is_empty() {
-            continue;
-        }
-        let res = sqlx::query(
-            "UPDATE assets SET folder_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-        )
-        .bind(folder_id)
-        .bind(&now)
-        .bind(id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-        if res.rows_affected() > 0 {
-            moved.push(id.to_string());
-        }
-    }
-    tx.commit().await?;
-    Ok(moved)
-}
+pub use crate::repo_assets::{move_assets_folder, upsert_asset};
 
 pub(crate) const TASK_SELECT: &str = "SELECT id, user_id, COALESCE(project_id, '') AS project_id, client_operation_id, \
     COALESCE(client_operation_hash, '') AS client_operation_hash, \
@@ -594,7 +484,7 @@ pub async fn checkpoint_task_delivery(
     Ok(res.rows_affected() == 1)
 }
 
-/// 画布版本和任务状态在同一条写入语句中核对，取消后不能再提交迟到的节点结果。
+/// 持有写事务期间同时核对任务与画布，取消后不能提交迟到的结果。
 pub async fn apply_task_delivery(
     pool: &SqlitePool,
     task: &TaskRow,
@@ -602,23 +492,34 @@ pub async fn apply_task_delivery(
     revision: i64,
     payload: &str,
 ) -> Result<bool, DbError> {
-    let changed = sqlx::query(
-        "UPDATE canvas_projects SET payload_json = ?, revision = revision + 1, updated_at = ? \
-         WHERE id = ? AND user_id = ? AND revision = ? AND EXISTS ( \
-           SELECT 1 FROM tasks WHERE tasks.id = ? AND tasks.user_id = canvas_projects.user_id \
-           AND tasks.status = 'running' AND tasks.error_code = 'BINDING_PENDING' \
-           AND (COALESCE(tasks.project_id,'') = '' OR tasks.project_id = canvas_projects.id \
-                OR tasks.project_id = canvas_projects.project_id))",
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tasks t JOIN canvas_projects c ON c.user_id=t.user_id
+          WHERE t.id=? AND t.user_id=? AND c.id=? AND c.revision=?
+            AND t.status='running' AND t.error_code='BINDING_PENDING'
+            AND (coalesce(t.project_id,'')='' OR t.project_id=c.id OR t.project_id=c.project_id))",
     )
-    .bind(payload)
-    .bind(now_rfc3339())
-    .bind(canvas_id)
-    .bind(&task.user_id)
-    .bind(revision)
     .bind(&task.id)
-    .execute(pool)
+    .bind(&task.user_id)
+    .bind(canvas_id)
+    .bind(revision)
+    .fetch_one(&mut *tx)
     .await?;
-    Ok(changed.rows_affected() == 1)
+    if !active {
+        return Ok(false);
+    }
+    let changed = crate::repo_canvas::save_in(
+        &mut tx,
+        &task.user_id,
+        canvas_id,
+        None,
+        Some(payload.to_owned()),
+        Some(revision),
+        "task.bind",
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(changed.is_some())
 }
 
 pub async fn complete_task_succeeded(

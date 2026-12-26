@@ -138,7 +138,7 @@ fn load_saved_channels(
     if revision.is_some_and(|n| n != stored.revision) {
         return Err(TaskRunError::failed(
             "CONFIG_INVALID",
-            "团队渠道版本已变化，未使用新配置发送",
+            "渠道版本已变化，未使用新配置发送",
         ));
     }
     Ok(stored
@@ -156,7 +156,7 @@ pub(super) async fn resolve_task_provider(
 ) -> Result<ResolvedTaskProvider, TaskRunError> {
     let cfg_obj = input_val.get("config").and_then(Value::as_object);
     let mut dir = db.data_dir().to_path_buf();
-    let mut revision = None;
+    let mut revision = input_val.pointer("/config/creationModelRevision").and_then(Value::as_i64);
     if task.task_type.starts_with("team_") {
         let (hosted, version, _) = super::execution(db, task).await?;
         if hosted {
@@ -199,7 +199,7 @@ pub(super) async fn resolve_task_provider(
     if revision.is_some() && saved_obj.is_none() {
         return Err(TaskRunError::failed(
             "PROVIDER_NOT_CONFIGURED",
-            "找不到团队启用的渠道",
+            "找不到已启用的渠道",
         ));
     }
     if saved_obj

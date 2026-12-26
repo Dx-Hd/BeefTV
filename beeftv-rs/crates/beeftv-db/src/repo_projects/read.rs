@@ -29,19 +29,35 @@ pub async fn project_summaries(
     page: i64,
     size: i64,
 ) -> Result<Value> {
+    if page < 1 || size == 0 || size < -1 {
+        return Err(DbError::Invalid("项目分页参数无效".into()));
+    }
     let mut tx = pool.begin().await?;
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE user_id=?")
         .bind(user)
         .fetch_one(&mut *tx)
         .await?;
-    let offset = (page - 1).saturating_mul(size.max(0));
-    let rows=sqlx::query_as::<_,Summary>(&format!("SELECT p.*, {COUNTS} FROM ({PROJECT_SELECT}
-        WHERE user_id=? ORDER BY updated_at DESC,id LIMIT ? OFFSET ?) p ORDER BY p.updated_at DESC,p.id"))
-        .bind(user).bind(size).bind(offset).fetch_all(&mut *tx).await?;
+    let offset = (page - 1)
+        .checked_mul(size.max(0))
+        .ok_or_else(|| DbError::Invalid("项目分页参数过大".into()))?;
+    let rows = sqlx::query_as::<_, Summary>(&format!(
+        "SELECT p.*, {COUNTS} FROM ({PROJECT_SELECT}
+        WHERE user_id=? ORDER BY julianday(updated_at) DESC,updated_at DESC,id LIMIT ? OFFSET ?) p
+        ORDER BY julianday(p.updated_at) DESC,p.updated_at DESC,p.id"
+    ))
+    .bind(user)
+    .bind(size)
+    .bind(offset)
+    .fetch_all(&mut *tx)
+    .await?;
+    if rows.iter().any(|row| row.project.id.is_empty() || row.project.revision < 1) {
+        return Err(DbError::Conflict("项目缺少有效的本地修订版本".into()));
+    }
     tx.commit().await?;
-    Ok(
-        json!({"projects":rows,"page":page,"pageSize":if size<0{total}else{size},"total":total,"hasMore":size>0&&page.saturating_mul(size)<total}),
-    )
+    Ok(json!({
+        "projects":rows,"page":page,"pageSize":if size<0 {total} else {size},
+        "total":total,"hasMore":size>0 && offset.saturating_add(size)<total
+    }))
 }
 
 pub async fn project_overview(pool: &SqlitePool, user: &str, id: &str) -> Result<Value> {

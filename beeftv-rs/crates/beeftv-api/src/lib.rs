@@ -4,6 +4,8 @@
 
 pub mod access;
 mod routes_agent;
+mod routes_assets;
+mod routes_creation;
 mod routes_ai_relay;
 mod routes_canvas_compat;
 mod routes_canvas_workflows;
@@ -39,13 +41,13 @@ use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::get,
     Json, Router,
 };
 use beeftv_agent::AgentRuntime;
 use beeftv_core::{ApiEnvelope, AppError};
 use beeftv_db::{
-    models::{AssetRow, CanvasProjectRow, WorkspaceRow},
+    models::{CanvasProjectRow, WorkspaceRow},
     repo,
     Database, DbError, SchemaStatus,
 };
@@ -53,7 +55,6 @@ use beeftv_media::storage::LocalResourceStore;
 use beeftv_providers::plugin_runtime::PluginRegistry;
 use beeftv_tasks::{text_replay::TextReplayHub, worker::TaskWorkerHandle};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
@@ -92,6 +93,10 @@ impl From<DbError> for ApiError {
             DbError::Conflict(msg) => ApiError(AppError::conflict(msg)),
             DbError::Invalid(msg) => ApiError(AppError::bad_request(msg)),
             DbError::Forbidden(msg) => ApiError(AppError::forbidden(msg)),
+            DbError::ConversationDeleted => ApiError(AppError::conflict(err.to_string())
+                .with_reason(beeftv_core::ErrorReason::Custom("conversation_deleted".into()))),
+            DbError::MessageTaskMismatch => ApiError(AppError::conflict(err.to_string())
+                .with_reason(beeftv_core::ErrorReason::Custom("message_task_mismatch".into()))),
             other => ApiError(AppError::internal(other)),
         }
     }
@@ -157,21 +162,6 @@ struct UpdateCanvasRequest {
     title: Option<String>,
     payload_json: Option<String>,
     expected_revision: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateAssetRequest {
-    #[serde(default)]
-    kind: String,
-    #[serde(default)]
-    category: String,
-    #[serde(default)]
-    title: String,
-    #[serde(default = "default_empty_json")]
-    payload_json: String,
-    #[serde(default)]
-    folder_id: String,
 }
 
 #[derive(Serialize)]
@@ -269,182 +259,6 @@ async fn delete_canvas_project(
     Ok(ok(DeletedPayload { deleted }))
 }
 
-fn asset_row_to_view(row: &AssetRow) -> serde_json::Value {
-    let mut obj = serde_json::from_str::<serde_json::Value>(&row.payload_json)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    obj.insert("id".to_string(), serde_json::json!(row.id));
-    obj.insert("userId".to_string(), serde_json::json!(row.user_id));
-    obj.insert("kind".to_string(), serde_json::json!(row.kind));
-    obj.insert("category".to_string(), serde_json::json!(row.category));
-    obj.insert("status".to_string(), serde_json::json!(row.status));
-    obj.insert("title".to_string(), serde_json::json!(row.title));
-    if !row.folder_id.is_empty() {
-        obj.insert("folderId".to_string(), serde_json::json!(row.folder_id));
-    }
-    if !row.primary_version_id.is_empty() {
-        obj.insert(
-            "primaryVersionId".to_string(),
-            serde_json::json!(row.primary_version_id),
-        );
-    }
-    obj.insert("createdAt".to_string(), serde_json::json!(row.created_at));
-    obj.insert("updatedAt".to_string(), serde_json::json!(row.updated_at));
-    serde_json::Value::Object(obj)
-}
-
-#[derive(Debug, Deserialize)]
-struct BatchAssetIdsRequest {
-    #[serde(default)]
-    ids: Vec<String>,
-}
-
-async fn list_assets(
-    State(state): State<AppState>,
-    Query(query): Query<ListQuery>,
-) -> ApiResult<serde_json::Value> {
-    let page_size = query.page_size.clamp(1, 200);
-    let items = repo::list_assets(state.db.pool(), &state.workspace_id, page_size).await?;
-    let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut category_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut folder_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut assets = Vec::with_capacity(items.len());
-    for row in &items {
-        if !row.kind.is_empty() {
-            *kind_counts.entry(row.kind.clone()).or_insert(0) += 1;
-        }
-        if !row.category.is_empty() {
-            *category_counts.entry(row.category.clone()).or_insert(0) += 1;
-        }
-        if !row.folder_id.is_empty() {
-            *folder_counts.entry(row.folder_id.clone()).or_insert(0) += 1;
-        }
-        assets.push(asset_row_to_view(row));
-    }
-    let total = assets.len();
-    Ok(ok(serde_json::json!({
-        "assets": assets,
-        "kindCounts": kind_counts,
-        "categoryCounts": category_counts,
-        "folderCounts": folder_counts,
-        "favoriteTotal": 0,
-        "recentTotal": total,
-        "projectCounts": {},
-        "generatedTotal": 0,
-        "generatedKindCounts": {},
-        "page": 1,
-        "pageSize": page_size,
-        "total": total,
-        "hasMore": false
-    })))
-}
-
-async fn lookup_assets_batch(
-    State(state): State<AppState>,
-    Json(req): Json<BatchAssetIdsRequest>,
-) -> ApiResult<serde_json::Value> {
-    let mut assets = Vec::new();
-    for id in req.ids.into_iter().take(100) {
-        if let Some(row) = repo::get_asset(state.db.pool(), &state.workspace_id, &id).await? {
-            assets.push(asset_row_to_view(&row));
-        }
-    }
-    Ok(ok(serde_json::json!({ "assets": assets })))
-}
-
-async fn get_asset(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<serde_json::Value> {
-    let item = repo::get_asset(state.db.pool(), &state.workspace_id, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("素材不存在"))?;
-    Ok(ok(serde_json::json!({ "asset": asset_row_to_view(&item) })))
-}
-
-async fn put_asset(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> ApiResult<serde_json::Value> {
-    let asset_val = body.get("asset").cloned().unwrap_or(body);
-    let mut obj = asset_val
-        .as_object()
-        .cloned()
-        .ok_or_else(|| AppError::bad_request("素材数据格式无效"))?;
-    obj.insert("id".to_string(), serde_json::json!(id));
-    let kind = obj.get("kind").and_then(serde_json::Value::as_str).unwrap_or("image").to_string();
-    let category = obj.get("category").and_then(serde_json::Value::as_str).unwrap_or("other").to_string();
-    let status = obj.get("status").and_then(serde_json::Value::as_str).unwrap_or("confirmed").to_string();
-    let title = obj.get("title").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
-    let folder_id = obj.get("folderId").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
-    let primary_version_id = obj.get("primaryVersionId").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
-    let payload_json = serde_json::to_string(&serde_json::Value::Object(obj)).map_err(AppError::internal)?;
-    let row = repo::upsert_asset(
-        state.db.pool(), &state.workspace_id, &id, kind, category, status, title, folder_id, primary_version_id, payload_json,
-    ).await?;
-    Ok(ok(serde_json::json!({ "asset": asset_row_to_view(&row) })))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MoveAssetsFolderRequest {
-    #[serde(default)]
-    asset_ids: Vec<String>,
-    #[serde(default)]
-    folder_id: String,
-}
-
-async fn move_assets_folder(
-    State(state): State<AppState>,
-    Json(req): Json<MoveAssetsFolderRequest>,
-) -> ApiResult<serde_json::Value> {
-    let moved = repo::move_assets_folder(state.db.pool(), &state.workspace_id, &req.asset_ids, &req.folder_id).await?;
-    Ok(ok(serde_json::json!({ "assetIds": moved, "folderId": req.folder_id })))
-}
-
-async fn create_asset(
-    State(state): State<AppState>,
-    Json(req): Json<CreateAssetRequest>,
-) -> ApiResult<AssetRow> {
-    let item = repo::create_asset(
-        state.db.pool(),
-        &state.workspace_id,
-        req.kind,
-        req.category,
-        req.title,
-        req.payload_json,
-        req.folder_id,
-    )
-    .await?;
-    Ok(ok(item))
-}
-
-async fn delete_asset(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<DeletedPayload> {
-    let _existing = repo::get_asset(state.db.pool(), &state.workspace_id, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("素材不存在"))?;
-
-    let refs = repo::find_asset_references(state.db.pool(), &state.workspace_id, &id).await?;
-    if !refs.is_empty() {
-        let mut details = BTreeMap::new();
-        details.insert(
-            "references".to_string(),
-            serde_json::to_value(&refs).unwrap_or_default(),
-        );
-        return Err(AppError::conflict("素材仍被引用，无法删除")
-            .with_details(details)
-            .into());
-    }
-
-    let deleted = repo::delete_asset(state.db.pool(), &state.workspace_id, &id).await?;
-    Ok(ok(DeletedPayload { deleted }))
-}
-
 fn is_loopback_origin(origin: &str) -> bool {
     let lower = origin.trim().to_ascii_lowercase();
     for prefix in [
@@ -525,10 +339,8 @@ pub fn build_router(state: AppState) -> Router {
                 .put(update_canvas_project)
                 .delete(delete_canvas_project),
         )
-        .route("/assets", get(list_assets).post(create_asset))
-        .route("/assets/batch", post(lookup_assets_batch))
-        .route("/assets/folder", patch(move_assets_folder))
-        .route("/assets/{id}", get(get_asset).put(put_asset).delete(delete_asset))
+        .merge(routes_assets::routes())
+        .merge(routes_creation::routes())
         .merge(routes_tasks::routes())
         .merge(routes_projects::routes())
         .merge(routes_project_shots::routes())

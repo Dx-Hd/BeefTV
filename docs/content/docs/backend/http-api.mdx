@@ -119,6 +119,19 @@ Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可�
 
 网页创建大纲、章节素材提取和角色三视图任务时，在 `input.metadata` 提交 `promptTemplateOperation` 和 `promptTemplateVariables`。个人项目使用内置模板。章节候选和镜头表可携带已成功的 `sourceTaskId`。同一任务重复提交相同内容时返回原回执，提交不同内容返回冲突。用 `GET /chapter-apply-receipts?taskIds=...` 查询已应用记录，多个任务号用逗号分隔。
 
+## Rust 托管版的独立创作和素材库
+
+以下路径使用 `/api` 前缀，按当前账号隔离。
+
+- `GET /creation-conversations` 返回创作会话和 `deletedIds`。单条记录可通过 `/creation-conversations/{id}` 读取、保存或删除。首次保存用 `expectedRevision = 0`，后续写入携带当前版本。历史导入使用 `POST /creation-conversations/import` 和稳定的 `operationId`。同一操作号重放不覆盖后续编辑。删除后的旧草稿不能恢复原记录。
+- `POST /ops/conversation.message.attach` 按原任务、消息和产物序号把结果写回。只接受原工作区成功的任务。消息已经更换任务时保留原记录。
+- `POST /creation-runs` 凭 `clientKey` 建立创作记录。列表、详情和进度保存分别使用 `GET /creation-runs`、`GET /creation-runs/{id}`、`PATCH /creation-runs/{id}`。执行页面用 `claim` 接管，在 45 秒内用 `heartbeat` 续期，退出时用 `release` 释放。后续写入核对 `executionEpoch` 和 `owner`。
+- 在当前创作记录下，`proposal-approve` 确认提案与画布操作范围，`proposal-invalidate` 使待执行项失效。通过 `canvas` 关联画布、`GET canvas-snapshot` 取得当前文档和摘要、`canvas-commit` 校验修改和写入。除标明 GET 的查询外，这些动作均使用 POST。
+- `submissions/prepare` 从已保存的渠道或已连接的官方模型准备执行项，`submissions/approve` 一次确认 1 至 20 项，`execute` 按确认结果提交。重放已执行的提交单返回原任务。受管配置或引用变更时需重新确认。
+- `GET /canvas-projects` 支持按项目、关键词和排序分页。画布的 `/drawings` 列出图层摘要，`/drawings/{drawingId}` 支持 GET、PUT 和 DELETE，保存时带上版本。`GET /assets` 的分页、过滤和统计覆盖整个工作区。使用 `projectId` 查询真实项目关系，`project` 筛选素材附带的项目标签。
+- 上传和远程导入可传 `X-Idempotency-Key`。用稳定的操作号再次请求 `POST /resources/uploads` 可找回未过期的分片会话，按 `received` 跳过完好的分片，上传剩余部分后调用 `POST /resources/uploads/{uploadId}/complete`。同一操作号用于不同内容时会拒绝写入。
+- 对保存在服务端本地磁盘的视频，`POST /resources/{id}/playback` 准备 H.264 兼容副本。待 `playbackStatus` 为 `ready` 后访问 `/resources/{id}/file?variant=playback`。原文件仍使用不带该参数的地址。`DELETE /resources/playback-cache` 仅清理本账号的播放缓存。
+
 ## 核心路由组
 
 生成任务按协议的图片、视频、音频传输声明分别准备素材。自定义渠道可通过 `config.referenceMediaTransport` 覆盖对应类型，取值为 `auto`、`inline`、`url` 或 `link`；托管渠道不接受该覆盖。启用本地参考素材对象存储后，需要 URL 的本机资源在任务执行阶段上传，画布、创作页及其他后端任务入口共用同一流程。`link` 要求调用方提供现成链接，不自动上传。私有 S3 兼容桶将 `publicBaseURL` 留空，服务端为上传到 `beeftv/references/` 的对象签发一小时有效的 GET 链接，并实际读取文件前缀。只需要这个目录的上传和读取权限。显式填写的分发地址沿用原有读取方式。同地域云主机若将桶域名解析至链路本地网关，可把 S3 端点设为完整桶域名，并用服务环境变量 `CANVAS_PUBLIC_DNS_ROUTE=桶域名=公共DNS的IP` 为该域名单独选择公网解析。连接时校验公网地址和 TLS 证书。

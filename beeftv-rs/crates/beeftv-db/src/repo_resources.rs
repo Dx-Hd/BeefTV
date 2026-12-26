@@ -1,7 +1,12 @@
 //! 媒体资源（`resources`）Repository 实现。
 
-use crate::models::ResourceRow;
+mod playback;
+mod upload;
+pub use playback::*;
+pub use upload::*;
+
 use crate::DbError;
+use crate::models::ResourceRow;
 use chrono::Utc;
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -91,6 +96,18 @@ pub async fn create_stored_resource(
     endpoint: &str,
     bucket: &str,
 ) -> Result<ResourceRow, DbError> {
+    create_resource_with_receipt(pool, user_id, input, endpoint, bucket, None).await
+}
+
+/// 文件发布后资源和分片回执原子可见。失败重传沿用原资源 ID，避免破坏已存在的引用。
+pub async fn create_resource_with_receipt(
+    pool: &SqlitePool,
+    user_id: &str,
+    input: CreateResourceInput,
+    endpoint: &str,
+    bucket: &str,
+    receipt: Option<UploadCommit<'_>>,
+) -> Result<ResourceRow, DbError> {
     let now = now_rfc3339();
     let id = input
         .id
@@ -131,12 +148,21 @@ pub async fn create_stored_resource(
         updated_at: now,
     };
 
-    sqlx::query(
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let key = receipt.as_ref().map(|r| r.key);
+    let inserted=sqlx::query(
         "INSERT INTO resources \
          (id, user_id, kind, status, provider, endpoint, bucket, storage_setting_id, object_key, \
-          public_url, mime_type, size, width, height, duration_ms, e_tag, playback_status, \
+          public_url, mime_type, size, width, height, duration_ms, e_tag, playback_status, upload_key, \
           playback_object_key, playback_error, error, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET status='ready',provider=excluded.provider,endpoint=excluded.endpoint,
+         bucket=excluded.bucket,storage_setting_id='',object_key=excluded.object_key,public_url=excluded.public_url,
+         mime_type=excluded.mime_type,width=excluded.width,height=excluded.height,duration_ms=excluded.duration_ms,
+         e_tag=excluded.e_tag,error='',updated_at=excluded.updated_at
+         WHERE resources.user_id=excluded.user_id AND resources.upload_key=excluded.upload_key
+         AND resources.kind=excluded.kind AND resources.size=excluded.size AND coalesce(resources.status,'ready')=?
+         AND coalesce(resources.object_key,'')=?",
     )
     .bind(&row.id)
     .bind(&row.user_id)
@@ -155,15 +181,61 @@ pub async fn create_stored_resource(
     .bind(row.duration_ms)
     .bind(&row.etag)
     .bind(&row.playback_status)
+    .bind(key)
     .bind(&row.playback_object_key)
     .bind(&row.playback_error)
     .bind(&row.error)
     .bind(&row.created_at)
     .bind(&row.updated_at)
-    .execute(pool)
+    .bind(receipt.as_ref().and_then(|v|v.retry).map(|v|v.status.as_str()))
+    .bind(receipt.as_ref().and_then(|v|v.retry).map(|v|v.object_key.as_str()))
+    .execute(&mut *tx)
     .await?;
-
-    Ok(row)
+    if inserted.rows_affected() != 1 {
+        return Err(DbError::Conflict("上传记录已变化，请重新核对".into()));
+    }
+    if let Some(commit) = receipt.as_ref()
+        && let UploadSource::Session(session) = commit.source
+    {
+        let result = sqlx::query(
+            "UPDATE rs_upload_sessions SET resource_id=?,last_seen=?
+            WHERE id=? AND user_id=? AND upload_key=? AND resource_id IS NULL",
+        )
+        .bind(&row.id)
+        .bind(Utc::now().timestamp())
+        .bind(session)
+        .bind(user_id)
+        .bind(commit.key)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(DbError::Conflict("分片上传会话已发生变化".into()));
+        }
+    }
+    if let Some(commit) = receipt
+        && let UploadSource::Import(hash) = commit.source
+    {
+        let result = sqlx::query(
+            "INSERT INTO rs_import_receipts(resource_id,request_hash) VALUES(?,?)
+             ON CONFLICT(resource_id) DO UPDATE SET request_hash=excluded.request_hash
+             WHERE rs_import_receipts.request_hash=excluded.request_hash",
+        )
+        .bind(&row.id)
+        .bind(hash)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(DbError::Conflict("远程导入参数已发生变化".into()));
+        }
+    }
+    let actual =
+        sqlx::query_as::<_, ResourceRow>(&format!("{RESOURCE_SELECT} WHERE id=? AND user_id=?"))
+            .bind(&row.id)
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(actual)
 }
 
 pub async fn update_resource_media_meta(

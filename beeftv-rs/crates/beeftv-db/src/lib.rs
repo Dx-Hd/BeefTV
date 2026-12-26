@@ -9,6 +9,9 @@
 pub mod models;
 pub mod repo;
 mod repo_agent;
+pub mod repo_assets;
+pub mod repo_canvas;
+pub mod repo_creation;
 mod repo_bindings;
 mod repo_compat;
 mod repo_phase3;
@@ -59,6 +62,10 @@ pub enum DbError {
     Invalid(String),
     #[error("{0}")]
     Forbidden(String),
+    #[error("对话已删除，无法再写入")]
+    ConversationDeleted,
+    #[error("这条消息已经换了任务，不能写入原任务结果")]
+    MessageTaskMismatch,
 }
 
 #[derive(Debug, Clone)]

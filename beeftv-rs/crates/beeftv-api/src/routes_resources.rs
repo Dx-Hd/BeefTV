@@ -1,13 +1,17 @@
 //! 本地媒体资源（`/api/resources`）512MB 流式上传、Range 206 下载、引用保护删除路由。
 
-use crate::{ok, ApiError, ApiResult, AppState, DeletedPayload};
+mod import;
+mod playback;
+pub(crate) mod upload;
+
+use crate::{ApiError, ApiResult, AppState, DeletedPayload, ok};
 use axum::{
+    Router,
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
-    routing::{get, post},
-    Router,
+    routing::{delete, get, post},
 };
 use beeftv_core::AppError;
 use beeftv_db::{
@@ -20,7 +24,7 @@ use beeftv_media::{
 };
 use beeftv_providers::client::SafeHttpClient;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -60,15 +64,15 @@ async fn list_resources(
 struct ResourceContentQuery {
     #[serde(default)]
     proxy: Option<String>,
+    #[serde(default)]
+    variant: Option<String>,
 }
 
-async fn get_resource(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<Value> {
+async fn get_resource(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     let item = repo::get_resource(state.db.pool(), &state.workspace_id, &id)
         .await?
         .ok_or_else(|| AppError::not_found("资源不存在"))?;
+    let item = playback::recover(&state, item).await?;
     Ok(ok(json!({ "resource": item })))
 }
 
@@ -98,10 +102,28 @@ pub(crate) async fn maybe_offload_to_r2(
     Ok(Some((cfg.endpoint, cfg.bucket, r2_key, public_url)))
 }
 
-async fn upload_resource(State(state): State<AppState>, multipart: Multipart) -> ApiResult<Value> {
+async fn upload_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> ApiResult<Value> {
+    let key = upload::identity(&headers, "")?;
     let id = Uuid::new_v4().to_string();
     let upload = read_upload(&state, multipart, &id, false).await?;
-    let row = upload.persist(&state, &id).await?;
+    // 文件已接收完整。即使浏览器在等待回执时断线，也要完成登记或回收暂存对象。
+    let row = tokio::spawn(async move {
+        let _guard = upload::lock(&state, key.as_deref().unwrap_or(&id)).await;
+        upload::commit(
+            &state,
+            upload,
+            &id,
+            key.as_deref(),
+            repo::UploadSource::Multipart,
+        )
+        .await
+    })
+    .await
+    .map_err(AppError::internal)??;
     Ok(ok(json!({ "resource": row })))
 }
 
@@ -115,15 +137,32 @@ pub(crate) struct Upload {
 
 impl Upload {
     pub(crate) async fn persist(self, state: &AppState, id: &str) -> Result<ResourceRow, ApiError> {
+        self.store(state, id, None, false).await
+    }
+
+    async fn store(
+        self,
+        state: &AppState,
+        id: &str,
+        receipt: Option<repo::UploadCommit<'_>>,
+        auto: bool,
+    ) -> Result<ResourceRow, ApiError> {
         let Self {
             stored,
             mut width,
             mut height,
             mut duration_ms,
         } = self;
-        if matches!(stored.kind.as_str(), "video" | "audio" | "image")
-            && let Ok(meta) = probe::probe_local(&stored.absolute_path).await
-        {
+        let mut transcode = false;
+        let metadata = match stored.kind.as_str() {
+            "video" => probe::probe_video(&stored.absolute_path).await.ok(),
+            "audio" | "image" => probe::probe_local(&stored.absolute_path).await.ok(),
+            _ => None,
+        };
+        if let Some(meta) = metadata {
+            transcode = auto
+                && stored.kind == "video"
+                && matches!(meta.video_codec.as_str(), "hevc" | "mpeg4");
             if meta.width > 0 {
                 width = i64::from(meta.width);
             }
@@ -134,7 +173,22 @@ impl Upload {
                 duration_ms = meta.duration_ms;
             }
         }
-        persist_resource(state, id, stored, width, height, duration_ms).await
+        let row = persist(
+            state,
+            id,
+            Upload {
+                stored,
+                width,
+                height,
+                duration_ms,
+            },
+            receipt,
+        )
+        .await?;
+        if transcode && row.provider == "local" {
+            return playback::automatic(state, row).await;
+        }
+        Ok(row)
     }
 }
 
@@ -217,12 +271,12 @@ pub(crate) async fn read_upload(
     }
 
     let writer = file.ok_or_else(|| AppError::bad_request("缺少上传文件字段 file"))?;
-    if team && (total == 0 || !matches!(kind.as_str(), "image" | "video" | "audio" | "file")) {
+    if total == 0 || (team && !matches!(kind.as_str(), "image" | "video" | "audio" | "file")) {
         return Err(AppError::bad_request("上传文件为空或媒体类型无效").into());
     }
     let mut stored = writer.finish().await.map_err(AppError::internal)?;
     if !kind.is_empty() {
-        stored.kind = kind;
+        stored.kind = if team { kind } else { upload::kind(&kind) };
     }
     Ok(Upload {
         stored,
@@ -240,6 +294,32 @@ pub(crate) async fn persist_resource(
     height: i64,
     duration_ms: i64,
 ) -> Result<ResourceRow, ApiError> {
+    persist(
+        state,
+        id,
+        Upload {
+            stored,
+            width,
+            height,
+            duration_ms,
+        },
+        None,
+    )
+    .await
+}
+
+async fn persist(
+    state: &AppState,
+    id: &str,
+    upload: Upload,
+    receipt: Option<repo::UploadCommit<'_>>,
+) -> Result<ResourceRow, ApiError> {
+    let Upload {
+        stored,
+        width,
+        height,
+        duration_ms,
+    } = upload;
     let offload = match maybe_offload_to_r2(
         state.db.data_dir(),
         &state.storage,
@@ -261,7 +341,7 @@ pub(crate) async fn persist_resource(
         }
         None => ("local", "", "", &stored.object_key, String::new()),
     };
-    let result = repo::create_stored_resource(
+    let result = repo::create_resource_with_receipt(
         state.db.pool(),
         &state.workspace_id,
         CreateResourceInput {
@@ -279,6 +359,7 @@ pub(crate) async fn persist_resource(
         },
         endpoint,
         bucket,
+        receipt,
     )
     .await;
     if result.is_err() {
@@ -332,8 +413,18 @@ async fn get_resource_content(
     Query(query): Query<ResourceContentQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let proxy = query.proxy.as_deref().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    serve_resource(&state, &id, &headers, proxy).await
+    let proxy = query
+        .proxy
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    serve_variant(
+        &state,
+        &id,
+        &headers,
+        proxy,
+        query.variant.as_deref() == Some("playback"),
+    )
+    .await
 }
 
 pub(crate) async fn serve_resource(
@@ -342,10 +433,23 @@ pub(crate) async fn serve_resource(
     headers: &HeaderMap,
     proxy: bool,
 ) -> Result<Response, ApiError> {
-    let row = repo::get_resource(state.db.pool(), &state.workspace_id, id)
+    serve_variant(state, id, headers, proxy, false).await
+}
+
+async fn serve_variant(
+    state: &AppState,
+    id: &str,
+    headers: &HeaderMap,
+    proxy: bool,
+    variant: bool,
+) -> Result<Response, ApiError> {
+    let mut row = repo::get_resource(state.db.pool(), &state.workspace_id, id)
         .await?
         .ok_or_else(|| AppError::not_found("资源不存在"))?;
 
+    if row.status != "ready" {
+        return Err(AppError::conflict("资源尚未就绪").into());
+    }
     if row.provider == "s3" {
         let cfg = r2::load_config(state.db.data_dir())
             .map_err(|e| AppError::internal(std::io::Error::other(e.to_string())))?;
@@ -361,8 +465,8 @@ pub(crate) async fn serve_resource(
             .get("sec-fetch-mode")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("cors"));
-        let proxy_mode = proxy
-            || (!has_custom_public_url && (row.kind == "image" || is_cors_fetch));
+        let proxy_mode =
+            proxy || (!has_custom_public_url && (row.kind == "image" || is_cors_fetch));
         if proxy_mode {
             let client = SafeHttpClient::from_env().map_err(AppError::internal)?;
             let mut out_headers = reqwest::header::HeaderMap::new();
@@ -384,8 +488,8 @@ pub(crate) async fn serve_resource(
                 )
                 .into());
             }
-            let resp_status = StatusCode::from_u16(upstream_status.as_u16())
-                .unwrap_or(StatusCode::OK);
+            let resp_status =
+                StatusCode::from_u16(upstream_status.as_u16()).unwrap_or(StatusCode::OK);
             let mut builder = Response::builder()
                 .status(resp_status)
                 .header(header::CACHE_CONTROL, "private, max-age=300");
@@ -440,20 +544,60 @@ pub(crate) async fn serve_resource(
             .map_err(|e| AppError::internal(e).into());
     }
 
-    let (mut file, total_len) = state
-        .storage
-        .open_file(&row.object_key)
-        .await
-        .map_err(|err| match err {
-            StorageError::NotFound => AppError::not_found("资源文件缺失"),
-            StorageError::InvalidObjectKey => AppError::bad_request("非法的资源存储路径"),
-            StorageError::Io(e) => AppError::internal(e),
-        })?;
+    let compatible = if variant {
+        playback::open(state, &row).await?
+    } else {
+        None
+    };
+    if row.etag.is_empty() {
+        row.etag = format!("\"{}\"", row.id);
+    }
+    let (mut file, total_len) = if let Some(copy) = compatible {
+        row.mime_type = "video/mp4".into();
+        row.etag = format!("\"{}:pb\"", row.etag.trim_matches('"'));
+        copy
+    } else {
+        state
+            .storage
+            .open_file(&row.object_key)
+            .await
+            .map_err(|err| match err {
+                StorageError::NotFound => AppError::not_found("资源文件缺失"),
+                StorageError::InvalidObjectKey => AppError::bad_request("非法的资源存储路径"),
+                StorageError::Io(e) => AppError::internal(e),
+            })?
+    };
 
     let content_type = HeaderValue::from_str(&row.mime_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
 
-    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+    let cache = if state.security.require_auth {
+        "private, no-store"
+    } else if row.kind == "video" || variant {
+        "private, no-cache"
+    } else {
+        "private, max-age=3600"
+    };
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',')
+                .any(|s| s.trim() == "*" || s.trim().trim_start_matches("W/") == row.etag)
+        })
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &row.etag)
+            .header(header::CACHE_CONTROL, cache)
+            .body(Body::empty())
+            .map_err(|e| AppError::internal(e).into());
+    }
+    if headers
+        .get(header::IF_RANGE)
+        .is_none_or(|v| v.as_bytes() == row.etag.as_bytes())
+        && let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+    {
         let Some((start, end)) = parse_byte_range(range_val, total_len) else {
             return Response::builder()
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
@@ -477,7 +621,7 @@ pub(crate) async fn serve_resource(
                 format!("bytes {start}-{end}/{total_len}"),
             )
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CACHE_CONTROL, "private, max-age=3600");
+            .header(header::CACHE_CONTROL, cache);
         if !row.etag.is_empty()
             && let Ok(etag_val) = HeaderValue::from_str(&row.etag)
         {
@@ -494,7 +638,7 @@ pub(crate) async fn serve_resource(
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, total_len)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CACHE_CONTROL, "private, max-age=3600");
+        .header(header::CACHE_CONTROL, cache);
     if !row.etag.is_empty()
         && let Ok(etag_val) = HeaderValue::from_str(&row.etag)
     {
@@ -512,12 +656,13 @@ async fn delete_resource(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<DeletedPayload> {
+    let key = repo::resource_upload_key(state.db.pool(), &state.workspace_id, &id).await?;
+    let _upload = upload::lock(&state, key.as_deref().unwrap_or(&id)).await;
     let existing = repo::get_resource(state.db.pool(), &state.workspace_id, &id)
         .await?
         .ok_or_else(|| AppError::not_found("资源不存在"))?;
 
-    let refs =
-        repo::find_resource_references(state.db.pool(), &state.workspace_id, &id).await?;
+    let refs = repo::find_resource_references(state.db.pool(), &state.workspace_id, &id).await?;
     if !refs.is_empty() {
         let mut details = BTreeMap::new();
         details.insert(
@@ -529,6 +674,16 @@ async fn delete_resource(
             .into());
     }
 
+    let _playback = if existing.provider == "local" && existing.kind == "video" {
+        let guard = playback::CACHE.lock().await;
+        if let Some(current) = repo::get_resource(state.db.pool(), &state.workspace_id, &id).await?
+        {
+            playback::discard(&state, &current).await?;
+        }
+        Some(guard)
+    } else {
+        None
+    };
     if !existing.object_key.is_empty() {
         if existing.provider == "s3" {
             let cfg = r2::load_config(state.db.data_dir())
@@ -562,10 +717,10 @@ pub fn routes() -> Router<AppState> {
             "/resources/upload",
             post(upload_resource).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
         )
-        .route(
-            "/resources/{id}",
-            get(get_resource).delete(delete_resource),
-        )
+        .route("/resources/import", post(import::from_url))
+        .route("/resources/{id}", get(get_resource).delete(delete_resource))
         .route("/resources/{id}/content", get(get_resource_content))
         .route("/resources/{id}/file", get(get_resource_content))
+        .route("/resources/{id}/playback", post(playback::prepare))
+        .route("/resources/playback-cache", delete(playback::clear))
 }

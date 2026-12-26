@@ -1,259 +1,372 @@
-//! 本地媒体分片上传路由（1:1 兼容 `backend/internal/handler/resource_upload_session.go`）：
-//! - `POST /api/resources/uploads`：初始化分片会话（单文件 1..=512 MiB，分片 4 MiB）
-//! - `PUT /api/resources/uploads/{id}/chunks/{index}`：接收分片并原子落盘
-//! - `POST /api/resources/uploads/{id}/complete`：校验齐全与总字节数后流式合并进 `LocalResourceStore`
-
-use crate::{ok, ApiResult, AppState};
-use axum::{
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
-    routing::{post, put},
-    Json, Router,
+//! 分片写入临时文件后原子发布，校验通过的分片和最终资源回执跨进程重启保留。
+use crate::{
+    ApiError, ApiResult, AppState, ok,
+    routes_resources::{MAX_UPLOAD_BYTES, Upload, upload},
 };
-use beeftv_core::AppError;
+use axum::{
+    Router,
+    body::to_bytes,
+    extract::{Path, Request, State},
+    http::HeaderMap,
+    routing::{post, put},
+};
+use beeftv_core::{AppError, password::sha256_hex};
+use beeftv_db::repo::{self, UploadSession};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::path::{Path as FsPath, PathBuf};
-use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    io::ErrorKind,
+    path::{Path as FsPath, PathBuf},
+};
+use tokio::{fs, io::AsyncWriteExt};
 use uuid::Uuid;
 
-const MIN_UPLOAD_BYTES: i64 = 1;
-const MAX_UPLOAD_BYTES: i64 = 512 * 1024 * 1024;
-const CHUNK_SIZE_BYTES: i64 = 4 * 1024 * 1024;
-const MAX_CHUNK_BODY_BYTES: usize = 16 * 1024 * 1024;
+const CHUNK: i64 = 8 << 20;
+type Result<T> = std::result::Result<T, ApiError>;
+type Parts = BTreeMap<i64, String>;
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UploadSessionMeta {
-    upload_id: String,
-    workspace_id: String,
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Start {
     file_name: String,
+    #[serde(default)]
     kind: String,
     size: i64,
-    chunk_size: i64,
-    chunk_count: i64,
+    #[serde(default)]
     width: i64,
+    #[serde(default)]
     height: i64,
+    #[serde(default)]
     duration_ms: i64,
+    #[serde(default, skip_serializing)]
     idempotency_key: String,
 }
-
-fn validate_upload_id(raw: &str) -> Result<String, AppError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 128
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err(AppError::bad_request("无效的上传会话 ID"));
+impl Start {
+    fn count(&self) -> i64 {
+        (self.size + CHUNK - 1) / CHUNK
     }
-    Ok(trimmed.to_string())
+    fn length(&self, i: i64) -> Result<usize> {
+        if !(0..self.count()).contains(&i) {
+            return Err(AppError::bad_request("无效的分片序号").into());
+        }
+        Ok((self.size - i * CHUNK).min(CHUNK) as usize)
+    }
+    fn validate(&self) -> Result<()> {
+        if self.file_name.is_empty()
+            || self.file_name.len() > 255
+            || self.file_name.chars().any(char::is_control)
+        {
+            return Err(AppError::bad_request("文件名不能为空且不能超过 255 字节").into());
+        }
+        if self.size > MAX_UPLOAD_BYTES as i64 {
+            return Err(AppError::new(413, "上传文件超过 512MB 上限").into());
+        }
+        if self.size < 1 || self.width < 0 || self.height < 0 || self.duration_ms < 0 {
+            return Err(AppError::bad_request("上传文件大小、尺寸或时长无效").into());
+        }
+        Ok(())
+    }
 }
 
-fn upload_session_dir(storage_root: &FsPath, upload_id: &str) -> PathBuf {
-    storage_root.join(".uploads").join(upload_id)
+fn unsafe_path() -> AppError {
+    AppError::conflict("分片目录或文件异常，已停止处理")
+}
+fn valid_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id)
 }
 
-fn chunk_part_path(dir: &FsPath, index: i64) -> PathBuf {
+async fn directory(s: &AppState, id: &str, create: bool) -> Result<PathBuf> {
+    if !valid_id(id) {
+        return Err(unsafe_path().into());
+    }
+    let root = s.storage.root().join(".uploads");
+    let dir = root.join(id);
+    if create {
+        fs::create_dir_all(s.storage.root())
+            .await
+            .map_err(AppError::internal)?;
+    }
+    for path in [&root, &dir] {
+        if create
+            && let Err(e) = fs::create_dir(path).await
+            && e.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(AppError::internal(e).into());
+        }
+        match fs::symlink_metadata(path).await {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound && !create => return Ok(dir.clone()),
+            _ => return Err(unsafe_path().into()),
+        }
+    }
+    Ok(dir)
+}
+
+async fn cleanup(s: &AppState, id: &str) -> Result<()> {
+    let dir = directory(s, id, false).await?;
+    let mut items = match fs::read_dir(&dir).await {
+        Ok(items) => items,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(AppError::internal(e).into()),
+    };
+    while let Some(entry) = items.next_entry().await.map_err(AppError::internal)? {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("chunk-") && name.ends_with(".part")
+            || name.starts_with(".chunk-") && name.ends_with(".tmp"))
+            || !entry
+                .file_type()
+                .await
+                .map_err(AppError::internal)?
+                .is_file()
+        {
+            return Err(unsafe_path().into());
+        }
+        fs::remove_file(entry.path())
+            .await
+            .map_err(AppError::internal)?;
+    }
+    drop(items);
+    fs::remove_dir(dir).await.map_err(AppError::internal)?;
+    Ok(())
+}
+
+fn unpack(row: &UploadSession) -> Result<(Start, Parts)> {
+    let request: Start = serde_json::from_str(&row.request_json).map_err(|_| unsafe_path())?;
+    request.validate()?;
+    let parts: Parts = serde_json::from_str(&row.parts_json).map_err(|_| unsafe_path())?;
+    Ok((request, parts))
+}
+
+fn part(dir: &FsPath, index: i64) -> PathBuf {
     dir.join(format!("chunk-{index}.part"))
 }
-
-async fn load_session_meta(
-    storage_root: &FsPath,
-    workspace_id: &str,
-    upload_id: &str,
-) -> Result<(PathBuf, UploadSessionMeta), AppError> {
-    let safe_id = validate_upload_id(upload_id)?;
-    let dir = upload_session_dir(storage_root, &safe_id);
-    let meta_path = dir.join("meta.json");
-    let raw = fs::read_to_string(&meta_path)
-        .await
-        .map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => AppError::not_found("上传会话不存在或已过期"),
-            _ => AppError::internal(err),
-        })?;
-    let meta: UploadSessionMeta = serde_json::from_str(&raw)
-        .map_err(|_| AppError::internal(std::io::Error::other("上传会话元数据损坏")))?;
-    if meta.workspace_id != workspace_id {
-        return Err(AppError::not_found("上传会话不存在"));
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+async fn verified(dir: &FsPath, index: i64, size: usize, parts: &Parts) -> Result<Option<Vec<u8>>> {
+    let Some(expected) = parts.get(&index) else {
+        return Ok(None);
+    };
+    let file = part(dir, index);
+    match fs::symlink_metadata(&file).await {
+        Ok(meta) if !meta.file_type().is_file() => return Err(unsafe_path().into()),
+        Ok(meta) if meta.len() != size as u64 => return Ok(None),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(AppError::internal(e).into()),
     }
-    Ok((dir, meta))
+    let bytes = fs::read(&file).await.map_err(AppError::internal)?;
+    Ok((digest(&bytes) == *expected).then_some(bytes))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StartUploadRequest {
-    #[serde(default)]
-    file_name: String,
-    #[serde(default)]
-    kind: String,
-    size: i64,
-    #[serde(default)]
-    width: i64,
-    #[serde(default)]
-    height: i64,
-    #[serde(default)]
-    duration_ms: i64,
-    #[serde(default)]
-    idempotency_key: String,
+async fn refresh(
+    s: &AppState,
+    id: &str,
+) -> Result<(tokio::sync::MutexGuard<'static, ()>, UploadSession)> {
+    if !valid_id(id) {
+        return Err(AppError::bad_request("无效的上传会话 ID").into());
+    }
+    let row = repo::upload_session(s.db.pool(), &s.workspace_id, id).await?;
+    let guard = upload::lock(s, &row.upload_key).await;
+    let row = repo::upload_session(s.db.pool(), &s.workspace_id, id).await?;
+    Ok((guard, row))
 }
 
-async fn start_chunked_upload(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    Json(req): Json<StartUploadRequest>,
+async fn start(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    request: Request,
 ) -> ApiResult<Value> {
-    if req.size < MIN_UPLOAD_BYTES || req.size > MAX_UPLOAD_BYTES {
-        return Err(AppError::bad_request("文件大小须在 1 字节至 512MB 之间").into());
+    let raw = to_bytes(request.into_body(), 16 << 10)
+        .await
+        .map_err(|_| AppError::new(413, "分片上传请求过大"))?;
+    let mut req: Start =
+        serde_json::from_slice(&raw).map_err(|_| AppError::bad_request("分片上传参数无效"))?;
+    req.file_name = req.file_name.trim().to_owned();
+    req.kind = upload::kind(&req.kind);
+    req.validate()?;
+    let id = Uuid::new_v4().to_string();
+    let key = upload::identity(&headers, &req.idempotency_key)?.unwrap_or_else(|| sha256_hex(&id));
+    let _guard = upload::lock(&s, &key).await;
+    let pool = s.db.pool();
+    let user = &s.workspace_id;
+    for expired in repo::expire_uploads(pool, user).await? {
+        if cleanup(&s, &expired).await.is_err() {
+            tracing::warn!("有过期分片文件未能清理");
+        }
     }
-    let chunk_count = (req.size + CHUNK_SIZE_BYTES - 1) / CHUNK_SIZE_BYTES;
-    let upload_id = Uuid::new_v4().to_string();
-    let dir = upload_session_dir(state.storage.root(), &upload_id);
-    fs::create_dir_all(&dir).await.map_err(AppError::internal)?;
-
-    let idempotency_key = if !req.idempotency_key.trim().is_empty() {
-        req.idempotency_key.trim().to_string()
+    let mut completed = None;
+    if let Some(r) = repo::resource_by_upload_key(pool, user, &key).await? {
+        if r.size != req.size || r.kind != req.kind {
+            return Err(upload::conflict().into());
+        }
+        // 旧后端只保留资源行。存在本服务的分片回执时使用原始请求参数，避免把探测出的实际尺寸误认成不同请求。
+        if (r.width, r.height, r.duration_ms) != (req.width, req.height, req.duration_ms)
+            && repo::session_for_key(pool, user, &key).await?.is_none()
+        {
+            return Err(upload::conflict().into());
+        }
+        if upload::present(&s, &r).await? {
+            completed = Some(r.id);
+        }
+    }
+    let meta = UploadSession {
+        id,
+        upload_key: key,
+        request_json: serde_json::to_string(&req).map_err(AppError::internal)?,
+        parts_json: "{}".into(),
+        resource_id: completed,
+    };
+    let mut row = repo::begin_upload_session(pool, user, &meta)
+        .await?
+        .ok_or_else(|| AppError::new(429, "同时进行的上传过多，请稍后重试"))?;
+    if let Some(rid) = &row.resource_id
+        && meta.resource_id.as_ref() != Some(rid)
+    {
+        repo::reopen_upload_session(pool, user, &row.id, rid).await?;
+        row.resource_id = None;
+        row.parts_json = "{}".into();
+    }
+    let count = req.count();
+    let mut received = Vec::new();
+    if row.resource_id.is_some() {
+        received.extend(0..count);
+        if cleanup(&s, &row.id).await.is_err() {
+            tracing::warn!("已完成上传的分片未能清理");
+        }
     } else {
-        headers
-            .get("x-idempotency-key")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .trim()
-            .to_string()
-    };
-
-    let meta = UploadSessionMeta {
-        upload_id: upload_id.clone(),
-        workspace_id: state.workspace_id.clone(),
-        file_name: req.file_name.trim().to_string(),
-        kind: req.kind.trim().to_string(),
-        size: req.size,
-        chunk_size: CHUNK_SIZE_BYTES,
-        chunk_count,
-        width: req.width.max(0),
-        height: req.height.max(0),
-        duration_ms: req.duration_ms.max(0),
-        idempotency_key,
-    };
-    let meta_bytes = serde_json::to_vec(&meta).map_err(AppError::internal)?;
-    let meta_tmp = dir.join(".meta.tmp");
-    let mut f = fs::File::create(&meta_tmp)
-        .await
-        .map_err(AppError::internal)?;
-    f.write_all(&meta_bytes).await.map_err(AppError::internal)?;
-    f.sync_all().await.map_err(AppError::internal)?;
-    drop(f);
-    fs::rename(&meta_tmp, dir.join("meta.json"))
-        .await
-        .map_err(AppError::internal)?;
-
-    Ok(ok(json!({
-        "uploadId": upload_id,
-        "chunkSize": CHUNK_SIZE_BYTES,
-        "chunkCount": chunk_count,
-        "received": []
-    })))
+        let (_, parts) = unpack(&row)?;
+        let dir = directory(&s, &row.id, true).await?;
+        for i in 0..count {
+            if verified(&dir, i, req.length(i)?, &parts).await?.is_some() {
+                received.push(i);
+            }
+        }
+    }
+    Ok(ok(
+        json!({"uploadId":row.id,"chunkSize":CHUNK,"chunkCount":count,"received":received}),
+    ))
 }
 
-async fn put_upload_chunk(
-    State(state): State<AppState>,
-    Path((id, index)): Path<(String, i64)>,
-    body: Bytes,
+async fn put_chunk(
+    State(s): State<AppState>,
+    Path((id, index)): Path<(String, String)>,
+    request: Request,
 ) -> ApiResult<Value> {
-    let (dir, meta) = load_session_meta(state.storage.root(), &state.workspace_id, &id).await?;
-    if index < 0 || index >= meta.chunk_count {
-        return Err(AppError::bad_request("无效的分片序号").into());
-    }
-    if body.is_empty() || (body.len() as i64) > meta.chunk_size {
-        return Err(AppError::bad_request("分片大小无效或超过上限").into());
-    }
-
-    let part_path = chunk_part_path(&dir, index);
-    let tmp_path = dir.join(format!(".chunk-{index}-{}.tmp", Uuid::new_v4()));
-    let mut file = fs::File::create(&tmp_path)
+    let index = index
+        .parse::<i64>()
+        .map_err(|_| AppError::bad_request("分片序号无效"))?;
+    let body = to_bytes(request.into_body(), CHUNK as usize)
         .await
-        .map_err(AppError::internal)?;
-    file.write_all(&body).await.map_err(AppError::internal)?;
-    file.sync_all().await.map_err(AppError::internal)?;
-    drop(file);
-    if let Err(err) = fs::rename(&tmp_path, &part_path).await {
-        let _ = fs::remove_file(&tmp_path).await;
-        return Err(AppError::internal(err).into());
+        .map_err(|_| AppError::new(413, "上传分片过大或不完整"))?;
+    let (_guard, row) = refresh(&s, &id).await?;
+    let (meta, mut parts) = unpack(&row)?;
+    let size = meta.length(index)?;
+    if body.len() != size {
+        return Err(AppError::bad_request("分片字节数与声明不一致").into());
     }
-
-    Ok(ok(json!({ "index": index })))
-}
-
-async fn complete_chunked_upload(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<Value> {
-    let (dir, meta) = load_session_meta(state.storage.root(), &state.workspace_id, &id).await?;
-
-    let mut total_size: i64 = 0;
-    for index in 0..meta.chunk_count {
-        let part_path = chunk_part_path(&dir, index);
-        let part_meta = fs::metadata(&part_path)
-            .await
-            .map_err(|_| AppError::bad_request(format!("缺少上传分片: {index}")))?;
-        total_size = total_size.saturating_add(part_meta.len() as i64);
+    let checksum = digest(&body);
+    let answer = ok(json!({"index":index}));
+    if row.resource_id.is_some() {
+        if parts.get(&index) != Some(&checksum) {
+            return Err(upload::conflict().into());
+        }
+        return Ok(answer);
     }
-    if total_size != meta.size {
-        return Err(AppError::bad_request(format!(
-            "上传分片总大小不匹配（期望 {}，实际 {}）",
-            meta.size, total_size
-        ))
-        .into());
-    }
-
-    let resource_id = Uuid::new_v4().to_string();
-    let filename = if meta.file_name.is_empty() {
-        None
+    let dir = directory(&s, &id, true).await?;
+    if let Some(existing) = verified(&dir, index, size, &parts).await? {
+        if existing.as_slice() != body.as_ref() {
+            return Err(upload::conflict().into());
+        }
     } else {
-        Some(meta.file_name.as_str())
-    };
-    let mut writer = state
+        let temp = dir.join(format!(".chunk-{index}-{}.tmp", Uuid::new_v4()));
+        let write = async {
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp)
+                .await?;
+            file.write_all(&body).await?;
+            file.sync_all().await?;
+            drop(file);
+            fs::rename(&temp, part(&dir, index)).await
+        }
+        .await;
+        if let Err(e) = write {
+            let _ = fs::remove_file(temp).await;
+            return Err(AppError::internal(e).into());
+        }
+        parts.insert(index, checksum);
+    }
+    let parts = serde_json::to_string(&parts).map_err(AppError::internal)?;
+    repo::save_upload_parts(s.db.pool(), &s.workspace_id, &id, &parts).await?;
+    Ok(answer)
+}
+
+async fn finish(s: &AppState, id: &str) -> ApiResult<Value> {
+    let (_guard, row) = refresh(s, id).await?;
+    if let Some(rid) = row.resource_id {
+        let r = repo::get_resource(s.db.pool(), &s.workspace_id, &rid)
+            .await?
+            .ok_or_else(|| AppError::not_found("上传资源不存在"))?;
+        if !upload::present(s, &r).await? {
+            return Err(AppError::conflict("上传文件已丢失，请重新续传").into());
+        }
+        if cleanup(s, id).await.is_err() {
+            tracing::warn!("已完成上传的分片未能清理");
+        }
+        return Ok(ok(json!({"resource":r})));
+    }
+    let (meta, parts) = unpack(&row)?;
+    let dir = directory(s, id, false).await?;
+    let object_id = Uuid::new_v4().to_string();
+    let mut writer = s
         .storage
-        .begin_stream_write(&state.workspace_id, &resource_id, filename, None)
+        .begin_stream_write(&s.workspace_id, &object_id, Some(&meta.file_name), None)
         .await
         .map_err(AppError::internal)?;
-
-    for index in 0..meta.chunk_count {
-        let part_path = chunk_part_path(&dir, index);
-        let bytes = fs::read(&part_path).await.map_err(AppError::internal)?;
+    for i in 0..meta.count() {
+        let data = verified(&dir, i, meta.length(i)?, &parts)
+            .await?
+            .ok_or_else(|| AppError::bad_request(format!("分片 {i} 缺失或损坏，请续传")))?;
         writer
-            .write_chunk(&bytes)
+            .write_chunk(&data)
             .await
             .map_err(AppError::internal)?;
     }
     let mut stored = writer.finish().await.map_err(AppError::internal)?;
-    if !meta.kind.is_empty() {
-        stored.kind = meta.kind;
-    }
-    let resource = crate::routes_resources::Upload {
+    stored.kind = meta.kind;
+    let upload = Upload {
         stored,
         width: meta.width,
         height: meta.height,
         duration_ms: meta.duration_ms,
-    }
-    .persist(&state, &resource_id)
+    };
+    let result = upload::commit(
+        s,
+        upload,
+        &object_id,
+        Some(&row.upload_key),
+        repo::UploadSource::Session(id),
+    )
     .await?;
-
-    let _ = fs::remove_dir_all(&dir).await;
-    Ok(ok(json!({ "resource": resource })))
+    if cleanup(s, id).await.is_err() {
+        tracing::warn!("已完成上传的分片未能清理");
+    }
+    Ok(ok(json!({"resource":result})))
 }
 
+async fn complete(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    tokio::spawn(async move { finish(&s, &id).await })
+        .await
+        .map_err(AppError::internal)?
+}
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/resources/uploads", post(start_chunked_upload))
-        .route(
-            "/resources/uploads/{id}/chunks/{index}",
-            put(put_upload_chunk).layer(DefaultBodyLimit::max(MAX_CHUNK_BODY_BYTES)),
-        )
-        .route(
-            "/resources/uploads/{id}/complete",
-            post(complete_chunked_upload),
-        )
+        .route("/resources/uploads", post(start))
+        .route("/resources/uploads/{id}/chunks/{index}", put(put_chunk))
+        .route("/resources/uploads/{id}/complete", post(complete))
 }

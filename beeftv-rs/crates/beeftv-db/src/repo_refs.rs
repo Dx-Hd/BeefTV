@@ -82,11 +82,13 @@ pub async fn find_resource_references(
     }
 
     let snapshots: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, COALESCE(title, '') FROM canvas_snapshots \
-         WHERE user_id = ? AND payload_json LIKE ? ESCAPE '\\'",
+        "SELECT id, COALESCE(title, '') FROM canvas_snapshots s
+         WHERE user_id=? AND (payload_json LIKE ? ESCAPE '\\' OR EXISTS(
+             SELECT 1 FROM canvas_snapshot_resources r WHERE r.snapshot_id=s.id AND r.resource_id=?))",
     )
     .bind(user_id)
     .bind(&pat)
+    .bind(resource_id)
     .fetch_all(pool)
     .await?;
     for (id, title) in snapshots {
@@ -100,6 +102,15 @@ pub async fn find_resource_references(
     // 工作流历史版本和运行中间产物都可复用；按准确的资源字段匹配，忽略同名文本。
     let workflows: Vec<(String, String, String)> = sqlx::query_as(
         r#"WITH documents(kind, owner, name, body) AS (
+            SELECT 'creation_conversation',conversation_id,json_extract(document,'$.title'),document
+                FROM creation_conversations WHERE user_id=?1 AND deleted=0 AND json_valid(document)
+            UNION ALL
+            SELECT 'creation_run',id,'独立创作',state_json FROM creation_runs WHERE user_id=?1
+            UNION ALL
+            SELECT 'creation_run',id,'已确认方案',approved_operations_json FROM creation_runs WHERE user_id=?1
+            UNION ALL
+            SELECT 'creation_submission',id,'创作提交',request_json FROM creation_submissions WHERE user_id=?1 AND revoked_at IS NULL
+            UNION ALL
             SELECT 'canvas_workflow', id, name, definition_json FROM canvas_workflows WHERE user_id = ?1
             UNION ALL
             SELECT 'canvas_workflow', template_id, name, definition_json FROM canvas_workflow_revisions WHERE user_id = ?1
@@ -112,6 +123,7 @@ pub async fn find_resource_references(
         WHERE instr(body, ?2) > 0 AND EXISTS (
             SELECT 1 FROM json_tree(CASE WHEN json_valid(body) THEN body ELSE '{}' END)
             WHERE (key = 'resourceId' AND atom = ?2) OR (key = 'storageKey' AND atom = 'resource:' || ?2)
+                 OR (atom = '/api/resources/' || ?2 || '/file' AND (key IN ('url','content') OR path LIKE '%.resultUrls'))
         )"#,
     )
     .bind(user_id)

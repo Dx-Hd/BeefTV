@@ -106,6 +106,13 @@ Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并
 - `shots.current_revision_id` 指向当前 `shot_revisions`，`shot_asset_references` 绑定素材版本。`shot_artifacts` 记录任务、修订、资源和选用状态。修改正文、修订单镜或调整镜头引用后，对应旧产物保留并标记为过期。整章替换在同一事务中删除旧镜头关系、写入新镜头和回执。
 - `workflow_template_versions`、`workflow_instances`、`workflow_step_instances` 和 `workflow_step_tasks` 分别保存模板版本、项目或章节实例、步骤状态及任务关系。`production_task_links` 记录原任务对应的画布、章节、镜头和产物类型。项目和章节详情优先返回在途任务，最多读取 200 条。读取时可补登记已完成且仍与当前步骤匹配的原任务，无需再次生成。
 
+### Rust 托管版创作会话、画布与上传
+
+- `creation_conversations` 以工作区和会话 ID 为主键，独立记录消息、版本、删除标记和历史导入回执。工作区内的导入操作号唯一。消息绑定按原任务和产物序号防重。
+- `creation_runs` 保存执行代次、租约、状态、已确认操作和批准时的画布字段。`creation_submissions` 保存去除密钥的请求、配置摘要、批准和撤销时间。`tasks.creation_submission_id` 与提交单中的任务 ID 共同指向已受理的原任务，关联与任务创建同事务提交。
+- 个人画布更新时，符合条件的历史版本与正文同事务保存。自动快照忽略单纯视口和时间戳变化，五分钟内不重复采集。保留上限为 20 份和累计 128 MiB，至少保留最新一份。`canvas_snapshot_resources` 按快照记录资源引用，删除快照时同步清理。`canvas_drawings` 按账号、画布与绘图标识管理笔画和版本。
+- `resources.upload_key` 记录工作区内的上传操作标识，`rs_upload_sessions` 保存分片元数据、校验值和完成回执。分片大小 8 MiB，会话空闲 90 分钟后过期。远程导入通过 `rs_import_receipts` 保存请求摘要。播放副本与原片分别保存，`playback_status`、`playback_object_key` 和 `playback_error` 记录准备进度与结果。
+
 ### 本地模型配置加密
 
 `local-model-config.json` 和它的 `.bak` 使用 `schemaVersion: 2` 外层封装，`encryptedConfig` 为 AES-GCM 密文。解密后仍使用原有 provider state、revision 与助手默认授权记录；保存冲突校验保持不变。API Key、Secret Key 和自定义 Header 值不以明文保存在这些文件或持久任务输入中。明文旧配置可以读取，在下一次成功保存时连同备份迁移。

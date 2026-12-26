@@ -1,9 +1,7 @@
 //! `POST /api/ops/canvas.task.bind`：将已成功的任务产物幂等绑定到画布节点。
 //! 对齐 `backend/internal/operations/task_bind.go` 与 `backend/internal/canvas/task_bind.go`。
 
-use crate::routes_canvas_compat::{
-    canvas_row_to_frontend_project, notify_canvas_updated, record_canvas_snapshot_best_effort,
-};
+use crate::routes_canvas_compat::{canvas_row_to_frontend_project, notify_canvas_updated};
 use crate::{ok, ApiResult, AppState};
 use beeftv_core::{AppError, ErrorReason};
 use beeftv_db::{models::TaskRow, repo, DbError};
@@ -127,7 +125,7 @@ fn populate_from_media_obj(out: &mut ResolvedBindOutput, obj: &Map<String, Value
     }
 }
 
-fn resolve_task_output(
+pub(crate) fn resolve_task_output(
     result_val: &Value,
     task: &TaskRow,
     output_index: usize,
@@ -349,18 +347,18 @@ pub(crate) async fn op_canvas_task_bind(
         let updated_node = target.clone();
         let payload_json = serde_json::to_string(&doc).map_err(AppError::internal)?;
 
-        match repo::update_canvas_project(
+        match beeftv_db::repo_canvas::save(
             state.db.pool(),
             &state.workspace_id,
             &canvas_id,
             None,
             Some(payload_json),
             Some(existing.revision),
+            "task.bind",
         )
         .await
         {
             Ok(Some(saved)) => {
-                record_canvas_snapshot_best_effort(state, &saved, "task.bind").await;
                 notify_canvas_updated(&saved);
                 let canvas_proj = canvas_row_to_frontend_project(&saved);
                 return Ok(ok(json!({

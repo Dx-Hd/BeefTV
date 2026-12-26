@@ -27,11 +27,12 @@ impl Pagination {
         if all && self.page.is_none() && self.page_size.is_none() {
             return Ok((1, -1));
         }
-        let (page, size) = (self.page.unwrap_or(1), self.page_size.unwrap_or(40));
+        let page = self.page.unwrap_or(1);
+        let size = self.page_size.unwrap_or(if all { 50 } else { 40 });
         if page < 1 || size < 1 {
             return Err(AppError::bad_request("页码和每页数量必须是正整数"));
         }
-        Ok((page, size.min(100)))
+        Ok((page, if all { size } else { size.min(100) }))
     }
 }
 

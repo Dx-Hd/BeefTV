@@ -205,24 +205,6 @@ async fn plugin_updates_compat(State(state): State<AppState>) -> ApiResult<Value
     Ok(ok(json!({ "updates": [], "upToDate": ids })))
 }
 
-async fn list_creation_conversations(State(state): State<AppState>) -> ApiResult<Value> {
-    let sessions = repo::list_agent_sessions(state.db.pool(), &state.workspace_id, 50).await?;
-    let conversations: Vec<Value> = sessions
-        .into_iter()
-        .map(|s| {
-            json!({
-                "id": s.id,
-                "title": s.title,
-                "canvasProjectId": if s.canvas_project_id.is_empty() { Value::Null } else { json!(s.canvas_project_id) },
-                "status": s.status,
-                "createdAt": s.created_at,
-                "updatedAt": s.updated_at,
-            })
-        })
-        .collect();
-    Ok(ok(json!({ "conversations": conversations })))
-}
-
 async fn get_appearance(State(state): State<AppState>) -> ApiResult<Value> {
     let raw = repo::get_system_setting(state.db.pool(), APPEARANCE_KEY).await?;
     let val = raw
@@ -339,7 +321,6 @@ pub fn routes() -> Router<AppState> {
         .route("/plugins/{id}/enable", post(enable_plugin))
         .route("/plugins/{id}/disable", post(disable_plugin))
         .route("/plugins/{id}/load-error", post(report_plugin_load_error))
-        .route("/creation-conversations", get(list_creation_conversations))
         .route(
             "/voice-profiles",
             get(list_voice_profiles).post(create_voice_profile),

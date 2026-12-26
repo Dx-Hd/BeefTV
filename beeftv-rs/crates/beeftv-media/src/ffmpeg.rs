@@ -24,6 +24,37 @@ pub enum MediaToolError {
     ProbeParseFailed,
     #[error("媒体检查超时")]
     Timeout,
+    #[error("无法生成兼容播放视频")]
+    TranscodeFailed,
+}
+
+/// 仅解码独立的本地视频容器，不允许播放列表、网络协议和外部流引用。
+pub async fn transcode_playback(source: &Path, output: &Path) -> Result<(), MediaToolError> {
+    use std::{process::Stdio, time::Duration};
+    let mut cmd = tokio::process::Command::new(resolve_ffmpeg()?);
+    cmd.kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .args(["-nostdin","-hide_banner","-loglevel","error","-n","-threads","2",
+            "-protocol_whitelist","file","-format_whitelist",crate::probe::VIDEO_CONTAINERS,"-i"])
+        .arg(source)
+        .args(["-map","0:v:0","-map","0:a:0?","-map_metadata","-1","-map_chapters","-1",
+            "-c:v","libx264","-preset","veryfast","-crf","23","-threads","2","-filter_threads","1",
+            "-pix_fmt","yuv420p","-vf","scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-c:a","aac","-b:a","128k","-movflags","+faststart","-f","mp4"])
+        .arg(output);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let status = tokio::time::timeout(Duration::from_secs(15 * 60), cmd.status())
+        .await
+        .map_err(|_| MediaToolError::Timeout)?
+        .map_err(|_| MediaToolError::ToolNotFound)?;
+    if !status.success() {
+        return Err(MediaToolError::TranscodeFailed);
+    }
+    let meta = crate::probe::probe_video(output).await?;
+    if meta.video_codec != "h264" || meta.width <= 0 || meta.height <= 0 {
+        return Err(MediaToolError::TranscodeFailed);
+    }
+    Ok(())
 }
 
 pub fn resolve_ffmpeg() -> Result<PathBuf, MediaToolError> {
@@ -73,7 +104,13 @@ fn bundled_tool(executable: &Path, tool: &str) -> Option<PathBuf> {
         && let Some(contents) = dir.parent()
         && contents.file_name().and_then(|n| n.to_str()) == Some("Contents")
     {
-        media_dirs.insert(0, contents.join("Resources").join("agent-host").join("media-runtime"));
+        media_dirs.insert(
+            0,
+            contents
+                .join("Resources")
+                .join("agent-host")
+                .join("media-runtime"),
+        );
     }
 
     for media_dir in media_dirs {

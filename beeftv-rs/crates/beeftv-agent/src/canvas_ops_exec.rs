@@ -372,17 +372,6 @@ pub async fn extract_and_apply_canvas_ops(
         _ => return (cleaned, None),
     };
 
-    let _ = repo::create_canvas_snapshot(
-        ops.db().pool(),
-        ops.workspace_id(),
-        &saved.id,
-        saved.revision,
-        saved.title.clone(),
-        saved.payload_json.clone(),
-        "agent",
-    )
-    .await;
-
     let change = json!({
         "canvasId": saved.id,
         "revision": saved.revision,
