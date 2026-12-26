@@ -71,11 +71,13 @@ impl TextRequest {
         if pinned && protocol_id.trim().is_empty() {
             return Err("官方模型缺少已确认的文本协议");
         }
-        let protocol = Protocol::resolve(protocol_id).ok_or("文本接口不受支持，请重新选择渠道协议")?;
+        let protocol =
+            Protocol::resolve(protocol_id).ok_or("文本接口不受支持，请重新选择渠道协议")?;
         let mut headers = HeaderMap::new();
         if !pinned {
             for (key, value) in extra_headers {
-                let name = HeaderName::from_bytes(key.as_bytes()).map_err(|_| "渠道请求头名称无效")?;
+                let name =
+                    HeaderName::from_bytes(key.as_bytes()).map_err(|_| "渠道请求头名称无效")?;
                 if matches!(
                     name.as_str(),
                     "authorization"
@@ -151,6 +153,34 @@ impl TextRequest {
         F: FnMut(String) -> Fut,
         Fut: Future<Output = Result<(), ProviderClientError>>,
     {
+        self.send_request(client, on_delta, false).await
+    }
+
+    pub(crate) async fn send_assistant<F, Fut>(
+        self,
+        client: &SafeHttpClient,
+        on_delta: F,
+    ) -> Result<TextResult, ProviderClientError>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: Future<Output = Result<(), ProviderClientError>>,
+    {
+        if self.body.len() > 64 << 20 {
+            return Err(ProviderClientError::PayloadTooLarge);
+        }
+        self.send_request(client, on_delta, true).await
+    }
+
+    async fn send_request<F, Fut>(
+        self,
+        client: &SafeHttpClient,
+        on_delta: F,
+        assistant: bool,
+    ) -> Result<TextResult, ProviderClientError>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: Future<Output = Result<(), ProviderClientError>>,
+    {
         let pinned;
         let sender = if self.pinned {
             pinned = client.for_origin(&self.url)?;
@@ -167,6 +197,6 @@ impl TextRequest {
                 message: "文本请求失败".into(),
             });
         }
-        response::read(self.protocol, res, on_delta).await
+        response::read(self.protocol, res, on_delta, assistant).await
     }
 }

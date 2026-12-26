@@ -2,9 +2,9 @@
 //! 对齐 `backend/internal/operations/task_bind.go` 与 `backend/internal/canvas/task_bind.go`。
 
 use crate::routes_canvas_compat::{canvas_row_to_frontend_project, notify_canvas_updated};
-use crate::{ok, ApiResult, AppState};
+use crate::{ApiError, AppState};
 use beeftv_core::{AppError, ErrorReason};
-use beeftv_db::{models::TaskRow, repo, DbError};
+use beeftv_db::{models::TaskRow, repo, repo_operations::{self, Operation}, DbError};
 use serde_json::{json, Map, Value};
 
 use beeftv_tasks::canvas_binding::{ResolvedBindOutput, apply_generation_bind_metadata, node_has_effect_key};
@@ -49,7 +49,7 @@ fn infer_media_type(raw_kind: Option<&str>, task_type: &str, result_val: &Value)
         return mode;
     }
     match task_type.trim().to_ascii_lowercase().as_str() {
-        "canvas_video" | "video" => "video".to_string(),
+        "canvas_video" | "video" | "timeline_render" => "video".to_string(),
         "canvas_image" | "image" => "image".to_string(),
         "canvas_audio" | "audio" => "audio".to_string(),
         _ => "text".to_string(),
@@ -187,25 +187,15 @@ pub(crate) fn resolve_task_output(
 
 pub(crate) async fn op_canvas_task_bind(
     state: &AppState,
-    op_id: String,
+    op: &Operation,
+    task: &TaskRow,
     params: &Value,
-) -> ApiResult<Value> {
+) -> Result<Value, ApiError> {
     let canvas_id = require_non_empty_param(params, "canvasId")?;
     let task_id = require_non_empty_param(params, "taskId")?;
     let node_id = require_non_empty_param(params, "nodeId")?;
-    let output_index = params
-        .get("outputIndex")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let effect_key = if op_id.trim().is_empty() {
-        format!("attach-node:{task_id}:{node_id}:{output_index}")
-    } else {
-        op_id.trim().to_string()
-    };
-
-    let task = repo::get_task(state.db.pool(), &state.workspace_id, &task_id)
-        .await?
-        .ok_or_else(|| AppError::not_found("任务不存在"))?;
+    let output_index = params.get("outputIndex").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let effect_key = op.id.as_str();
 
     match task.status.as_str() {
         "succeeded" => {}
@@ -220,7 +210,7 @@ pub(crate) async fn op_canvas_task_bind(
     }
 
     let result_val: Value = serde_json::from_str(&task.result_json).unwrap_or_else(|_| json!({}));
-    let mut resolved = resolve_task_output(&result_val, &task, output_index);
+    let mut resolved = resolve_task_output(&result_val, task, output_index);
 
     if !resolved.resource_id.is_empty() {
         if let Some(res_row) =
@@ -246,151 +236,146 @@ pub(crate) async fn op_canvas_task_bind(
         resolved.content = format!("/api/resources/{}/file", resolved.resource_id);
     }
 
-    if resolved.media_type != "text"
-        && resolved.storage_key.is_empty()
-        && resolved.content.is_empty()
-    {
+    if resolved.media_type != "text" && resolved.storage_key.is_empty() && resolved.content.is_empty() {
         return Err(AppError::bad_request("任务缺少可绑定的产物").into());
     }
 
-    for attempt in 0..3 {
-        let existing = repo::get_canvas_project(state.db.pool(), &state.workspace_id, &canvas_id)
+    if resolved.media_type == "text" && (output_index != 0 || resolved.content.trim().is_empty()) {
+        return Err(AppError::bad_request("任务没有对应的文本产物").into());
+    }
+    let (mut out, saved) = repo_operations::edit(state.db.pool(), op, &canvas_id, None, None, |doc| {
+        let mut receipt = json!({
+            "applied":false, "canvasId":canvas_id, "nodeId":node_id, "taskId":task_id,
+            "outputIndex":output_index, "effectKey":effect_key, "mediaType":resolved.media_type,
+            "alreadyBound":false,
+        });
+        let Some(node) = doc["nodes"]
+            .as_array_mut()
+            .and_then(|nodes| nodes.iter_mut().find(|n| n["id"] == node_id))
+        else {
+            // The UI must be able to clear a stale delivery without recreating a deleted node.
+            return Ok(receipt);
+        };
+        if node["type"] != resolved.media_type {
+            return Err(DbError::Invalid("任务与目标节点类型不匹配".into()));
+        }
+        if node["metadata"]["taskId"] != task.id && !empty_video_target(task, &canvas_id, node) {
+            return Err(DbError::Conflict("目标节点已变化，未覆盖当前结果".into()));
+        }
+        if node["metadata"].is_null() {
+            node["metadata"] = json!({})
+        }
+        let metadata = node["metadata"]
+            .as_object_mut()
+            .ok_or_else(|| DbError::Invalid("画布节点格式无效".into()))?;
+        let same = node_has_effect_key(metadata, effect_key)
+            && metadata.get("status").and_then(Value::as_str) == Some("success")
+            && metadata.get("taskId").and_then(Value::as_str) == Some(&task_id)
+            && (resolved.storage_key.is_empty()
+                || metadata.get("storageKey").and_then(Value::as_str) == Some(&resolved.storage_key))
+            && (resolved.content.is_empty()
+                || metadata.get("content").and_then(Value::as_str) == Some(&resolved.content));
+        if !same {
+            apply_generation_bind_metadata(metadata, &task.id, &task.task_type, &resolved, effect_key);
+        }
+        receipt["applied"] = json!(true);
+        receipt["alreadyBound"] = json!(same);
+        receipt["resourceId"] = json!(resolved.resource_id);
+        receipt["storageKey"] = json!(resolved.storage_key);
+        receipt["content"] = json!(resolved.content);
+        Ok(receipt)
+    })
+    .await
+    .map_err(|e| match e {
+        DbError::Conflict(m) if m.starts_with("目标节点") => {
+            ApiError(AppError::conflict(m).with_reason(ErrorReason::Custom("node_task_mismatch".into())))
+        }
+        other => other.into(),
+    })?;
+    let row = if let Some(saved) = saved {
+        notify_canvas_updated(&saved);
+        saved
+    } else {
+        repo::get_canvas_project(state.db.pool(), &state.workspace_id, &canvas_id)
             .await?
-            .ok_or_else(|| AppError::not_found("画布工程不存在"))?;
-        let mut doc: Value = serde_json::from_str(&existing.payload_json)
-            .unwrap_or_else(|_| json!({ "nodes": [], "connections": [] }));
-
-        let target_opt = doc
-            .get_mut("nodes")
-            .and_then(Value::as_array_mut)
-            .and_then(|nodes| {
-                nodes
-                    .iter_mut()
-                    .find(|n| n.get("id").and_then(Value::as_str) == Some(node_id.as_str()))
-            });
-
-        let Some(target) = target_opt else {
-            let canvas_proj = canvas_row_to_frontend_project(&existing);
-            return Ok(ok(json!({
-                "op": "canvas.task.bind",
-                "opId": op_id,
-                "replayed": false,
-                "revision": existing.revision,
-                "caller": "manual",
-                "result": {
-                    "applied": false,
-                    "canvasId": existing.id,
-                    "nodeId": node_id,
-                    "taskId": task_id,
-                    "outputIndex": output_index,
-                    "effectKey": effect_key,
-                    "mediaType": resolved.media_type,
-                    "revision": existing.revision,
-                    "alreadyBound": false,
-                    "bindingStatus": "deleted",
-                    "canvas": canvas_proj,
-                }
-            })));
-        };
-
-        let target_obj = match target.as_object_mut() {
-            Some(map) => map,
-            None => return Err(AppError::bad_request("画布节点格式无效").into()),
-        };
-        let meta_val = target_obj
-            .entry("metadata".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !meta_val.is_object() {
-            *meta_val = Value::Object(Map::new());
-        }
-        let metadata = meta_val.as_object_mut().expect("metadata is object");
-
-        let already_same_media = resolved.media_type == "text"
-            || (!resolved.storage_key.is_empty()
-                && metadata.get("storageKey").and_then(Value::as_str)
-                    == Some(resolved.storage_key.as_str()))
-            || (!resolved.content.is_empty()
-                && metadata.get("content").and_then(Value::as_str)
-                    == Some(resolved.content.as_str()));
-        if node_has_effect_key(metadata, &effect_key)
-            && metadata.get("taskId").and_then(Value::as_str) == Some(task_id.as_str())
-            && already_same_media
+            .ok_or_else(|| AppError::not_found("画布工程不存在"))?
+    };
+    let doc = canvas_row_to_frontend_project(&row);
+    let replayed = out["replayed"] == true;
+    out["revision"] = json!(row.revision);
+    let result = &mut out["result"];
+    let historical = result.take();
+    *result = json!({"canvasId":canvas_id,"nodeId":node_id,"taskId":task_id,
+        "outputIndex":output_index,"effectKey":effect_key,"mediaType":resolved.media_type,
+        "revision":row.revision,"applied":false,"alreadyBound":false,"bindingStatus":"deleted"});
+    if let Some(node) = doc["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|v| v["id"] == node_id))
+    {
+        result["node"] = node.clone();
+        let meta = &node["metadata"];
+        if historical["applied"] != true
+            || meta["taskId"] != task.id
+            || node["type"] != resolved.media_type
         {
-            let canvas_proj = canvas_row_to_frontend_project(&existing);
-            return Ok(ok(json!({
-                "op": "canvas.task.bind",
-                "opId": op_id,
-                "replayed": false,
-                "revision": existing.revision,
-                "caller": "manual",
-                "result": {
-                    "applied": true,
-                    "canvasId": existing.id,
-                    "nodeId": node_id,
-                    "taskId": task_id,
-                    "outputIndex": output_index,
-                    "effectKey": effect_key,
-                    "mediaType": resolved.media_type,
-                    "resourceId": resolved.resource_id,
-                    "storageKey": resolved.storage_key,
-                    "content": resolved.content,
-                    "revision": existing.revision,
-                    "alreadyBound": true,
-                    "bindingStatus": "bound",
-                    "canvas": canvas_proj,
-                    "node": target.clone(),
-                }
-            })));
-        }
-
-        apply_generation_bind_metadata(metadata, &task.id, &task.task_type, &resolved, &effect_key);
-        let updated_node = target.clone();
-        let payload_json = serde_json::to_string(&doc).map_err(AppError::internal)?;
-
-        match beeftv_db::repo_canvas::save(
-            state.db.pool(),
-            &state.workspace_id,
-            &canvas_id,
-            None,
-            Some(payload_json),
-            Some(existing.revision),
-            "task.bind",
-        )
-        .await
+            result["bindingStatus"] = json!("replaced");
+        } else if resolved.media_type != "text"
+            && ["storageKey", "content", "resourceId", "assetId", "url", "dataUrl"]
+                .iter()
+                .all(|k| meta[*k].as_str().is_none_or(str::is_empty))
         {
-            Ok(Some(saved)) => {
-                notify_canvas_updated(&saved);
-                let canvas_proj = canvas_row_to_frontend_project(&saved);
-                return Ok(ok(json!({
-                    "op": "canvas.task.bind",
-                    "opId": op_id,
-                    "replayed": false,
-                    "revision": saved.revision,
-                    "caller": "manual",
-                    "result": {
-                        "applied": true,
-                        "canvasId": saved.id,
-                        "nodeId": node_id,
-                        "taskId": task_id,
-                        "outputIndex": output_index,
-                        "effectKey": effect_key,
-                        "mediaType": resolved.media_type,
-                        "resourceId": resolved.resource_id,
-                        "storageKey": resolved.storage_key,
-                        "content": resolved.content,
-                        "revision": saved.revision,
-                        "alreadyBound": false,
-                        "bindingStatus": "bound",
-                        "canvas": canvas_proj,
-                        "node": updated_node,
-                    }
-                })));
+            result["bindingStatus"] = json!("cleared");
+        } else {
+            result["bindingStatus"] = json!("bound");
+            result["applied"] = json!(true);
+            result["alreadyBound"] = json!(replayed || historical["alreadyBound"] == true);
+            for key in ["storageKey", "content", "assetId", "resourceId"] {
+                if let Some(v) = meta.get(key) {
+                    result[key] = v.clone()
+                }
             }
-            Ok(None) => return Err(AppError::not_found("画布工程不存在").into()),
-            Err(DbError::RevisionConflict { .. }) if attempt < 2 => continue,
-            Err(err) => return Err(err.into()),
+            if let Some(resource) = meta["storageKey"]
+                .as_str()
+                .and_then(|v| v.strip_prefix("resource:"))
+            {
+                result["resourceId"] = json!(resource)
+            }
         }
     }
+    result["historical"] = historical;
+    result["canvas"] = doc;
+    Ok(out)
+}
 
-    Err(AppError::conflict("画布保存发生并发冲突，请稍后重试").into())
+fn empty_video_target(task: &TaskRow, canvas: &str, node: &Value) -> bool {
+    if node["type"] != "video" || task.project_id != canvas {
+        return false;
+    }
+    for item in [node, &node["metadata"]] {
+        if [
+            "taskId",
+            "content",
+            "storageKey",
+            "assetId",
+            "resourceId",
+            "url",
+            "dataUrl",
+        ]
+        .iter()
+        .any(|k| !item[*k].is_null() && item[*k] != "")
+        {
+            return false;
+        }
+    }
+    if task.task_type == "timeline_render" && task.provider == "local" && task.model == "ffmpeg" {
+        return true;
+    }
+    let Some(op) = task.client_operation_id.as_deref().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    let input: Value = serde_json::from_str(&task.input_json).unwrap_or_default();
+    matches!(task.task_type.as_str(), "depth_capture" | "canvas_video")
+        && node["metadata"]["taskClientOperationId"] == op
+        && input["metadata"]["nodeId"] == node["id"]
+        && input["metadata"]["source"] == "canvas"
 }

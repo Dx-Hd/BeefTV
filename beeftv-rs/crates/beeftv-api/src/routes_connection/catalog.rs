@@ -18,16 +18,7 @@ pub(crate) fn current_fingerprints(dir: &Path) -> Result<(String, String)> {
 }
 
 pub(crate) fn cached_catalog(dir: &Path) -> Result<Option<Value>> {
-    let state = Snapshot::load(dir)?;
-    if state.status != "connected" || !state.acked {
-        return Ok(None);
-    }
-    let (connection, target) = state.credential(dir)?.fingerprints();
-    Ok(state.catalog.filter(|value| {
-        value["connectionFingerprint"] == connection
-            && value["targetFingerprint"] == target
-            && value["models"].is_array()
-    }))
+    Ok(connection::authorized_catalog(dir)?.map(|(_,catalog)|catalog))
 }
 
 fn kind_and_protocol(model: &Value) -> (&'static str, &'static str) {

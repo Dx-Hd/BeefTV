@@ -238,3 +238,13 @@ pub fn resolve(dir: &Path) -> Result<Credential> {
     }
     state.credential(dir)
 }
+
+/// Only use the catalog issued to the active account and API origin.
+pub fn authorized_catalog(dir:&Path)->Result<Option<(Credential,Value)>>{
+    let snapshot=Snapshot::load(dir)?;
+    if snapshot.status!="connected"|| !snapshot.acked {return Ok(None)}
+    let key=snapshot.credential(dir)?;
+    let (connection,target)=key.fingerprints();
+    Ok(snapshot.catalog.filter(|v|v["connectionFingerprint"]==connection &&
+        v["targetFingerprint"]==target && v["models"].is_array()).map(|v|(key,v)))
+}

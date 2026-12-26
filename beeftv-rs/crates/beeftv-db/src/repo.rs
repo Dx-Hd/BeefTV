@@ -135,6 +135,16 @@ pub async fn update_canvas_project(
 
 pub async fn delete_canvas_project(pool: &SqlitePool, user_id: &str, id: &str) -> Result<bool, DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let removed = delete_canvas_in(&mut tx, user_id, id).await?;
+    tx.commit().await?;
+    Ok(removed)
+}
+
+pub(crate) async fn delete_canvas_in(
+    tx: &mut sqlx::SqliteConnection,
+    user_id: &str,
+    id: &str,
+) -> Result<bool, DbError> {
     let Some(project) = sqlx::query_scalar::<_, String>(
         "SELECT coalesce(project_id,'') FROM canvas_projects WHERE id=? AND user_id=?",
     )
@@ -146,9 +156,9 @@ pub async fn delete_canvas_project(pool: &SqlitePool, user_id: &str, id: &str) -
         return Ok(false);
     };
     if !project.is_empty() {
-        crate::repo_project_context::touch(&mut tx, user_id, &project).await?;
+        crate::repo_project_context::touch(tx, user_id, &project).await?;
     }
-    crate::repo_canvas::drawings::tombstone(&mut tx, user_id, id, None).await?;
+    crate::repo_canvas::drawings::tombstone(tx, user_id, id, None).await?;
     sqlx::query("DELETE FROM canvas_snapshots WHERE canvas_id = ? AND user_id = ?")
         .bind(id)
         .bind(user_id)
@@ -163,7 +173,6 @@ pub async fn delete_canvas_project(pool: &SqlitePool, user_id: &str, id: &str) -
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }
 

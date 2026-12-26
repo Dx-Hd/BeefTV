@@ -7,32 +7,25 @@
 //! - 保留既有 `/assistant/sessions`（无 `canvasId`）、`/sessions/{id}/messages`、`/sessions/{id}/events`、提案审批与技能绑定接口
 //! - `session_events` 先订阅实时 broadcast 通道、再查询数据库 backlog，并过滤 `ev.seq <= max_backlog_seq`，消除漏事件窗口
 
-use crate::{ok, ApiError, ApiResult, AppState};
+use crate::{ApiError, ApiResult, AppState, ok};
 use axum::{
-    body::{Body, Bytes},
-    extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{
-        sse::{Event, KeepAlive, Sse},
-        Response,
-    },
-    routing::{get, post},
     Json, Router,
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    response::sse::{Event, KeepAlive, Sse},
+    routing::{get, post},
 };
-use beeftv_agent::{
-    AgentTurnReply, AssistantChatInput, AssistantHistoryView, DeleteSessionResult,
-};
+use beeftv_agent::{AgentTurnReply, DeleteSessionResult};
 use beeftv_core::AppError;
 use beeftv_db::models::{AgentMessageRow, AgentProposalRow, AgentSessionRow};
-use chrono::{Duration as ChronoDuration, Utc};
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::time::Duration;
-use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 use tokio_stream::StreamExt as _;
-use uuid::Uuid;
+use tokio_stream::wrappers::BroadcastStream;
 
 fn default_sessions_page_size() -> i64 {
     50
@@ -120,36 +113,22 @@ struct CursorQuery {
     after: Option<i64>,
 }
 
-async fn issue_ui_session() -> ApiResult<Value> {
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let expires_at = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
-    Ok(ok(json!({
-        "token": token,
-        "expiresAt": expires_at
-    })))
+async fn assistant_status(State(s): State<AppState>) -> ApiResult<Value> {
+    let model = s.agent.model_status().await;
+    let mut body = json!({"runtime":"rust-durable","hostUrl":null,"available":model.is_some(),"generation":s.agent.runtime_generation()});
+    if let Some(info) = model {
+        body["model"] = json!(info)
+    } else {
+        body["reason"] = json!("model_not_configured")
+    };
+    Ok(ok(body))
 }
 
-async fn assistant_status(State(state): State<AppState>) -> ApiResult<Value> {
-    let host_url = std::env::var("CANVAS_ASSISTANT_HOST_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let model = state.agent.model_status().await;
-    let mut payload = json!({
-        "available": true,
-        "runtime": "rust-durable",
-        "hostUrl": host_url
-    });
-    if let Some(model_info) = model
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("model".to_string(), json!(model_info));
-    }
-    Ok(ok(payload))
-}
-
-async fn restart_host() -> ApiResult<Value> {
-    Ok(ok(json!({ "restarted": true })))
+async fn restart_host(State(s): State<AppState>) -> ApiResult<Value> {
+    let generation = s.agent.restart_host().await?;
+    Ok(ok(
+        json!({"restarted":true,"generation":generation,"runtime":"rust-durable"}),
+    ))
 }
 
 async fn list_sessions(
@@ -162,6 +141,11 @@ async fn list_sessions(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        state
+            .agent
+            .workspace_ops()
+            .get_canvas_raw_json(canvas_id)
+            .await?;
         let list = state
             .agent
             .list_canvas_sessions(canvas_id, query.page_size)
@@ -182,6 +166,16 @@ async fn create_session(
         req.canvas_id.trim().to_string()
     };
 
+    if !effective_canvas_id.is_empty() {
+        state
+            .agent
+            .workspace_ops()
+            .get_canvas_raw_json(&effective_canvas_id)
+            .await?;
+    }
+    if !effective_canvas_id.is_empty() {
+        stop_automatic(&state, &effective_canvas_id, "").await?;
+    }
     let item = state
         .agent
         .create_session(
@@ -210,6 +204,11 @@ async fn activate_session(
     State(state): State<AppState>,
     Json(req): Json<ActivateSessionRequest>,
 ) -> ApiResult<Value> {
+    let target = state.agent.get_session(&req.session_id).await?;
+    if req.canvas_id.is_empty() || target.canvas_project_id != req.canvas_id {
+        return Err(AppError::not_found("当前画布下无此会话").into());
+    }
+    stop_automatic(&state, &req.canvas_id, "").await?;
     let session_id = state
         .agent
         .activate_session(&req.canvas_id, &req.session_id)
@@ -230,6 +229,17 @@ async fn delete_session(
     Path(id): Path<String>,
     Query(query): Query<DeleteSessionQuery>,
 ) -> ApiResult<DeleteSessionResult> {
+    let target = state.agent.get_session(&id).await?;
+    if query
+        .canvas_id
+        .as_ref()
+        .is_some_and(|v| v != &target.canvas_project_id)
+    {
+        return Err(AppError::not_found("当前画布下无此会话").into());
+    }
+    if !target.canvas_project_id.is_empty() {
+        stop_automatic(&state, &target.canvas_project_id, &id).await?;
+    }
     let result = state
         .agent
         .delete_session(&id, query.canvas_id.as_deref())
@@ -240,36 +250,52 @@ async fn delete_session(
 async fn get_history(
     State(state): State<AppState>,
     Query(query): Query<HistoryQuery>,
-) -> ApiResult<AssistantHistoryView> {
+) -> ApiResult<Value> {
+    if let Some(canvas) = &query.canvas_id {
+        state
+            .agent
+            .workspace_ops()
+            .get_canvas_raw_json(canvas)
+            .await?;
+    }
+    if let Some(session) = &query.session_id {
+        state.agent.get_session(session).await?;
+    }
     let history = state
         .agent
         .get_history(query.canvas_id.as_deref(), query.session_id.as_deref())
         .await?;
-    Ok(ok(history))
+    Ok(ok(crate::routes_assistant::history(&state, history).await?))
 }
 
-async fn chat_stream(
-    State(state): State<AppState>,
-    Json(req): Json<AssistantChatInput>,
-) -> Result<Response, ApiError> {
-    let rx = state.agent.start_chat_stream(req).await?;
-    let stream = ReceiverStream::new(rx).map(Ok::<String, Infallible>);
-    let resp = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header("x-accel-buffering", "no")
-        .body(Body::from_stream(stream))
-        .map_err(AppError::internal)?;
-    Ok(resp)
+async fn stop_automatic(s: &AppState, canvas: &str, session: &str) -> Result<(), ApiError> {
+    let requests =
+        beeftv_db::repo_turns::continuations::cancel(s.db.pool(), &s.workspace_id, canvas, session)
+            .await?;
+    for id in requests {
+        s.agent
+            .cancel_chat(Some(canvas), Some(session), Some(&id))
+            .await;
+    }
+    Ok(())
 }
-
 async fn cancel_chat(State(state): State<AppState>, body: Bytes) -> ApiResult<Value> {
-    let req: CancelChatRequest = if body.is_empty() {
-        CancelChatRequest::default()
-    } else {
-        serde_json::from_slice(&body).unwrap_or_default()
-    };
+    let req: CancelChatRequest =
+        serde_json::from_slice(&body).map_err(|_| AppError::bad_request("请指定需要停止的轮次"))?;
+    if req.canvas_id.as_deref().is_none_or(|v| v.trim().is_empty()) {
+        return Err(AppError::bad_request("必须指定画布").into());
+    }
+    let canvas = req.canvas_id.as_deref().unwrap_or_default();
+    let sid = req.session_id.as_deref().unwrap_or_default();
+    if let Some(id) = req.request_id.as_deref().filter(|v| !v.is_empty()) {
+        let row =
+            beeftv_db::repo_turns::by_request(state.db.pool(), &state.workspace_id, canvas, id)
+                .await?;
+        if !row.is_some_and(|t| t.active() && (sid.is_empty() || t.session_id == sid)) {
+            return Ok(ok(json!({"state":"finished"})));
+        }
+    }
+    stop_automatic(&state, canvas, sid).await?;
     let cancel_state = state
         .agent
         .cancel_chat(
@@ -279,22 +305,6 @@ async fn cancel_chat(State(state): State<AppState>, body: Bytes) -> ApiResult<Va
         )
         .await;
     Ok(ok(json!({ "state": cancel_state })))
-}
-
-async fn steer_chat() -> ApiResult<Value> {
-    Ok(ok(json!({ "accepted": true })))
-}
-
-async fn list_continuations() -> ApiResult<Value> {
-    Ok(ok(json!([])))
-}
-
-async fn cancel_continuations() -> ApiResult<Value> {
-    Ok(ok(json!({ "cancelled": true })))
-}
-
-async fn list_generation_orders() -> ApiResult<Value> {
-    Ok(ok(json!({ "orders": [] })))
 }
 
 async fn list_messages(
@@ -381,8 +391,12 @@ async fn reject_proposal(
     Ok(ok(item))
 }
 
-async fn list_tools() -> ApiResult<Value> {
-    Ok(ok(json!({ "tools": beeftv_agent::public_tool_catalog() })))
+async fn list_tools(
+    axum::Extension(scope): axum::Extension<crate::assistant_access::Scope>,
+) -> ApiResult<Value> {
+    let mut tools = beeftv_agent::public_tool_catalog();
+    tools.retain(|v| !scope.read_only || v["access"] == "read_only");
+    Ok(ok(json!({"tools":tools,"readOnly":scope.read_only})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -444,7 +458,11 @@ async fn update_assistant_settings(
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/assistant/ui-session", post(issue_ui_session))
+        .route(
+            "/assistant/ui-session",
+            post(crate::assistant_access::issue),
+        )
+        .route("/assistant/health", get(assistant_status))
         .route("/assistant/status", get(assistant_status))
         .route("/assistant/host/restart", post(restart_host))
         .route(
@@ -471,19 +489,8 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/assistant/sessions/{id}/events", get(session_events))
         .route("/assistant/sessions/{id}/proposals", get(list_proposals))
-        .route(
-            "/assistant/proposals/{id}/approve",
-            post(approve_proposal),
-        )
+        .route("/assistant/proposals/{id}/approve", post(approve_proposal))
         .route("/assistant/proposals/{id}/reject", post(reject_proposal))
         .route("/assistant/history", get(get_history))
-        .route("/assistant/chat", post(chat_stream))
         .route("/assistant/cancel", post(cancel_chat))
-        .route("/assistant/steer", post(steer_chat))
-        .route("/assistant/continuations", get(list_continuations))
-        .route(
-            "/assistant/continuations/cancel",
-            post(cancel_continuations),
-        )
-        .route("/assistant/generation-orders", get(list_generation_orders))
 }

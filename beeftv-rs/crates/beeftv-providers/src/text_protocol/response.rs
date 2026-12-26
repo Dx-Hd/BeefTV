@@ -21,6 +21,8 @@ struct Tool {
     id: String,
     name: String,
     args: String,
+    item_id: String,
+    empty_input: bool,
 }
 
 impl Tool {
@@ -37,7 +39,14 @@ impl Tool {
             _ => {}
         }
     }
-    fn finish(self, index: usize) -> Result<Value, Error> {
+    fn finish(self, index: usize, assistant: bool) -> Result<Value, Error> {
+        if assistant
+            && (self.id.trim().is_empty()
+                || (self.args.is_empty() && !self.empty_input)
+                || self.args.len() > (256 << 10))
+        {
+            return Err(malformed());
+        }
         if self.name.trim().is_empty() {
             return Err(malformed());
         }
@@ -63,6 +72,7 @@ struct Decoder {
     text: String,
     tools: BTreeMap<usize, Tool>,
     done: bool,
+    assistant: bool,
 }
 
 impl Decoder {
@@ -91,20 +101,54 @@ impl Decoder {
         Ok(())
     }
 
-    fn response_output(&mut self, i: usize, item: &Value) -> String {
+    fn response_output(&mut self, i: usize, item: &Value) -> Result<String, Error> {
+        if self.assistant
+            && matches!(
+                string(&item["status"]),
+                "failed" | "cancelled" | "incomplete"
+            )
+        {
+            return Err(malformed());
+        }
         if item["type"] == "function_call" {
-            let mut tool = Tool::default();
-            tool.update(&item["call_id"], &item["name"], &item["arguments"]);
-            self.tools.insert(i, tool);
+            if self.assistant {
+                let slot = self.tools.entry(i).or_default();
+                for (field, raw) in [
+                    (&mut slot.id, &item["call_id"]),
+                    (&mut slot.name, &item["name"]),
+                    (&mut slot.item_id, &item["id"]),
+                ] {
+                    if !raw.is_null() {
+                        let value = raw.as_str().ok_or_else(malformed)?;
+                        if !field.is_empty() && value != field.as_str() {
+                            return Err(malformed());
+                        }
+                        *field = value.to_owned();
+                    }
+                }
+                if !item["arguments"].is_null() {
+                    let args = item["arguments"].as_str().ok_or_else(malformed)?;
+                    if !args.is_empty() {
+                        if !args.starts_with(&slot.args) {
+                            return Err(malformed());
+                        }
+                        slot.args = args.to_owned();
+                    }
+                }
+            } else {
+                let mut tool = Tool::default();
+                tool.update(&item["call_id"], &item["name"], &item["arguments"]);
+                self.tools.insert(i, tool);
+            }
         }
         if !item["type"].is_null() && item["type"] != "message" {
-            return String::new();
+            return Ok(String::new());
         }
-        items(&item["content"])
+        Ok(items(&item["content"])
             .iter()
             .filter(|part| part["type"] == "output_text" || part["type"] == "text")
             .map(|part| string(&part["text"]))
-            .collect()
+            .collect())
     }
 
     fn responses(&mut self, v: &Value, kind: &str) -> Result<(), Error> {
@@ -115,27 +159,40 @@ impl Decoder {
                 self.text.push_str(string(&v["text"]))
             }
             "response.output_item.added" | "response.output_item.done" => {
-                self.response_output(index, &v["item"]);
+                self.response_output(index, &v["item"])?;
             }
-            "response.function_call_arguments.delta" => self
-                .tools
-                .entry(index)
-                .or_default()
-                .args
-                .push_str(string(&v["delta"])),
-            "response.function_call_arguments.done" => {
-                self.tools.entry(index).or_default().args = string(&v["arguments"]).to_owned()
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                let slot = self.tools.entry(index).or_default();
+                if self.assistant
+                    && !slot.item_id.is_empty()
+                    && v.get("item_id").is_some_and(|id| id != &slot.item_id)
+                {
+                    return Err(malformed());
+                }
+                if kind.ends_with(".delta") {
+                    slot.args.push_str(string(&v["delta"]));
+                } else {
+                    let args = string(&v["arguments"]);
+                    if self.assistant && !args.starts_with(&slot.args) {
+                        return Err(malformed());
+                    }
+                    slot.args = args.to_owned();
+                }
             }
             "response.completed" | "" => {
                 let response = v.get("response").unwrap_or(v);
                 if !response["error"].is_null()
-                    || matches!(string(&response["status"]), "failed" | "incomplete" | "cancelled")
+                    || (self.assistant && response.get("status").is_some_and(|v| v != "completed"))
+                    || matches!(
+                        string(&response["status"]),
+                        "failed" | "incomplete" | "cancelled"
+                    )
                 {
                     return Err(malformed());
                 }
                 let mut visible = String::new();
                 for (i, item) in items(&response["output"]).iter().enumerate() {
-                    visible.push_str(&self.response_output(i, item));
+                    visible.push_str(&self.response_output(i, item)?);
                 }
                 if !string(&response["output_text"]).is_empty() {
                     visible = string(&response["output_text"]).to_owned()
@@ -154,7 +211,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn claude(&mut self, v: &Value, kind: &str) {
+    fn claude(&mut self, v: &Value, kind: &str) -> Result<(), Error> {
         let index = v["index"].as_u64().unwrap_or(0) as usize;
         match kind {
             "content_block_delta" => {
@@ -163,6 +220,11 @@ impl Decoder {
                     self.text.push_str(string(&delta["text"]))
                 }
                 if delta["type"] == "input_json_delta" {
+                    if self.assistant
+                        && (!self.tools.contains_key(&index) || !delta["partial_json"].is_string())
+                    {
+                        return Err(malformed());
+                    }
                     self.tools
                         .entry(index)
                         .or_default()
@@ -183,22 +245,25 @@ impl Decoder {
                         self.text.push_str(string(&block["text"]))
                     }
                     if block["type"] == "tool_use" {
-                        let input = if start && block["input"].as_object().is_some_and(|v| v.is_empty())
-                        {
-                            &Value::Null
-                        } else {
-                            &block["input"]
-                        };
-                        self.tools.entry(index + i).or_default().update(
-                            &block["id"],
-                            &block["name"],
-                            input,
-                        );
+                        let input =
+                            if start && block["input"].as_object().is_some_and(|v| v.is_empty()) {
+                                &Value::Null
+                            } else {
+                                &block["input"]
+                            };
+                        if self.assistant && self.tools.contains_key(&(index + i)) {
+                            return Err(malformed());
+                        }
+                        let slot = self.tools.entry(index + i).or_default();
+                        slot.empty_input =
+                            start && block["input"].as_object().is_some_and(|o| o.is_empty());
+                        slot.update(&block["id"], &block["name"], input);
                     }
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn gemini(&mut self, v: &Value) -> Result<(), Error> {
@@ -229,8 +294,14 @@ impl Decoder {
 
     fn consume(&mut self, p: Protocol, event: &str, data: &[u8]) -> Result<String, Error> {
         if data == b"[DONE]" {
+            if self.assistant && !self.tools.is_empty() && !self.done {
+                return Err(malformed());
+            }
             self.done = true;
             return Ok(String::new());
+        }
+        if self.assistant && !crate::client::validate_json_keys(data) {
+            return Err(malformed());
         }
         let v = serde_json::from_slice::<Value>(data).map_err(|_| malformed())?;
         let kind = v["type"].as_str().unwrap_or(event);
@@ -245,12 +316,29 @@ impl Decoder {
         {
             return Err(malformed());
         }
+        if self.assistant
+            && p == Protocol::Claude
+            && [&v["stop_reason"], &v["delta"]["stop_reason"]]
+                .iter()
+                .any(|reason| {
+                    !reason.is_null()
+                        && !matches!(
+                            reason.as_str(),
+                            Some("end_turn" | "stop_sequence" | "tool_use")
+                        )
+                })
+        {
+            return Err(malformed());
+        }
         let before = self.text.len();
         match p {
             Protocol::Chat => self.chat(&v)?,
             Protocol::Responses => self.responses(&v, kind)?,
-            Protocol::Claude => self.claude(&v, kind),
+            Protocol::Claude => self.claude(&v, kind)?,
             Protocol::Gemini => self.gemini(&v)?,
+        }
+        if self.assistant && (self.tools.len() > 32 || self.text.len() > 2 << 20) {
+            return Err(Error::PayloadTooLarge);
         }
         Ok(self.text[before..].to_owned())
     }
@@ -259,7 +347,7 @@ impl Decoder {
         let tool_calls = self
             .tools
             .into_iter()
-            .map(|(i, tool)| tool.finish(i))
+            .map(|(i, tool)| tool.finish(i, self.assistant))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(TextResult {
             text: self.text,
@@ -302,12 +390,16 @@ pub(super) async fn read<F, Fut>(
     p: Protocol,
     mut res: Response,
     mut on_delta: F,
+    assistant: bool,
 ) -> Result<TextResult, Error>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<(), Error>>,
 {
-    let mut decoder = Decoder::default();
+    let mut decoder = Decoder {
+        assistant,
+        ..Default::default()
+    };
     let mut sse = res
         .headers()
         .get("content-type")

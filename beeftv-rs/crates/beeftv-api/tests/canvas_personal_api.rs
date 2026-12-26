@@ -52,8 +52,11 @@ impl Fixture {
             1,
         );
         worker.shutdown();
-        let agent =
-            AgentRuntime::new(WorkspaceOps::new(db.clone(), owner.clone(), Some(worker.clone())));
+        let agent = AgentRuntime::new(WorkspaceOps::new(
+            db.clone(),
+            owner.clone(),
+            Some(worker.clone()),
+        ));
         let app = build_router(AppState {
             db: db.clone(),
             workspace_id: owner.clone(),
@@ -143,8 +146,11 @@ async fn canvas_page_counts_after_filtering_and_restricts_preview_fields() {
         let mut nodes = vec![json!({"type":"text","metadata":{"prompt":"private"}}); n - 1];
         nodes.push(json!({"id":"frame","type":"image","position":{"x":23,"y":2},
             "metadata":{"prompt":"private","content":"data:image/png;base64,hidden","storageKey":"resource:sample"}}));
-        f.canvas(id, json!({"title":name,"projectId":f.project,"nodes":nodes}))
-            .await;
+        f.canvas(
+            id,
+            json!({"title":name,"projectId":f.project,"nodes":nodes}),
+        )
+        .await;
     }
     f.canvas("ind", json!({"title":"Clip independent","nodes":[]}))
         .await;
@@ -258,9 +264,13 @@ async fn drawing_retries_and_deletion_are_scoped_to_owner_and_canvas() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        f.call(Method::PUT, "/canvas-projects/unowned/drawings/d1", body.clone())
-            .await
-            .0,
+        f.call(
+            Method::PUT,
+            "/canvas-projects/unowned/drawings/d1",
+            body.clone()
+        )
+        .await
+        .0,
         StatusCode::NOT_FOUND
     );
     let created = f.api(Method::PUT, path, body.clone()).await;
@@ -313,7 +323,8 @@ async fn drawing_retries_and_deletion_are_scoped_to_owner_and_canvas() {
         f.api(Method::GET, second, Value::Null).await["drawing"]["revision"],
         1
     );
-    f.api(Method::DELETE, "/canvas-projects/next", Value::Null).await;
+    f.api(Method::DELETE, "/canvas-projects/next", Value::Null)
+        .await;
     f.canvas("next", json!({})).await;
     assert_eq!(
         f.call(Method::PUT, second, json!({"drawing":{"revision":0}}))
@@ -349,7 +360,10 @@ async fn history_keeps_pre_edit_document_and_restores_with_revision_guard() {
     assert_eq!(previous["nodeCount"], 2);
     assert_eq!(previous["connectionCount"], 1);
     assert_eq!(previous["contentUpdatedAt"], before["updatedAt"]);
-    let path = format!("/canvas-projects/c/history/{}", previous["id"].as_str().unwrap());
+    let path = format!(
+        "/canvas-projects/c/history/{}",
+        previous["id"].as_str().unwrap()
+    );
     let snapshot = f.api(Method::GET, &path, Value::Null).await;
     assert_eq!(snapshot["project"]["viewport"]["x"], 2);
     let latest = f.api(Method::GET, "/canvas-projects/c", Value::Null).await;
@@ -362,17 +376,25 @@ async fn history_keeps_pre_edit_document_and_restores_with_revision_guard() {
         "canvasId":"c","expectedRevision":3,"nodeId":"n3","patch":{"title":"内容已改"}}}),
     )
     .await;
-    assert_eq!(f.history("c").await["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        f.history("c").await["snapshots"].as_array().unwrap().len(),
+        1
+    );
     let restore = format!("{path}/restore");
     assert_eq!(
-        f.call(Method::POST, &restore, json!({"revision":3})).await.0,
+        f.call(Method::POST, &restore, json!({"revision":3}))
+            .await
+            .0,
         StatusCode::CONFLICT
     );
     let restored = f.api(Method::POST, &restore, json!({"revision":4})).await;
     assert_eq!(restored["project"]["title"], "旧版");
     assert_eq!(restored["project"]["revision"], 5);
     assert_eq!(f.history("c").await["snapshots"][0]["revision"], 4);
-    assert_eq!(f.history("c").await["snapshots"][0]["reason"], "before_restore");
+    assert_eq!(
+        f.history("c").await["snapshots"][0]["reason"],
+        "before_restore"
+    );
     assert_eq!(
         f.call(Method::GET, "/canvas-projects/no-such/history", Value::Null)
             .await
@@ -384,10 +406,16 @@ async fn history_keeps_pre_edit_document_and_restores_with_revision_guard() {
 #[tokio::test]
 async fn folder_removal_and_each_node_operation_capture_previous_state() {
     let f = Fixture::new().await;
-    let folder =
-        repo::create_library_folder(f.db.pool(), &f.owner, "canvas", "分镜".into(), String::new(), 0)
-            .await
-            .unwrap();
+    let folder = repo::create_library_folder(
+        f.db.pool(),
+        &f.owner,
+        "canvas",
+        "分镜".into(),
+        String::new(),
+        0,
+    )
+    .await
+    .unwrap();
     f.canvas("folder", json!({"folderId":folder.id})).await;
     repo::delete_library_folder(f.db.pool(), &f.owner, "canvas", &folder.id)
         .await
@@ -395,13 +423,27 @@ async fn folder_removal_and_each_node_operation_capture_previous_state() {
     let history = f.history("folder").await;
     assert_eq!(history["snapshots"][0]["revision"], 1);
     assert_eq!(history["currentRevision"], 2);
-    let latest = f.api(Method::GET, "/canvas-projects/folder", Value::Null).await;
+    let latest = f
+        .api(Method::GET, "/canvas-projects/folder", Value::Null)
+        .await;
     assert!(latest["project"].get("folderId").is_none());
     for op in ["create", "update", "delete"] {
         f.canvas(op, json!({"nodes":[{"id":"existing"}]})).await;
         let path = format!("/ops/canvas.node.{op}");
-        let params = json!({"canvasId":op,"expectedRevision":1,"nodeId":"existing",
-            "patch":{"title":"新标题"},"node":{"id":"another"}});
+        let mut params = json!({"canvasId":op,"expectedRevision":1});
+        if op == "create" {
+            params["node"] = json!({"id":"another","type":"text"});
+        } else {
+            params["nodeId"] = json!("existing");
+            if op == "update" {
+                params["patch"] = json!({"title":"新标题"});
+                let mut mixed = params.clone();
+                mixed["node"] = json!({"id":"unrelated"});
+                let (status, err) = f.call(Method::POST, &path, json!({"params":mixed})).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+                assert_eq!(f.history(op).await["currentRevision"], 1);
+            }
+        }
         f.api(Method::POST, &path, json!({"params":params})).await;
         let history = f.history(op).await;
         assert_eq!(history["snapshots"][0]["revision"], 1);

@@ -5,15 +5,19 @@
 //! - 预算守卫（`spent_budget_cents < max_budget_cents`）
 //! - 只读画布摘要上下文注入 + 提案审批闸门（`pending -> applied / rejected`），绝不未经审批破坏画布
 
+pub mod attachments;
+pub mod skill_context;
 mod canvas_ops_exec;
 mod compat_chat;
 pub mod durable;
 mod model_config;
 mod tools;
+pub mod ui_sessions;
 
-pub use canvas_ops_exec::{build_rich_system_prompt, extract_and_apply_canvas_ops};
+pub use canvas_ops_exec::{build_rich_system_prompt, canvas_context, extract_and_apply_canvas_ops};
 pub use compat_chat::{
     AssistantChatInput, AssistantHistoryView, AssistantTurnView, CanvasSessionList,
+    ActiveChatGuard, sanitize_provider_error,
     CanvasSessionSummary, DeleteSessionResult,
 };
 pub use model_config::{resolve_text_model, AssistantModelStatus, ResolvedTextModel};
@@ -62,6 +66,11 @@ pub struct AgentTurnReply {
 #[derive(Clone)]
 pub struct AgentRuntime {
     pub(crate) ops: WorkspaceOps,
+    pub ui_sessions: Arc<ui_sessions::UiSessions>,
+    pub desktop: bool,
+    runtime_generation:Arc<std::sync::atomic::AtomicU64>,
+    pub restored:Arc<tokio::sync::OnceCell<()>>,
+    pub watches:Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     streams: Arc<RwLock<HashMap<String, broadcast::Sender<AgentStreamEvent>>>>,
     pub(crate) active_chats: Arc<RwLock<Vec<compat_chat::ActiveChatHandle>>>,
 }
@@ -71,8 +80,26 @@ impl AgentRuntime {
         Self {
             ops,
             streams: Arc::new(RwLock::new(HashMap::new())),
+            ui_sessions: Arc::default(),
+            desktop: false,
+            runtime_generation:Arc::new(1.into()),
+            restored:Arc::default(),
+            watches:Arc::default(),
             active_chats: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    pub fn runtime_generation(&self)->u64{
+        self.runtime_generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub async fn restart_host(&self)->Result<u64,AppError>{
+        let mut handles=self.active_chats.write().await;
+        handles.retain(|v|v.cancel_tx.receiver_count()>0);
+        if !handles.is_empty(){return Err(AppError::conflict("助手正在执行轮次，请先停止或等待完成"))}
+        beeftv_core::model_config::load(self.ops.db().data_dir())?;
+        self.streams.write().await.clear();
+        Ok(self.runtime_generation.fetch_add(1,std::sync::atomic::Ordering::AcqRel)+1)
     }
 
     pub async fn create_session(

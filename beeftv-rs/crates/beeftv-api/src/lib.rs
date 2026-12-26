@@ -3,7 +3,11 @@
 //! 所有接口挂载在 `/api` 前缀下，响应统一遵循 `{ code, data, msg, reason, details }` 信封。
 
 pub mod access;
+mod assistant_access;
 mod routes_agent;
+mod routes_assistant;
+mod routes_assistant_skills;
+mod routes_operations;
 mod routes_assets;
 mod routes_creation;
 mod routes_ai_relay;
@@ -320,6 +324,7 @@ fn build_cors_layer() -> CorsLayer {
             header::HeaderName::from_static("x-canvas-upstream-headers"),
             header::HeaderName::from_static("x-idempotency-key"),
             header::HeaderName::from_static("x-beeftv-session"),
+            header::HeaderName::from_static("x-beeftv-ui-session"),
             header::HeaderName::from_static("x-dxtv-account"),
             header::HeaderName::from_static("x-dxtv-personal-account"),
         ])
@@ -360,6 +365,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes_connection::routes())
         .merge(routes_pricing::routes())
         .merge(routes_agent::routes())
+        .merge(routes_assistant::routes())
+        .merge(routes_assistant_skills::routes())
+        .merge(routes_operations::routes())
         .merge(routes_workspace::routes())
         .merge(routes_canvas_compat::routes())
         .merge(routes_canvas_workflows::routes())

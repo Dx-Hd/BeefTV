@@ -163,6 +163,7 @@ export type AssistantScriptRunResult = {
 
 export type AssistantScriptProposal = {
     proposalId: string;
+    canReject?: boolean;
     turnId: string;
     canvasId: string;
     sessionId?: string;
@@ -186,6 +187,19 @@ export type AssistantScriptProposal = {
 // 与服务端技能脚本最大超时一致，另留出排队和结果回传时间。
 const SKILL_SCRIPT_MAX_TIMEOUT_SEC = 1800;
 const SKILL_SCRIPT_CONFIRM_TIMEOUT_MS = (SKILL_SCRIPT_MAX_TIMEOUT_SEC + 30) * 1000;
+
+export async function rejectAssistantScriptProposal(canvasId: string, turnId: string, proposalId: string) {
+    if (teamAssistantSession(canvasId)) throw new Error("团队助手暂不支持技能脚本。");
+    const receipt = await http.post<{ proposal: AssistantScriptProposal }>(
+        `/assistant/turns/${encodeURIComponent(turnId)}/script-proposals/${encodeURIComponent(proposalId)}/reject`,
+        { canvasId },
+        await uiSessionConfig(),
+    );
+    if (receipt.proposal?.proposalId !== proposalId || receipt.proposal.status !== "skipped") {
+        throw new Error("没有收到对应的拒绝回执，请重新读取对话。");
+    }
+    return receipt;
+}
 
 export async function confirmAssistantScriptProposal(
     canvasId: string,
@@ -216,7 +230,7 @@ export async function confirmAssistantProduction(canvasId: string, turnId: strin
 
 export async function listGenerationOrders(canvasId: string) {
     if (teamAssistantSession(canvasId)) throw new Error("团队助手暂不支持生成单。");
-    return http.get<{ orders: GenerationOrder[] }>(`/assistant/generation-orders?canvasId=${encodeURIComponent(canvasId)}`, await uiSessionConfig());
+    return readAssistant<{ orders: GenerationOrder[] }>(`/assistant/generation-orders?canvasId=${encodeURIComponent(canvasId)}`);
 }
 
 export async function approveGenerationOrder(proposalId: string) {
@@ -328,6 +342,12 @@ let uiSessionGeneration = 0;
  */
 export function agentAssistantFailureText(reason: string | undefined, fallback = "创作助手暂时不可用，请稍后再试") {
     switch (reason) {
+        case "assistant_video_unsupported":
+            return "当前助手模型协议不支持视频，请选择支持视频的模型或移除视频。";
+        case "assistant_audio_unsupported":
+            return "当前助手模型协议不支持音频，请选择支持音频的模型或移除音频。";
+        case "model_protocol_unsupported":
+            return "当前文本协议不支持助手工具，请更换模型。";
         case "skill_instruction_too_large":
             return "所选技能正文过大，请减少所选技能或将部分内容移到参考文件后重试。";
         case "body_too_large":
@@ -380,6 +400,18 @@ export async function getAgentHostStatus(): Promise<AgentHostStatus> {
 }
 
 /** UI 会话头由页面内存里的凭据提供；助手的每条路由都走同一套认证。 */
+// A restarted host discards in-memory grants. Only retry a read rejected by that guard.
+async function readAssistant<T>(path: string): Promise<T> {
+    const token = await ensureAgentUiSession();
+    try {
+        return await http.get<T>(path, { headers: { "X-Beeftv-Ui-Session": token } });
+    } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 403 || error.reason !== "assistant_ui_session_expired") throw error;
+        if (uiSession?.token === token) resetAgentUiSession();
+        return http.get<T>(path, await uiSessionConfig());
+    }
+}
+
 async function uiSessionConfig() {
     const token = await ensureAgentUiSession();
     return { headers: { "X-Beeftv-Ui-Session": token } };
@@ -395,7 +427,7 @@ export async function restartAgentHost(): Promise<void> {
 export async function listAssistantSessions(canvasId: string): Promise<AssistantSessionList> {
     const team = teamAssistantSession(canvasId);
     if (team) return teamAssistantSessions(team);
-    return http.get<AssistantSessionList>(`/assistant/sessions?canvasId=${encodeURIComponent(canvasId)}`, await uiSessionConfig());
+    return readAssistant<AssistantSessionList>(`/assistant/sessions?canvasId=${encodeURIComponent(canvasId)}`);
 }
 
 export async function createAssistantSession(canvasId: string): Promise<string | null> {
@@ -436,7 +468,7 @@ export async function getAssistantHistory(canvasId: string, sessionId?: string):
     }
     const query = new URLSearchParams({ canvasId });
     if (sessionId) query.set("sessionId", sessionId);
-    const data = await http.get<AssistantHistory>(`/assistant/history?${query.toString()}`, await uiSessionConfig());
+    const data = await readAssistant<AssistantHistory>(`/assistant/history?${query.toString()}`);
     if (!data || !Array.isArray(data.turns)) throw new Error("没能读取对话，请重试");
     return { sessionId: data.sessionId || sessionId || "", active: data.active, plan: data.plan ?? null, turns: data.turns.map((turn) => ({
         ...turn,

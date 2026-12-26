@@ -17,7 +17,6 @@ import {
     AgentChatNotAdmittedError,
     AgentStreamDetachedError,
     cancelAgentChat,
-    confirmAssistantScriptProposal,
     createAssistantSession,
     deleteAssistantSession,
     getAgentHostStatus,
@@ -29,7 +28,6 @@ import {
     undoAssistantTurn,
     type AgentChatReference,
     type AssistantAttachment,
-    type AssistantScriptProposal,
     type AssistantSkillSelection,
     type AssistantPermissionMode,
     type AgentHostStatus,
@@ -40,8 +38,9 @@ import {
     type AssistantUndoFailure,
 } from "@/services/api/agent-assistant";
 import { assistantChangedNodeIds, assistantLifecycleText } from "./canvas-assistant-copy";
+import { useAssistantProposals } from "./use-assistant-proposals";
 import { waitForAssistant } from "./assistant-readiness";
-import { findRecoveredAssistantTurn, isAssistantRequestAborted, readStoredAssistantProposals, type PendingAssistantRecovery } from "./canvas-assistant-recovery";
+import { findRecoveredAssistantTurn, isAssistantRequestAborted, type PendingAssistantRecovery } from "./canvas-assistant-recovery";
 import { recordAssistantInterruption } from "@/services/diagnostics/assistant-diagnostics";
 import { recordDiagnosticEvent } from "@/services/diagnostics/client-diagnostics";
 import { decideTeamAssistantQuote, matchesTeamAssistantQuote, teamAssistantSession, type TeamAssistantQuote } from "@/services/api/team-assistant";
@@ -57,13 +56,7 @@ export const ASSISTANT_DOCK_MIN_SHELL_WIDTH = 1050;
 const OPEN_STORAGE_KEY = "canvas:assistant-open";
 const WIDTH_STORAGE_KEY = "canvas:assistant-width";
 const PERMISSION_STORAGE_KEY = "canvas:assistant-permission";
-const PROPOSAL_STORAGE_KEY = "canvas:assistant-proposals";
-const PROPOSAL_MEMORY = 200;
-
-/** 已决定过的提议只记一个键：同意用 proposalId，谢绝加后缀，两种结果不会互相冒充。 */
-export function dismissedProposalKey(proposalId: string) {
-    return `${proposalId}:skipped`;
-}
+export { dismissedProposalKey } from "./use-assistant-proposals";
 
 export type CanvasRightPanel = "assistant" | "versions" | null;
 
@@ -195,8 +188,6 @@ type Options = {
     onCanvasChanged?: (canvasId: string, changedNodeIds: string[]) => void;
 };
 
-const readStoredProposals = () => readStoredAssistantProposals((key) => scopedLocalStorage.getItem(key), PROPOSAL_STORAGE_KEY);
-
 /**
  * 画布内助手的全部状态。
  *
@@ -210,7 +201,6 @@ export function useCanvasAssistant({ canvasId, onCanvasChanged, enabled: enabled
     const [width, setWidthState] = useState(() => clampAssistantWidth(Number(scopedLocalStorage.getItem(WIDTH_STORAGE_KEY)) || ASSISTANT_DEFAULT_WIDTH));
     const [status, setStatus] = useState<AgentHostStatus | null>(null);
     const [statusBusy, setStatusBusy] = useState(false);
-    const [handledProposals, setHandledProposals] = useState<Set<string>>(readStoredProposals);
     const [, forceRender] = useState(0);
 
     const [preferredPermissionMode, setPreferredPermissionMode] = useState(() => assistantPermissionMode(scopedLocalStorage.getItem(PERMISSION_STORAGE_KEY)));
@@ -853,63 +843,7 @@ export function useCanvasAssistant({ canvasId, onCanvasChanged, enabled: enabled
         }
     }, [enabled]);
 
-    const [runningScriptProposalIds, setRunningScriptProposalIds] = useState<ReadonlySet<string>>(() => new Set());
-    const [scriptProposalFeedback, setScriptProposalFeedback] = useState<Record<string, string>>({});
-
-    const rememberProposal = useCallback((key: string) => {
-        setHandledProposals((current) => {
-            if (current.has(key)) return current;
-            const next = new Set(current);
-            next.add(key);
-            const kept = [...next].slice(-PROPOSAL_MEMORY);
-            scopedLocalStorage.setItem(PROPOSAL_STORAGE_KEY, JSON.stringify(kept));
-            return new Set(kept);
-        });
-    }, []);
-    const markProposalHandled = useCallback((proposalId: string) => rememberProposal(proposalId), [rememberProposal]);
-    const markProposalDismissed = useCallback((proposalId: string) => rememberProposal(dismissedProposalKey(proposalId)), [rememberProposal]);
-
-    const runScriptProposal = useCallback(async (proposal: AssistantScriptProposal, turnId: string, alwaysAllowSession = false) => {
-        if (!enabled) return;
-        const targetCanvas = activeCanvasRef.current;
-        setRunningScriptProposalIds((prev) => {
-            const next = new Set(prev);
-            next.add(proposal.proposalId);
-            return next;
-        });
-        setScriptProposalFeedback((prev) => {
-            if (!prev[proposal.proposalId]) return prev;
-            const next = { ...prev };
-            delete next[proposal.proposalId];
-            return next;
-        });
-        try {
-            const res = await confirmAssistantScriptProposal(targetCanvas, turnId, proposal.proposalId, alwaysAllowSession);
-            rememberProposal(proposal.proposalId);
-            const current = runFor(targetCanvas);
-            current.turns = current.turns.map((turn) =>
-                turn.turnId === turnId
-                    ? {
-                          ...turn,
-                          scriptProposals: (turn.scriptProposals || []).map((item) =>
-                              item.proposalId === proposal.proposalId ? res.proposal : item,
-                          ),
-                      }
-                    : turn,
-            );
-            rerenderIfActive(targetCanvas);
-            await loadHistory(targetCanvas, current.sessionId ?? undefined);
-        } catch (error) {
-            const msg = error instanceof Error ? error.message : "脚本运行失败，请稍后重试。";
-            setScriptProposalFeedback((prev) => ({ ...prev, [proposal.proposalId]: msg }));
-        } finally {
-            setRunningScriptProposalIds((prev) => {
-                const next = new Set(prev);
-                next.delete(proposal.proposalId);
-                return next;
-            });
-        }
-    }, [enabled, loadHistory, rememberProposal, rerenderIfActive, runFor]);
+    const proposals = useAssistantProposals({ enabled, activeCanvasRef, runFor, rerenderIfActive, loadHistory });
 
     const run = runFor(canvasId);
 
@@ -954,12 +888,7 @@ export function useCanvasAssistant({ canvasId, onCanvasChanged, enabled: enabled
         error: run.error,
         canRetry: Boolean(run.lastSent) && !run.dispatched,
         turnStatus: run.turnStatus,
-        handledProposals,
-        markProposalHandled,
-        markProposalDismissed,
-        runScriptProposal,
-        runningScriptProposalIds,
-        scriptProposalFeedback,
+        ...proposals,
         send,
         stop,
         retryLast,

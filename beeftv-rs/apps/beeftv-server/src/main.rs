@@ -91,6 +91,9 @@ async fn main() -> Result<()> {
 
     let security = SecurityConfig::from_env();
     let require_auth = security.require_auth;
+    if !require_auth {
+        beeftv_ops::ensure_owner_token(db.data_dir())?;
+    }
     let registration_enabled = security.registration_enabled;
     let workspace_id = workspace.id.clone();
     let api_router = build_router(AppState {
@@ -129,7 +132,7 @@ async fn main() -> Result<()> {
         "beeftv-server ready — open url in browser"
     );
 
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal(worker))
         .await?;
     Ok(())

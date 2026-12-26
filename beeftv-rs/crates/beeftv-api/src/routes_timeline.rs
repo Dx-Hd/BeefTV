@@ -163,7 +163,7 @@ async fn bind_speech(s: &AppState, input: &mut Value) -> std::result::Result<(),
     Ok(())
 }
 
-async fn render(State(s): State<AppState>, Json(body): Json<Value>) -> ApiResult<TaskView> {
+pub(crate) async fn render(State(s): State<AppState>, Json(body): Json<Value>) -> ApiResult<TaskView> {
     let scope = field(&body, "projectId")?;
     let input = render_input(&body, &scope)?;
     let task = CreateTaskInput {

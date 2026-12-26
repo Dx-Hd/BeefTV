@@ -39,14 +39,7 @@ fn extract_skill_ids(skills: &[Value]) -> Vec<String> {
     ids
 }
 
-pub async fn build_rich_system_prompt(
-    ops: &WorkspaceOps,
-    canvas_ctx: Option<&CanvasSummaryView>,
-    raw_canvas_doc: Option<&Value>,
-    selected_node_ids: &[String],
-    skills: &[Value],
-    permission_mode: Option<&str>,
-) -> String {
+pub fn canvas_context(canvas_ctx:Option<&CanvasSummaryView>,raw_canvas_doc:Option<&Value>,selected_node_ids:&[String])->String{
     let mut sys = String::from(
         "你是 BeefTV 影视与短剧创作助手，擅长分镜拆解、剧本润色、画面提示词与画布创作指导。请用简洁清晰的中文回答。",
     );
@@ -136,7 +129,18 @@ pub async fn build_rich_system_prompt(
             sys.push_str(&format!("\n当前选中节点 ID：{}", selected_node_ids.join(", ")));
         }
     }
+    sys
+}
 
+pub async fn build_rich_system_prompt(
+    ops: &WorkspaceOps,
+    canvas_ctx: Option<&CanvasSummaryView>,
+    raw_canvas_doc: Option<&Value>,
+    selected_node_ids: &[String],
+    skills: &[Value],
+    permission_mode: Option<&str>,
+) -> String {
+    let mut sys=canvas_context(canvas_ctx,raw_canvas_doc,selected_node_ids);
     let skill_ids = extract_skill_ids(skills);
     if !skill_ids.is_empty()
         && let Ok(all_skills) = repo::list_skills(ops.db().pool(), ops.workspace_id()).await

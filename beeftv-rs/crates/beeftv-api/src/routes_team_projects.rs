@@ -1,7 +1,6 @@
 //! 团队画布的项目、角色和文档接口。画布与项目的关联在数据库事务中再次核对。
 mod packages;
-mod unique;
-pub(crate) use unique::validate_json_keys;
+pub(crate) use beeftv_providers::client::validate_json_keys;
 
 use crate::{ApiError, ApiResult, AppState, ok, routes_team_workspace::team_scope};
 use axum::{

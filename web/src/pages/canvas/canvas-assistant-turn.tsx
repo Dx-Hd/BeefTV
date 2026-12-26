@@ -32,7 +32,7 @@ type Props = {
     onLocate: (nodeIds: string[]) => void;
     onUndo?: (turnId: string) => void;
     onRunProposal: (proposal: AssistantGenerationProposal, turnId: string) => void;
-    onRunScriptProposal?: (proposal: AssistantScriptProposal, turnId: string, alwaysAllowSession: boolean) => void;
+    onRunScriptProposal?: (proposal: AssistantScriptProposal, turnId: string, decision: boolean | "reject") => void;
     runningScriptProposalIds?: ReadonlySet<string>;
     scriptProposalFeedback?: Record<string, string>;
     onDismissProposal: (proposalId: string) => void;
@@ -288,7 +288,7 @@ function CanvasAssistantTurnContent({ turn, canvasId, sessionId, team, status, h
 
             {(turn.scriptProposals || []).map((proposal) => {
                 const running = Boolean(runningScriptProposalIds?.has(proposal.proposalId)) || proposal.status === "running";
-                const finished = proposal.status === "completed" || proposal.status === "failed" || proposal.status === "cancelled" || Boolean(proposal.result);
+                const finished = proposal.status !== "skipped" && (proposal.status === "completed" || proposal.status === "failed" || proposal.status === "cancelled" || Boolean(proposal.result));
                 const skipped = handledProposals.has(dismissedProposalKey(proposal.proposalId)) || proposal.status === "skipped";
                 const awaitingConfirmation = !finished && !running && !skipped && !undone && !turn.proposalsInvalidated;
                 const lines = assistantScriptProposalLines(proposal, awaitingConfirmation);
@@ -341,7 +341,9 @@ function CanvasAssistantTurnContent({ turn, canvasId, sessionId, team, status, h
                                 <Button size="small" disabled={generationDisabled || running} onClick={() => onRunScriptProposal?.(proposal, turn.turnId, true)}>
                                     本对话始终允许
                                 </Button>
-                                <Button size="small" disabled={running} onClick={() => onDismissProposal(proposal.proposalId)}>
+                                <Button size="small" disabled={running} onClick={() => proposal.canReject
+                                    ? onRunScriptProposal?.(proposal, turn.turnId, "reject")
+                                    : onDismissProposal(proposal.proposalId)}>
                                     先不用
                                 </Button>
                             </div>

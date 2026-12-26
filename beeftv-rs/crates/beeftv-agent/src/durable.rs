@@ -3,6 +3,10 @@ use super::*;
 use beeftv_providers::client::{ChatCompletionResponse, ChatToolCall};
 
 pub trait TurnHost: Send {
+    // Let a host atomically seal the active request, or include a concurrent supplement.
+    fn accept_reply(&mut self) -> impl Future<Output = Result<bool, AppError>> + Send {
+        std::future::ready(Ok(true))
+    }
     fn request(
         &mut self,
         step: usize,
@@ -30,7 +34,10 @@ pub async fn run_turn(
             return Ok(TurnOutcome::Waiting);
         };
         if response.tool_calls.is_empty() {
-            return Ok(TurnOutcome::Done(response.content, step + 1));
+            if host.accept_reply().await? {
+                return Ok(TurnOutcome::Done(response.content, step + 1));
+            }
+            continue;
         }
         let calls: Vec<_> = response
             .tool_calls

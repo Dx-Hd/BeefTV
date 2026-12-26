@@ -119,6 +119,13 @@ Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并
 
 `canvas_workflow_runs.state_json` 保存步骤对应的任务、候选资源、原始输出序号和用户选择。新生成任务与步骤回执在同一事务登记。执行器按原状态及版本条件推进，重启后继续等待原任务或人工选择。终止和并发选择不能覆盖已确认的结果。
 
+### Rust 助手与操作台账
+
+- `agent_sessions` 和 `agent_messages` 保留递增消息游标。`rs_assistant_turns` 以工作区、画布和请求号防重，用户消息与轮次同事务登记，最终结果与回复同事务保存。`rs_assistant_context` 记录计划及上下文代次，`rs_assistant_native_sources` 保存历史素材授权指纹。临时界面凭据不入库。
+- `rs_assistant_continuations` 记录来源轮次、生成单、提交清单、真实任务和续作轮次。启动时恢复等待项。已发送但未完成的对话保留中断状态，避免重启后重复调用模型。
+- `operation_clients` 保存外部身份和凭据摘要，`operation_receipts` 按操作和请求摘要防重，`operation_canvas_writes` 供精确撤销，`operation_generation_orders` 记录用户确认的画布版本、模型配置版本、目标及原任务。审批和任务创建使用事务，后续批次还需核对已授权的续作记录。
+- `skill_versions`、`skill_files`、`user_skill_states` 对应版本、文件清单和个人持有状态。技能包保存在数据目录的 `skill-packages` 下。画布技能上下文由 `assistant_skill_contexts` 和 `assistant_skill_context_mutations` 管理。`rs_assistant_skill_bindings` 固定轮次版本，`rs_assistant_script_proposals` 和 `rs_assistant_script_permissions` 保存提案、执行回执和明确授权，标准输入加密保存。`rs_skill_publish_plans` 仅保存待确认的投稿预览。
+
 ### 本地模型配置加密
 
 `local-model-config.json` 和它的 `.bak` 使用 `schemaVersion: 2` 外层封装，`encryptedConfig` 为 AES-GCM 密文。解密后仍使用原有 provider state、revision 与助手默认授权记录；保存冲突校验保持不变。API Key、Secret Key 和自定义 Header 值不以明文保存在这些文件或持久任务输入中。明文旧配置可以读取，在下一次成功保存时连同备份迁移。

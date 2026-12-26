@@ -13,6 +13,7 @@ use std::path::Path;
 #[derive(Clone)]
 pub struct ResolvedTextModel {
     pub model: String,
+    pub protocol: &'static str,
     pub channel_id: String,
     pub channel_name: String,
     pub base_url: String,
@@ -140,14 +141,12 @@ fn channel_first_text_model(ch: &Value) -> Option<String> {
             (cap == Some("text")).then(|| model.to_string())
         });
     }
-    ch.get("models")
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .filter_map(|m| m.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .next()
-                .map(ToOwned::to_owned)
-        })
+    ch.get("models").and_then(Value::as_array).and_then(|arr| {
+        arr.iter()
+            .filter_map(|m| m.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .next()
+            .map(ToOwned::to_owned)
+    })
 }
 
 fn decrypt_api_key(
@@ -164,14 +163,43 @@ fn decrypt_api_key(
     Ok(str_field(obj, "apiKey").unwrap_or("").to_string())
 }
 
+fn protocol(
+    profile: Option<&Value>,
+    fallback: Option<&str>,
+) -> Result<&'static str, ModelResolveError> {
+    if let Some(p) = profile
+        && (p["enabled"] == false
+            || p["available"] == false
+            || p["capability"]
+                .as_str()
+                .is_some_and(|kind| !kind.is_empty() && kind != "text"))
+    {
+        return Err(ModelResolveError::NotConfigured(
+            "此模型没有可用的文本能力".into(),
+        ));
+    }
+    let configured = profile
+        .and_then(|p| p["protocol"].as_str())
+        .filter(|p| !p.is_empty())
+        .or(fallback)
+        .unwrap_or("chat-completion");
+    match configured.trim().to_ascii_lowercase().as_str() {
+        "chat-completion" | "openai" | "openai-chat" | "openai-compatible" | "chat-completions" => {
+            Ok("chat-completion")
+        }
+        "openai-response" | "responses" => Ok("openai-response"),
+        "claude-api" | "anthropic" | "claude" => Ok("claude-api"),
+        _ => Err(ModelResolveError::NotConfigured(
+            "此文本协议不支持助手工具，请重新选择模型".into(),
+        )),
+    }
+}
+
 fn resolve_from_config_value(
     data_dir: &Path,
     root: &Value,
 ) -> Result<ResolvedTextModel, ModelResolveError> {
-    let cfg = root
-        .get("config")
-        .filter(|v| v.is_object())
-        .unwrap_or(root);
+    let cfg = root.get("config").filter(|v| v.is_object()).unwrap_or(root);
     let Some(cfg_obj) = cfg.as_object() else {
         return Err(ModelResolveError::NotConfigured(
             "未配置文本模型，请先在模型设置中配置文本渠道与模型".to_string(),
@@ -186,6 +214,35 @@ fn resolve_from_config_value(
         .unwrap_or("");
 
     let (explicit_channel_id, clean_model) = split_channel_and_model(raw_model_key);
+    if explicit_channel_id.as_deref() == Some("beeftv")
+        || (explicit_channel_id.is_none()
+            && active_channel_id == Some("beeftv")
+            && !clean_model.is_empty())
+    {
+        let (key, catalog) = beeftv_core::connection::authorized_catalog(data_dir)
+            .map_err(|e| ModelResolveError::CredentialError(e.public_message().into()))?
+            .ok_or_else(|| {
+                ModelResolveError::CredentialError("请连接个人官方算力并刷新模型目录".into())
+            })?;
+        let profile = catalog["models"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|p| p["id"] == clean_model && p["capability"] == "text")
+            })
+            .ok_or_else(|| {
+                ModelResolveError::NotConfigured("所选助手模型不在当前个人连接的文本目录".into())
+            })?;
+        return Ok(ResolvedTextModel {
+            protocol: protocol(Some(profile), None)?,
+            model: clean_model,
+            channel_id: "beeftv".into(),
+            channel_name: "BeefTV 官方算力".into(),
+            base_url: format!("{}/v1", key.base_url.trim_end_matches('/')),
+            api_key: key.api_key,
+        });
+    }
 
     let channels = cfg_obj
         .get("channels")
@@ -267,8 +324,19 @@ fn resolve_from_config_value(
             .or_else(|| str_field(ch_obj, "name"))
             .unwrap_or(&channel_id)
             .to_string();
+        if channel_id == "beeftv" || str_field(ch_obj, "credentialRef") == Some("beeftv") {
+            return Err(ModelResolveError::NotConfigured(
+                "请选择官方连接中已授权的助手模型".into(),
+            ));
+        }
+        let profile = ch_obj
+            .get("modelProfiles")
+            .and_then(Value::as_array)
+            .and_then(|items| items.iter().find(|p| p["model"] == model));
+        let protocol = protocol(profile, str_field(ch_obj, "apiFormat"))?;
         let api_key = decrypt_api_key(data_dir, ch_obj)?;
         return Ok(ResolvedTextModel {
+            protocol,
             model,
             channel_id,
             channel_name,
@@ -282,8 +350,12 @@ fn resolve_from_config_value(
         && let Some(base_url) = str_field(cfg_obj, "baseUrl")
     {
         let api_key = decrypt_api_key(data_dir, cfg_obj)?;
-        if !api_key.is_empty() || base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") {
+        if !api_key.is_empty()
+            || base_url.starts_with("http://127.0.0.1")
+            || base_url.starts_with("http://localhost")
+        {
             return Ok(ResolvedTextModel {
+                protocol: protocol(None, str_field(cfg_obj, "apiFormat"))?,
                 model: clean_model,
                 channel_id: "default".to_string(),
                 channel_name: "默认渠道".to_string(),

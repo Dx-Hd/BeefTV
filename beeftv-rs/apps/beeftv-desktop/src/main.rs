@@ -86,7 +86,9 @@ async fn main() -> Result<()> {
         4,
     );
     let ops = WorkspaceOps::new(db.clone(), workspace.id.clone(), Some(worker.clone()));
-    let agent = AgentRuntime::new(ops);
+    beeftv_ops::ensure_owner_token(db.data_dir())?;
+    let mut agent = AgentRuntime::new(ops);
+    agent.desktop = true;
 
     let workspace_id = workspace.id.clone();
     let api_router = build_router(AppState {
@@ -143,7 +145,7 @@ async fn main() -> Result<()> {
         try_open_browser(&url);
     }
 
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal(worker))
         .await?;
     Ok(())

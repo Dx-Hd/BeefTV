@@ -1,21 +1,22 @@
+#[path = "support/assistant.rs"]
+mod assistant;
 use axum::{
     body::Body,
-    http::{header, Method, Request, StatusCode},
+    http::{Method, Request, StatusCode, header},
     response::Response,
 };
 use beeftv_agent::AgentRuntime;
 use beeftv_api::{
-    build_router,
+    AppState, build_router,
     security::{RateLimiter, SecurityConfig},
-    AppState,
 };
-use beeftv_db::{repo, Database, DbConfig};
+use beeftv_db::{Database, DbConfig, repo};
 use beeftv_media::storage::LocalResourceStore;
 use beeftv_ops::WorkspaceOps;
 use beeftv_providers::plugin_runtime::PluginRegistry;
 use beeftv_tasks::{text_replay::TextReplayHub, worker::spawn_task_worker};
 use chrono::{DateTime, Utc};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -66,6 +67,7 @@ impl TestHarness {
             rate_limiter: RateLimiter::new(),
         });
 
+        let app = assistant::authenticated(app, &dir, None).await;
         Self {
             app,
             db,
@@ -73,6 +75,21 @@ impl TestHarness {
             dir,
             worker,
         }
+    }
+
+    async fn canvas(&self) -> String {
+        repo::create_canvas_project(
+            self.db.pool(),
+            &self.workspace_id,
+            None,
+            "助手测试".to_owned(),
+            json!({"nodes":[],"connections":[]}).to_string(),
+            String::new(),
+            String::new(),
+        )
+        .await
+        .unwrap()
+        .id
     }
 
     fn cleanup(self) {
@@ -126,8 +143,8 @@ async fn ui_session_status_sessions_lifecycle_and_aux_endpoints() {
     let expires_at = DateTime::parse_from_rfc3339(ui_json["data"]["expiresAt"].as_str().unwrap())
         .unwrap()
         .with_timezone(&Utc);
-    let ttl_hours = (expires_at - Utc::now()).num_hours();
-    assert!((23..=24).contains(&ttl_hours));
+    let ttl = (expires_at - Utc::now()).num_seconds();
+    assert!((1780..=1800).contains(&ttl));
 
     // 2. GET /api/assistant/status (未配置 model-config.json)
     let st_resp = h
@@ -143,7 +160,8 @@ async fn ui_session_status_sessions_lifecycle_and_aux_endpoints() {
         .unwrap();
     assert_eq!(st_resp.status(), StatusCode::OK);
     let st_json = read_json(st_resp).await;
-    assert_eq!(st_json["data"]["available"], true);
+    assert_eq!(st_json["data"]["available"], false);
+    assert_eq!(st_json["data"]["reason"], "model_not_configured");
     assert_eq!(st_json["data"]["runtime"], "rust-durable");
     assert!(st_json["data"].as_object().unwrap().contains_key("hostUrl"));
     assert!(st_json["data"].get("model").is_none());
@@ -165,7 +183,8 @@ async fn ui_session_status_sessions_lifecycle_and_aux_endpoints() {
     assert_eq!(read_json(restart_resp).await["data"]["restarted"], true);
 
     // 4. 空画布读取 history 绝不 404，返回空结构
-    let canvas_id = "canvas-compat-1";
+    let canvas = h.canvas().await;
+    let canvas_id = canvas.as_str();
     let empty_hist_resp = h
         .app
         .clone()
@@ -274,7 +293,13 @@ async fn ui_session_status_sessions_lifecycle_and_aux_endpoints() {
     )
     .await;
     assert_eq!(list_with_canvas["data"]["currentSessionId"], s2_id);
-    assert_eq!(list_with_canvas["data"]["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        list_with_canvas["data"]["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     // 7. POST /api/assistant/sessions/activate 切换回 s1
     let act = read_json(
@@ -318,7 +343,9 @@ async fn ui_session_status_sessions_lifecycle_and_aux_endpoints() {
             .oneshot(
                 Request::builder()
                     .method(Method::DELETE)
-                    .uri(format!("/api/assistant/sessions/{s1_id}?canvasId={canvas_id}"))
+                    .uri(format!(
+                        "/api/assistant/sessions/{s1_id}?canvasId={canvas_id}"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -337,7 +364,9 @@ async fn ui_session_status_sessions_lifecycle_and_aux_endpoints() {
             .oneshot(
                 Request::builder()
                     .method(Method::DELETE)
-                    .uri(format!("/api/assistant/sessions/{s2_id}?canvasId={canvas_id}"))
+                    .uri(format!(
+                        "/api/assistant/sessions/{s2_id}?canvasId={canvas_id}"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -374,14 +403,17 @@ async fn ui_session_status_sessions_lifecycle_and_aux_endpoints() {
                     .method(Method::POST)
                     .uri("/api/assistant/steer")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(json!({ "canvasId": canvas_id, "message": "补充说明" }).to_string()))
+                    .body(Body::from(
+                        json!({ "canvasId": canvas_id, "message": "补充说明" }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap(),
     )
     .await;
-    assert_eq!(steer["data"]["accepted"], true);
+    assert_eq!(steer["code"], 400);
+    assert!(steer["data"].is_null());
 
     let cont = read_json(
         h.app
@@ -405,21 +437,25 @@ async fn ui_session_status_sessions_lifecycle_and_aux_endpoints() {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/assistant/continuations/cancel")
-                    .body(Body::empty())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"canvasId":canvas_id}).to_string()))
                     .unwrap(),
             )
             .await
             .unwrap(),
     )
     .await;
-    assert_eq!(cont_cancel["data"]["cancelled"], true);
+    assert_eq!(cont_cancel["code"], 400);
+    assert!(cont_cancel["data"].is_null());
 
     let orders = read_json(
         h.app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/assistant/generation-orders?canvasId={canvas_id}"))
+                    .uri(format!(
+                        "/api/assistant/generation-orders?canvasId={canvas_id}"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -701,7 +737,9 @@ async fn chat_ndjson_handles_unconfigured_streaming_history_and_errors() {
     .await;
     assert_eq!(hist["data"]["sessionId"], auto_session_id);
     let turns = hist["data"]["turns"].as_array().unwrap();
-    assert_eq!(turns.len(), 1);
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["errorReason"], "model_not_configured");
+    let turns = &turns[1..];
     assert_eq!(turns[0]["turnId"], turn_id);
     assert_eq!(turns[0]["userText"], "给开场天台补一段镜头描写");
     assert_eq!(turns[0]["reply"], "第一镜：冷雨落在天台边缘。");
@@ -723,7 +761,8 @@ async fn chat_ndjson_handles_unconfigured_streaming_history_and_errors() {
     )
     .await;
     assert_eq!(sess_list["data"]["currentSessionId"], auto_session_id);
-    assert_eq!(sess_list["data"]["sessions"][0]["turnCount"], 1);
+    // 不可用模型的轮次也有持久回执，列表和详情必须一致。
+    assert_eq!(sess_list["data"]["sessions"][0]["turnCount"], 2);
 
     // Case C: 上游 401 报错安全脱敏，绝不泄露密钥
     let bad_cfg = json!({
@@ -818,6 +857,8 @@ async fn cancel_active_chat_stops_inflight_stream() {
     )
     .unwrap();
 
+    let request_canvas = h.canvas().await;
+    let cancel_canvas = request_canvas.clone();
     let app_chat = h.app.clone();
     let chat_task = tokio::spawn(async move {
         let resp = app_chat
@@ -828,7 +869,7 @@ async fn cancel_active_chat_stops_inflight_stream() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({
-                            "canvasId": "canvas-cancel-1",
+                            "canvasId": request_canvas,
                             "requestId": "req-cancel-1",
                             "message": "长耗时任务"
                         })
@@ -841,7 +882,9 @@ async fn cancel_active_chat_stops_inflight_stream() {
         read_ndjson_lines(resp).await
     });
 
-    started.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(15), started.notified())
+        .await
+        .expect("model request not received");
 
     let cancel_resp = read_json(
         h.app
@@ -853,7 +896,7 @@ async fn cancel_active_chat_stops_inflight_stream() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({
-                            "canvasId": "canvas-cancel-1",
+                            "canvasId": cancel_canvas,
                             "requestId": "req-cancel-1"
                         })
                         .to_string(),

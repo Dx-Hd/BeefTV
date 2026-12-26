@@ -86,7 +86,7 @@ impl Account {
 
     fn check_binding(&self, req: &Request, team: bool) -> Result<(), AppError> {
         let h = req.headers();
-        let explicit = security::explicit_session(h, req.uri().path() != "/ai/custom").is_some();
+        let explicit = security::explicit_session(h, site_bearer(req)).is_some();
         let mut bound = false;
         for name in ["x-dxtv-personal-account", "x-dxtv-account"] {
             for value in h.get_all(name) {
@@ -187,12 +187,29 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct WorkspaceGateway(Arc<Inner>);
 
+fn workspace_router(routes: Router<AppState>, s: AppState) -> Router {
+    crate::routes_assistant::resume(s.clone());
+    routes
+        .layer(axum::middleware::from_fn_with_state(
+            s.clone(),
+            crate::assistant_access::guard,
+        ))
+        .with_state(s)
+}
+
+fn site_bearer(req: &Request) -> bool {
+    let path = req.uri().path();
+    path != "/ai/custom"
+        && !((at(path, "/ops") || at(path, "/assistant"))
+            && req.headers().contains_key("x-beeftv-client"))
+}
+
 impl WorkspaceGateway {
     pub fn new(root: AppState, routes: Router<AppState>) -> Self {
         if !root.security.require_auth {
             crate::workflow_executor::resume(root.clone());
         }
-        let primary = routes.clone().with_state(root.clone());
+        let primary = workspace_router(routes.clone(), root.clone());
         let gateway = Self(Arc::new(Inner {
             root,
             primary,
@@ -287,7 +304,7 @@ impl WorkspaceGateway {
             ..root.clone()
         };
         crate::workflow_executor::resume(state.clone());
-        let app = self.0.routes.clone().with_state(state);
+        let app = workspace_router(self.0.routes.clone(), state);
         apps.insert(id.to_string(), app.clone());
         Ok(app)
     }
@@ -319,7 +336,7 @@ impl WorkspaceGateway {
             return Ok(self.0.primary.clone());
         }
         // 中转请求的 Authorization 属于模型上游，不能代替本地账号。
-        let account = Account::from_headers(&root.db, req.headers(), path != "/ai/custom").await?;
+        let account = Account::from_headers(&root.db, req.headers(), site_bearer(req)).await?;
         account.check_binding(req, team)?;
         req.extensions_mut().insert(account.clone());
         if team {
@@ -382,7 +399,7 @@ impl WorkspaceGateway {
         if (at(path, "/plugins") && !matches!(*req.method(), Method::GET | Method::HEAD))
             || at(path, "/system")
             || at(path, "/diagnostics")
-            || path == "/assistant/host/restart"
+            || (path == "/assistant/host/restart" && !account.is_admin)
         {
             return if account.is_admin {
                 Ok(self.0.primary.clone())

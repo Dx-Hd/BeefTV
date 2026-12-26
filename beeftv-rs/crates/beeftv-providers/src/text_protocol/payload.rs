@@ -16,7 +16,9 @@ fn media(p: Protocol, kind: &str, url: &str, mime: &str, name: &str) -> InputRes
     if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("data:")) {
         return Err("文本参考素材不可用，请重新选择素材");
     }
-    let data = url.strip_prefix("data:").and_then(|s| s.split_once(";base64,"));
+    let data = url
+        .strip_prefix("data:")
+        .and_then(|s| s.split_once(";base64,"));
     if url.starts_with("data:") && data.is_none() {
         return Err("参考素材数据格式无效");
     }
@@ -50,7 +52,11 @@ fn media(p: Protocol, kind: &str, url: &str, mime: &str, name: &str) -> InputRes
         }
         Chat | Responses if kind == "file" => {
             let mut file = json!({"filename":name});
-            file[if data.is_some() { "file_data" } else { "file_url" }] = json!(url);
+            file[if data.is_some() {
+                "file_data"
+            } else {
+                "file_url"
+            }] = json!(url);
             if p == Chat {
                 json!({"type":"file","file":file})
             } else {
@@ -200,7 +206,10 @@ fn messages(
         && (input["textHistory"].is_array() || !out.iter().any(|msg| msg["role"] == "user"))
     {
         let mut parts = vec![json!({"type":"text","text":prompt})];
-        for (field, key) in [("referenceImages", "image_url"), ("referenceVideos", "video_url")] {
+        for (field, key) in [
+            ("referenceImages", "image_url"),
+            ("referenceVideos", "video_url"),
+        ] {
             for file in array(&input[field]) {
                 let url = [&file["url"], &file["value"], file]
                     .into_iter()
@@ -228,6 +237,34 @@ fn messages(
     if !system.is_empty() && matches!(p, Chat | Responses) {
         out.insert(0, json!({"role":"system","content":system}));
     }
+    if p == Claude && canonical.is_object() {
+        // 同次助手回复中的文字与工具请求共用一条消息，所有工具回执紧跟在同一个用户消息中。
+        let mut combined = Vec::<Value>::with_capacity(out.len());
+        for mut next in out {
+            if let Some(previous) = combined.last_mut()
+                && previous["role"] == next["role"]
+                && matches!(
+                    next.pointer("/content/0/type").and_then(Value::as_str),
+                    Some("tool_use" | "tool_result")
+                )
+            {
+                if previous["content"].is_string() {
+                    previous["content"] = json!([{"type":"text","text":previous["content"]}]);
+                }
+                previous["content"]
+                    .as_array_mut()
+                    .ok_or("历史消息格式无效")?
+                    .append(
+                        next["content"]
+                            .as_array_mut()
+                            .ok_or("历史工具消息格式无效")?,
+                    );
+            } else {
+                combined.push(next)
+            }
+        }
+        out = combined;
+    }
     Ok((system, out))
 }
 
@@ -242,7 +279,11 @@ fn tools(p: Protocol, body: &mut Value, canonical: &Value) -> InputResult<()> {
             return Err("工具定义无效");
         }
         let mut definition = json!({"name":f["name"]});
-        definition[if p == Claude { "input_schema" } else { "parameters" }] = f["parameters"].clone();
+        definition[if p == Claude {
+            "input_schema"
+        } else {
+            "parameters"
+        }] = f["parameters"].clone();
         if f["description"].is_string() {
             definition["description"] = f["description"].clone()
         }

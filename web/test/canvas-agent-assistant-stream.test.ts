@@ -23,8 +23,10 @@ const {
     cancelAgentChat,
     confirmAssistantProposalRunnable,
     confirmAssistantScriptProposal,
+    rejectAssistantScriptProposal,
     steerAgentChat,
     ensureAgentUiSession,
+    listAssistantSessions,
     resetAgentUiSession,
     streamAgentChat,
 } = await import("@/services/api/agent-assistant");
@@ -101,6 +103,30 @@ describe("创作助手回合流边界", () => {
         expect(await confirmAssistantProposalRunnable("old", "gp-old", "canvas")).toBe("已失效，请让助手重新提出生成方案。");
         httpPostSpy.mockResolvedValueOnce({ runnable: true } as never);
         expect(await confirmAssistantProposalRunnable("current", "gp-current", "canvas")).toBeNull();
+    });
+    test("宿主重启后只为失效票据重取一次会话，权限拒绝不重试", async () => {
+        let issued = 0;
+        sessionResponse = () => new Response(JSON.stringify({ data: { token: `ticket-${++issued}`, expiresAt: new Date(Date.now() + 1_800_000).toISOString() } }));
+        await ensureAgentUiSession();
+        httpGetSpy.mockRejectedValueOnce(new ApiError("expired", { status: 403, reason: "assistant_ui_session_expired" }));
+        httpGetSpy.mockResolvedValueOnce({ sessions: [] } as never);
+        expect((await listAssistantSessions("canvas")).sessions).toEqual([]);
+        expect(issued).toBe(2);
+        expect(httpGetSpy).toHaveBeenLastCalledWith("/assistant/sessions?canvasId=canvas", { headers: { "X-Beeftv-Ui-Session": "ticket-2" } });
+        httpGetSpy.mockRejectedValueOnce(new ApiError("forbidden", { status: 403, reason: "forbidden" }));
+        await expect(listAssistantSessions("canvas")).rejects.toThrow("forbidden");
+        expect(issued).toBe(2);
+    });
+
+    test("拒绝只接受当前脚本的跳过回执，失配时保留待确认状态", async () => {
+        sessionResponse = () => new Response(JSON.stringify({ data: { token: "ui-token", expiresAt: new Date(Date.now() + 1_800_000).toISOString() } }));
+        await ensureAgentUiSession();
+        httpPostSpy.mockResolvedValueOnce({ proposal: { proposalId: "sp-1", status: "skipped" } } as never);
+        expect((await rejectAssistantScriptProposal("canvas-1", "turn-1", "sp-1")).proposal.status).toBe("skipped");
+        expect(httpPostSpy).toHaveBeenLastCalledWith("/assistant/turns/turn-1/script-proposals/sp-1/reject",
+            { canvasId: "canvas-1" }, { headers: { "X-Beeftv-Ui-Session": "ui-token" } });
+        httpPostSpy.mockResolvedValueOnce({ proposal: { proposalId: "sp-2", status: "skipped" } } as never);
+        await expect(rejectAssistantScriptProposal("canvas-1", "turn-1", "sp-1")).rejects.toThrow("拒绝回执");
     });
     test("确认运行技能脚本使用长超时（1830s），不被 4 秒默认 JSON 超时中断", async () => {
         sessionResponse = () => new Response(JSON.stringify({ data: { token: "ui-token", expiresAt: new Date(Date.now() + 1_800_000).toISOString() } }));

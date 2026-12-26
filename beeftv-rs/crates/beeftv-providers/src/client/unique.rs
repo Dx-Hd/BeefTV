@@ -50,6 +50,6 @@ impl<'de> Visitor<'de> for Unique {
     }
 }
 
-pub(crate) fn validate_json_keys(raw: &[u8]) -> bool {
+pub fn validate_json_keys(raw: &[u8]) -> bool {
     serde_json::from_slice::<Unique>(raw).is_ok()
 }

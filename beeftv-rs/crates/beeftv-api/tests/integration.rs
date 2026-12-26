@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
+#[path="support/assistant.rs"]
+mod assistant;
+
 async fn read_json(resp: Response) -> Value {
     let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
         .await
@@ -117,6 +120,7 @@ async fn full_api_security_contracts_and_workflows() {
     assert!(!prov_json.to_string().contains("sk-secret-do-not-leak"));
     assert!(!prov_json.to_string().contains("sk-jwt-secret"));
 
+    let app=assistant::authenticated(app,&dir,None).await;
     // 4. /api/assistant/* 会话与提案审批闭环
     let canvas = repo::create_canvas_project(
         db.pool(),
@@ -1053,7 +1057,8 @@ async fn ai_relay_chunked_upload_and_compat_ops() {
         .unwrap();
     assert_eq!(status_resp.status(), StatusCode::OK);
     let status_json = read_json(status_resp).await;
-    assert_eq!(status_json["data"]["available"], true);
+    assert_eq!(status_json["data"]["available"], false);
+    assert_eq!(status_json["data"]["reason"],"model_not_configured");
     assert_eq!(status_json["data"]["runtime"], "rust-durable");
     assert!(status_json["data"].as_object().unwrap().contains_key("hostUrl"));
 
@@ -1486,6 +1491,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
         .unwrap();
     assert_eq!(del_r2.status(), StatusCode::OK);
 
+    let app=assistant::authenticated(app,&dir,Some((&cookie_pair,account_id))).await;
     // 6. Assistant tools & pinned skill context routes
     let tools_resp = app
         .clone()
@@ -1652,6 +1658,7 @@ async fn frontend_pages_response_shapes_contract() {
     )
     .await;
     assert_eq!(mkt["data"]["items"], json!([]));
+    let app=assistant::authenticated(app,&dir,None).await;
     let aset = read_json(
         app.clone()
             .oneshot(Request::builder().uri("/api/assistant/settings").body(Body::empty()).unwrap())

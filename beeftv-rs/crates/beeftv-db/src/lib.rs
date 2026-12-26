@@ -34,6 +34,9 @@ pub mod repo_team_media;
 pub mod repo_team_projects;
 pub mod repo_team_workflows;
 pub mod repo_timeline;
+pub mod repo_skill_context;
+pub mod repo_operations;
+pub mod repo_turns;
 pub mod schema;
 
 use serde::Serialize;

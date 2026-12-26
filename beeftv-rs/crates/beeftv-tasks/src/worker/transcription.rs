@@ -161,7 +161,7 @@ pub async fn target(db: &Database, speech: &Value) -> Check<(ResourceRow, String
     Ok((row, fingerprint))
 }
 
-pub(super) fn demuxer(mime: &str) -> Check<&'static str> {
+pub fn demuxer(mime: &str) -> Check<&'static str> {
     Ok(match mime.split(';').next().unwrap_or_default().trim() {
         "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "wav",
         "audio/mpeg" | "audio/mp3" | "audio/x-mpeg" => "mp3",
@@ -179,7 +179,7 @@ pub(super) fn demuxer(mime: &str) -> Check<&'static str> {
     })
 }
 
-pub(super) async fn feed(
+pub async fn feed(
     db: &Database,
     store: &LocalResourceStore,
     row: &ResourceRow,

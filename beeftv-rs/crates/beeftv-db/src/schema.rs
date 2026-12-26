@@ -496,5 +496,8 @@ pub async fn ensure_core_tables(pool: &SqlitePool) -> Result<(), DbError> {
     crate::repo_canvas::ensure_schema(pool).await?;
     crate::repo_creation::ensure_schema(pool).await?;
     crate::repo::ensure_upload_schema(pool).await?;
+    crate::repo_skill_context::ensure_schema(pool).await?;
+    crate::repo_operations::ensure_schema(pool).await?;
+    crate::repo_turns::ensure_schema(pool).await?;
     Ok(())
 }

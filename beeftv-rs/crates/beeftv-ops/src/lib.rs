@@ -14,6 +14,10 @@ use beeftv_tasks::worker::TaskWorkerHandle;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub mod catalog;
+pub mod canvas;
+pub use catalog::ensure_owner_token;
+
 /// 画布只读摘要视图（供 Agent 与 MCP 快速理解画布结构而无需吞入巨型原始 JSON）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -30,7 +30,7 @@ struct CreateAssetRequest {
     folder_id: String,
 }
 
-fn asset_row_to_view(row: &AssetRow) -> Value {
+pub(crate) fn asset_row_to_view(row: &AssetRow) -> Value {
     let mut obj = serde_json::from_str::<serde_json::Map<String, Value>>(&row.payload_json)
         .unwrap_or_default();
     for (field, v) in [

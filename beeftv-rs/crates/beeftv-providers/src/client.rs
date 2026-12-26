@@ -6,6 +6,13 @@
 //! - 禁用自动重定向，手动跟随最多 5 跳；跨 origin 重定向自动清除敏感凭据头
 //! - SSE 流式解析缓冲原始字节直到 `b'\n'` 再做 UTF-8 解码，避免中文跨 TCP 分片产生 `U+FFFD` 乱码
 
+mod assistant_stream;
+mod unique;
+pub use assistant_stream::{
+    AssistantInputError, check_assistant_inputs, stream_assistant, stream_assistant_protocol,
+};
+pub use unique::validate_json_keys;
+
 use crate::channelurl;
 use crate::outbound::{same_origin, OutboundError, OutboundPolicy};
 use futures::StreamExt;
@@ -496,94 +503,9 @@ pub async fn chat_completions_with_tools(
     tools: &[serde_json::Value],
     temperature: Option<f32>,
 ) -> Result<ChatCompletionResponse, ProviderClientError> {
-    let endpoint = channelurl::join(base_url, "/chat/completions", "/v1");
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if !api_key.trim().is_empty() {
-        let bearer = format!("Bearer {}", api_key.trim());
-        if let Ok(val) = HeaderValue::from_str(&bearer) {
-            headers.insert(AUTHORIZATION, val);
-        }
-    }
-
-    let mut payload = serde_json::json!({
-        "model": model,
-        "messages": messages,
-        "stream": false,
-    });
-    if !tools.is_empty() {
-        payload["tools"] = serde_json::Value::Array(tools.to_vec());
-        payload["tool_choice"] = serde_json::Value::String("auto".to_string());
-    }
-    if let Some(temp) = temperature {
-        payload["temperature"] = serde_json::json!(temp);
-    }
-
-    let body_bytes =
-        serde_json::to_vec(&payload).map_err(|e| ProviderClientError::Parse(e.to_string()))?;
-    let resp = client
-        .send_json(Method::POST, &endpoint, headers, Some(body_bytes))
-        .await?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(ProviderClientError::UpstreamStatus {
-            status: status.as_u16(),
-            message: text.chars().take(300).collect(),
-        });
-    }
-
-    let parsed: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| ProviderClientError::Parse(format!("JSON 解析失败: {e}")))?;
-    let msg = parsed
-        .pointer("/choices/0/message")
-        .ok_or_else(|| ProviderClientError::Parse("上游响应缺少 choices[0].message".to_string()))?;
-
-    let content = match msg.get("content") {
-        Some(serde_json::Value::String(s)) => s.clone(),
-        Some(serde_json::Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
-    };
-
-    let mut tool_calls = Vec::new();
-    if let Some(arr) = msg.get("tool_calls").and_then(serde_json::Value::as_array) {
-        for item in arr {
-            let id = item
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let name = item
-                .pointer("/function/name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let arguments = match item.pointer("/function/arguments") {
-                Some(serde_json::Value::String(s)) => {
-                    serde_json::from_str(s).unwrap_or_else(|_| serde_json::json!({}))
-                }
-                Some(v @ serde_json::Value::Object(_)) => v.clone(),
-                _ => serde_json::json!({}),
-            };
-            tool_calls.push(ChatToolCall {
-                id,
-                name,
-                arguments,
-            });
-        }
-    }
-
-    Ok(ChatCompletionResponse {
-        content,
-        tool_calls,
-    })
+    assistant_stream::Request::new(model, messages, tools, temperature, false)
+        .send(client, base_url, api_key, |_| async { Ok(()) })
+        .await
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Phase 4 Durable Agent 持久化仓储：`agent_sessions`、`agent_messages`、`agent_proposals`。
 
-use crate::models::{AgentMessageRow, AgentProposalRow, AgentSessionRow};
 use crate::DbError;
+use crate::models::{AgentMessageRow, AgentProposalRow, AgentSessionRow};
 use chrono::Utc;
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -158,6 +158,7 @@ pub async fn delete_agent_session(
     session_id: &str,
 ) -> Result<bool, DbError> {
     let mut tx = pool.begin().await?;
+    crate::repo_turns::purge_session(&mut tx, user_id, session_id).await?;
     let res = sqlx::query("DELETE FROM agent_sessions WHERE id = ? AND user_id = ?")
         .bind(session_id)
         .bind(user_id)
@@ -192,7 +193,24 @@ pub async fn append_agent_message(
     content: String,
     cost_cents: i64,
 ) -> Result<Option<AgentMessageRow>, DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = append_in(
+        &mut tx, user_id, session_id, role, content, cost_cents, None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn append_in(
+    db: &mut sqlx::SqliteConnection,
+    user_id: &str,
+    session_id: &str,
+    role: &str,
+    content: String,
+    cost_cents: i64,
+    message_id: Option<&str>,
+) -> Result<Option<AgentMessageRow>, DbError> {
     let Some(session) = sqlx::query_as::<_, AgentSessionRow>(
         "SELECT id, user_id, title, COALESCE(canvas_project_id, '') AS canvas_project_id, \
          COALESCE(provider, '') AS provider, COALESCE(model, '') AS model, status, \
@@ -202,7 +220,7 @@ pub async fn append_agent_message(
     )
     .bind(session_id)
     .bind(user_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *db)
     .await?
     else {
         return Ok(None);
@@ -212,7 +230,9 @@ pub async fn append_agent_message(
     let now = now_rfc3339();
 
     let msg = AgentMessageRow {
-        id: Uuid::new_v4().to_string(),
+        id: message_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
         session_id: session_id.to_string(),
         seq: next_seq,
         role: role.to_string(),
@@ -232,7 +252,7 @@ pub async fn append_agent_message(
     .bind(&msg.content)
     .bind(msg.cost_cents)
     .bind(&msg.created_at)
-    .execute(&mut *tx)
+    .execute(&mut *db)
     .await?;
 
     sqlx::query(
@@ -244,10 +264,9 @@ pub async fn append_agent_message(
     .bind(&now)
     .bind(session_id)
     .bind(user_id)
-    .execute(&mut *tx)
+    .execute(&mut *db)
     .await?;
 
-    tx.commit().await?;
     Ok(Some(msg))
 }
 
