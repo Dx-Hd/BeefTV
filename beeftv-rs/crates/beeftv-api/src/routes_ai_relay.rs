@@ -6,7 +6,7 @@
 use crate::{ok, ApiError, ApiResult, AppState};
 use axum::{
     body::{Body, Bytes},
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::Response,
     routing::{any, post},
@@ -46,7 +46,7 @@ const BLOCKED_OUTBOUND_HEADERS: &[&str] = &[
     "trailer",
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct EncodedChannelHeader {
     #[serde(default)]
     name: String,
@@ -454,9 +454,13 @@ async fn proxy_custom_relay(
         .map_err(|e| AppError::internal(e).into())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChannelModelsRequest {
+    #[serde(default)]
+    channel_id: String,
+    #[serde(default)]
+    has_headers: bool,
     #[serde(default)]
     base_url: String,
     #[serde(default)]
@@ -478,7 +482,41 @@ fn catalog_url_for(base_url: &str, api_format: &str) -> String {
     }
 }
 
-async fn fetch_channel_models(Json(req): Json<ChannelModelsRequest>) -> ApiResult<Value> {
+fn resolve_catalog_credentials(
+    state: &AppState, req: &mut ChannelModelsRequest,
+) -> Result<(), AppError> {
+    if req.channel_id.trim().is_empty() || (!req.api_key.trim().is_empty() && !req.has_headers) {
+        return Ok(());
+    }
+    let stored = beeftv_core::model_config::load(state.db.data_dir())?;
+    let channel = stored.config["channels"].as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(req.channel_id.as_str())))
+        .ok_or_else(|| AppError::not_found("渠道未保存，请重新填写凭据"))?;
+    let base = channel["baseUrl"].as_str().unwrap_or("").trim().trim_end_matches('/');
+    let format = normalize_api_format(channel["apiFormat"].as_str().unwrap_or(""))?;
+    // 仅允许原渠道主动拉取其固定目录，绝不把已保存凭据用于前端拼装的任意 URL。
+    if base.is_empty() || base.contains(['?', '#', '@'])
+        || base != req.base_url.trim().trim_end_matches('/')
+        || format != normalize_api_format(&req.api_format)?
+        || (!req.headers.is_empty() && req.api_key.trim().is_empty())
+    {
+        return Err(AppError::bad_request("渠道连接已变更，请重新填写凭据后拉取模型"));
+    }
+    req.base_url = base.to_owned();
+    if req.api_key.trim().is_empty() {
+        req.api_key = channel["apiKey"].as_str().unwrap_or("").to_owned();
+    }
+    if req.headers.is_empty() && channel["headers"].is_array() {
+        req.headers = serde_json::from_value(channel["headers"].clone())
+            .map_err(|_| AppError::bad_request("已保存的渠道请求头格式无效"))?;
+    }
+    Ok(())
+}
+
+async fn fetch_channel_models(
+    State(state): State<AppState>, Json(mut req): Json<ChannelModelsRequest>,
+) -> ApiResult<Value> {
+    resolve_catalog_credentials(&state, &mut req)?;
     let api_format = normalize_api_format(&req.api_format)?;
     let catalog_url = catalog_url_for(&req.base_url, api_format);
     let target = validate_upstream_url(&catalog_url)?;
@@ -523,7 +561,12 @@ async fn fetch_channel_models(Json(req): Json<ChannelModelsRequest>) -> ApiResul
 
     let status = resp.status();
     let raw = read_limited_response_bytes(resp, 16 * 1024 * 1024).await?;
-    let redacted = redact_bytes(&raw, api_key);
+    let mut redacted = redact_bytes(&raw, api_key);
+    for header in &req.headers {
+        if !header.value.trim().is_empty() {
+            redacted = redact_bytes(&redacted, header.value.trim());
+        }
+    }
     if !status.is_success() {
         let msg = String::from_utf8_lossy(&redacted).trim().to_string();
         return Err(AppError::new(

@@ -119,6 +119,12 @@ pub async fn upsert_provider_setting(
     if let Some(id) = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && let Some(mut existing) = get_provider_setting(pool, user_id, id).await?
     {
+        if existing.provider != input.provider
+            || existing.base_url.trim_end_matches('/') != input.base_url.trim_end_matches('/')
+        {
+            existing.api_key_encrypted.clear();
+            existing.secret_key_encrypted.clear();
+        }
         existing.provider = input.provider;
         existing.name = input.name;
         existing.base_url = input.base_url;

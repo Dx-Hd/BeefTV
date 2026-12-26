@@ -404,7 +404,7 @@ async fn full_api_security_contracts_and_workflows() {
                 .uri(format!("/api/team/teams/{team_id}/credits"))
                 .header("content-type", "application/json")
                 .header("authorization", format!("Bearer {token1}"))
-                .body(Body::from(json!({ "delta": -50, "reason": "渲染消耗" }).to_string()))
+                .body(Body::from(json!({ "delta": -50, "reason": "渲染消耗", "operationId": "render-one", "expectedBalance": 200 }).to_string()))
                 .unwrap(),
         )
         .await
@@ -1191,6 +1191,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
     let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
     let admin_json = read_json(first_reg).await;
     assert_eq!(admin_json["data"]["user"]["isSuperAdmin"], true);
+    let account_id = admin_json["data"]["user"]["id"].as_str().unwrap();
 
     let blocked_reg = app
         .clone()
@@ -1217,6 +1218,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .uri("/api/team/account/system-permissions/users")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::from(
                     json!({ "login": "editor1", "displayName": "Editor", "password": "editorpassword1" })
                         .to_string(),
@@ -1235,6 +1237,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .uri("/api/team/teams")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::from(json!({ "name": "小团队", "initialCredits": 100 }).to_string()))
                 .unwrap(),
         )
@@ -1253,6 +1256,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .uri(format!("/api/team/teams/{team_id}/invites"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::from(json!({ "role": "member", "ttlHours": 24 }).to_string()))
                 .unwrap(),
         )
@@ -1307,6 +1311,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .method(Method::POST)
                 .uri("/api/ai/custom")
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .header(header::AUTHORIZATION, "Bearer upstream-provider-key")
                 .header("x-canvas-upstream-url", format!("{mock_base}/v1/ping"))
                 .body(Body::from("{}"))
@@ -1325,6 +1330,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .uri("/api/settings/reference-storage")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::from(
                     json!({
                         "enabled": true,
@@ -1351,6 +1357,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .method(Method::POST)
                 .uri("/api/settings/reference-storage/test")
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1366,6 +1373,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .uri("/api/resources/uploads")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::from(json!({ "fileName": "r2.txt", "kind": "document", "size": 5 }).to_string()))
                 .unwrap(),
         )
@@ -1382,6 +1390,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .method(Method::PUT)
                 .uri(format!("/api/resources/uploads/{uid}/chunks/0"))
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::from("hello"))
                 .unwrap(),
         )
@@ -1394,6 +1403,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .method(Method::POST)
                 .uri(format!("/api/resources/uploads/{uid}/complete"))
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1414,6 +1424,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .method(Method::GET)
                 .uri(format!("/api/resources/{r2_res_id}/content"))
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1435,6 +1446,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .method(Method::DELETE)
                 .uri(format!("/api/resources/{r2_res_id}"))
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1449,6 +1461,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
             Request::builder()
                 .uri("/api/assistant/tools")
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1469,6 +1482,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .uri("/api/assistant/sessions")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::from(json!({ "title": "技能测试", "provider": "mock" }).to_string()))
                 .unwrap(),
         )
@@ -1487,6 +1501,7 @@ async fn team_auth_gate_closed_registration_r2_and_assistant_skills() {
                 .uri(format!("/api/assistant/sessions/{sess_id}/skills"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::COOKIE, &cookie_pair)
+                .header("x-dxtv-personal-account", account_id)
                 .body(Body::from(json!({ "skillIds": ["skill-1"] }).to_string()))
                 .unwrap(),
         )
@@ -1755,7 +1770,7 @@ async fn frontend_pages_response_shapes_contract() {
                     .method(Method::POST)
                     .uri(format!("/api/teams/{tid}/points/grants"))
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(json!({ "amount": 500, "note": "初始化" }).to_string()))
+                    .body(Body::from(json!({ "amount": 500, "note": "初始化", "operationId": "grant-one", "expectedBalance": 0 }).to_string()))
                     .unwrap(),
             )
             .await
@@ -1920,7 +1935,10 @@ async fn frontend_canvas_video_and_text_tasks_call_real_upstream_and_encrypt_key
     )
     .await;
     let vid_id = vid_create["data"]["id"].as_str().unwrap().to_string();
-    let stored_input = vid_create["data"]["inputJson"].as_str().unwrap_or("");
+    assert!(!vid_create.to_string().contains("sk-super-secret-test"));
+    assert!(!vid_create.to_string().contains("apiKeyEncrypted"));
+    let stored_input = repo::get_task(db.pool(), &ws.id, &vid_id)
+        .await.unwrap().unwrap().input_json;
     assert!(
         !stored_input.contains("sk-super-secret-test"),
         "plaintext apiKey must never be persisted in SQLite"

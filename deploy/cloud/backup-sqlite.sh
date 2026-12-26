@@ -4,7 +4,7 @@ set -euo pipefail
 # BeefTV 全量热备份脚本
 # 覆盖：主 SQLite 库、所有个人工作区 SQLite 库、.settings-key、加密配置文件（local-model-config.json* /
 # reference-storage.json / beeftv-connection.json / agent_config.json）、agent-clients/、
-# skill-packages/、workspace-outputs/、plugin-packages/、assistant-turns/、skill-market/ 与本地素材 resources/。
+# skill-packages/、workspace-outputs/、pending-media/、plugin-packages/、assistant-turns/、skill-market/ 与本地素材 resources/。
 
 DATA_DIR="${CANVAS_BACKEND_DATA_DIR:-/opt/beeftv/data}"
 BACKUP_DIR="${CANVAS_BACKUP_DIR:-/opt/beeftv/backups}"
@@ -90,7 +90,7 @@ copy_workspace_artifacts() {
     shopt -u nullglob
 
     local state_dir
-    for state_dir in agent-clients skill-packages workspace-outputs plugin-packages assistant-turns; do
+    for state_dir in agent-clients skill-packages workspace-outputs pending-media plugin-packages assistant-turns; do
         if [[ -d "${src_dir}/${state_dir}" ]]; then
             cp -Rp "${src_dir}/${state_dir}" "${dst_dir}/${state_dir}"
         fi
@@ -167,7 +167,7 @@ cat > "${STAGE_DIR}/manifest.json" <<EOF
   "workspaceOutputsIncluded": ${WORKSPACE_OUTPUTS_PRESENT},
   "pluginPackagesIncluded": ${PLUGIN_PACKAGES_PRESENT},
   "resourcesIncluded": $( [[ "${INCLUDE_RESOURCES}" != "false" ]] && echo "true" || echo "false" ),
-  "notes": "Includes SQLite databases, encryption .settings-key files, encrypted provider/storage JSON configs, agent-clients, skill-packages, workspace-outputs, plugin-packages, assistant-turns, skill-market, and local resources when enabled."
+  "notes": "Includes SQLite databases, encryption .settings-key files, encrypted provider/storage JSON configs, agent-clients, skill-packages, workspace-outputs, pending-media, plugin-packages, assistant-turns, skill-market, and local resources when enabled."
 }
 EOF
 

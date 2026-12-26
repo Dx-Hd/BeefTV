@@ -10,8 +10,6 @@ use serde_json::Value;
 use std::fmt;
 use std::path::Path;
 
-const MODEL_CONFIG_FILE: &str = "model-config.json";
-
 #[derive(Clone)]
 pub struct ResolvedTextModel {
     pub model: String,
@@ -301,16 +299,9 @@ fn resolve_from_config_value(
 }
 
 pub async fn resolve_text_model(data_dir: &Path) -> Result<ResolvedTextModel, ModelResolveError> {
-    let path = data_dir.join(MODEL_CONFIG_FILE);
-    let raw = tokio::fs::read_to_string(&path).await.map_err(|_| {
-        ModelResolveError::NotConfigured(
-            "未找到本地模型配置文件，请在模型设置中配置文本模型后重试".to_string(),
-        )
-    })?;
-    let val: Value = serde_json::from_str(&raw).map_err(|_| {
-        ModelResolveError::NotConfigured("模型配置文件格式无效，请重新保存模型设置".to_string())
-    })?;
-    resolve_from_config_value(data_dir, &val)
+    let stored = beeftv_core::model_config::load(data_dir)
+        .map_err(|err| ModelResolveError::CredentialError(err.public_message().to_string()))?;
+    resolve_from_config_value(data_dir, &stored.config)
 }
 
 #[cfg(test)]

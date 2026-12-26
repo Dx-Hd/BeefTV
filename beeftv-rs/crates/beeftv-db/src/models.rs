@@ -152,32 +152,20 @@ pub struct TaskOutcome {
     pub reason: String,
 }
 
-pub fn compute_task_outcome(status: &str, error_code: &str) -> TaskOutcome {
-    match status {
-        "succeeded" => TaskOutcome {
-            phase: "completed".to_string(),
-            regenerate: "allowed".to_string(),
-            reason: "completed".to_string(),
-        },
-        "failed" => TaskOutcome {
-            phase: "failed".to_string(),
-            regenerate: "allowed".to_string(),
-            reason: if error_code.trim().is_empty() {
-                "execution_failed".to_string()
-            } else {
-                error_code.trim().to_ascii_lowercase()
-            },
-        },
-        "cancelled" => TaskOutcome {
-            phase: "cancelled".to_string(),
-            regenerate: "allowed".to_string(),
-            reason: "cancelled".to_string(),
-        },
-        _ => TaskOutcome {
-            phase: "in_progress".to_string(),
-            regenerate: "blocked".to_string(),
-            reason: "running".to_string(),
-        },
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskRecovery {
+    PollProvider,
+    Deliver,
+    Bind,
+}
+
+impl TaskRecovery {
+    pub fn error_code(self) -> &'static str {
+        match self {
+            Self::PollProvider => "PROVIDER_POLL_PENDING",
+            Self::Deliver => "DELIVERY_PENDING",
+            Self::Bind => "BINDING_PENDING",
+        }
     }
 }
 
@@ -189,6 +177,8 @@ pub struct TaskRow {
     pub project_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_operation_id: Option<String>,
+    #[serde(skip)]
+    pub client_operation_hash: String,
     #[serde(rename = "type")]
     pub task_type: String,
     pub status: String,
@@ -219,8 +209,112 @@ pub struct TaskRow {
 
 impl TaskRow {
     pub fn with_outcome(mut self) -> Self {
-        self.outcome = Some(compute_task_outcome(&self.status, &self.error_code));
+        self.outcome = Some(self.disposition().0);
         self
+    }
+
+    // 只用可核实的状态、回执及产物判断。不能根据错误文案重发一次可能已扣费的请求。
+    pub fn disposition(&self) -> (TaskOutcome, Option<TaskRecovery>) {
+        let outcome = |phase: &str, regenerate: &str, reason: &str| TaskOutcome {
+            phase: phase.into(),
+            regenerate: regenerate.into(),
+            reason: reason.into(),
+        };
+        let failed = |regenerate, reason| (outcome("failed", regenerate, reason), None);
+        let pending = |reason, action| (outcome("retrievable", "blocked", reason), action);
+        let code = self.error_code.trim().to_ascii_uppercase();
+        let has_receipt = !self.provider_request_id.trim().is_empty();
+        if matches!(self.status.as_str(), "queued" | "running" | "text_replay") {
+            return if matches!(code.as_str(), "DELIVERY_PENDING" | "BINDING_PENDING")
+                || matches!(
+                    self.stage.as_str(),
+                    "materializing" | "downloading" | "fetching" | "delivering"
+                ) {
+                (outcome("fetching", "blocked", "result_fetching"), None)
+            } else {
+                (outcome("running", "blocked", "task_running"), None)
+            };
+        }
+        let result: serde_json::Value = if self.result_json.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            match serde_json::from_str(&self.result_json) {
+                Ok(value) => value,
+                Err(_) => return pending("evidence_unavailable", None),
+            }
+        };
+        let has_output = result["outputs"].as_array().is_some_and(|a| !a.is_empty())
+            || ["text", "resourceId"]
+                .iter()
+                .any(|key| result[*key].as_str().is_some_and(|s| !s.is_empty()))
+            || ["images", "video", "audio"]
+                .iter()
+                .any(|key| !result[*key].is_null());
+        if self.status == "succeeded" {
+            return match result["resultState"].as_str() {
+                Some("FAILED_PERMANENT") => failed("confirm", "result_unrecoverable"),
+                Some("PENDING_MATERIALIZATION" | "MATERIALIZING") => {
+                    (outcome("fetching", "blocked", "result_fetching"), None)
+                }
+                Some("FAILED_RETRYABLE") => pending("delivery_pending", None),
+                _ if has_output || !self.text_draft.is_empty() => {
+                    (outcome("ready", "allowed", "result_ready"), None)
+                }
+                _ => pending("delivery_pending", None),
+            };
+        }
+        if !matches!(self.status.as_str(), "failed" | "cancelled") {
+            return pending("evidence_unavailable", None);
+        }
+        let image = self.task_type == "canvas_image";
+        let original = if image {
+            "image_recovery_pending"
+        } else {
+            "provider_result_pending"
+        };
+        match code.as_str() {
+            "BINDING_PENDING" if has_output => pending("delivery_pending", Some(TaskRecovery::Bind)),
+            "DELIVERY_PENDING" if result["expectedOutputs"].as_u64().is_some_and(|n| n > 0) => {
+                pending("delivery_pending", Some(TaskRecovery::Deliver))
+            }
+            "BINDING_PENDING" | "DELIVERY_PENDING" => pending("evidence_unavailable", None),
+            "PROVIDER_POLL_PENDING"
+            | "POLL_TIMEOUT"
+            | "MEDIA_PROTOCOL_ERROR"
+            | "INTERRUPTED"
+            | "MATERIALIZATION_FAILED"
+            | "SUBMISSION_UNKNOWN"
+                if has_receipt =>
+            {
+                pending(original, Some(TaskRecovery::PollProvider))
+            }
+            "UNRECOVERABLE" => failed("confirm", "result_unrecoverable"),
+            _ if has_output => pending("delivery_pending", None),
+            "SETTLEMENT_PENDING" | "BILLING_PENDING" | "RECONCILE_PENDING" => {
+                failed("blocked", "settlement_pending")
+            }
+            "CONTENT_POLICY_VIOLATION" | "CONTENT_MODERATION" => failed("confirm", "input_rejected"),
+            _ if code.starts_with("SAFETY.INPUT.") => failed("confirm", "input_rejected"),
+            "UPSTREAM_FAILED" | "NO_RESULT" => failed("confirm", "no_result"),
+            "SUBMISSION_UNKNOWN" | "SUBMISSION_UNCERTAIN" | "PROVIDER_POLL_PENDING" => {
+                pending("evidence_unavailable", None)
+            }
+            _ if self.stage == "submission_unknown" => pending("evidence_unavailable", None),
+            _ if has_receipt => pending(original, Some(TaskRecovery::PollProvider)),
+            "PROVIDER_NOT_CONFIGURED"
+            | "MODEL_NOT_CONFIGURED"
+            | "PLUGIN_NOT_FOUND"
+            | "CONFIG_INVALID"
+            | "KEY_DECRYPT_FAILED"
+            | "INVALID_REQUEST"
+            | "REQUEST_NOT_SENT" => failed("allowed", "request_not_sent"),
+            _ if self.stage == "request_not_sent"
+                || (self.status == "cancelled" && self.attempts == 0) =>
+            {
+                failed("allowed", "request_not_sent")
+            }
+            _ => failed("confirm", "task_failed"),
+        }
     }
 }
 

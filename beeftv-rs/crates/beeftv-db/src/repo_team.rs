@@ -596,17 +596,42 @@ pub async fn join_team_by_invite_hash(
     Ok(team)
 }
 
-/// 在单一事务中原子调整团队积分并写入 `dxtv_team_point_events` 账本。
+pub const MAX_POINTS: i64 = 9_007_199_254_740_991;
+
+pub struct TeamCreditChange<'a> {
+    pub operation_id: &'a str,
+    pub actor_id: &'a str,
+    pub delta: i64,
+    pub note: &'a str,
+    pub expected_balance: Option<i64>,
+}
+
+impl TeamCreditChange<'_> {
+    pub fn valid(&self) -> bool {
+        !self.actor_id.trim().is_empty()
+            && !self.operation_id.trim().is_empty()
+            && self.operation_id.len() <= 128
+            && !self.operation_id.chars().any(char::is_control)
+            && self.note.chars().count() <= 200
+            && !self.note.chars().any(char::is_control)
+            && self.delta != 0
+            && (-MAX_POINTS..=MAX_POINTS).contains(&self.delta)
+            && self.expected_balance.is_none_or(|n| (0..=MAX_POINTS).contains(&n))
+    }
+}
+
 pub async fn append_team_credit(
     pool: &SqlitePool,
     workspace_id: &str,
     team_id: &str,
-    delta: i64,
-    actor_id: &str,
-    reason: String,
+    change: TeamCreditChange<'_>,
 ) -> Result<Option<(TeamRow, TeamPointEventRow)>, DbError> {
-    let mut tx = pool.begin().await?;
-    let sql = format!("{TEAM_SELECT} WHERE t.id = ? AND t.workspace_id = ?");
+    if !change.valid() {
+        return Err(DbError::Conflict("积分变更请求无效".into()));
+    }
+    let TeamCreditChange { operation_id, actor_id, delta, note, expected_balance } = change;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let sql = format!("{TEAM_SELECT} WHERE t.id = ? AND t.workspace_id = ? AND a.team_id IS NOT NULL");
     let Some(mut team) = sqlx::query_as::<_, TeamRow>(&sql)
         .bind(team_id)
         .bind(workspace_id)
@@ -616,28 +641,36 @@ pub async fn append_team_credit(
         return Ok(None);
     };
 
-    let next_balance = team
-        .credit_balance
-        .checked_add(delta)
-        .ok_or_else(|| DbError::Conflict("积分变更溢出".to_string()))?;
-    if next_balance < 0 {
-        return Err(DbError::RevisionConflict {
-            expected: delta.saturating_abs(),
-            actual: team.credit_balance,
-        });
+    // 回执丢失后的重发仍携带旧余额。先核对同一操作号的原始意图，再核对首次写入的余额。
+    let kind = if delta > 0 { "grant" } else { "deduct" };
+    if let Some(existing) = sqlx::query_as::<_, TeamPointEventRow>(
+        "SELECT id, team_id, operation_id, actor_id, COALESCE(member_id,'') member_id,
+         kind, amount, COALESCE(note,'') note, CAST(created_at AS TEXT) created_at
+         FROM dxtv_team_point_events WHERE team_id=? AND operation_id=?",
+    ).bind(team_id).bind(operation_id).fetch_optional(&mut *tx).await? {
+        if existing.actor_id != actor_id || existing.amount != delta || existing.kind != kind || existing.note != note {
+            return Err(DbError::Conflict("该操作编号已用于其他积分变更".into()));
+        }
+        tx.commit().await?;
+        return Ok(Some((team, existing)));
     }
+    let actual = team.credit_balance;
+    if let Some(expected) = expected_balance && expected != actual {
+        return Err(DbError::RevisionConflict { expected, actual });
+    }
+    let next_balance = actual.checked_add(delta).filter(|n| (0..=MAX_POINTS).contains(n))
+        .ok_or_else(|| DbError::Conflict("团队积分不足或余额超出范围".into()))?;
 
     let now = now_rfc3339();
     team.credit_balance = next_balance;
     team.updated_at = now.clone();
 
     sqlx::query(
-        "INSERT INTO dxtv_team_point_accounts (team_id, balance, updated_at) VALUES (?, ?, ?) \
-         ON CONFLICT(team_id) DO UPDATE SET balance = excluded.balance, updated_at = excluded.updated_at",
+        "UPDATE dxtv_team_point_accounts SET balance = ?, updated_at = ? WHERE team_id = ?",
     )
-    .bind(team_id)
     .bind(next_balance)
     .bind(&now)
+    .bind(team_id)
     .execute(&mut *tx)
     .await?;
 
@@ -650,16 +683,12 @@ pub async fn append_team_credit(
     let entry = TeamPointEventRow {
         id: Uuid::new_v4().to_string(),
         team_id: team_id.to_string(),
-        operation_id: Uuid::new_v4().to_string(),
+        operation_id: operation_id.to_string(),
         actor_id: actor_id.to_string(),
         member_id: String::new(),
-        kind: if delta >= 0 {
-            "grant".to_string()
-        } else {
-            "deduct".to_string()
-        },
+        kind: kind.to_string(),
         amount: delta,
-        note: reason,
+        note: note.to_string(),
         created_at: now,
     };
 

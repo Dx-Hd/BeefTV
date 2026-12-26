@@ -2,6 +2,7 @@
 //!
 //! 所有接口挂载在 `/api` 前缀下，响应统一遵循 `{ code, data, msg, reason, details }` 信封。
 
+pub mod access;
 mod routes_agent;
 mod routes_ai_relay;
 mod routes_canvas_compat;
@@ -16,6 +17,7 @@ mod routes_r2_storage;
 mod routes_resources;
 mod routes_settings_compat;
 mod routes_task_bind;
+mod routes_tasks;
 mod routes_team_canvas;
 mod routes_team_collab;
 mod routes_team_media;
@@ -26,35 +28,23 @@ pub mod security;
 
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
-    response::{
-        sse::{Event, KeepAlive, Sse},
-        IntoResponse, Response,
-    },
+    http::{header, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, patch, post},
     Json, Router,
 };
 use beeftv_agent::AgentRuntime;
 use beeftv_core::{ApiEnvelope, AppError};
 use beeftv_db::{
-    models::{AssetRow, CanvasProjectRow, TaskRow, WorkspaceRow},
-    repo::{self, CreateTaskBindingInput, CreateTaskInput},
+    models::{AssetRow, CanvasProjectRow, WorkspaceRow},
+    repo,
     Database, DbError, SchemaStatus,
 };
 use beeftv_media::storage::LocalResourceStore;
 use beeftv_providers::plugin_runtime::PluginRegistry;
-use beeftv_tasks::{
-    text_replay::{TextEvent, TextReplayHub},
-    worker::TaskWorkerHandle,
-};
-use futures::stream::Stream;
-use routes_plugins::CreateTaskBindingSpec;
+use beeftv_tasks::{text_replay::TextReplayHub, worker::TaskWorkerHandle};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::convert::Infallible;
-use std::time::Duration;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt as _;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
@@ -444,246 +434,6 @@ async fn delete_asset(
     Ok(ok(DeletedPayload { deleted }))
 }
 
-async fn list_tasks(
-    State(state): State<AppState>,
-    Query(query): Query<ListQuery>,
-) -> ApiResult<Vec<TaskRow>> {
-    let items = repo::list_tasks(
-        state.db.pool(),
-        &state.workspace_id,
-        query.project_id.as_deref(),
-        query.active_only.unwrap_or(false),
-        query.page_size,
-    )
-    .await?;
-    Ok(ok(items))
-}
-
-async fn get_task(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<TaskRow> {
-    let item = repo::get_task(state.db.pool(), &state.workspace_id, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("任务不存在"))?;
-    Ok(ok(item))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateTaskRequest {
-    #[serde(default)]
-    project_id: String,
-    #[serde(default)]
-    client_operation_id: Option<String>,
-    #[serde(rename = "type", default)]
-    task_type: String,
-    #[serde(default)]
-    prompt: String,
-    #[serde(default)]
-    operation: String,
-    #[serde(default)]
-    provider: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    input: Option<serde_json::Value>,
-    #[serde(default)]
-    input_json: Option<String>,
-    #[serde(default)]
-    canvas_project_id: String,
-    #[serde(default)]
-    node_id: String,
-    #[serde(default)]
-    bindings: Vec<CreateTaskBindingSpec>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TextEventsQuery {
-    #[serde(default)]
-    after: Option<u64>,
-}
-
-fn encrypt_task_input_secrets(data_dir: &std::path::Path, raw_input: &mut serde_json::Value) -> Result<(), AppError> {
-    let Some(cfg) = raw_input
-        .get_mut("config")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return Ok(());
-    };
-    if let Some(plain_key) = cfg.remove("apiKey").and_then(|v| v.as_str().map(str::to_string)) {
-        let trimmed = plain_key.trim();
-        if !trimmed.is_empty() {
-            let enc = beeftv_core::crypto::encrypt(data_dir, trimmed).map_err(AppError::internal)?;
-            cfg.insert("apiKeyEncrypted".to_string(), serde_json::Value::String(enc));
-        }
-    }
-    if let Some(plain_secret) = cfg.remove("secretKey").and_then(|v| v.as_str().map(str::to_string)) {
-        let trimmed = plain_secret.trim();
-        if !trimmed.is_empty() {
-            let enc =
-                beeftv_core::crypto::encrypt(data_dir, trimmed).map_err(AppError::internal)?;
-            cfg.insert(
-                "secretKeyEncrypted".to_string(),
-                serde_json::Value::String(enc),
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn create_task(
-    State(state): State<AppState>,
-    Json(req): Json<CreateTaskRequest>,
-) -> ApiResult<TaskRow> {
-    if matches!(
-        req.task_type.as_str(),
-        "cloud_agent" | "cloud_agent_step" | "agent_memory_compact"
-    ) {
-        return Err(AppError::bad_request("旧版内置 Agent 任务类型已停用").into());
-    }
-    let input_json = if let Some(mut val) = req.input {
-        encrypt_task_input_secrets(state.db.data_dir(), &mut val)?;
-        serde_json::to_string(&val).map_err(AppError::internal)?
-    } else {
-        req.input_json.unwrap_or_else(default_empty_json)
-    };
-    let task = repo::create_task(
-        state.db.pool(),
-        &state.workspace_id,
-        CreateTaskInput {
-            project_id: req.project_id,
-            client_operation_id: req.client_operation_id,
-            task_type: req.task_type,
-            prompt: req.prompt,
-            operation: req.operation,
-            provider: req.provider,
-            model: req.model,
-            input_json,
-        },
-    )
-    .await?;
-
-    if !req.canvas_project_id.trim().is_empty() && !req.node_id.trim().is_empty() {
-        let _ = repo::create_task_binding(
-            state.db.pool(),
-            &state.workspace_id,
-            CreateTaskBindingInput {
-                task_id: task.id.clone(),
-                canvas_project_id: req.canvas_project_id,
-                node_id: req.node_id,
-                target_type: "canvas_node".to_string(),
-                target_field: "result".to_string(),
-            },
-        )
-        .await?;
-    }
-    for spec in req.bindings {
-        let _ = repo::create_task_binding(
-            state.db.pool(),
-            &state.workspace_id,
-            CreateTaskBindingInput {
-                task_id: task.id.clone(),
-                canvas_project_id: spec.canvas_project_id,
-                node_id: spec.node_id,
-                target_type: spec.target_type,
-                target_field: spec.target_field,
-            },
-        )
-        .await?;
-    }
-
-    state.worker.notify();
-    Ok(ok(task))
-}
-
-async fn cancel_task(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<TaskRow> {
-    state.worker.cancel(&id).await;
-    let task = repo::cancel_task(state.db.pool(), &state.workspace_id, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("任务不存在"))?;
-    Ok(ok(task))
-}
-
-/// 文本任务 SSE 游标事件流：`GET /api/tasks/{id}/text-events`
-/// 优先命中内存 `TextReplayHub`，进程重启或内存淘汰后自动从 `task_text_delta` 回放。
-async fn task_text_events(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Query(query): Query<TextEventsQuery>,
-    headers: HeaderMap,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let task = repo::get_task(state.db.pool(), &state.workspace_id, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("任务不存在"))?;
-
-    let header_cursor = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    let after = query.after.or(header_cursor).unwrap_or(0);
-
-    let (backlog, rx) = match state.text_replay.peek_backlog(&id, after).await {
-        Some((ev, rx)) => (ev, rx),
-        None => {
-            let db_deltas =
-                repo::list_task_text_deltas_after(state.db.pool(), &state.workspace_id, &id, after as i64)
-                    .await?;
-            let mut events: Vec<TextEvent> = db_deltas
-                .into_iter()
-                .map(|d| TextEvent {
-                    id: d.sequence as u64,
-                    event: "delta".to_string(),
-                    data: d.content,
-                })
-                .collect();
-            let active = matches!(task.status.as_str(), "queued" | "running" | "text_replay");
-            let rx = if active {
-                state.text_replay.subscribe(&id, after).await.1
-            } else {
-                let done_id = events.last().map(|e| e.id + 1).unwrap_or(after + 1);
-                events.push(TextEvent {
-                    id: done_id,
-                    event: "done".to_string(),
-                    data: serde_json::json!({ "status": task.status }).to_string(),
-                });
-                None
-            };
-            (events, rx)
-        }
-    };
-
-    let max_backlog_id = backlog.iter().map(|e| e.id).max().unwrap_or(after);
-    let initial = futures::stream::iter(backlog.into_iter().map(|ev| {
-        Ok(Event::default()
-            .id(ev.id.to_string())
-            .event(ev.event)
-            .data(ev.data))
-    }));
-
-    let live = match rx {
-        Some(receiver) => futures::future::Either::Left(
-            BroadcastStream::new(receiver).filter_map(move |msg| match msg {
-                Ok(ev) if ev.id > max_backlog_id => Some(Ok(Event::default()
-                    .id(ev.id.to_string())
-                    .event(ev.event)
-                    .data(ev.data))),
-                _ => None,
-            }),
-        ),
-        None => futures::future::Either::Right(futures::stream::empty()),
-    };
-
-    Ok(Sse::new(initial.chain(live)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keep-alive"),
-    ))
-}
-
 fn is_loopback_origin(origin: &str) -> bool {
     let lower = origin.trim().to_ascii_lowercase();
     for prefix in [
@@ -744,6 +494,7 @@ fn build_cors_layer() -> CorsLayer {
             header::HeaderName::from_static("x-idempotency-key"),
             header::HeaderName::from_static("x-beeftv-session"),
             header::HeaderName::from_static("x-dxtv-account"),
+            header::HeaderName::from_static("x-dxtv-personal-account"),
         ])
         .allow_credentials(true)
 }
@@ -767,10 +518,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assets/batch", post(lookup_assets_batch))
         .route("/assets/folder", patch(move_assets_folder))
         .route("/assets/{id}", get(get_asset).put(put_asset).delete(delete_asset))
-        .route("/tasks", get(list_tasks).post(create_task))
-        .route("/tasks/{id}", get(get_task))
-        .route("/tasks/{id}/cancel", post(cancel_task))
-        .route("/tasks/{id}/text-events", get(task_text_events))
+        .merge(routes_tasks::routes())
         .merge(routes_projects::routes())
         .merge(routes_resources::routes())
         .merge(routes_chunked_upload::routes())
@@ -788,15 +536,15 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes_team_collab::routes())
         .merge(routes_team_canvas::routes())
         .merge(routes_team_media::routes())
-        .merge(routes_team_workspace::routes())
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            security::require_team_auth_middleware,
-        ));
+        .merge(routes_team_workspace::routes());
+
+    let gateway = access::WorkspaceGateway::new(state, api_routes);
 
     Router::new()
-        .nest("/api", api_routes)
-        .with_state(state)
+        .nest_service("/api", tower::service_fn(move |req| {
+            let gateway = gateway.clone();
+            async move { gateway.dispatch(req).await }
+        }))
         .layer(build_cors_layer())
         .layer(TraceLayer::new_for_http())
 }

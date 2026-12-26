@@ -42,6 +42,18 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 
 `POST /assistant/chat` 的响应头 `X-Beeftv-Turn-Admission` 区分 `rejected`（尚未调用业务轮次入口）、`unknown`（已经尝试开始轮次）与 `admitted`（已创建轮次）。仅明确的 `rejected` 或尚未发送消息的签发失败可按未接纳处理；缺少标记、网络错误或接纳后的断流仍需读取回执与画布确认。凭据续签和 403 失效处理都不会自动重放消息。
 
+## Rust 托管版账号和生成任务
+
+启用 `CANVAS_REQUIRE_AUTH` 时，个人页面从 `dxtv-personal-account` 读取当前账号。使用 Cookie 的个人 API 请求带 `X-DXTV-Personal-Account`，资源文件链接可用 `account` 查询参数。账号与会话不一致时返回 409，请保留草稿并刷新。账号标识本身不授予权限。
+
+| 操作 | 约定 |
+| --- | --- |
+| 模型配置 | `/api/workspace/model-config` 对应个人工作区。只回传 `hasApiKey`、`hasSecretKey` 和 `hasHeaders` 等状态。相同渠道与地址下留空保存会保留原凭据。更换地址或协议时需重新提供凭据。 |
+| 系统设置 | `/api/system-config` 下的管理入口按渠道、存储、积分或助手权限校验。仅有积分权限时，模型目录只供定价读取。普通账号的个人设置与全局配置分开保存。 |
+| 积分发放 | `POST /api/team/account/point-admin/teams/{id}/points/grants` 和 `POST /api/teams/{id}/points/grants` 使用相同的团队操作号。传入 `operationId`、正整数 `amount` 和可选的 `expectedBalance`。重复提交同一笔发放返回原流水。复用编号改变发放内容或首次提交时余额已变化会返回冲突。 |
+| 提交与取回 | `POST /api/tasks` 使用 `input.metadata.clientOperationId`，也接受一致的顶层操作号。超时后通过 `GET /api/tasks/by-operation/{id}` 查询原任务。未配置渠道会报告失败。 |
+| 恢复 | 以服务端 `outcome` 为准。向 `/api/tasks/{id}/query-provider` 发送 POST 查询原单，向 `/recover` 子路径发送 POST 补交结果或绑定。只有确认请求未发出时才允许 `/retry` 原单重试。确认重新生成需使用新的操作号。 |
+
 ## Rust 托管版的团队画布与媒体
 
 下列路径使用 `/api` 前缀。账号登录后，通过 `POST /team/account/enter` 指定 `teamId`。创建、加入或进入团队均返回独立的成员会话。团队请求在 `Authorization` 中携带该成员的 Bearer 凭据。退出团队只结束该成员会话。升级后，已打开的团队页面如收到 401，请保留草稿并从账号页重新进入对应团队。

@@ -51,6 +51,7 @@ export type ModelChannel = {
     credentialRef?: string;
     hasApiKey?: boolean;
     hasSecretKey?: boolean;
+    hasHeaders?: boolean;
     concurrencyLimit?: number;
     modelProfiles?: Array<{
         model: string;
@@ -346,7 +347,8 @@ export function channelHasManagedBeefTVCredential(channel: Pick<ModelChannel, "i
 
 export function channelHasGenerationCredential(channel: Pick<ModelChannel, "id" | "pinned" | "credentialRef" | "hasApiKey" | "apiKey" | "modelProfiles">, model = "") {
     if (model && channel.modelProfiles?.some((item) => item.model === modelOptionName(model) && item.authType === "none")) return true;
-    return channelHasManagedBeefTVCredential(channel) || Boolean(channel.apiKey?.trim());
+    return channelHasManagedBeefTVCredential(channel) || Boolean(channel.apiKey?.trim())
+        || (!channel.credentialRef && channel.hasApiKey === true);
 }
 
 function isAiConfigReady(config: AiConfig, model: string) {
@@ -702,6 +704,7 @@ export function createModelChannel(channel?: Partial<ModelChannel>): ModelChanne
         credentialRef: channel?.credentialRef,
         hasApiKey: channel?.hasApiKey,
         hasSecretKey: channel?.hasSecretKey,
+        hasHeaders: channel?.hasHeaders,
         modelProfiles: channel?.modelProfiles?.map((item) => ({ ...item, protocol: normalizeModelProtocol(item.protocol) })),
     };
 }
@@ -828,7 +831,7 @@ export function resolveModelRequestConfig(config: AiConfig, value: string) {
         headers: channel.headers,
         apiFormat: interfaceType ? (interfaceType === "gemini-veo" || interfaceType === "gemini-image" || interfaceType === "gemini-generate-content" ? ("gemini" as const) : interfaceType === "claude-api" ? ("claude" as const) : ("openai" as const)) : channel.apiFormat,
         interfaceType,
-        channelId: channel.scope === "system" ? channel.id : "",
+        channelId: channel.scope === "system" || channel.hasApiKey || channel.hasSecretKey || channel.hasHeaders ? channel.id : "",
         credentialRef: channel.credentialRef || (isBuiltinBeefTVChannel(channel) ? MANAGED_BEEFTV_CREDENTIAL_REF : undefined),
     };
 }
@@ -862,7 +865,7 @@ function normalizeChannels(config: AiConfig, ensureDefault = true) {
 
 function isEmptyDefaultChannel(channel: ModelChannel) {
     if (channel.scope === "system") return false;
-    if (channel.id !== "default" || channel.name.trim() !== "默认渠道" || channel.apiKey.trim()) return false;
+    if (channel.id !== "default" || channel.name.trim() !== "默认渠道" || channel.apiKey.trim() || channel.hasApiKey) return false;
     const baseUrl = channel.baseUrl.trim().replace(/\/+$/, "");
     const defaultBaseUrl = defaultConfig.baseUrl.trim().replace(/\/+$/, "");
     if (baseUrl && baseUrl !== defaultBaseUrl) return false;

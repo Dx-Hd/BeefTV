@@ -77,6 +77,14 @@ v58 `team-media-character-proof` 为团队生成记录增加内部字段 `media_
 
 注册账号首次进入个人工作台时，在主数据目录的 `personal-workspaces/<账号标识>` 下初始化独立工作区。每个账号有自己的 SQLite、资源、模型配置和加密密钥；已有账号无需重新注册。原本机所有者工作区及团队数据仍留在原目录。备份或迁移时应保留主数据目录及所有个人工作区，个人工作区的积分估算不扣减团队积分，也不代表已建立个人积分余额。
 
+### Rust 托管工作区与任务回执
+
+启用账号认证时，首位管理员继续使用数据根目录。其余账号使用 `personal-workspaces/<账号 ID 的 SHA-256 摘要>/`，各有 SQLite 库、文件、模型配置和 `.settings-key`。团队数据保留在主库。全局授权由主库读取，变更在下次请求生效。
+
+Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并为 `(user_id, client_operation_id)` 增加查询索引。保留已有 Go 列和历史记录，旧任务没有摘要时不猜测请求内容。任务与绑定在同一事务内创建。积分变更按团队和操作号读取既有流水，首次记账在同一事务校验余额并写入流水。
+
+首次读取旧版 `model-config.json` 时先校验内容，再原子替换为加密文件，保留原修订号。解密失败会停止覆盖。备份要同时保留个人目录、主库、配置、对应密钥和 `pending-media/` 下待补交的加密产物。升级前备份可用于回退旧程序。
+
 ### 本地模型配置加密
 
 `local-model-config.json` 和它的 `.bak` 使用 `schemaVersion: 2` 外层封装，`encryptedConfig` 为 AES-GCM 密文。解密后仍使用原有 provider state、revision 与助手默认授权记录；保存冲突校验保持不变。API Key、Secret Key 和自定义 Header 值不以明文保存在这些文件或持久任务输入中。明文旧配置可以读取，在下一次成功保存时连同备份迁移。

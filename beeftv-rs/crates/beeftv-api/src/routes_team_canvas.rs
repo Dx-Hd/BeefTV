@@ -345,7 +345,7 @@ async fn save_canvas(
     let saved = team::save_canvas(state.db.pool(), row, None, false)
         .await
         .map_err(canvas_write_error)?;
-    notify_canvas_updated(&saved.id);
+    notify_canvas_updated(&saved);
     Ok(ok(
         json!({"summary": summary(&saved), "document": document(&saved)?}),
     ))
@@ -374,7 +374,7 @@ async fn assign_project(
     let saved = team::save_canvas(state.db.pool(), row, Some(project.into()), false)
         .await
         .map_err(canvas_write_error)?;
-    notify_canvas_updated(&saved.id);
+    notify_canvas_updated(&saved);
     Ok(ok(document(&saved)?))
 }
 
@@ -451,7 +451,7 @@ async fn restore_snapshot(
     let saved = team::save_canvas(state.db.pool(), row, None, true)
         .await
         .map_err(canvas_write_error)?;
-    notify_canvas_updated(&saved.id);
+    notify_canvas_updated(&saved);
     Ok(ok(json!({"project": summary(&saved)})))
 }
 

@@ -21,14 +21,6 @@ use url::Url;
 
 const MAX_REDIRECTS: usize = 5;
 
-const SENSITIVE_HEADERS: &[&str] = &[
-    "authorization",
-    "x-api-key",
-    "x-goog-api-key",
-    "api-key",
-    "cookie",
-    "proxy-authorization",
-];
 
 #[derive(Debug, Error)]
 pub enum ProviderClientError {
@@ -252,10 +244,12 @@ fn is_redirect(status: StatusCode) -> bool {
 }
 
 pub fn strip_sensitive_headers(headers: &mut HeaderMap) {
-    for &name in SENSITIVE_HEADERS {
-        if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
-            headers.remove(&header_name);
-        }
+    // 自定义渠道可以用任意头名携带密钥，跨站仅保留内容协商和传输所需的通用字段。
+    let remove: Vec<HeaderName> = headers.keys()
+        .filter(|name| !matches!(name.as_str(), "content-type" | "accept" | "range" | "accept-encoding"))
+        .cloned().collect();
+    for name in remove {
+        headers.remove(name);
     }
 }
 
@@ -588,10 +582,12 @@ mod tests {
             HeaderValue::from_static("key-123"),
         );
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert("x-custom-login", HeaderValue::from_static("private-header"));
 
         strip_sensitive_headers(&mut headers);
         assert!(headers.get(AUTHORIZATION).is_none());
         assert!(headers.get("x-api-key").is_none());
+        assert!(headers.get("x-custom-login").is_none());
         assert!(headers.get(CONTENT_TYPE).is_some());
     }
 

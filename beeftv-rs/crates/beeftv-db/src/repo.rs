@@ -405,6 +405,7 @@ pub async fn move_assets_folder(
 }
 
 const TASK_SELECT: &str = "SELECT id, user_id, COALESCE(project_id, '') AS project_id, client_operation_id, \
+    COALESCE(client_operation_hash, '') AS client_operation_hash, \
     COALESCE(type, '') AS task_type, COALESCE(status, '') AS status, \
     COALESCE(stage, '') AS stage, COALESCE(progress, 0) AS progress, \
     COALESCE(prompt, '') AS prompt, COALESCE(operation, '') AS operation, \
@@ -457,108 +458,9 @@ pub async fn get_task(
     Ok(row.map(TaskRow::with_outcome))
 }
 
-#[derive(Debug, Clone)]
-pub struct CreateTaskInput {
-    pub project_id: String,
-    pub client_operation_id: Option<String>,
-    pub task_type: String,
-    pub prompt: String,
-    pub operation: String,
-    pub provider: String,
-    pub model: String,
-    pub input_json: String,
-}
-
-/// 创建任务；若提供 `client_operation_id` 且同工作区已存在，则直接返回原任务（1:1 幂等契约）。
-pub async fn create_task(
-    pool: &SqlitePool,
-    user_id: &str,
-    input: CreateTaskInput,
-) -> Result<TaskRow, DbError> {
-    let client_op = input
-        .client_operation_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    if let Some(op_id) = client_op.as_deref() {
-        let sql = format!("{TASK_SELECT} WHERE user_id = ? AND client_operation_id = ? LIMIT 1");
-        if let Some(existing) = sqlx::query_as::<_, TaskRow>(&sql)
-            .bind(user_id)
-            .bind(op_id)
-            .fetch_optional(pool)
-            .await?
-        {
-            return Ok(existing.with_outcome());
-        }
-    }
-
-    let now = now_rfc3339();
-    let row = TaskRow {
-        id: Uuid::new_v4().to_string(),
-        user_id: user_id.to_string(),
-        project_id: input.project_id,
-        client_operation_id: client_op,
-        task_type: input.task_type,
-        status: "queued".to_string(),
-        stage: "queued".to_string(),
-        progress: 0,
-        prompt: input.prompt,
-        operation: input.operation,
-        provider: input.provider,
-        model: input.model,
-        provider_request_id: String::new(),
-        input_json: if input.input_json.trim().is_empty() {
-            "{}".to_string()
-        } else {
-            input.input_json
-        },
-        result_json: String::new(),
-        text_draft: String::new(),
-        error: String::new(),
-        error_code: String::new(),
-        attempts: 0,
-        started_at: None,
-        completed_at: None,
-        created_at: now.clone(),
-        updated_at: now,
-        outcome: None,
-    };
-
-    sqlx::query(
-        "INSERT INTO tasks \
-         (id, user_id, project_id, client_operation_id, type, status, stage, progress, prompt, \
-          operation, provider, model, provider_request_id, input_json, result_json, text_draft, \
-          error, error_code, attempts, started_at, completed_at, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&row.id)
-    .bind(&row.user_id)
-    .bind(&row.project_id)
-    .bind(&row.client_operation_id)
-    .bind(&row.task_type)
-    .bind(&row.status)
-    .bind(&row.stage)
-    .bind(row.progress)
-    .bind(&row.prompt)
-    .bind(&row.operation)
-    .bind(&row.provider)
-    .bind(&row.model)
-    .bind(&row.provider_request_id)
-    .bind(&row.input_json)
-    .bind(&row.result_json)
-    .bind(&row.text_draft)
-    .bind(&row.error)
-    .bind(&row.error_code)
-    .bind(row.attempts)
-    .bind(&row.started_at)
-    .bind(&row.completed_at)
-    .bind(&row.created_at)
-    .bind(&row.updated_at)
-    .execute(pool)
-    .await?;
-
-    Ok(row.with_outcome())
-}
+#[path = "repo_task_admission.rs"]
+mod task_admission;
+pub use task_admission::*;
 
 pub async fn cancel_task(
     pool: &SqlitePool,
@@ -593,28 +495,29 @@ pub async fn cancel_task(
     get_task(pool, user_id, id).await
 }
 
-/// 服务重启时将上次异常中断的 `running` 任务重新放回队列（超过最大重试次数的则标记失败）。
-pub async fn requeue_interrupted_tasks(pool: &SqlitePool, max_attempts: i64) -> Result<u64, DbError> {
+/// 进程中断后只允许查询已受理的原单或补交已保存的结果。无回执时无法证明未扣费。
+pub async fn requeue_interrupted_tasks(pool: &SqlitePool) -> Result<u64, DbError> {
     let now = now_rfc3339();
-    sqlx::query(
-        "UPDATE tasks SET status = 'failed', stage = 'failed', \
-         error = '任务执行因进程重启中断且超过最大重试次数', error_code = 'INTERRUPTED', \
-         completed_at = ?, updated_at = ? \
-         WHERE status = 'running' AND attempts >= ?",
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query(
+        "UPDATE tasks SET status = 'queued', stage = 'retry_delivery', updated_at = ? \
+         WHERE status = 'running' AND (TRIM(COALESCE(provider_request_id, '')) <> '' OR \
+            (error_code IN ('DELIVERY_PENDING','BINDING_PENDING') AND COALESCE(result_json,'') <> ''))",
     )
     .bind(&now)
-    .bind(&now)
-    .bind(max_attempts)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-
-    let res = sqlx::query(
-        "UPDATE tasks SET status = 'queued', stage = 'queued', updated_at = ? \
+    sqlx::query(
+        "UPDATE tasks SET status = 'failed', stage = 'submission_unknown', \
+         error = '服务重启时未取得提交回执，请核对上游记录，未自动重新生成', \
+         error_code = 'SUBMISSION_UNKNOWN', completed_at = ?, updated_at = ? \
          WHERE status = 'running'",
     )
     .bind(&now)
-    .execute(pool)
+    .bind(&now)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(res.rows_affected())
 }
 
@@ -690,6 +593,53 @@ pub async fn update_task_progress(
     Ok(res.rows_affected() > 0)
 }
 
+/// 保留局部结果与绑定进度，只有所有交付都成功后才允许发布完成状态。
+pub async fn checkpoint_task_delivery(
+    pool: &SqlitePool,
+    id: &str,
+    result_json: &str,
+    error_code: &str,
+) -> Result<bool, DbError> {
+    let res = sqlx::query(
+        "UPDATE tasks SET result_json = ?, stage = 'finalizing', progress = 95, \
+         error_code = ?, updated_at = ? WHERE id = ? AND status = 'running'",
+    )
+    .bind(result_json)
+    .bind(error_code)
+    .bind(now_rfc3339())
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// 画布版本和任务状态在同一条写入语句中核对，取消后不能再提交迟到的节点结果。
+pub async fn apply_task_delivery(
+    pool: &SqlitePool,
+    task: &TaskRow,
+    canvas_id: &str,
+    revision: i64,
+    payload: &str,
+) -> Result<bool, DbError> {
+    let changed = sqlx::query(
+        "UPDATE canvas_projects SET payload_json = ?, revision = revision + 1, updated_at = ? \
+         WHERE id = ? AND user_id = ? AND revision = ? AND EXISTS ( \
+           SELECT 1 FROM tasks WHERE tasks.id = ? AND tasks.user_id = canvas_projects.user_id \
+           AND tasks.status = 'running' AND tasks.error_code = 'BINDING_PENDING' \
+           AND (COALESCE(tasks.project_id,'') = '' OR tasks.project_id = canvas_projects.id \
+                OR tasks.project_id = canvas_projects.project_id))",
+    )
+    .bind(payload)
+    .bind(now_rfc3339())
+    .bind(canvas_id)
+    .bind(&task.user_id)
+    .bind(revision)
+    .bind(&task.id)
+    .execute(pool)
+    .await?;
+    Ok(changed.rows_affected() == 1)
+}
+
 pub async fn complete_task_succeeded(
     pool: &SqlitePool,
     id: &str,
@@ -698,7 +648,7 @@ pub async fn complete_task_succeeded(
 ) -> Result<bool, DbError> {
     let now = now_rfc3339();
     let res = sqlx::query(
-        "UPDATE tasks SET status = 'succeeded', stage = 'completed', progress = 100, \
+        "UPDATE tasks SET status = 'succeeded', stage = 'completed', progress = 100, error = '', error_code = '', \
          result_json = ?, text_draft = ?, completed_at = ?, updated_at = ? \
          WHERE id = ? AND status = 'running'",
     )

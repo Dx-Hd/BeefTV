@@ -36,6 +36,15 @@ pub async fn create_task_binding(
     user_id: &str,
     input: CreateTaskBindingInput,
 ) -> Result<TaskBindingRow, DbError> {
+    let mut connection = pool.acquire().await?;
+    insert_task_binding(&mut connection, user_id, input).await
+}
+
+pub(crate) async fn insert_task_binding(
+    connection: &mut sqlx::SqliteConnection,
+    user_id: &str,
+    input: CreateTaskBindingInput,
+) -> Result<TaskBindingRow, DbError> {
     let now = now_rfc3339();
     let row = TaskBindingRow {
         id: Uuid::new_v4().to_string(),
@@ -80,7 +89,7 @@ pub async fn create_task_binding(
     .bind(&row.error)
     .bind(&row.created_at)
     .bind(&row.updated_at)
-    .execute(pool)
+    .execute(connection)
     .await?;
 
     Ok(row)

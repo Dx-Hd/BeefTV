@@ -1,0 +1,374 @@
+//! 托管入口先核对身份和权限，再为该请求选择完整的业务运行时。
+use crate::{ApiError, AppState, security};
+use axum::{
+    Router,
+    extract::Request,
+    http::{HeaderMap, HeaderValue, Method, Uri, header},
+    response::{IntoResponse, Response},
+};
+use beeftv_agent::AgentRuntime;
+use beeftv_core::{AppError, password};
+use beeftv_db::{Database, DbConfig, models::TeamUserRow, repo};
+use beeftv_media::storage::LocalResourceStore;
+use beeftv_ops::WorkspaceOps;
+use beeftv_tasks::text_replay::TextReplayHub;
+use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::Arc};
+use tokio::sync::Mutex;
+use tower::ServiceExt;
+
+#[derive(Clone)]
+pub struct Account {
+    pub id: String,
+    pub login: String,
+    pub display_name: String,
+    pub is_admin: bool,
+    pub permissions: Vec<String>,
+}
+
+impl Account {
+    pub async fn load(db: &Database, user: &TeamUserRow) -> Result<Self, AppError> {
+        if !user.active || user.id.trim().is_empty() {
+            return Err(AppError::unauthorized("账号已失效"));
+        }
+        let is_admin = repo::is_first_team_user(db.pool(), &user.id)
+            .await
+            .map_err(AppError::internal)?;
+        let permissions = if is_admin {
+            ["channels", "storage", "points", "agents"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            let key = format!("user_permissions:{}", user.id);
+            match repo::get_system_setting(db.pool(), &key)
+                .await
+                .map_err(AppError::internal)?
+            {
+                None => Vec::new(),
+                Some(raw) => serde_json::from_str(&raw).map_err(AppError::internal)?,
+            }
+        };
+        Ok(Self {
+            id: user.id.clone(),
+            login: user.login.clone(),
+            display_name: user.display_name.clone(),
+            is_admin,
+            permissions,
+        })
+    }
+
+    pub fn permits(&self, permission: &str) -> bool {
+        self.is_admin || self.permissions.iter().any(|s| s == permission)
+    }
+
+    pub async fn from_headers(
+        db: &Database,
+        headers: &HeaderMap,
+        bearer: bool,
+    ) -> Result<Self, AppError> {
+        let token = security::extract_session_token(headers, bearer)
+            .ok_or_else(|| AppError::unauthorized("请先登录账号"))?;
+        let user =
+            repo::resolve_team_user_by_session_hash(db.pool(), &password::sha256_hex(&token))
+                .await
+                .map_err(AppError::internal)?
+                .ok_or_else(|| AppError::unauthorized("登录会话无效或已过期"))?;
+        Self::load(db, &user).await
+    }
+
+    fn require(&self, permission: &str) -> Result<(), AppError> {
+        if self.permits(permission) {
+            Ok(())
+        } else {
+            Err(AppError::forbidden("当前账号缺少此项管理权限"))
+        }
+    }
+
+    fn check_binding(&self, req: &Request, team: bool) -> Result<(), AppError> {
+        let h = req.headers();
+        let explicit = security::explicit_session(h, req.uri().path() != "/ai/custom").is_some();
+        let mut bound = false;
+        for name in ["x-dxtv-personal-account", "x-dxtv-account"] {
+            for value in h.get_all(name) {
+                if value.as_bytes() != self.id.as_bytes() {
+                    return Err(AppError::conflict("账号已切换，请刷新页面"));
+                }
+                bound = true;
+            }
+        }
+        if matches!(*req.method(), Method::GET | Method::HEAD)
+            && req.uri().path().starts_with("/resources/")
+        {
+            for (_, id) in
+                url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
+                    .filter(|(k, _)| k == "account")
+            {
+                if id != self.id {
+                    return Err(AppError::conflict("资源所属账号已切换"));
+                }
+                bound = true;
+            }
+        }
+        if !team && !bound && !explicit {
+            return Err(AppError::conflict("当前页面未绑定账号，请刷新后重试"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PricingView;
+
+fn at(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn config_permission(path: &str) -> Option<&'static str> {
+    match path {
+        "/workspace/model-config"
+        | "/workspace/model-config/capability"
+        | "/ai/models"
+        | "/ai/request-urls"
+        | "/plugins"
+        | "/plugins/status"
+        | "/plugins/catalog" => Some("channels"),
+        "/assistant/settings" => Some("agents"),
+        _ if at(path, "/settings/providers") => Some("channels"),
+        _ if at(path, "/settings/reference-storage") => Some("storage"),
+        _ if path.starts_with("/settings/")
+            && (path.ends_with("point-rates")
+                || path == "/settings/catalog-price-reference"
+                || path == "/settings/transcription-models/refresh") =>
+        {
+            Some("points")
+        }
+        _ => None,
+    }
+}
+
+fn personal_dir(db: &Database, id: &str) -> PathBuf {
+    db.data_dir()
+        .join("personal-workspaces")
+        .join(password::sha256_hex(id))
+}
+
+struct Inner {
+    root: AppState,
+    primary: Router,
+    routes: Router<AppState>,
+    personal: Mutex<HashMap<String, Router>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WorkspaceGateway(Arc<Inner>);
+
+impl WorkspaceGateway {
+    pub fn new(root: AppState, routes: Router<AppState>) -> Self {
+        let primary = routes.clone().with_state(root.clone());
+        let gateway = Self(Arc::new(Inner {
+            root,
+            primary,
+            routes,
+            personal: Mutex::new(HashMap::new()),
+        }));
+        if gateway.0.root.security.require_auth
+            && gateway
+                .0
+                .root
+                .db
+                .data_dir()
+                .join("personal-workspaces")
+                .is_dir()
+        {
+            let copy = gateway.clone();
+            tokio::spawn(async move {
+                if let Err(e) = copy.resume_workspaces().await {
+                    tracing::error!(status = e.status, "个人任务恢复初始化失败");
+                }
+            });
+        }
+        gateway
+    }
+
+    // 服务重启后，已有个人任务不依赖用户重新打开网页才能恢复。
+    async fn resume_workspaces(&self) -> Result<(), AppError> {
+        let root = &self.0.root;
+        for user in repo::list_all_team_users(root.db.pool())
+            .await
+            .map_err(AppError::internal)?
+        {
+            if user.active
+                && !user.id.is_empty()
+                && DbConfig::from_data_dir(personal_dir(&root.db, &user.id))
+                    .db_path()
+                    .is_file()
+                && self.personal_router(&user.id).await.is_err()
+            {
+                tracing::error!("已有个人工作区初始化失败");
+            }
+        }
+        Ok(())
+    }
+
+    async fn personal_router(&self, id: &str) -> Result<Router, AppError> {
+        let mut apps = self.0.personal.lock().await;
+        if let Some(app) = apps.get(id) {
+            return Ok(app.clone());
+        }
+        let root = &self.0.root;
+        let dir = personal_dir(&root.db, id);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(AppError::internal)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .await
+                .map_err(AppError::internal)?;
+        }
+        let db = Database::open(&DbConfig::from_data_dir(&dir))
+            .await
+            .map_err(AppError::internal)?;
+        db.ensure_core_tables().await.map_err(AppError::internal)?;
+        beeftv_core::model_config::load(&dir)?;
+        let workspace_id = repo::ensure_default_workspace(db.pool())
+            .await
+            .map_err(AppError::internal)?
+            .id;
+        let storage = LocalResourceStore::from_data_dir(&dir);
+        let text_replay = TextReplayHub::new();
+        let worker = root.worker.spawn_peer(
+            db.clone(),
+            text_replay.clone(),
+            storage.clone(),
+            root.plugin_registry.clone(),
+        );
+        let agent = AgentRuntime::new(WorkspaceOps::new(
+            db.clone(),
+            workspace_id.clone(),
+            Some(worker.clone()),
+        ));
+        let app = self.0.routes.clone().with_state(AppState {
+            db,
+            workspace_id,
+            text_replay,
+            storage,
+            worker,
+            agent,
+            ..root.clone()
+        });
+        apps.insert(id.to_string(), app.clone());
+        Ok(app)
+    }
+
+    async fn select(&self, req: &mut Request) -> Result<Router, AppError> {
+        let root = &self.0.root;
+        let path = req.uri().path().to_owned();
+        let path = path.as_str();
+        let normalized = path
+            .strip_prefix("/system-config")
+            .filter(|p| p.starts_with('/'))
+            .unwrap_or(path);
+        security::check_rate(root, req, normalized)?;
+        if !root.security.require_auth || security::is_public_api_path(req.method(), path) {
+            return Ok(self.0.primary.clone());
+        }
+        let team = at(path, "/team");
+        if team && !at(path, "/team/account") && !at(path, "/team/teams") {
+            let token = security::extract_session_token(req.headers(), true)
+                .ok_or_else(|| AppError::unauthorized("请先进入团队"))?;
+            repo::resolve_member_session(
+                root.db.pool(),
+                &root.workspace_id,
+                &password::sha256_hex(&token),
+            )
+            .await
+            .map_err(AppError::internal)?
+            .ok_or_else(|| AppError::unauthorized("请重新进入团队"))?;
+            return Ok(self.0.primary.clone());
+        }
+        // 中转请求的 Authorization 属于模型上游，不能代替本地账号。
+        let account = Account::from_headers(&root.db, req.headers(), path != "/ai/custom").await?;
+        account.check_binding(req, team)?;
+        req.extensions_mut().insert(account.clone());
+        if team {
+            if at(path, "/team/account/point-admin") {
+                account.require("points")?;
+            }
+            return Ok(self.0.primary.clone());
+        }
+        if path != normalized {
+            let permission = config_permission(normalized)
+                .ok_or_else(|| AppError::not_found("系统设置项不存在"))?;
+            if !account.permits(permission)
+                && account.permits("points")
+                && req.method() == Method::GET
+                && normalized == "/workspace/model-config"
+            {
+                req.extensions_mut().insert(PricingView);
+            } else {
+                account.require(permission)?;
+            }
+            let tail = req
+                .uri()
+                .query()
+                .map(|v| format!("?{v}"))
+                .unwrap_or_default();
+            *req.uri_mut() = format!("{normalized}{tail}")
+                .parse::<Uri>()
+                .map_err(|_| AppError::bad_request("设置路径无效"))?;
+            return Ok(self.0.primary.clone());
+        }
+        if at(path, "/teams") {
+            let pieces = path.split('/').collect::<Vec<_>>();
+            let points = matches!(
+                pieces.get(3),
+                Some(&"generation-costs" | &"points" | &"credits")
+            );
+            if points
+                || (path == "/teams" && req.method() == Method::GET && account.permits("points"))
+            {
+                account.require("points")?;
+            } else if !account.is_admin {
+                return Err(AppError::forbidden("仅最高管理员可以管理团队"));
+            }
+            return Ok(self.0.primary.clone());
+        }
+        if at(path, "/settings") {
+            let permission =
+                config_permission(path).ok_or_else(|| AppError::forbidden("未授权的系统设置"))?;
+            account.require(permission)?;
+            return Ok(self.0.primary.clone());
+        }
+        // 老版唯一工作区只分配给既有首位管理员。普通账号的模型配置、任务、助手和文件全部在独立目录。
+        if account.is_admin {
+            return Ok(self.0.primary.clone());
+        }
+        if (at(path, "/plugins") && !matches!(*req.method(), Method::GET | Method::HEAD))
+            || at(path, "/system")
+            || at(path, "/diagnostics")
+            || path == "/assistant/host/restart"
+        {
+            return Err(AppError::forbidden("该操作仅对系统管理员开放"));
+        }
+        self.personal_router(&account.id).await
+    }
+
+    pub async fn dispatch(&self, mut req: Request) -> Result<Response, Infallible> {
+        let mut response = match self.select(&mut req).await {
+            Ok(router) => router.oneshot(req).await?,
+            Err(err) => ApiError(err).into_response(),
+        };
+        if self.0.root.security.require_auth {
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+        }
+        Ok(response)
+    }
+}

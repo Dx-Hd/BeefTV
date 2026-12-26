@@ -108,18 +108,20 @@ impl TeamService {
         db: &Database,
         workspace_id: &str,
         team_id: &str,
-        delta: i64,
-        reason: String,
+        change: repo::TeamCreditChange<'_>,
     ) -> Result<(TeamRow, TeamPointEventRow), AppError> {
-        match repo::append_team_credit(db.pool(), workspace_id, team_id, delta, workspace_id, reason)
+        if !change.valid() {
+            return Err(AppError::bad_request("积分操作编号、金额、备注或余额无效"));
+        }
+        match repo::append_team_credit(db.pool(), workspace_id, team_id, change)
             .await
         {
             Ok(Some(res)) => Ok(res),
-            Ok(None) => Err(AppError::not_found("团队不存在")),
-            Err(DbError::RevisionConflict { expected, actual }) => Err(AppError::conflict(
-                format!("团队积分余额不足（需要 {expected}，当前 {actual}）"),
-            )),
-            Err(DbError::Conflict(msg)) => Err(AppError::conflict(msg)),
+            Ok(None) => Err(AppError::not_found("团队或积分账户不存在")),
+            Err(DbError::RevisionConflict { .. }) => Err(AppError::conflict("团队余额已变更，请刷新后核对")
+                .with_reason(beeftv_core::ErrorReason::Custom("team_point_balance_changed".into()))),
+            Err(DbError::Conflict(msg)) => Err(AppError::conflict(msg)
+                .with_reason(beeftv_core::ErrorReason::Custom("team_point_grant_changed".into()))),
             Err(e) => Err(AppError::internal(e)),
         }
     }

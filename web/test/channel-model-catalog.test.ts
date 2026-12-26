@@ -3,6 +3,7 @@ import { App } from "antd";
 import axios from "axios";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router";
 
 import { CanvasVideoSettingsPopover } from "../src/components/canvas/canvas-video-settings-popover";
 import { VideoSettingsPanel } from "../src/components/video-settings-panel";
@@ -595,7 +596,8 @@ describe("public channel model catalog", () => {
     test("shows the public display name in channel model settings instead of only the internal ID", () => {
         const config = configForCatalog([omniCatalog]);
 
-        const html = renderToStaticMarkup(React.createElement(App, null, React.createElement(ChannelModelSettings, { channel: config.channels[0]!, onChange: () => undefined })));
+        const settings = React.createElement(ChannelModelSettings, { channel: config.channels[0]!, onChange: () => undefined });
+        const html = renderToStaticMarkup(React.createElement(MemoryRouter, null, React.createElement(App, null, settings)));
 
         expect(html).toContain("Omni Flash");
     });

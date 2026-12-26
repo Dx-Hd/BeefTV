@@ -164,6 +164,31 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn old_rust_tasks_upgrade_is_idempotent_and_preserves_receipts() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.ensure_core_tables().await.unwrap();
+        sqlx::query("ALTER TABLE tasks DROP COLUMN client_operation_hash")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tasks(id,user_id,status,client_operation_id,provider_request_id,created_at,updated_at) VALUES('t','u','running','op','remote','1','1')")
+            .execute(db.pool()).await.unwrap();
+        db.ensure_core_tables().await.unwrap();
+        db.ensure_core_tables().await.unwrap();
+        let row:(String,String,String,String) = sqlx::query_as("SELECT status,client_operation_id,provider_request_id,client_operation_hash FROM tasks WHERE id='t'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            row,
+            (
+                "running".into(),
+                "op".into(),
+                "remote".into(),
+                String::new()
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn core_repo_roundtrip_and_atomic_revision_conflict() {
         let db = Database::open_in_memory().await.unwrap();
         db.ensure_core_tables().await.unwrap();
@@ -385,7 +410,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(task.outcome.unwrap().phase, "in_progress");
+        assert_eq!(task.outcome.unwrap().phase, "running");
 
         // 软删文件夹
         assert!(repo::delete_library_folder(pool, &ws.id, "canvas", &folder.id)

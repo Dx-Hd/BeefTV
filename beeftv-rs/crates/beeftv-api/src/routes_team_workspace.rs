@@ -323,7 +323,12 @@ async fn team_dashboard_points(
     headers: HeaderMap,
 ) -> ApiResult<Value> {
     let (team, _) = resolve_active_team_and_member(&state, &headers).await?;
-    let events = repo::list_team_point_events(state.db.pool(), &team.id).await?;
+    let mut events = repo::list_team_point_events(state.db.pool(), &team.id).await?;
+    for event in &mut events {
+        event.actor_id.clear();
+        event.operation_id.clear();
+        event.note.clear();
+    }
     Ok(ok(json!({
         "account": { "teamId": team.id, "balance": team.credit_balance },
         "events": events

@@ -76,7 +76,7 @@ export type ChannelModelFetchResult = { models: string[]; catalog: ChannelModelC
 export async function fetchChannelModels(channel: ModelChannel, viaBackend = false, signal?: AbortSignal): Promise<ChannelModelFetchResult> {
     const managed = channel.id === "beeftv" && (channel.pinned || Boolean(channel.credentialRef));
     const connectionEpoch = getBeefTVConnectionEpoch();
-    if (managed) {
+    if (managed || channel.hasApiKey || channel.hasHeaders) {
         viaBackend = true;
     }
     if (!viaBackend) {
@@ -94,7 +94,8 @@ export async function fetchChannelModels(channel: ModelChannel, viaBackend = fal
             apiKey: managed ? "" : channel.apiKey,
             apiFormat: channel.apiFormat,
             headers: channel.headers,
-            channelId: isHostedSystemConfig() ? channel.id : undefined,
+            channelId: isHostedSystemConfig() || channel.hasApiKey || channel.hasHeaders ? channel.id : undefined,
+            hasHeaders: channel.hasHeaders,
             credentialRef: managed ? "beeftv" : undefined,
             // 渠道用插件 JS 接口时，后端改由插件列出模型。
             protocol: channel.interfaceType || undefined,

@@ -121,7 +121,13 @@ mod tests {
             .await
             .unwrap();
         let (updated_team, entry) =
-            TeamService::adjust_credits(&db, &ws.id, &team.id, -30, "渲染扣费".into())
+            TeamService::adjust_credits(&db, &ws.id, &team.id, beeftv_db::repo::TeamCreditChange {
+                operation_id: "diagnostic-render",
+                actor_id: &ws.id,
+                delta: -30,
+                note: "渲染扣费",
+                expected_balance: Some(100),
+            })
                 .await
                 .unwrap();
         assert_eq!(updated_team.credit_balance, 70);

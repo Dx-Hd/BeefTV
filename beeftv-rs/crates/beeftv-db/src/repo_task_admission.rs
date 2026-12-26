@@ -1,0 +1,241 @@
+//! 任务受理、回执与手动恢复。队列项和目标绑定共用一次提交。
+
+use super::{CreateTaskBindingInput, TASK_SELECT, now_rfc3339};
+use crate::{DbError, models::TaskRow};
+use sqlx::{SqliteConnection, SqlitePool};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct CreateTaskInput {
+    pub project_id: String,
+    pub client_operation_id: Option<String>,
+    pub task_type: String,
+    pub prompt: String,
+    pub operation: String,
+    pub provider: String,
+    pub model: String,
+    pub input_json: String,
+}
+
+async fn lookup(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    key: &str,
+) -> Result<Option<TaskRow>, DbError> {
+    // 早期提交只把操作号保存在 metadata。旧库同号多条时不能替用户选择其中一份。
+    let sql = format!(
+        "{TASK_SELECT} WHERE user_id = ?1 AND (client_operation_id = ?2 OR \
+        (COALESCE(client_operation_id, '') = '' AND CASE WHEN json_valid(input_json) \
+            THEN json_extract(input_json, '$.metadata.clientOperationId') END = ?2)) LIMIT 2"
+    );
+    let mut rows = sqlx::query_as::<_, TaskRow>(&sql)
+        .bind(user_id)
+        .bind(key)
+        .fetch_all(conn)
+        .await?;
+    if rows.len() > 1 {
+        return Err(DbError::Conflict("这次提交对应多条任务，请核对任务记录".into()));
+    }
+    Ok(rows.pop().map(|mut row| {
+        row.client_operation_id = Some(key.to_owned());
+        row.with_outcome()
+    }))
+}
+
+pub async fn task_by_operation(
+    pool: &SqlitePool,
+    user_id: &str,
+    operation_id: &str,
+) -> Result<Option<TaskRow>, DbError> {
+    let mut conn = pool.acquire().await?;
+    lookup(&mut conn, user_id, operation_id).await
+}
+
+pub async fn create_task(
+    pool: &SqlitePool,
+    user_id: &str,
+    input: CreateTaskInput,
+) -> Result<TaskRow, DbError> {
+    admit_task(pool, user_id, input, "", Vec::new(), None).await
+}
+
+pub async fn admit_task(
+    pool: &SqlitePool,
+    user_id: &str,
+    input: CreateTaskInput,
+    fingerprint: &str,
+    bindings: Vec<CreateTaskBindingInput>,
+    retry_parent: Option<&TaskRow>,
+) -> Result<TaskRow, DbError> {
+    let client_op = input
+        .client_operation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(key) = client_op.as_deref()
+        && let Some(existing) = lookup(&mut tx, user_id, key).await?
+    {
+        let same = if !fingerprint.is_empty() {
+            existing.client_operation_hash == fingerprint
+        } else {
+            existing.client_operation_hash.is_empty()
+                && existing.task_type == input.task_type
+                && existing.project_id == input.project_id
+                && existing.operation == input.operation
+                && existing.input_json == input.input_json
+                && existing.model == input.model
+                && existing.prompt == input.prompt
+                && existing.provider == input.provider
+        };
+        if !same {
+            return Err(DbError::Conflict(
+                "同一生成确认已用于不同内容，没有新建任务".into(),
+            ));
+        }
+        tx.commit().await?;
+        return Ok(existing);
+    }
+    if let Some(parent) = retry_parent {
+        let unchanged: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND user_id=? AND updated_at=? \
+              AND status=? AND COALESCE(input_json, '{}')=? AND COALESCE(error_code,'')=?)",
+        )
+        .bind(&parent.id)
+        .bind(user_id)
+        .bind(&parent.updated_at)
+        .bind(&parent.status)
+        .bind(&parent.input_json)
+        .bind(&parent.error_code)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !unchanged {
+            return Err(DbError::Conflict("原任务已变化，请重新核对".into()));
+        }
+    }
+    let now = now_rfc3339();
+    let row = TaskRow {
+        id: Uuid::new_v4().to_string(),
+        user_id: user_id.to_string(),
+        project_id: input.project_id,
+        client_operation_id: client_op,
+        client_operation_hash: fingerprint.to_string(),
+        task_type: input.task_type,
+        status: "queued".to_string(),
+        stage: "queued".to_string(),
+        progress: 0,
+        prompt: input.prompt,
+        operation: input.operation,
+        provider: input.provider,
+        model: input.model,
+        provider_request_id: String::new(),
+        input_json: if input.input_json.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            input.input_json
+        },
+        result_json: String::new(),
+        text_draft: String::new(),
+        error: String::new(),
+        error_code: String::new(),
+        attempts: 0,
+        started_at: None,
+        completed_at: None,
+        created_at: now.clone(),
+        updated_at: now,
+        outcome: None,
+    };
+
+    sqlx::query(
+        "INSERT INTO tasks \
+         (id, user_id, project_id, client_operation_id, client_operation_hash, type, status, stage, progress, prompt, \
+          operation, provider, model, provider_request_id, input_json, result_json, text_draft, \
+          error, error_code, attempts, started_at, completed_at, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&row.id)
+    .bind(&row.user_id)
+    .bind(&row.project_id)
+    .bind(&row.client_operation_id)
+    .bind(&row.client_operation_hash)
+    .bind(&row.task_type)
+    .bind(&row.status)
+    .bind(&row.stage)
+    .bind(row.progress)
+    .bind(&row.prompt)
+    .bind(&row.operation)
+    .bind(&row.provider)
+    .bind(&row.model)
+    .bind(&row.provider_request_id)
+    .bind(&row.input_json)
+    .bind(&row.result_json)
+    .bind(&row.text_draft)
+    .bind(&row.error)
+    .bind(&row.error_code)
+    .bind(row.attempts)
+    .bind(&row.started_at)
+    .bind(&row.completed_at)
+    .bind(&row.created_at)
+    .bind(&row.updated_at)
+    .execute(&mut *tx)
+    .await?;
+
+    for mut binding in bindings {
+        binding.task_id = row.id.clone();
+        crate::repo_bindings::insert_task_binding(&mut tx, user_id, binding).await?;
+    }
+    tx.commit().await?;
+    Ok(row.with_outcome())
+}
+
+pub async fn requeue_task(
+    pool: &SqlitePool,
+    user_id: &str,
+    task: &TaskRow,
+    recover: bool,
+) -> Result<TaskRow, DbError> {
+    let (outcome, action) = task.disposition();
+    let (stage, code) = if recover {
+        let plan =
+            action.ok_or_else(|| DbError::Conflict("缺少可安全取回的原任务回执，未重新提交".into()))?;
+        ("retry_delivery", plan.error_code())
+    } else if outcome.phase == "failed" && outcome.regenerate == "allowed" {
+        ("queued", "RETRY_AUTHORIZED")
+    } else {
+        return Err(DbError::Conflict(
+            "原任务不能直接重试，请先核对原结果和费用".into(),
+        ));
+    };
+    let now = now_rfc3339();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let updated = sqlx::query(
+        "UPDATE tasks SET status = 'queued', stage = ?, error = '', error_code = ?, progress = 0, \
+         started_at = NULL, completed_at = NULL, updated_at = ? WHERE id = ? AND user_id = ? \
+         AND status = ? AND updated_at = ? AND COALESCE(error_code,'') = ? \
+         AND COALESCE(provider_request_id,'') = ? AND COALESCE(result_json,'') = ?",
+    )
+    .bind(stage)
+    .bind(code)
+    .bind(&now)
+    .bind(&task.id)
+    .bind(user_id)
+    .bind(&task.status)
+    .bind(&task.updated_at)
+    .bind(&task.error_code)
+    .bind(&task.provider_request_id)
+    .bind(&task.result_json)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(DbError::Conflict("任务状态已变化，请重新查询原任务".into()));
+    }
+    let sql = format!("{TASK_SELECT} WHERE user_id = ? AND id = ?");
+    let row = sqlx::query_as::<_, TaskRow>(&sql)
+        .bind(user_id)
+        .bind(&task.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(row.with_outcome())
+}

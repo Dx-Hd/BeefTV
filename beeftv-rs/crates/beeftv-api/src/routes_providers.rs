@@ -1,17 +1,37 @@
 //! 模型供应商渠道加密配置路由（`/api/settings/providers`，存储于 Go 兼容表 `model_channels`）。
 
-use crate::{default_empty_json, ok, ApiResult, AppState, DeletedPayload};
+use crate::{ApiResult, AppState, DeletedPayload, default_empty_json, ok};
 use axum::{
+    Json, Router,
     extract::{Path, State},
     routing::{delete, get},
-    Json, Router,
 };
-use beeftv_core::{crypto, AppError};
+use beeftv_core::{AppError, crypto};
 use beeftv_db::{
     models::ProviderSettingRow,
     repo::{self, UpsertProviderSettingInput},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+// 此接口只把插件标识交给 Worker。自定义请求头走已加密的工作区渠道配置。
+fn plugin_options(raw: &str) -> Result<String, AppError> {
+    let parsed: Value =
+        serde_json::from_str(raw).map_err(|_| AppError::bad_request("渠道选项格式无效"))?;
+    let fields = parsed
+        .as_object()
+        .ok_or_else(|| AppError::bad_request("渠道选项必须是对象"))?;
+    if fields.keys().any(|k| k != "pluginId") {
+        return Err(AppError::bad_request(
+            "仅支持 pluginId 选项，自定义请求头请在工作区渠道中设置",
+        ));
+    }
+    match fields.get("pluginId") {
+        Some(Value::String(id)) => Ok(json!({"pluginId":id}).to_string()),
+        None => Ok(default_empty_json()),
+        _ => Err(AppError::bad_request("插件标识格式无效")),
+    }
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,11 +55,15 @@ impl From<ProviderSettingRow> for ProviderSettingView {
             id: row.id,
             provider: row.provider,
             name: row.name,
-            base_url: row.base_url,
+            base_url: if row.base_url.contains(['?', '#', '@']) {
+                String::new()
+            } else {
+                row.base_url
+            },
             has_api_key: !row.api_key_encrypted.is_empty(),
             has_secret_key: !row.secret_key_encrypted.is_empty(),
             default_model: row.default_model,
-            extra_json: row.extra_json,
+            extra_json: plugin_options(&row.extra_json).unwrap_or_else(|_| default_empty_json()),
             enabled: row.enabled,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -78,7 +102,7 @@ fn encrypt_optional_secret(
         Some(v) => {
             let trimmed = v.trim();
             if trimmed.is_empty() {
-                Ok(Some(String::new()))
+                Ok(None)
             } else {
                 let enc = crypto::encrypt(data_dir, trimmed).map_err(AppError::internal)?;
                 Ok(Some(enc))
@@ -104,6 +128,10 @@ async fn upsert_provider_setting(
         return Err(AppError::bad_request("渠道标识 provider 不能为空").into());
     }
 
+    if req.base_url.contains(['?', '#', '@']) {
+        return Err(AppError::bad_request("渠道地址不能包含凭据、查询参数或片段").into());
+    }
+    let extra_json = plugin_options(&req.extra_json)?;
     let api_key_encrypted = encrypt_optional_secret(state.db.data_dir(), req.api_key)?;
     let secret_key_encrypted = encrypt_optional_secret(state.db.data_dir(), req.secret_key)?;
 
@@ -122,7 +150,7 @@ async fn upsert_provider_setting(
             api_key_encrypted,
             secret_key_encrypted,
             default_model: req.default_model.trim().to_string(),
-            extra_json: req.extra_json,
+            extra_json,
             enabled: req.enabled,
         },
     )

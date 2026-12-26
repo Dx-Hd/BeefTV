@@ -6,15 +6,8 @@
 //!   绝不与转发上游模型密钥的 `Authorization: Bearer <providerKey>` 冲突
 
 use crate::AppState;
-use axum::{
-    extract::{Request, State},
-    http::{header, HeaderMap, Method, StatusCode},
-    middleware::Next,
-    response::{IntoResponse, Response},
-    Json,
-};
-use beeftv_core::{password, AppError};
-use beeftv_db::repo;
+use axum::{extract::Request, http::{header, HeaderMap, Method}};
+use beeftv_core::AppError;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -117,13 +110,23 @@ impl RateLimiter {
     }
 }
 
-pub fn extract_cookie_or_custom_session(headers: &HeaderMap) -> Option<String> {
-    if let Some(val) = headers
+pub(crate) fn explicit_session(headers: &HeaderMap, allow_bearer: bool) -> Option<&str> {
+    if allow_bearer
+        && let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(token) = auth.strip_prefix("Bearer ").map(str::trim)
+        && !token.is_empty()
+    {
+        return Some(token);
+    }
+    headers
         .get(SESSION_HEADER_NAME)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
+}
+
+pub fn extract_session_token(headers: &HeaderMap, allow_bearer: bool) -> Option<String> {
+    if let Some(val) = explicit_session(headers, allow_bearer) {
         return Some(val.to_string());
     }
     let cookie_hdr = headers.get(header::COOKIE)?.to_str().ok()?;
@@ -136,17 +139,6 @@ pub fn extract_cookie_or_custom_session(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
-}
-
-pub fn extract_session_token(headers: &HeaderMap, allow_bearer: bool) -> Option<String> {
-    if allow_bearer
-        && let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-        && let Some(token) = auth.strip_prefix("Bearer ").map(str::trim)
-        && !token.is_empty()
-    {
-        return Some(token.to_string());
-    }
-    extract_cookie_or_custom_session(headers)
 }
 
 fn client_key_from_headers(headers: &HeaderMap) -> String {
@@ -170,12 +162,10 @@ fn client_key_from_headers(headers: &HeaderMap) -> String {
     "local".to_string()
 }
 
-fn is_public_api_path(method: &Method, path: &str) -> bool {
+pub(crate) fn is_public_api_path(method: &Method, norm: &str) -> bool {
     if method == Method::OPTIONS {
         return true;
     }
-    // Nested router strips `/api` prefix in some layers; match both forms safely.
-    let norm = path.strip_prefix("/api").unwrap_or(path);
     matches!(
         (method, norm),
         (&Method::GET, "/health")
@@ -189,33 +179,8 @@ fn is_public_api_path(method: &Method, path: &str) -> bool {
     )
 }
 
-/// 校验浏览器请求是否携带数据库中有效（未过期且账号启用）的团队会话 Cookie / Header。
-pub async fn has_valid_team_session(db: &beeftv_db::Database, headers: &HeaderMap) -> bool {
-    let Some(token) = extract_cookie_or_custom_session(headers) else {
-        return false;
-    };
-    let secret_hash = password::sha256_hex(&token);
-    repo::resolve_team_user_by_session_hash(db.pool(), &secret_hash)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-}
-
-fn error_response(err: AppError) -> Response {
-    let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, Json(err.to_envelope())).into_response()
-}
-
-/// 公网团队鉴权与基础限流中间件。
-pub async fn require_team_auth_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let norm = path.strip_prefix("/api").unwrap_or(&path);
+pub(crate) fn check_rate(state: &AppState, req: &Request, norm: &str) -> Result<(), AppError> {
+    let method = req.method();
     let client_ip = client_key_from_headers(req.headers());
 
     // 即使在本地模式也对高频入口做宽松限流保护
@@ -224,12 +189,12 @@ pub async fn require_team_auth_middleware(
     {
         let bucket = format!("login:{client_ip}");
         if !state.rate_limiter.check(&bucket, state.security.login_rpm) {
-            return error_response(AppError::new(429, "登录请求过于频繁，请稍后重试"));
+            return Err(AppError::new(429, "登录请求过于频繁，请稍后重试"));
         }
     } else if norm == "/ai/custom" {
         let bucket = format!("relay:{client_ip}");
         if !state.rate_limiter.check(&bucket, state.security.relay_rpm) {
-            return error_response(AppError::new(429, "中转请求过于频繁，请稍后重试"));
+            return Err(AppError::new(429, "中转请求过于频繁，请稍后重试"));
         }
     } else if (method == Method::POST && matches!(norm, "/resources" | "/resources/upload" | "/team/resources"))
         || ((method == Method::POST || method == Method::PUT)
@@ -237,37 +202,8 @@ pub async fn require_team_auth_middleware(
     {
         let bucket = format!("upload:{client_ip}");
         if !state.rate_limiter.check(&bucket, state.security.upload_rpm) {
-            return error_response(AppError::new(429, "上传请求过于频繁，请稍后重试"));
+            return Err(AppError::new(429, "上传请求过于频繁，请稍后重试"));
         }
     }
-
-    if !state.security.require_auth || is_public_api_path(&method, &path) {
-        return next.run(req).await;
-    }
-
-    // /api/ai/custom 的 Authorization 头承载上游渠道密钥，不能当成登录会话 token
-    let allow_bearer = norm != "/ai/custom";
-    let Some(token) = extract_session_token(req.headers(), allow_bearer) else {
-        return error_response(AppError::unauthorized("请先登录团队账号"));
-    };
-    let secret_hash = password::sha256_hex(&token);
-    if norm.starts_with("/team/")
-        && !norm.starts_with("/team/account/")
-        && !norm.starts_with("/team/teams")
-    {
-        return match repo::resolve_member_session(state.db.pool(), &state.workspace_id, &secret_hash).await {
-            Ok(Some(_)) => next.run(req).await,
-            Ok(None) => error_response(AppError::unauthorized("请重新进入团队")),
-            Err(err) => error_response(AppError::internal(err)),
-        };
-    }
-    let authed = repo::resolve_team_user_by_session_hash(state.db.pool(), &secret_hash)
-        .await
-        .ok()
-        .flatten();
-    if authed.is_none() {
-        return error_response(AppError::unauthorized("登录会话无效或已过期"));
-    }
-
-    next.run(req).await
+    Ok(())
 }

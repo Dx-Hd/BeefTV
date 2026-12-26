@@ -222,6 +222,7 @@ const CORE_DDL: &[&str] = &[
         user_id TEXT NOT NULL,
         project_id TEXT NOT NULL DEFAULT '',
         client_operation_id TEXT,
+        client_operation_hash TEXT NOT NULL DEFAULT '',
         type TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'queued',
         stage TEXT NOT NULL DEFAULT '',
@@ -244,6 +245,8 @@ const CORE_DDL: &[&str] = &[
     )"#,
     r#"CREATE INDEX IF NOT EXISTS idx_tasks_user_created
         ON tasks (user_id, created_at)"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_rs_tasks_user_operation
+        ON tasks (user_id, client_operation_id)"#,
     r#"CREATE TABLE IF NOT EXISTS task_text_delta (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
@@ -463,8 +466,21 @@ const CORE_DDL: &[&str] = &[
 ];
 
 pub async fn ensure_core_tables(pool: &SqlitePool) -> Result<(), DbError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     for ddl in CORE_DDL {
-        sqlx::query(ddl).execute(pool).await?;
+        sqlx::query(ddl).execute(&mut *tx).await?;
     }
+    // 老版 Rust 空库缺少该列，Go v59 已有该字段，不回填未知的历史请求摘要。
+    let has_hash: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='client_operation_hash')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !has_hash {
+        sqlx::query("ALTER TABLE tasks ADD COLUMN client_operation_hash TEXT NOT NULL DEFAULT ''")
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }

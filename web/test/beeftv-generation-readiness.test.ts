@@ -97,6 +97,16 @@ describe("managed BeefTV generation readiness", () => {
         expect(listVideoReferenceModels(spoofed)).toEqual([]);
     });
 
+    test("a saved manual channel remains usable after a redacted workspace reload", () => {
+        const config = manualConfig("");
+        config.channels[0] = createModelChannel({ ...config.channels[0], hasApiKey: true, hasSecretKey: true, hasHeaders: true });
+        expect(useConfigStore.getState().isAiConfigReady(config, config.videoModel)).toBe(true);
+        expect(resolveModelRequestConfig(config, config.videoModel)).toMatchObject({
+            channelId: "manual", apiKey: "", secretKey: "", headers: [],
+        });
+        expect(listVideoReferenceModels(config)).toEqual([config.videoModel]);
+    });
+
     test("duplicate model names keep the selected channel credential in both orders", () => {
         const ready = useConfigStore.getState().isAiConfigReady;
         const sharedVideo = "seedance-2.0";

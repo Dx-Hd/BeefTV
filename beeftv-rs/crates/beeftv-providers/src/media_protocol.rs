@@ -3,7 +3,7 @@
 use crate::channelurl;
 use crate::client::{ProviderClientError, SafeHttpClient};
 use crate::plugin_runtime::{
-    MediaOutput, PluginHttpRequest, PluginRegistry, PluginRuntimeError,
+    MediaOutput, PluginHttpRequest, PluginRegistry, PluginRuntimeError, ProtocolPlugin,
 };
 use crate::plugin_v2::{apply_v2_auth, apply_v2_request_signing, V2AuthSpec};
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
@@ -71,12 +71,16 @@ pub enum MediaProtocolError {
     UpstreamFailed(String),
     #[error("轮询等待超时")]
     PollTimeout,
+    #[error("上游提交回执未可靠保存，请先核对原任务")]
+    ReceiptUnavailable,
     #[error("任务已取消")]
     Cancelled,
 }
 
 #[derive(Debug, Clone)]
 pub struct MediaGenerateRequest {
+    /// 只能来自持久任务记录，不能采用前端载荷中的请求号。
+    pub resume_provider_request_id: Option<String>,
     pub kind: String,
     pub base_url: String,
     pub api_key: String,
@@ -90,6 +94,8 @@ pub struct MediaGenerateRequest {
 
 #[derive(Debug, Clone)]
 pub struct MediaGenerationResult {
+    /// 同步响应的 ID 可能只是日志号，并不代表存在可轮询的生成任务。
+    pub direct: bool,
     pub provider_request_id: String,
     pub outputs: Vec<MediaOutput>,
 }
@@ -104,7 +110,7 @@ pub async fn execute_media_generation<FSub, FutSub, FProg, FutProg>(
 ) -> Result<MediaGenerationResult, MediaProtocolError>
 where
     FSub: FnMut(String) -> FutSub,
-    FutSub: std::future::Future<Output = ()>,
+    FutSub: std::future::Future<Output = Result<(), MediaProtocolError>>,
     FProg: FnMut(String, i64) -> FutProg,
     FutProg: std::future::Future<Output = ()>,
 {
@@ -125,13 +131,13 @@ async fn execute_media_generation_with_delay_unit<FSub, FutSub, FProg, FutProg>(
     registry: &PluginRegistry,
     req: &MediaGenerateRequest,
     mut on_submitted: FSub,
-    mut on_progress: FProg,
+    on_progress: FProg,
     cancel_rx: &mut watch::Receiver<bool>,
     delay_unit: Duration,
 ) -> Result<MediaGenerationResult, MediaProtocolError>
 where
     FSub: FnMut(String) -> FutSub,
-    FutSub: std::future::Future<Output = ()>,
+    FutSub: std::future::Future<Output = Result<(), MediaProtocolError>>,
     FProg: FnMut(String, i64) -> FutProg,
     FutProg: std::future::Future<Output = ()>,
 {
@@ -155,6 +161,13 @@ where
     let plugin = registry
         .get(plugin_id)
         .ok_or_else(|| PluginRuntimeError::NotFound(plugin_id.to_string()))?;
+
+    if let Some(id) = &req.resume_provider_request_id {
+        return poll_media_generation(
+            client, &plugin, req, id.clone(), on_progress, cancel_rx, delay_unit,
+        )
+        .await;
+    }
 
     let submit_ctx = json!({
         "kind": req.kind,
@@ -191,6 +204,7 @@ where
                 duration_ms: 0,
             };
             return Ok(MediaGenerationResult {
+                direct: true,
                 provider_request_id: String::new(),
                 outputs: vec![output],
             });
@@ -199,8 +213,8 @@ where
     };
     let submit_outcome = plugin.parse_submit_response(&submit_resp_json)?;
 
-    if !submit_outcome.provider_request_id.is_empty() {
-        on_submitted(submit_outcome.provider_request_id.clone()).await;
+    if !submit_outcome.provider_request_id.trim().is_empty() {
+        on_submitted(submit_outcome.provider_request_id.clone()).await?;
     }
 
     match submit_outcome.status.as_str() {
@@ -218,6 +232,7 @@ where
                 .await?;
             }
             return Ok(MediaGenerationResult {
+                direct: true,
                 provider_request_id: submit_outcome.provider_request_id,
                 outputs,
             });
@@ -232,7 +247,28 @@ where
         _ => {}
     }
 
-    let provider_request_id = submit_outcome.provider_request_id;
+    poll_media_generation(
+        client, &plugin, req, submit_outcome.provider_request_id, on_progress, cancel_rx, delay_unit,
+    )
+    .await
+}
+
+async fn poll_media_generation<FProg, FutProg>(
+    client: &SafeHttpClient,
+    plugin: &ProtocolPlugin,
+    req: &MediaGenerateRequest,
+    provider_request_id: String,
+    mut on_progress: FProg,
+    cancel_rx: &mut watch::Receiver<bool>,
+    delay_unit: Duration,
+) -> Result<MediaGenerationResult, MediaProtocolError>
+where
+    FProg: FnMut(String, i64) -> FutProg,
+    FutProg: std::future::Future<Output = ()>,
+{
+    if provider_request_id.trim().is_empty() {
+        return Err(MediaProtocolError::ReceiptUnavailable);
+    }
     let mut backoff_secs = 1u64;
     let mut consecutive_poll_errors = 0usize;
 
@@ -275,7 +311,6 @@ where
                     provider_request_id = %provider_request_id,
                     attempt = attempt + 1,
                     consecutive_errors = consecutive_poll_errors,
-                    error = %err,
                     "media poll transient error, retrying"
                 );
                 if consecutive_poll_errors >= MAX_CONSECUTIVE_POLL_ERRORS {
@@ -299,6 +334,7 @@ where
                     duration_ms: 0,
                 };
                 return Ok(MediaGenerationResult {
+                    direct: false,
                     provider_request_id,
                     outputs: vec![output],
                 });
@@ -312,7 +348,7 @@ where
                 if outputs.is_empty() && !provider_request_id.is_empty() {
                     outputs = maybe_fetch_result_endpoint(
                         client,
-                        &plugin,
+                        plugin,
                         req,
                         &provider_request_id,
                         cancel_rx,
@@ -321,6 +357,7 @@ where
                     .await?;
                 }
                 return Ok(MediaGenerationResult {
+                    direct: false,
                     provider_request_id,
                     outputs,
                 });
@@ -436,7 +473,6 @@ async fn maybe_fetch_result_endpoint(
                 tracing::warn!(
                     provider_request_id = %provider_request_id,
                     attempt,
-                    error = %err,
                     "media result fetch transient error, retrying"
                 );
                 sleep_or_cancel(delay_unit.saturating_mul((attempt * 2) as u32), cancel_rx).await?;
@@ -825,6 +861,7 @@ mod tests {
         .unwrap();
         let registry = registry_with_openai_videos();
         let req = MediaGenerateRequest {
+            resume_provider_request_id: None,
             kind: "video".to_string(),
             base_url: format!("http://{addr}/v1"),
             api_key: "sk-test".to_string(),
@@ -840,7 +877,7 @@ mod tests {
             &client,
             &registry,
             &req,
-            |_| async {},
+            |_| async { Ok(()) },
             |_, _| async {},
             &mut rx,
             Duration::from_millis(10),
@@ -901,6 +938,7 @@ mod tests {
         .unwrap();
         let registry = registry_with_openai_videos();
         let req = MediaGenerateRequest {
+            resume_provider_request_id: None,
             kind: "video".to_string(),
             base_url: format!("http://{addr}/v1"),
             api_key: "sk-bad".to_string(),
@@ -916,7 +954,7 @@ mod tests {
             &client,
             &registry,
             &req,
-            |_| async {},
+            |_| async { Ok(()) },
             |_, _| async {},
             &mut rx,
             Duration::from_millis(10),

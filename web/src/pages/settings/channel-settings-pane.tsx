@@ -442,7 +442,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenModels }: Channel
                                                                     id={`channel-${channel.id}-api-key`}
                                                                     autoComplete="new-password"
                                                                     value={channel.apiKey}
-                                                                    placeholder={channel.apiFormat === "gemini" ? "填写 Gemini API Key" : "填写当前渠道 API Key"}
+                                                                    placeholder={channel.hasApiKey ? "已保存密钥，填写可替换" : channel.apiFormat === "gemini" ? "填写 Gemini API Key" : "填写当前渠道 API Key"}
                                                                     onChange={(event) => updateChannel(channel.id, { apiKey: event.target.value })}
                                                                     onBlur={(event) => updateChannel(channel.id, { apiKey: event.target.value.trim() })}
                                                                 />
@@ -452,7 +452,7 @@ export function ChannelSettingsPane({ onOpenDiagnostics, onOpenModels }: Channel
                                                                     id={`channel-${channel.id}-secret-key`}
                                                                     autoComplete="new-password"
                                                                     value={channel.secretKey || ""}
-                                                                    placeholder="填写 Secret Key"
+                                                                    placeholder={channel.hasSecretKey ? "已保存密钥，填写可替换" : "填写 Secret Key"}
                                                                     onChange={(event) => updateChannel(channel.id, { secretKey: event.target.value })}
                                                                     onBlur={(event) => updateChannel(channel.id, { secretKey: event.target.value.trim() })}
                                                                 />
@@ -550,7 +550,7 @@ export function modelConfigChannelStatusLabel(channel: ModelChannel, persistence
         if (channelHasManagedBeefTVCredential(channel)) return "待确认连接";
         return "未连接";
     }
-    if (!channelHasGenerationCredential(channel) && !(isHostedSystemConfig() && channel.hasApiKey) && !channelAllowsEmptyAPIKey(channel)) return "待配置";
+    if (!channelHasGenerationCredential(channel) && !channelAllowsEmptyAPIKey(channel)) return "待配置";
     if (persistence.status === "saving") return "保存中";
     if (persistence.status === "error") return "保存失败";
     if (persistence.status === "saved") return "已保存 · 尚未测试";
@@ -596,9 +596,8 @@ function channelConnectionError(channel: ModelChannel, connection?: BeefTVConnec
         if (connection?.state === "connected" || channelHasManagedBeefTVCredential(channel)) return "";
         return "请先连接 BeefTV";
     }
-    const hosted = isHostedSystemConfig();
-    if (!channelHasGenerationCredential(channel) && !(hosted && channel.hasApiKey) && !channelAllowsEmptyAPIKey(channel)) return "请填写 API Key / Access Key";
-    if (requiresSecretKey(channel) && !channel.secretKey?.trim() && !(hosted && channel.hasSecretKey)) return "当前协议需要填写 Secret Key";
+    if (!channelHasGenerationCredential(channel) && !channelAllowsEmptyAPIKey(channel)) return "请填写 API Key / Access Key";
+    if (requiresSecretKey(channel) && !channel.secretKey?.trim() && !channel.hasSecretKey) return "当前协议需要填写 Secret Key";
     return "";
 }
 

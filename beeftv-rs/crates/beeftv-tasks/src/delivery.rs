@@ -5,17 +5,20 @@
 //!    （单文件上限 256 MiB），保证 `resources` 行始终持有有效本地 `object_key`，避免临时链接过期与读取报错
 //! 2. 根据 `task_bindings` 将结果通过乐观锁写回对应画布节点（遇并发冲突最多重试 3 次）
 
+use crate::canvas_binding::{
+    ResolvedBindOutput, apply_generation_bind_metadata, node_has_effect_key,
+};
 use base64::Engine as _;
 use beeftv_db::{
+    Database,
     models::TaskRow,
     repo::{self, CreateResourceInput},
-    Database, DbError,
 };
 use beeftv_media::{probe, r2, storage::LocalResourceStore};
 use beeftv_providers::client::SafeHttpClient;
 use beeftv_providers::plugin_runtime::MediaOutput;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const MAX_REMOTE_MEDIA_BYTES: usize = 256 * 1024 * 1024;
@@ -32,245 +35,215 @@ pub struct DeliveredItem {
     pub duration_ms: i64,
 }
 
-/// 将上游媒体输出物化为本地工作区 `resources` 记录（base64 解码落盘，远程 URL 安全下载落盘）。
-pub async fn materialize_media_outputs(
+/// 每次只物化一个产物，调用方按上游顺序保存已交付的位置。
+pub(crate) async fn materialize_output(
     db: &Database,
     storage: &LocalResourceStore,
     http_client: &SafeHttpClient,
     user_id: &str,
-    outputs: &[MediaOutput],
-) -> Vec<DeliveredItem> {
-    let mut delivered = Vec::with_capacity(outputs.len());
-
-    for out in outputs {
-        let (raw_bytes, mime_hint) = if !out.b64_json.trim().is_empty() {
-            let Ok(bytes) = decode_base64_payload(&out.b64_json) else {
-                tracing::warn!("failed to decode b64_json media output");
-                continue;
-            };
-            (bytes, Some(out.mime_type.as_str()).filter(|s| !s.trim().is_empty()).map(ToString::to_string))
-        } else if !out.url.trim().is_empty() {
-            match http_client
-                .download_bytes_limited(out.url.trim(), MAX_REMOTE_MEDIA_BYTES)
-                .await
-            {
-                Ok((bytes, detected_mime)) => {
-                    let mime = detected_mime
-                        .filter(|s| !s.is_empty() && s != "application/octet-stream")
-                        .or_else(|| {
-                            Some(out.mime_type.as_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .map(ToString::to_string)
-                        });
-                    (bytes, mime)
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "failed to download remote media output for local persistence");
-                    continue;
-                }
-            }
-        } else {
-            continue;
+    out: &MediaOutput,
+) -> Option<DeliveredItem> {
+    let (raw_bytes, mime_hint) = if !out.b64_json.trim().is_empty() {
+        let Ok(bytes) = decode_base64_payload(&out.b64_json) else {
+            tracing::warn!("failed to decode b64_json media output");
+            return None;
         };
-
-        let resource_id = Uuid::new_v4().to_string();
-        let default_mime = if out.kind == "video" {
-            "video/mp4"
-        } else if out.kind == "audio" {
-            "audio/mpeg"
-        } else {
-            "image/png"
-        };
-        let mime = mime_hint.as_deref().unwrap_or(default_mime);
-
-        let Ok(stored) = storage
-            .put_bytes(user_id, &resource_id, None, Some(mime), &raw_bytes)
-            .await
-        else {
-            tracing::warn!("failed to store materialized media bytes");
-            continue;
-        };
-
-        drop(raw_bytes);
-        let (width, height, duration_ms) = if out.width > 0 && out.height > 0 {
-            (out.width, out.height, out.duration_ms)
-        } else {
-            match probe::probe_local(&stored.absolute_path).await {
-                Ok(meta) => (meta.width as i64, meta.height as i64, meta.duration_ms),
-                Err(_) => (out.width, out.height, out.duration_ms),
-            }
-        };
-
-        let kind = if out.kind.trim().is_empty() {
-            stored.kind.clone()
-        } else {
-            out.kind.clone()
-        };
-
-        let r2_offload = match r2::load_config(db.data_dir()) {
-            Ok(cfg) if cfg.enabled => {
-                let r2_key = format!("beeftv/resources/{user_id}/{}", stored.object_key);
-                match r2::upload_stored(http_client, &cfg, &r2_key, &stored).await {
-                    Ok((_, pub_url)) => {
-                        let _ = storage.delete_object(&stored.object_key).await;
-                        let url = if pub_url.is_empty() {
-                            format!("/api/resources/{resource_id}/content")
-                        } else {
-                            pub_url
-                        };
-                        Some((cfg.endpoint, cfg.bucket, r2_key, url))
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "failed to offload generated media to R2; keeping local file");
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
-
-        let (provider, object_key, public_url) = match &r2_offload {
-            Some((_, _, r2_key, pub_url)) => ("s3".to_string(), r2_key.clone(), pub_url.clone()),
-            None => ("local".to_string(), stored.object_key.clone(), String::new()),
-        };
-
-        if let Ok(row) = repo::create_resource(
-            db.pool(),
-            user_id,
-            CreateResourceInput {
-                id: Some(resource_id.clone()),
-                kind,
-                provider,
-                object_key,
-                public_url,
-                mime_type: stored.mime_type,
-                size: stored.size,
-                width,
-                height,
-                duration_ms,
-                etag: stored.etag,
-            },
+        (
+            bytes,
+            Some(out.mime_type.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string),
         )
-        .await
+    } else if !out.url.trim().is_empty() {
+        match http_client
+            .download_bytes_limited(out.url.trim(), MAX_REMOTE_MEDIA_BYTES)
+            .await
         {
-            let row = if let Some((endpoint, bucket, r2_key, pub_url)) = r2_offload {
-                repo::update_resource_storage(
-                    db.pool(),
-                    user_id,
-                    &resource_id,
-                    "s3",
-                    &endpoint,
-                    &bucket,
-                    &r2_key,
-                    &pub_url,
-                )
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(row)
-            } else {
-                row
-            };
-            delivered.push(DeliveredItem {
-                resource_id: row.id,
-                kind: row.kind,
-                url: row.public_url,
-                mime_type: row.mime_type,
-                width: row.width,
-                height: row.height,
-                duration_ms: row.duration_ms,
-            });
+            Ok((bytes, detected_mime)) => {
+                let mime = detected_mime
+                    .filter(|s| !s.is_empty() && s != "application/octet-stream")
+                    .or_else(|| {
+                        Some(out.mime_type.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToString::to_string)
+                    });
+                (bytes, mime)
+            }
+            Err(_) => {
+                tracing::warn!("failed to download remote media output for local persistence");
+                return None;
+            }
         }
-    }
+    } else {
+        return None;
+    };
 
-    delivered
+    if raw_bytes.is_empty()
+        || raw_bytes.len() > MAX_REMOTE_MEDIA_BYTES
+        || mime_hint
+            .as_deref()
+            .is_some_and(|m| m.starts_with("text/") || m.starts_with("application/json"))
+    {
+        return None;
+    }
+    let resource_id = Uuid::new_v4().to_string();
+    let default_mime = if out.kind == "video" {
+        "video/mp4"
+    } else if out.kind == "audio" {
+        "audio/mpeg"
+    } else {
+        "image/png"
+    };
+    let mime = mime_hint.as_deref().unwrap_or(default_mime);
+
+    let Ok(stored) = storage
+        .put_bytes(user_id, &resource_id, None, Some(mime), &raw_bytes)
+        .await
+    else {
+        tracing::warn!("failed to store materialized media bytes");
+        return None;
+    };
+
+    drop(raw_bytes);
+    let (width, height, duration_ms) = if out.width > 0 && out.height > 0 {
+        (out.width, out.height, out.duration_ms)
+    } else {
+        match probe::probe_local(&stored.absolute_path).await {
+            Ok(meta) => (meta.width as i64, meta.height as i64, meta.duration_ms),
+            Err(_) => (out.width, out.height, out.duration_ms),
+        }
+    };
+
+    let kind = if out.kind.trim().is_empty() {
+        stored.kind.clone()
+    } else {
+        out.kind.clone()
+    };
+
+    let Ok(cfg) = r2::load_config(db.data_dir()) else {
+        let _ = storage.delete_object(&stored.object_key).await;
+        return None;
+    };
+    let (provider, key, url, endpoint, bucket) = if cfg.enabled {
+        let key = format!("beeftv/resources/{user_id}/{}", stored.object_key);
+        let uploaded = r2::upload_stored(http_client, &cfg, &key, &stored).await;
+        let _ = storage.delete_object(&stored.object_key).await;
+        let (_, url) = uploaded.ok()?;
+        ("s3", key, url, cfg.endpoint.as_str(), cfg.bucket.as_str())
+    } else {
+        ("local", stored.object_key.clone(), String::new(), "", "")
+    };
+    let row = repo::create_stored_resource(
+        db.pool(),
+        user_id,
+        CreateResourceInput {
+            id: Some(resource_id),
+            kind,
+            provider: provider.to_owned(),
+            object_key: key.clone(),
+            public_url: url,
+            mime_type: stored.mime_type,
+            size: stored.size,
+            width,
+            height,
+            duration_ms,
+            etag: stored.etag,
+        },
+        endpoint,
+        bucket,
+    )
+    .await;
+    let Ok(row) = row else {
+        if cfg.enabled {
+            let _ = r2::delete_object(http_client, &cfg, &key).await;
+        } else {
+            let _ = storage.delete_object(&key).await;
+        }
+        return None;
+    };
+    Some(DeliveredItem {
+        resource_id: row.id,
+        kind: row.kind,
+        url: row.public_url,
+        mime_type: row.mime_type,
+        width: row.width,
+        height: row.height,
+        duration_ms: row.duration_ms,
+    })
 }
 
-pub async fn deliver_task_bindings(
+pub(crate) async fn deliver_task_bindings(
     db: &Database,
     task: &TaskRow,
     text_output: Option<&str>,
     items: &[DeliveredItem],
-) {
+) -> bool {
     let Ok(bindings) = repo::list_task_bindings_by_task(db.pool(), &task.user_id, &task.id).await
     else {
-        return;
+        return false;
     };
-
-    let primary_resource_id = items
-        .first()
-        .map(|i| i.resource_id.as_str())
-        .unwrap_or("");
-    let primary_url = items.first().map(|i| i.url.as_str()).unwrap_or("");
-
+    let primary_resource_id = items.first().map(|i| i.resource_id.as_str()).unwrap_or("");
     let delivery_value = json!({
-        "taskId": task.id,
+        "taskId": task.id, "taskType": task.task_type,
         "status": "succeeded",
         "text": text_output.unwrap_or(""),
         "resourceId": primary_resource_id,
-        "url": primary_url,
+        "url": items.first().map(|i| i.url.as_str()).unwrap_or(""),
         "outputs": items,
     });
 
+    let mut complete = true;
     for binding in bindings {
-        if binding.status != "pending" {
+        if binding.status == "delivered" {
             continue;
         }
-
-        if binding.target_type == "canvas_node"
+        let result = if binding.target_type == "canvas_node"
             && !binding.canvas_project_id.trim().is_empty()
             && !binding.node_id.trim().is_empty()
         {
-            match deliver_to_canvas_node(
+            deliver_to_canvas_node(
                 db,
-                &task.user_id,
+                task,
                 &binding.canvas_project_id,
                 &binding.node_id,
                 &binding.target_field,
                 &delivery_value,
             )
             .await
-            {
-                Ok(()) => {
-                    let _ = repo::mark_task_binding_delivered(
+        } else {
+            Err("任务绑定目标不可用".to_string())
+        };
+        match result {
+            Ok(()) => {
+                complete &= matches!(
+                    repo::mark_task_binding_delivered(
                         db.pool(),
                         &binding.id,
                         primary_resource_id,
-                        "",
+                        ""
                     )
-                    .await;
-                }
-                Err(err_msg) => {
-                    tracing::warn!(
-                        binding_id = %binding.id,
-                        canvas_id = %binding.canvas_project_id,
-                        node_id = %binding.node_id,
-                        error = %err_msg,
-                        "failed to deliver task result to canvas node"
-                    );
-                    let _ = repo::mark_task_binding_failed(db.pool(), &binding.id, &err_msg).await;
-                }
+                    .await,
+                    Ok(true)
+                );
             }
-        } else {
-            let _ = repo::mark_task_binding_delivered(
-                db.pool(),
-                &binding.id,
-                primary_resource_id,
-                "",
-            )
-            .await;
+            Err(msg) => {
+                complete = false;
+                let _ = repo::mark_task_binding_failed(db.pool(), &binding.id, &msg).await;
+            }
         }
     }
+    complete
 }
 
 async fn deliver_to_canvas_node(
     db: &Database,
-    user_id: &str,
+    task: &TaskRow,
     canvas_project_id: &str,
     node_id: &str,
     target_field: &str,
     delivery_value: &Value,
 ) -> Result<(), String> {
+    let user_id = &task.user_id;
     for _attempt in 0..3 {
         let canvas = repo::get_canvas_project(db.pool(), user_id, canvas_project_id)
             .await
@@ -284,24 +257,25 @@ async fn deliver_to_canvas_node(
             delivery_value,
         )?;
 
-        match repo::update_canvas_project(
+        if updated_payload == canvas.payload_json {
+            return Ok(());
+        }
+        match repo::apply_task_delivery(
             db.pool(),
-            user_id,
+            task,
             canvas_project_id,
-            None,
-            Some(updated_payload),
-            Some(canvas.revision),
+            canvas.revision,
+            &updated_payload,
         )
         .await
         {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) => return Err("目标画布工程已被删除".to_string()),
-            Err(DbError::RevisionConflict { .. }) => continue,
-            Err(e) => return Err(format!("写回画布工程失败: {e}")),
+            Ok(true) => return Ok(()),
+            Ok(false) => continue,
+            Err(_) => return Err("写回画布工程失败".into()),
         }
     }
 
-    Err("画布并发写入冲突，重试后仍失败".to_string())
+    Err("画布版本、项目归属或任务状态已变化，未写回结果".to_string())
 }
 
 pub fn apply_delivery_to_canvas_json(
@@ -332,6 +306,49 @@ pub fn apply_delivery_to_canvas_json(
             let obj = node
                 .as_object_mut()
                 .ok_or_else(|| "画布节点格式无效".to_string())?;
+            let task_id = delivery_value["taskId"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "缺少任务编号".to_string())?;
+            let meta = obj
+                .entry("metadata")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| "画布节点 metadata 格式无效".to_string())?;
+            if meta
+                .get("taskId")
+                .and_then(Value::as_str)
+                .is_some_and(|current| !current.is_empty() && current != task_id)
+            {
+                return Err("节点已关联其他生成任务".into());
+            }
+            let effect_key = format!("attach-node:{task_id}:{node_id}:0");
+            if node_has_effect_key(meta, &effect_key) {
+                return Ok(payload_json.to_owned());
+            }
+            let primary = &delivery_value["outputs"][0];
+            let rid = delivery_value["resourceId"].as_str().unwrap_or("");
+            let task_type = delivery_value["taskType"].as_str().unwrap_or("");
+            let resolved = if rid.is_empty() {
+                ResolvedBindOutput {
+                    media_type: "text".into(),
+                    content: delivery_value["text"].as_str().unwrap_or("").into(),
+                    ..Default::default()
+                }
+            } else {
+                ResolvedBindOutput {
+                    media_type: primary["kind"].as_str().unwrap_or("").to_owned(),
+                    resource_id: rid.to_owned(),
+                    storage_key: format!("resource:{rid}"),
+                    content: format!("/api/resources/{rid}/file"),
+                    mime_type: primary["mimeType"].as_str().unwrap_or("").into(),
+                    width: primary["width"].as_i64().unwrap_or(0),
+                    height: primary["height"].as_i64().unwrap_or(0),
+                    duration_ms: primary["durationMs"].as_i64().unwrap_or(0),
+                    ..Default::default()
+                }
+            };
+            apply_generation_bind_metadata(meta, task_id, task_type, &resolved, &effect_key);
             let data = obj
                 .entry("data")
                 .or_insert_with(|| json!({}))

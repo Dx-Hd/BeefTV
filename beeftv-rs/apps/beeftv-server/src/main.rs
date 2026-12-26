@@ -6,18 +6,19 @@
 
 use anyhow::Result;
 use axum::{
-    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    Router,
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{Html, IntoResponse, Response},
     routing::get,
-    Router,
 };
 use beeftv_agent::AgentRuntime;
 use beeftv_api::{
-    build_router,
-    security::{has_valid_team_session, RateLimiter, SecurityConfig},
     AppState,
+    access::Account,
+    build_router,
+    security::{RateLimiter, SecurityConfig},
 };
-use beeftv_db::{repo, Database, DbConfig};
+use beeftv_db::{Database, DbConfig, repo};
 use beeftv_media::storage::LocalResourceStore;
 use beeftv_ops::WorkspaceOps;
 use beeftv_providers::plugin_runtime::PluginRegistry;
@@ -60,12 +61,15 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
 
     let cli = Cli::parse();
     let db = Database::open(&DbConfig::from_data_dir(&cli.data_dir)).await?;
     db.ensure_core_tables().await?;
+    beeftv_core::model_config::load(db.data_dir())?;
     let workspace = repo::ensure_default_workspace(db.pool()).await?;
     let schema = db.schema_status().await?;
 
@@ -181,14 +185,14 @@ fn attach_web_ui(
                 "/",
                 get({
                     let ctx = Arc::clone(&web_ctx);
-                    move |headers: HeaderMap| serve_spa_index(ctx, headers)
+                    move |uri: Uri, headers: HeaderMap| serve_spa_index(ctx, uri, headers)
                 }),
             )
             .route(
                 "/index.html",
                 get({
                     let ctx = Arc::clone(&web_ctx);
-                    move |headers: HeaderMap| serve_spa_index(ctx, headers)
+                    move |uri: Uri, headers: HeaderMap| serve_spa_index(ctx, uri, headers)
                 }),
             )
             .route(
@@ -212,7 +216,7 @@ fn attach_web_ui(
                 if last_seg.contains('.') {
                     return (StatusCode::NOT_FOUND, "Not Found").into_response();
                 }
-                serve_spa_index(ctx, headers).await
+                serve_spa_index(ctx, uri, headers).await
             }
         }));
         // Use `.fallback(...)` instead of `.not_found_service(...)` so `ServeDir` preserves
@@ -256,30 +260,79 @@ async fn serve_team_entry(ctx: Arc<StaticWebContext>, headers: HeaderMap) -> Res
     if let Some(ref team_html) = ctx.team_html {
         return read_html_no_store(team_html).await;
     }
-    serve_spa_index(ctx, headers).await
+    serve_spa_index(ctx, Uri::from_static("/"), headers).await
 }
 
-async fn serve_spa_index(ctx: Arc<StaticWebContext>, headers: HeaderMap) -> Response {
-    if ctx.require_auth
-        && ctx.team_html.is_some()
-        && !has_valid_team_session(&ctx.db, &headers).await
-    {
-        return (
-            StatusCode::SEE_OTHER,
-            [
-                (header::LOCATION, HeaderValue::from_static("/team")),
-                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-                (
-                    header::SET_COOKIE,
-                    HeaderValue::from_static(
-                        "dxtv_team_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0",
-                    ),
-                ),
-            ],
-        )
-            .into_response();
+async fn serve_spa_index(ctx: Arc<StaticWebContext>, uri: Uri, headers: HeaderMap) -> Response {
+    if !ctx.require_auth {
+        return read_html_no_store(&ctx.index_html).await;
     }
-    read_html_no_store(&ctx.index_html).await
+    let account = match Account::from_headers(&ctx.db, &headers, false).await {
+        Ok(account) => account,
+        Err(err) if err.status != 401 || ctx.team_html.is_none() => {
+            return beeftv_api::ApiError(err).into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::SEE_OTHER,
+                [
+                    (header::LOCATION, HeaderValue::from_static("/team")),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    (
+                        header::SET_COOKIE,
+                        HeaderValue::from_static(
+                            "dxtv_team_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0",
+                        ),
+                    ),
+                ],
+            )
+                .into_response();
+        }
+    };
+    if url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .any(|(name, value)| name == "account" && value != account.id)
+    {
+        return (StatusCode::CONFLICT, "账号已切换，请返回账号页面重新进入").into_response();
+    }
+    let Ok(mut html) = tokio::fs::read_to_string(&ctx.index_html).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    // 前端在导入任何持久化 store 之前读取身份并按 workspace.id 选择缓存。
+    let id = account
+        .id
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let mut meta = format!(r#"<meta name="dxtv-personal-account" content="{id}">"#);
+    if uri.path() == "/system-settings" {
+        let sections = ["channels", "points"]
+            .into_iter()
+            .filter(|s| account.permits(s))
+            .collect::<Vec<_>>();
+        if sections.is_empty() {
+            return (StatusCode::FORBIDDEN, "当前账号无权管理系统配置").into_response();
+        }
+        meta.push_str(&format!(
+            r#"<meta name="dxtv-system-config" content="{}">"#,
+            sections.join(" ")
+        ));
+    } else if !account.is_admin {
+        meta.push_str(r#"<meta name="dxtv-personal-workspace" content="true">"#);
+    }
+    if let Some(pos) = html.find("<head>") {
+        html.insert_str(pos + 6, &meta);
+    } else {
+        html.insert_str(0, &meta);
+    }
+    (
+        [
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(html),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

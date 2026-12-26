@@ -1,86 +1,26 @@
-//! 原版前端 1:1 兼容工作区启动水合与本地模型配置路由（异步加锁 + 唯一临时文件原子写入）。
+//! 工作区启动水合与本地模型配置。
 
-use crate::{ok, ApiResult, AppState};
+use crate::{ApiResult, AppState, ok};
 use axum::{
+    Json, Router,
     extract::State,
     routing::{get, post},
-    Json, Router,
 };
-use beeftv_core::AppError;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::OnceLock;
-use tokio::sync::Mutex;
-use uuid::Uuid;
+use beeftv_core::{AppError, model_config};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-const MODEL_CONFIG_FILE: &str = "model-config.json";
-
-static MODEL_CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-fn config_lock() -> &'static Mutex<()> {
-    MODEL_CONFIG_LOCK.get_or_init(|| Mutex::new(()))
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StoredModelConfig {
-    #[serde(default = "default_revision")]
-    revision: i64,
-    #[serde(default = "default_ai_config")]
-    config: Value,
-}
-
-fn default_revision() -> i64 {
-    1
-}
-
-fn default_ai_config() -> Value {
-    json!({
-        "channels": [],
-        "activeChannelId": "",
-        "activeModelId": ""
-    })
-}
-
-fn model_config_path(state: &AppState) -> PathBuf {
-    state.db.data_dir().join(MODEL_CONFIG_FILE)
-}
-
-async fn load_stored_model_config(state: &AppState) -> (StoredModelConfig, &'static str) {
-    let path = model_config_path(state);
-    match tokio::fs::read_to_string(&path).await {
-        Ok(raw) => match serde_json::from_str::<StoredModelConfig>(&raw) {
-            Ok(parsed) => (parsed, "ready"),
-            Err(_) => match serde_json::from_str::<Value>(&raw) {
-                Ok(val) if val.is_object() => (
-                    StoredModelConfig {
-                        revision: 1,
-                        config: val,
-                    },
-                    "migrated",
-                ),
-                _ => (
-                    StoredModelConfig {
-                        revision: 1,
-                        config: default_ai_config(),
-                    },
-                    "recovered",
-                ),
-            },
-        },
-        Err(_) => (
-            StoredModelConfig {
-                revision: 1,
-                config: default_ai_config(),
-            },
-            "default",
-        ),
-    }
-}
-
-async fn workspace_bootstrap(State(state): State<AppState>) -> ApiResult<Value> {
+async fn workspace_bootstrap(
+    State(state): State<AppState>,
+    account: Option<axum::Extension<crate::access::Account>>,
+) -> ApiResult<Value> {
     let ws_id = state.workspace_id.clone();
+    let user = if let Some(axum::Extension(a)) = account {
+        json!({"id":a.id, "username":a.login, "displayName":a.display_name,
+               "role": if a.is_admin { "admin" } else { "user" }, "status":"active"})
+    } else {
+        json!({"id":ws_id,"username":"local","displayName":"本地创作者","role":"admin"})
+    };
     Ok(ok(json!({
         "contractVersion": 1,
         "profile": "local",
@@ -95,12 +35,7 @@ async fn workspace_bootstrap(State(state): State<AppState>) -> ApiResult<Value> 
             "owner": "local",
             "storage": "sqlite"
         },
-        "user": {
-            "id": state.workspace_id,
-            "username": "local",
-            "displayName": "本地创作者",
-            "role": "admin"
-        },
+        "user": user,
         "storageMode": "local",
         "logicalModels": [],
         "runtimeLimits": {
@@ -115,22 +50,51 @@ async fn workspace_bootstrap(State(state): State<AppState>) -> ApiResult<Value> 
     })))
 }
 
-async fn get_local_model_config(State(state): State<AppState>) -> ApiResult<Value> {
-    let _guard = config_lock().lock().await;
-    let (stored, health) = load_stored_model_config(&state).await;
+async fn get_local_model_config(
+    State(state): State<AppState>,
+    pricing: Option<axum::Extension<crate::access::PricingView>>,
+) -> ApiResult<Value> {
+    let stored = tokio::task::spawn_blocking(move || model_config::load(state.db.data_dir()))
+        .await
+        .map_err(AppError::internal)??;
+    let mut config = model_config::public_config(stored.config);
+    if pricing.is_some() {
+        let channels: Vec<Value> = config["channels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let mut fields = item.as_object()?.clone();
+                fields.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "id" | "name"
+                            | "models"
+                            | "modelProfiles"
+                            | "enabled"
+                            | "scope"
+                            | "pinned"
+                            | "apiFormat"
+                            | "interfaceType"
+                    )
+                });
+                Some(Value::Object(fields))
+            })
+            .collect();
+        config = json!({"channels":channels});
+    }
     Ok(ok(json!({
-        "config": stored.config,
+        "config": config,
         "revision": stored.revision,
-        "health": health,
+        "health": stored.health,
         "source": "builtin+local"
     })))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveModelConfigRequest {
     config: Value,
-    #[serde(default)]
     expected_revision: Option<i64>,
 }
 
@@ -138,44 +102,16 @@ async fn save_local_model_config(
     State(state): State<AppState>,
     Json(req): Json<SaveModelConfigRequest>,
 ) -> ApiResult<Value> {
-    let _guard = config_lock().lock().await;
-    let (current, _) = load_stored_model_config(&state).await;
-    if let Some(expected) = req.expected_revision
-        && expected > 0
-        && expected != current.revision
-    {
-        return Err(AppError::conflict(format!(
-            "模型配置版本已更新（期望 {expected}，当前 {}），请刷新后重试",
-            current.revision
-        ))
-        .into());
-    }
-
-    let next = StoredModelConfig {
-        revision: current.revision + 1,
-        config: req.config,
-    };
-
-    let path = model_config_path(&state);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(AppError::internal)?;
-    }
-    let tmp = path.with_file_name(format!("{MODEL_CONFIG_FILE}.{}.tmp", Uuid::new_v4()));
-    let serialized = serde_json::to_string_pretty(&next).map_err(AppError::internal)?;
-    tokio::fs::write(&tmp, serialized)
-        .await
-        .map_err(AppError::internal)?;
-    if let Err(err) = tokio::fs::rename(&tmp, &path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(AppError::internal(err).into());
-    }
-
-    Ok(ok(json!({
-        "saved": true,
-        "revision": next.revision
-    })))
+    let expected = req
+        .expected_revision
+        .filter(|v| *v > 0)
+        .ok_or_else(|| AppError::bad_request("保存配置前请先读取当前版本"))?;
+    let revision = tokio::task::spawn_blocking(move || {
+        model_config::save(state.db.data_dir(), req.config, expected)
+    })
+    .await
+    .map_err(AppError::internal)??;
+    Ok(ok(json!({ "saved": true, "revision": revision })))
 }
 
 async fn normalize_capability(Json(req): Json<Value>) -> ApiResult<Value> {

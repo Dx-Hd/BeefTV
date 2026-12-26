@@ -4,7 +4,6 @@
 mod workflow_video;
 
 use crate::{routes_canvas_workflows::parse_run_state, AppState};
-use beeftv_core::crypto;
 use beeftv_db::{models::CanvasWorkflowRunRow, repo, repo::CreateTaskInput};
 use beeftv_providers::client::{
     stream_openai_chat_completions, ChatMessage, SafeHttpClient, TextGenerationRequest,
@@ -189,12 +188,9 @@ async fn resolve_media_channel(
     kind: &str,
     model_option: &str,
 ) -> Result<(String, String, String, String), String> {
-    let raw = tokio::fs::read_to_string(data_dir.join("model-config.json"))
-        .await
-        .map_err(|_| "未配置可用的模型渠道，请先在设置中配置对应模型".to_string())?;
-    let val: Value =
-        serde_json::from_str(&raw).map_err(|_| "模型配置文件格式无效，请重新保存设置".to_string())?;
-    let cfg = val.get("config").unwrap_or(&val);
+    let stored = beeftv_core::model_config::load(data_dir)
+        .map_err(|err| err.public_message().to_string())?;
+    let cfg = &stored.config;
     let channels = cfg
         .get("channels")
         .and_then(Value::as_array)
@@ -248,19 +244,8 @@ async fn resolve_media_channel(
     if base_url.is_empty() {
         return Err("对应模型渠道缺少 baseUrl".to_string());
     }
-    let api_key = if let Some(enc) = ch_obj
-        .get("apiKeyEncrypted")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        crypto::decrypt(data_dir, enc).map_err(|_| "模型渠道密钥解密失败".to_string())?
-    } else {
-        ch_obj
-            .get("apiKey")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    };
+    let channel_id = ch_obj.get("id").and_then(Value::as_str).map(str::trim)
+        .filter(|id| !id.is_empty()).ok_or("模型渠道缺少标识，请重新保存配置")?.to_owned();
     let provider = ch_obj
         .get("provider")
         .or_else(|| ch_obj.get("id"))
@@ -272,7 +257,7 @@ async fn resolve_media_channel(
     } else {
         clean_model.to_string()
     };
-    Ok((provider, model, base_url, api_key))
+    Ok((provider, model, base_url, channel_id))
 }
 
 async fn execute_step_text(state: &AppState, prompt: &str) -> Result<Value, String> {
@@ -315,13 +300,8 @@ async fn execute_step_media(
         .and_then(|c| c.get("modelOption"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let (provider, model, base_url, api_key) =
+    let (provider, model, base_url, channel_id) =
         resolve_media_channel(state.db.data_dir(), kind, model_opt).await?;
-    let enc_key = if api_key.is_empty() {
-        String::new()
-    } else {
-        crypto::encrypt(state.db.data_dir(), &api_key).map_err(|_| "任务密钥加密失败".to_string())?
-    };
 
     let task_input = json!({
         "prompt": prompt,
@@ -332,7 +312,7 @@ async fn execute_step_media(
             "provider": provider,
             "model": model,
             "baseUrl": base_url,
-            "apiKeyEncrypted": enc_key,
+            "channelId": channel_id,
             "size": cfg.and_then(|c| c.get("size")).cloned().unwrap_or(Value::Null),
             "quality": cfg.and_then(|c| c.get("quality")).cloned().unwrap_or(Value::Null),
             "videoSeconds": cfg.and_then(|c| c.get("videoSeconds")).cloned().unwrap_or(Value::Null),

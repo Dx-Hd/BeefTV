@@ -4,7 +4,10 @@
 //! - 密码采用 PBKDF2-HMAC-SHA256 慢哈希与常量时间校验
 //! - 会话 token 仅存储 SHA-256 摘要，带 7 天有效期
 //! - 连续登录失败 5 次锁定 15 分钟
-//! - `team_adjust_credits` 与 `team_add_member` 强制校验 `owner` / `admin` 权限，禁止普通成员越权刷积分或提权 `owner`
+//! - 系统积分权限与团队成员角色独立校验。
+
+#[path = "routes_team_points.rs"]
+mod points;
 
 use crate::{ok, security, ApiResult, AppState};
 use axum::{
@@ -78,9 +81,7 @@ pub(crate) async fn require_super_admin(
     headers: &HeaderMap,
 ) -> Result<TeamUserRow, AppError> {
     let user = resolve_authed_user(state, headers).await?;
-    let is_super = repo::is_first_team_user(state.db.pool(), &user.id)
-        .await
-        .map_err(AppError::internal)?;
+    let is_super = crate::access::Account::load(&state.db, &user).await?.is_admin;
     if !is_super {
         return Err(AppError::forbidden("仅最高管理员可执行该操作"));
     }
@@ -101,21 +102,9 @@ pub(crate) async fn resolve_authed_user(
 }
 
 pub(crate) async fn team_user_view(state: &AppState, u: &TeamUserRow) -> Value {
-    let is_super_admin = repo::is_first_team_user(state.db.pool(), &u.id)
-        .await
-        .unwrap_or(false);
-    let permissions = if is_super_admin {
-        json!(["channels", "storage", "points", "agents"])
-    } else {
-        let key = format!("user_permissions:{}", u.id);
-        repo::get_system_setting(state.db.pool(), &key)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .filter(Value::is_array)
-            .unwrap_or_else(|| json!([]))
-    };
+    let account = crate::access::Account::load(&state.db, u).await.ok();
+    let is_super_admin = account.as_ref().is_some_and(|a| a.is_admin);
+    let permissions = account.map(|a| a.permissions).unwrap_or_default();
     json!({
         "id": u.id,
         "login": u.login,
@@ -366,14 +355,6 @@ struct AddCollabMemberRequest {
     role: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AdjustCollabCreditsRequest {
-    delta: i64,
-    #[serde(default)]
-    reason: String,
-}
-
 async fn team_list_teams(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     let user = resolve_authed_user(&state, &headers).await?;
     let teams = user_teams_view(&state, &user.id).await?;
@@ -390,6 +371,9 @@ async fn team_create_team(
         return Err(AppError::bad_request("团队名称不能为空").into());
     }
     let user = resolve_authed_user(&state, &headers).await?;
+    if req.initial_credits != 0 {
+        points::require_initial_credits(&state, &headers, req.initial_credits).await?;
+    }
     let invite_code = Uuid::new_v4()
         .simple()
         .to_string()
@@ -618,50 +602,6 @@ async fn team_remove_member(
     Ok(ok(json!({ "id": member_id, "removed": true })))
 }
 
-async fn team_adjust_credits(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(team_id): Path<String>,
-    Json(req): Json<AdjustCollabCreditsRequest>,
-) -> ApiResult<Value> {
-    let user = resolve_authed_user(&state, &headers).await?;
-    let (_, caller_role) = require_team_member(&state, &team_id, &user.id).await?;
-    if !matches!(caller_role.as_str(), "owner" | "admin") {
-        return Err(AppError::forbidden("仅团队所有者或管理员可调整积分").into());
-    }
-
-    let (team, entry) = match repo::append_team_credit(
-        state.db.pool(),
-        &state.workspace_id,
-        &team_id,
-        req.delta,
-        &user.id,
-        req.reason.clone(),
-    )
-    .await
-    {
-        Ok(Some(res)) => res,
-        Ok(None) => return Err(AppError::not_found("团队不存在").into()),
-        Err(DbError::RevisionConflict { expected, actual }) => {
-            return Err(AppError::conflict(format!(
-                "团队积分余额不足（需要 {expected}，当前 {actual}）"
-            ))
-            .into());
-        }
-        Err(DbError::Conflict(msg)) => return Err(AppError::conflict(msg).into()),
-        Err(e) => return Err(e.into()),
-    };
-
-    let view = team_detail_view(&state, &team, &user.id).await?;
-    Ok(ok(json!({
-        "team": view,
-        "delta": req.delta,
-        "reason": req.reason,
-        "balanceAfter": team.credit_balance,
-        "eventId": entry.id
-    })))
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RegistrationPolicyRequest {
@@ -809,8 +749,12 @@ struct MgmtCreateTeamRequest {
 
 async fn mgmt_create_team(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<MgmtCreateTeamRequest>,
 ) -> ApiResult<TeamRow> {
+    if req.initial_credits != 0 {
+        points::require_initial_credits(&state, &headers, req.initial_credits).await?;
+    }
     let name = req.name.trim().to_string();
     if name.is_empty() {
         return Err(AppError::bad_request("团队名称不能为空").into());
@@ -970,55 +914,6 @@ async fn mgmt_get_points_usage() -> ApiResult<Value> {
     Ok(ok(json!([])))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MgmtGrantPointsRequest {
-    amount: i64,
-    #[serde(default)]
-    note: String,
-}
-
-async fn mgmt_grant_points(
-    State(state): State<AppState>,
-    Path(team_id): Path<String>,
-    Json(req): Json<MgmtGrantPointsRequest>,
-) -> ApiResult<Value> {
-    let (team, _) = repo::append_team_credit(
-        state.db.pool(),
-        &state.workspace_id,
-        &team_id,
-        req.amount,
-        &state.workspace_id,
-        req.note,
-    )
-    .await?
-    .ok_or_else(|| AppError::not_found("团队不存在"))?;
-    Ok(ok(json!({
-        "account": {
-            "teamId": team.id,
-            "balance": team.credit_balance
-        }
-    })))
-}
-
-async fn mgmt_adjust_credits_compat(
-    State(state): State<AppState>,
-    Path(team_id): Path<String>,
-    Json(req): Json<AdjustCollabCreditsRequest>,
-) -> ApiResult<Value> {
-    let (team, ledger) = repo::append_team_credit(
-        state.db.pool(),
-        &state.workspace_id,
-        &team_id,
-        req.delta,
-        &state.workspace_id,
-        req.reason,
-    )
-    .await?
-    .ok_or_else(|| AppError::not_found("团队不存在"))?;
-    Ok(ok(json!({ "team": team, "ledger": ledger })))
-}
-
 async fn mgmt_generation_costs() -> ApiResult<Value> {
     Ok(ok(json!([])))
 }
@@ -1046,9 +941,8 @@ pub fn routes() -> Router<AppState> {
         .route("/teams/{id}/groups", get(mgmt_list_groups))
         .route("/teams/{id}/points", get(mgmt_get_points))
         .route("/teams/{id}/points/usage", get(mgmt_get_points_usage))
-        .route("/teams/{id}/points/grants", post(mgmt_grant_points))
+        .merge(points::routes())
         .route("/teams/{id}/generation-costs", get(mgmt_generation_costs))
-        .route("/teams/{id}/credits", post(mgmt_adjust_credits_compat))
         .route("/team/register", post(team_account_register))
         .route("/team/account/login", post(team_account_login))
         .route("/team/account/me", get(team_account_me))
@@ -1075,5 +969,5 @@ pub fn routes() -> Router<AppState> {
             "/team/teams/{id}/members/{member_id}",
             delete(team_remove_member),
         )
-        .route("/team/teams/{id}/credits", post(team_adjust_credits))
+
 }

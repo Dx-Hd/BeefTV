@@ -234,7 +234,7 @@ async fn real_go_v59_108_table_bidirectional_interop() {
     )
     .await
     .unwrap();
-    assert_eq!(task.outcome.unwrap().phase, "in_progress");
+    assert_eq!(task.outcome.unwrap().phase, "running");
     repo::append_task_text_delta(pool, &ws.id, &task.id, 1, "雨夜")
         .await
         .unwrap();
@@ -329,9 +329,13 @@ async fn real_go_v59_108_table_bidirectional_interop() {
         pool,
         &ws.id,
         &team.id,
-        -120,
-        &user.id,
-        "生成扣费".into(),
+        repo::TeamCreditChange {
+            operation_id: "generation-interop",
+            actor_id: &user.id,
+            delta: -120,
+            note: "生成扣费",
+            expected_balance: Some(500),
+        },
     )
     .await
     .unwrap()

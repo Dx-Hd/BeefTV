@@ -38,13 +38,13 @@ pub(crate) fn canvas_write_error(err: DbError) -> crate::ApiError {
     }
 }
 
-fn canvas_events_bus() -> &'static broadcast::Sender<String> {
-    static BUS: OnceLock<broadcast::Sender<String>> = OnceLock::new();
+fn canvas_events_bus() -> &'static broadcast::Sender<(String, String)> {
+    static BUS: OnceLock<broadcast::Sender<(String, String)>> = OnceLock::new();
     BUS.get_or_init(|| broadcast::channel(128).0)
 }
 
-pub(crate) fn notify_canvas_updated(canvas_id: &str) {
-    let _ = canvas_events_bus().send(canvas_id.to_string());
+pub(crate) fn notify_canvas_updated(row: &CanvasProjectRow) {
+    let _ = canvas_events_bus().send((row.user_id.clone(), row.id.clone()));
 }
 
 fn snapshot_counts(payload_json: &str) -> (i64, i64) {
@@ -311,7 +311,7 @@ async fn put_canvas_project_compat(
     };
 
     record_canvas_snapshot_best_effort(&state, &row, "save").await;
-    notify_canvas_updated(&row.id);
+    notify_canvas_updated(&row);
     Ok(ok(json!({
         "project": canvas_row_to_frontend_project(&row)
     })))
@@ -426,7 +426,7 @@ async fn restore_canvas_history_snapshot(
         repo::restore_canvas_snapshot(state.db.pool(), &state.workspace_id, &id, &snapshot_id, revision)
             .await.map_err(canvas_write_error)?
             .ok_or_else(|| AppError::not_found("画布或历史快照不存在"))?;
-    notify_canvas_updated(&restored.id);
+    notify_canvas_updated(&restored);
     Ok(ok(json!({
         "project": canvas_row_to_frontend_project(&restored),
         "restoredFromSnapshotId": snapshot_id
@@ -445,7 +445,7 @@ async fn canvas_project_events(
     let target_id = id.clone();
     let initial = futures::stream::iter(vec![Ok(Event::default().comment("connected"))]);
     let live = BroadcastStream::new(rx).filter_map(move |msg| match msg {
-        Ok(changed_id) if changed_id == target_id => Some(Ok(Event::default()
+        Ok((owner, changed_id)) if owner == state.workspace_id && changed_id == target_id => Some(Ok(Event::default()
             .event("canvas.updated")
             .data(json!({ "canvasId": target_id }).to_string()))),
         _ => None,
@@ -558,7 +558,7 @@ async fn execute_workspace_op(
             };
 
             record_canvas_snapshot_best_effort(&state, &saved, "commit").await;
-            notify_canvas_updated(&saved.id);
+            notify_canvas_updated(&saved);
 
             Ok(ok(json!({
                 "op": op,
@@ -624,7 +624,7 @@ async fn execute_workspace_op(
             .await?
             .ok_or_else(|| AppError::not_found("画布工程不存在"))?;
             record_canvas_snapshot_best_effort(&state, &saved, "node.create").await;
-            notify_canvas_updated(&saved.id);
+            notify_canvas_updated(&saved);
             Ok(ok(json!({
                 "op": op,
                 "opId": op_id,
@@ -686,7 +686,7 @@ async fn execute_workspace_op(
             .await?
             .ok_or_else(|| AppError::not_found("画布工程不存在"))?;
             record_canvas_snapshot_best_effort(&state, &saved, "node.update").await;
-            notify_canvas_updated(&saved.id);
+            notify_canvas_updated(&saved);
             Ok(ok(json!({
                 "op": op,
                 "opId": op_id,
@@ -741,7 +741,7 @@ async fn execute_workspace_op(
             .await?
             .ok_or_else(|| AppError::not_found("画布工程不存在"))?;
             record_canvas_snapshot_best_effort(&state, &saved, "node.delete").await;
-            notify_canvas_updated(&saved.id);
+            notify_canvas_updated(&saved);
             Ok(ok(json!({
                 "op": op,
                 "opId": op_id,
