@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 chrono.workspace = true
 hex.workspace = true
+html-escape = "0.2"
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -111,8 +111,23 @@ pub struct CreateVoiceProfileInput {
 pub async fn create_voice_profile(
     pool: &SqlitePool,
     user_id: &str,
-    input: CreateVoiceProfileInput,
+    mut input: CreateVoiceProfileInput,
 ) -> Result<VoiceProfileRow, DbError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !input.sample_resource_id.is_empty() {
+        let mime:Option<String>=sqlx::query_scalar("SELECT mime_type FROM resources WHERE id=? AND user_id=? AND kind='audio' AND status='ready'")
+            .bind(&input.sample_resource_id).bind(user_id).fetch_optional(&mut *tx).await?;
+        if !mime
+            .as_deref()
+            .is_some_and(crate::repo_team_projects::character::audio_mime)
+        {
+            return Err(DbError::Invalid("请选择当前工作区已就绪的声音样本".into()));
+        }
+        input.provider = "user_upload".into();
+        input.voice_key = format!("sample:{}", input.sample_resource_id);
+    } else if input.voice_key.starts_with("sample:") || input.provider == "user_upload" {
+        return Err(DbError::Invalid("上传音色必须关联声音样本".into()));
+    }
     let now = now_rfc3339();
     let row = VoiceProfileRow {
         id: Uuid::new_v4().to_string(),
@@ -150,8 +165,9 @@ pub async fn create_voice_profile(
     .bind(&row.status)
     .bind(&row.created_at)
     .bind(&row.updated_at)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(row)
 }
 
@@ -160,10 +176,19 @@ pub async fn delete_voice_profile(
     user_id: &str,
     id: &str,
 ) -> Result<bool, DbError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let referenced: bool=sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM voice_profiles p JOIN character_voice_bindings b ON b.voice_profile_id=p.id
+        WHERE p.id=? AND p.user_id=?)",
+    ).bind(id).bind(user_id).fetch_one(&mut *tx).await?;
+    if referenced {
+        return Err(DbError::Conflict("该声音仍被角色版本使用，不能删除".into()));
+    }
     let res = sqlx::query("DELETE FROM voice_profiles WHERE id = ? AND user_id = ?")
         .bind(id)
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }

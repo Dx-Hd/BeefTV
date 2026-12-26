@@ -71,7 +71,10 @@ pub(crate) fn canvas_row_to_frontend_project(row: &CanvasProjectRow) -> Value {
     obj.insert("revision".to_string(), json!(row.revision));
     obj.insert("createdAt".to_string(), json!(row.created_at));
     obj.insert("updatedAt".to_string(), json!(row.updated_at));
-    if !row.project_id.is_empty() {
+    if row.project_id.is_empty() {
+        obj.remove("workspaceProjectId");
+        obj.remove("projectId");
+    } else {
         obj.insert("projectId".to_string(), json!(row.project_id));
         obj.insert("workspaceProjectId".to_string(), json!(row.project_id));
     }
@@ -304,7 +307,10 @@ async fn put_canvas_project_compat(
             Some(id),
             title.unwrap_or_else(|| "未命名画布".to_string()),
             payload_json.unwrap_or_else(|| r#"{"nodes":[],"connections":[]}"#.to_string()),
-            req.project_id.unwrap_or_default(),
+            req.project_id.or_else(|| {
+                let doc = doc.as_ref()?;
+                doc.get("projectId").or_else(|| doc.get("workspaceProjectId"))?.as_str().map(str::to_owned)
+            }).unwrap_or_default(),
             req.folder_id.unwrap_or_default(),
         )
         .await?

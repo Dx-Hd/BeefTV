@@ -13,7 +13,7 @@ const ROLES: &[&str] = &[
     "turnaround_sheet",
     "expression_sheet",
 ];
-const BUILTIN: &[&str] = &[
+pub(crate) const BUILTIN: &[&str] = &[
     "alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse",
     "marin", "cedar",
 ];
@@ -91,7 +91,7 @@ fn definition(input: &Value, strict: bool) -> Result<Value> {
     Ok(result)
 }
 
-fn audio_mime(s: &str) -> bool {
+pub(crate) fn audio_mime(s: &str) -> bool {
     matches!(
         s.split(';')
             .next()
@@ -121,7 +121,7 @@ fn audio_mime(s: &str) -> bool {
     )
 }
 
-async fn voice_list(db: &mut SqliteConnection, team: &str) -> Result<Vec<Value>> {
+pub(crate) async fn voice_list(db: &mut SqliteConnection, team: &str) -> Result<Vec<Value>> {
     let rows=sqlx::query(
         "SELECT v.id,v.name,v.provider,v.voice_key,COALESCE(v.language,'') language,COALESCE(v.timbre,'') timbre,
           COALESCE(v.sample_resource_id,'') sample,COALESCE(v.compatible_models_json,'[]') models,COALESCE(r.mime_type,'') mime
@@ -179,10 +179,7 @@ pub async fn voices(pool: &SqlitePool, team: &str, canvas: &str, project: &str) 
 async fn bind_profile(db: &mut SqliteConnection, team: &str, req: &Value) -> Result<String> {
     let read = |key: &str| req[key].as_str().unwrap_or("").trim();
     let (id, sample) = (read("voiceProfileId"), read("sampleResourceId"));
-    if id.is_empty() == sample.is_empty()
-        || !read("instructions").is_empty()
-        || !safe(read("voiceName"))
-    {
+    if id.is_empty() == sample.is_empty() || !safe(read("voiceName")) {
         return Err(INVALID);
     }
     let (provider, key, name) = if !sample.is_empty() {
@@ -227,12 +224,13 @@ async fn bind_profile(db: &mut SqliteConnection, team: &str, req: &Value) -> Res
     ).bind(team).bind(provider).bind(key).bind(sample).fetch_optional(db).await?.ok_or(INVALID)
 }
 
-async fn read_card(
+pub(crate) async fn read_card(
     db: &mut SqliteConnection,
     team: &str,
     project: &str,
     asset: &str,
     version: Option<&str>,
+    personal: bool,
 ) -> Result<Value> {
     let row=sqlx::query(
         "SELECT a.title,a.status,a.primary_version_id,CAST(a.updated_at AS TEXT) updated,
@@ -247,7 +245,11 @@ async fn read_card(
         .fetch_optional(&mut *db).await?.ok_or(ProjectError::NotFound)?;
     let version: String = row.try_get("id")?;
     let raw: String = row.try_get("definition_json")?;
-    let fields = definition(&serde_json::from_str(&raw)?, false)?;
+    let fields = if personal {
+        serde_json::from_str::<Value>(&raw)?
+    } else {
+        definition(&serde_json::from_str(&raw)?, false)?
+    };
     let reps:Vec<(String,String,String)>=sqlx::query_as(
         "SELECT a.id,a.role,a.resource_id FROM asset_representations a JOIN resources r ON r.id=a.resource_id
          WHERE a.asset_version_id=? AND a.media_type='image' AND r.user_id=? AND r.status='ready' AND r.kind='image'
@@ -304,7 +306,7 @@ pub async fn character_in(
     version: Option<&str>,
 ) -> Result<Value> {
     linked(db, team, canvas, project, false).await?;
-    read_card(db, team, project, asset, version).await
+    read_card(db, team, project, asset, version, false).await
 }
 
 pub async fn character(
@@ -335,7 +337,7 @@ pub async fn characters(
     ).bind(team).bind(project).fetch_all(&mut *tx).await?;
     let mut items = Vec::new();
     for asset in ids {
-        items.push(read_card(&mut tx, team, project, &asset, None).await?);
+        items.push(read_card(&mut tx, team, project, &asset, None, false).await?);
     }
     tx.commit().await?;
     Ok(json!({"items":items}))
@@ -360,6 +362,20 @@ pub async fn edit_character(
     let canvas = req["canvasId"].as_str().ok_or(INVALID)?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     linked(&mut tx, team, canvas, project, true).await?;
+    let result = write(&mut tx, team, project, asset, action, &req, false).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn write(
+    tx: &mut SqliteConnection,
+    team: &str,
+    project: &str,
+    asset: &str,
+    action: Change,
+    req: &Value,
+    personal: bool,
+) -> Result<Value> {
     let create = matches!(action, Change::Create);
     let id = if create {
         Uuid::new_v4().to_string()
@@ -369,14 +385,17 @@ pub async fn edit_character(
     let old = if create {
         Value::Null
     } else {
-        read_card(&mut tx, team, project, &id, None).await?
+        read_card(tx, team, project, &id, None, personal).await?
     };
     let before = old["character"]["versionId"].as_str().unwrap_or("");
-    if !create && (before.is_empty() || req["versionId"] != before) {
+    if !create
+        && (before.is_empty()
+            || ((!personal || req.get("versionId").is_some()) && req["versionId"] != before))
+    {
         return Err(ProjectError::Conflict("角色版本已变化，请刷新后重试"));
     }
     let source = if matches!(action, Change::Create | Change::Edit) {
-        &req
+        req
     } else {
         &old["character"]
     };
@@ -388,19 +407,38 @@ pub async fn edit_character(
     .map(str::trim)
     .filter(|s| !s.is_empty() && safe(s))
     .ok_or(INVALID)?;
-    let fields = definition(&source["definition"], true)?;
+    let fields = if personal {
+        match &source["definition"] {
+            Value::Null => json!({}),
+            v @ Value::Object(_) => v.clone(),
+            _ => return Err(INVALID),
+        }
+    } else {
+        definition(&source["definition"], true)?
+    };
     let version = Uuid::new_v4().to_string();
-    let next = old["character"]["version"].as_i64().unwrap_or(0) + 1;
+    let next: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(version),0)+1 FROM asset_versions WHERE asset_id=?",
+    )
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
     let stamp = Utc::now().to_rfc3339();
+    let created: Option<String> =
+        sqlx::query_scalar("SELECT CAST(created_at AS TEXT) FROM assets WHERE id=? AND user_id=?")
+            .bind(&id)
+            .bind(team)
+            .fetch_optional(&mut *tx)
+            .await?;
     let payload=json!({"id":id,"kind":"entity","category":"character","status":"confirmed","title":name,
-        "primaryVersionId":version,"data":{"definition":fields},"tags":[],"coverUrl":"","updatedAt":stamp}).to_string();
+        "primaryVersionId":version,"data":{"definition":fields},"tags":[],"coverUrl":"","createdAt":created.unwrap_or_else(||stamp.clone()),"updatedAt":stamp}).to_string();
     if create {
         sqlx::query("INSERT INTO assets(id,user_id,kind,category,status,primary_version_id,title,payload_json,created_at,updated_at)
             VALUES(?,?,'entity','character','confirmed',?,?,?,?,?)")
             .bind(&id).bind(team).bind(&version).bind(name).bind(&payload).bind(&stamp).bind(&stamp).execute(&mut *tx).await?;
         sqlx::query(
-            "INSERT INTO project_asset_links(id,project_id,asset_id,position,created_at)
-            SELECT ?,?,?,COALESCE(MAX(position),0)+1,? FROM project_asset_links WHERE project_id=?",
+            "INSERT INTO project_asset_links(id,project_id,asset_id,folder_id,position,created_at)
+            SELECT ?,?,?,'',COALESCE(MAX(position),-1)+1,? FROM project_asset_links WHERE project_id=? AND COALESCE(folder_id,'')=''",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(project)
@@ -411,7 +449,7 @@ pub async fn edit_character(
         .await?;
     } else {
         let result = sqlx::query(
-            "UPDATE assets SET title=?,primary_version_id=?,payload_json=?,updated_at=?
+            "UPDATE assets SET title=?,primary_version_id=?,payload_json=?,updated_at=?,status='confirmed'
             WHERE id=? AND user_id=? AND primary_version_id=?",
         )
         .bind(name)
@@ -427,9 +465,10 @@ pub async fn edit_character(
             return Err(ProjectError::Conflict("角色版本已变化"));
         }
     }
-    sqlx::query("INSERT INTO asset_versions(id,asset_id,version,status,definition_json,created_at,updated_at)
-        VALUES(?,?,?,'confirmed',?,?,?)").bind(&version).bind(&id).bind(next).bind(fields.to_string())
-        .bind(&stamp).bind(&stamp).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO asset_versions(id,asset_id,version,status,definition_json,created_at,updated_at,prompt,note)
+        VALUES(?,?,?,'confirmed',?,?,?,COALESCE((SELECT prompt FROM asset_versions WHERE id=?),''),COALESCE((SELECT note FROM asset_versions WHERE id=?),''))")
+        .bind(&version).bind(&id).bind(next).bind(fields.to_string())
+        .bind(&stamp).bind(&stamp).bind(before).bind(before).execute(&mut *tx).await?;
     let replacing = matches!(action, Change::Images);
     let images = if replacing {
         req["representations"]
@@ -444,6 +483,7 @@ pub async fn edit_character(
             .unwrap_or_default()
     };
     let mut roles = HashSet::new();
+    let operation = Uuid::new_v4().to_string();
     for image in images {
         let role = image["role"]
             .as_str()
@@ -453,24 +493,43 @@ pub async fn edit_character(
             return Err(ProjectError::Invalid("角色造型视角重复"));
         }
         let resource = image["resourceId"].as_str().ok_or(INVALID)?;
-        media(&mut tx, team, resource, "image").await?;
-        sqlx::query("INSERT INTO asset_representations(id,asset_version_id,resource_id,media_type,role,created_at)
-            VALUES(?,?,?,'image',?,?)").bind(Uuid::new_v4().to_string()).bind(&version).bind(resource)
-            .bind(role).bind(&stamp).execute(&mut *tx).await?;
+        media(tx, team, resource, "image").await?;
+        let metadata = if replacing && personal {
+            if !image["metadata"].is_null() && !image["metadata"].is_object() {
+                return Err(INVALID);
+            }
+            Some(image["metadata"].to_string())
+        } else {
+            None
+        };
+        sqlx::query("INSERT INTO asset_representations(id,asset_version_id,resource_id,media_type,role,created_at,task_id,metadata_json)
+            VALUES(?,?,?,'image',?,?,?,COALESCE(?,(SELECT metadata_json FROM asset_representations WHERE asset_version_id=? AND role=?),'{}'))")
+            .bind(Uuid::new_v4().to_string()).bind(&version).bind(resource)
+            .bind(role).bind(&stamp).bind(&operation).bind(metadata).bind(before).bind(role).execute(&mut *tx).await?;
     }
     let voice = match action {
-        Change::Bind => Some(bind_profile(&mut tx, team, &req).await?),
+        Change::Bind => Some(bind_profile(tx, team, req).await?),
         Change::Unbind => None,
         _ => old["character"]["voice"]["profile"]["id"]
             .as_str()
             .map(str::to_owned),
     };
     if let Some(profile) = voice {
-        sqlx::query("INSERT INTO character_voice_bindings(id,asset_version_id,voice_profile_id,created_at,updated_at)
-            VALUES(?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind(&version).bind(profile)
-            .bind(&stamp).bind(&stamp).execute(&mut *tx).await?;
+        let instructions = if matches!(action, Change::Bind) {
+            req["instructions"].as_str().unwrap_or("").trim()
+        } else {
+            old["character"]["voice"]["instructions"]
+                .as_str()
+                .unwrap_or("")
+        };
+        if !safe(instructions)
+            || (!personal && matches!(action, Change::Bind) && !instructions.is_empty())
+        {
+            return Err(INVALID);
+        }
+        sqlx::query("INSERT INTO character_voice_bindings(id,asset_version_id,voice_profile_id,created_at,updated_at,instructions)
+            VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind(&version).bind(profile)
+            .bind(&stamp).bind(&stamp).bind(instructions).execute(&mut *tx).await?;
     }
-    let result = read_card(&mut tx, team, project, &id, None).await?;
-    tx.commit().await?;
-    Ok(result)
+    read_card(tx, team, project, &id, None, personal).await
 }

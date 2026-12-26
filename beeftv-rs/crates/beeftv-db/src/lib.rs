@@ -13,6 +13,10 @@ mod repo_bindings;
 mod repo_compat;
 mod repo_phase3;
 mod repo_projects;
+pub mod repo_project_context;
+pub mod repo_project_assets;
+pub mod repo_project_shots;
+pub mod repo_project_workflows;
 mod repo_providers;
 mod repo_refs;
 mod repo_resources;
@@ -51,6 +55,10 @@ pub enum DbError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Forbidden(String),
 }
 
 #[derive(Debug, Clone)]

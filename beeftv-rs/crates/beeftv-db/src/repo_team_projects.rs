@@ -1,6 +1,6 @@
 //! 团队画布只能访问已绑定项目，资产、媒体、画板及回执均按当前团队核对。
 pub mod archive;
-mod character;
+pub(crate) mod character;
 mod copy;
 pub mod drawings;
 mod schema;

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TaskView {
+pub(crate) struct TaskView {
     #[serde(flatten)]
     task: TaskRow,
     retry_input_hash: String,
@@ -33,7 +33,7 @@ fn retry_hash(task: &TaskRow) -> String {
     sha256_hex(&format!("retry-input-v1\0{}\0{}", task.attempts, task.input_json))
 }
 
-fn view(mut task: TaskRow) -> TaskView {
+pub(crate) fn view(mut task: TaskRow) -> TaskView {
     let retry_input_hash = retry_hash(&task);
     let mut input = serde_json::from_str::<Value>(&task.input_json).unwrap_or(Value::Null);
     beeftv_core::model_config::hide(&mut input);

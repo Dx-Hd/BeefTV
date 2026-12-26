@@ -295,6 +295,9 @@ async fn execute_task(
 ) {
     let input: Value = serde_json::from_str(&task.input_json).unwrap_or(Value::Null);
     let kind = normalize_task_mode(&task.task_type, &input);
+    let production = !task.task_type.starts_with("team_")
+        && [input.get("workflowStepId"), input["metadata"].get("workflowStepId")]
+            .into_iter().flatten().any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()));
     let result = if matches!(
         task.task_type.as_str(),
         "team_transcription" | "team_local_transcription"
@@ -357,6 +360,9 @@ async fn execute_task(
         recovery::discard(&db, &task).await;
     }
     reconcile_team(&db, &task).await;
+    if production && beeftv_db::repo_project_workflows::capture_task(db.pool(), &task.user_id, &task.id).await.is_err() {
+        tracing::warn!("制作步骤关联尚未写入，保留原任务供项目回读时核对");
+    }
     text_replay
         .close(&task.id, json!({ "status": status }).to_string())
         .await;

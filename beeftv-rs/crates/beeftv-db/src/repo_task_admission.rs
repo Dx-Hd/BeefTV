@@ -124,10 +124,21 @@ pub async fn admit_task(
 pub(crate) async fn enqueue_in(
     tx: &mut SqliteConnection,
     user_id: &str,
-    input: CreateTaskInput,
+    mut input: CreateTaskInput,
     fingerprint: &str,
     bindings: Vec<CreateTaskBindingInput>,
 ) -> Result<TaskRow, DbError> {
+    if !input.task_type.starts_with("team_") && !input.input_json.trim().is_empty() {
+        let data: serde_json::Value = serde_json::from_str(&input.input_json)
+            .map_err(|_| DbError::Invalid("任务输入格式无效".into()))?;
+        crate::repo_project_context::prepare(
+            tx, user_id, &input.project_id, &input.task_type, &data, &mut input.prompt,
+        ).await?;
+        crate::repo_project_workflows::validate_task(tx, user_id, &input.project_id, &data).await?;
+        crate::repo_project_assets::validate_turnaround(
+            tx, user_id, &input.project_id, &data, &input.task_type,
+        ).await?;
+    }
     let client_op = input
         .client_operation_id
         .as_deref()
@@ -182,12 +193,13 @@ pub(crate) async fn enqueue_in(
         outcome: None,
     };
 
+    // Go 建库的 route_run 没有默认值，首轮任务与同事务的预留流水必须同为 0。
     sqlx::query(
         "INSERT INTO tasks \
          (id, user_id, project_id, client_operation_id, client_operation_hash, type, status, stage, progress, prompt, \
           operation, provider, model, provider_request_id, input_json, result_json, text_draft, \
-          error, error_code, attempts, started_at, completed_at, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          error, error_code, attempts, started_at, completed_at, created_at, updated_at, route_run) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
     )
     .bind(&row.id)
     .bind(&row.user_id)

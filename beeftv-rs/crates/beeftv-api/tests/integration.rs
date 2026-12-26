@@ -236,7 +236,39 @@ async fn full_api_security_contracts_and_workflows() {
         .unwrap();
     assert_eq!(&range_bytes[..], b"2345");
 
-    // 把资源引用进项目封面后，删除必须返回 409
+    // 普通文件不能作为封面，已被项目引用的图片也不能直接删除。
+    let invalid = repo::create_project(
+        db.pool(),
+        &ws.id,
+        repo::CreateProjectInput {
+            name: "无效封面".into(),
+            cover_resource_id: res_row.id.clone(),
+            ..Default::default()
+        },
+    ).await;
+    assert!(matches!(invalid, Err(beeftv_db::DbError::Invalid(_))));
+    let pixel = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+    let stored = storage
+        .put_bytes(&ws.id, "res-cover", Some("cover.gif"), Some("image/gif"), pixel)
+        .await
+        .unwrap();
+    let cover = repo::create_resource(
+        db.pool(),
+        &ws.id,
+        repo::CreateResourceInput {
+            id: Some("res-cover".into()),
+            kind: "image".into(),
+            provider: "local".into(),
+            object_key: stored.object_key,
+            public_url: String::new(),
+            mime_type: "image/gif".into(),
+            size: pixel.len() as i64,
+            width: 1,
+            height: 1,
+            duration_ms: 0,
+            etag: stored.etag,
+        },
+    ).await.unwrap();
     let _proj = repo::create_project(
         db.pool(),
         &ws.id,
@@ -247,7 +279,7 @@ async fn full_api_security_contracts_and_workflows() {
             source_type: "original".into(),
             description: String::new(),
             folder_id: String::new(),
-            cover_resource_id: res_row.id.clone(),
+            cover_resource_id: cover.id.clone(),
             style_preset_id: String::new(),
             style_profile_json: "{}".into(),
         },
@@ -259,7 +291,7 @@ async fn full_api_security_contracts_and_workflows() {
         .oneshot(
             Request::builder()
                 .method(Method::DELETE)
-                .uri(format!("/api/resources/{}", res_row.id))
+                .uri(format!("/api/resources/{}", cover.id))
                 .body(Body::empty())
                 .unwrap(),
         )

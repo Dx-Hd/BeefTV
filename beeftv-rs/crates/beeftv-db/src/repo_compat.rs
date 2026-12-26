@@ -509,7 +509,7 @@ pub async fn restore_canvas_snapshot(
     .bind(canvas_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(snapshot) = snapshot else {
+    let Some(mut snapshot) = snapshot else {
         return Ok(None);
     };
 
@@ -532,6 +532,9 @@ pub async fn restore_canvas_snapshot(
         return Err(DbError::RevisionConflict { expected: expected_revision, actual: current.revision });
     }
 
+    snapshot.payload_json = crate::repo_project_context::align_payload(
+        &mut tx, snapshot.payload_json, &current.project_id,
+    ).await?;
     let now = now_rfc3339();
     let (cur_nodes, cur_edges) = count_nodes_and_edges(&current.payload_json);
     sqlx::query(

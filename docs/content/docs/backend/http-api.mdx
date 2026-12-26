@@ -103,6 +103,22 @@ Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可�
 
 任务回执中的 `charge.status` 表示预留、结算或退款。取消本地执行后，如仍无可靠的上游结果，预留会保留。取回仅查询原请求或继续本地交付。官方媒体使用 `managed-media-v1`，模型服务需支持该协议。上传与下载素材时不转发账号凭据。
 
+## Rust 托管版的个人项目与分镜
+
+下表中的相对路径以 `/api/projects/{id}` 为起点。账号只能读写本人工作区的项目。团队成员使用团队接口。项目列表 `GET /api/projects` 支持 `page`、`pageSize`，总数统计整个工作区。新建项目带一套项目级制作流程。
+
+| 操作 | 接口与约束 |
+| --- | --- |
+| 项目 | `GET` 根路径返回章节摘要、画布关联、素材与候选、镜头与版本、工作流和近期任务。只需设置或统计时分别读取 `/core`、`/overview`。用 `PATCH` 修改项目，提供 `revision` 时校验当前版本。用 `POST /duplicate` 复制设置、章节正文及父子顺序，副本使用新 ID，画布、素材关联和制作记录留在原项目。 |
+| 章节 | `GET /units` 返回章节摘要和关联画布数，`GET /units/{unitId}` 读取正文，`GET /units/{unitId}/workspace` 读取章节制作记录。用 `PATCH /units/{unitId}` 编辑。用 `POST /units/import` 一次追加 1 到 2500 章，用 `PATCH /units/reorder` 提交完整且无重复的 `unitIds`。 |
+| 画布 | `GET /canvases` 分页读取画布和章节关联。`POST /canvas-links` 提交 `canvasId`、`unitId` 和可选的 `role`。用 `DELETE /canvas-links/{canvasId}/units/{unitId}` 解除单章关联，用 `DELETE /canvases/{canvasId}` 解除整个项目关联，保留画布。 |
+| 素材与候选 | `/asset-folders` 管理项目目录，`/assets` 关联已有素材，`POST /assets/{assetId}/versions` 创建新版本。用 `POST /asset-candidates` 保存提取结果，用户确认后通过 `POST /asset-candidates/{candidateId}/confirm` 创建或合并素材。 |
+| 角色 | `POST /characters` 建档，`PATCH /characters/{assetId}` 更新设定，读取时可指定 `versionId`。`PUT` 到角色的 `/representations` 或 `/voice` 更新造型或声音，`DELETE` 到 `/voice` 解除当前绑定。历史版本继续按原引用读取。 |
+| 镜头 | `POST /shots` 新建，`POST /shots/{shotId}/revisions` 修订单镜并保留旧版，`/shots/{shotId}/assets` 引用具体素材版本。`PUT /units/{unitId}/shots` 整章重建镜头表，提交 `expectedRevision` 和可选的 `expectedShotIds`，与当前记录不符时返回冲突。整章替换会清理原镜头及其修订、关联和产物记录，原任务和已存媒体继续保留。 |
+| 流程与产物 | `POST /workflows` 用 `unitId` 创建或读取章节流程。`PATCH /workflow-steps/{stepId}` 更新步骤，`POST /workflow-steps/{stepId}/task-output` 登记原任务产物。`GET /canvases/{canvasId}/production-context` 查询上下文，确认后用同路径 `POST` 关联原任务和产物。 |
+
+网页创建大纲、章节素材提取和角色三视图任务时，在 `input.metadata` 提交 `promptTemplateOperation` 和 `promptTemplateVariables`。个人项目使用内置模板。章节候选和镜头表可携带已成功的 `sourceTaskId`。同一任务重复提交相同内容时返回原回执，提交不同内容返回冲突。用 `GET /chapter-apply-receipts?taskIds=...` 查询已应用记录，多个任务号用逗号分隔。
+
 ## 核心路由组
 
 生成任务按协议的图片、视频、音频传输声明分别准备素材。自定义渠道可通过 `config.referenceMediaTransport` 覆盖对应类型，取值为 `auto`、`inline`、`url` 或 `link`；托管渠道不接受该覆盖。启用本地参考素材对象存储后，需要 URL 的本机资源在任务执行阶段上传，画布、创作页及其他后端任务入口共用同一流程。`link` 要求调用方提供现成链接，不自动上传。私有 S3 兼容桶将 `publicBaseURL` 留空，服务端为上传到 `beeftv/references/` 的对象签发一小时有效的 GET 链接，并实际读取文件前缀。只需要这个目录的上传和读取权限。显式填写的分发地址沿用原有读取方式。同地域云主机若将桶域名解析至链路本地网关，可把 S3 端点设为完整桶域名，并用服务环境变量 `CANVAS_PUBLIC_DNS_ROUTE=桶域名=公共DNS的IP` 为该域名单独选择公网解析。连接时校验公网地址和 TLS 证书。

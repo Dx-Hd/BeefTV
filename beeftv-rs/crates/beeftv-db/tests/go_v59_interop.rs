@@ -235,6 +235,12 @@ async fn real_go_v59_108_table_bidirectional_interop() {
     .await
     .unwrap();
     assert_eq!(task.outcome.unwrap().phase, "running");
+    let route: Option<i64> = sqlx::query_scalar("SELECT route_run FROM tasks WHERE id=?")
+        .bind(&task.id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(route, Some(0), "首轮任务须与预留流水的轮次一致");
     repo::append_task_text_delta(pool, &ws.id, &task.id, 1, "雨夜")
         .await
         .unwrap();
@@ -354,20 +360,41 @@ async fn real_go_v59_108_table_bidirectional_interop() {
             .as_deref(),
         Some(r#"{"theme":"dark"}"#)
     );
-    let vp = repo::create_voice_profile(
+    let sample_profile = |sample_resource_id: String| CreateVoiceProfileInput {
+        name: "旁白男声".into(),
+        provider: "user_upload".into(),
+        voice_key: format!("sample:{sample_resource_id}"),
+        language: "zh-CN".into(),
+        timbre: "沉稳".into(),
+        sample_resource_id,
+    };
+    assert!(matches!(
+        repo::create_voice_profile(pool, &ws.id, sample_profile(res.id.clone())).await,
+        Err(DbError::Invalid(_))
+    ));
+    let sample = repo::create_resource(
         pool,
         &ws.id,
-        CreateVoiceProfileInput {
-            name: "旁白男声".into(),
-            provider: "openai-audio".into(),
-            voice_key: "alloy".into(),
-            language: "zh-CN".into(),
-            timbre: "沉稳".into(),
-            sample_resource_id: res.id.clone(),
+        CreateResourceInput {
+            id: None,
+            kind: "audio".into(),
+            provider: "local".into(),
+            object_key: format!("{}/voice.wav", ws.id),
+            public_url: String::new(),
+            mime_type: "audio/wav".into(),
+            size: 32044,
+            width: 0,
+            height: 0,
+            duration_ms: 1000,
+            etag: "\"sha256-voice\"".into(),
         },
     )
     .await
     .unwrap();
+    let vp = repo::create_voice_profile(pool, &ws.id, sample_profile(sample.id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(vp.sample_resource_id, sample.id);
     assert_eq!(repo::list_voice_profiles(pool, &ws.id).await.unwrap().len(), 1);
     assert!(repo::delete_voice_profile(pool, &ws.id, &vp.id).await.unwrap());
 

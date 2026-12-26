@@ -99,6 +99,13 @@ Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并
 - `team_skill_grants` 记录技能授权。`team_ai_sessions`、`team_ai_turns`、`team_ai_calls` 和 `team_ai_receipts` 按团队、成员及画布隔离会话、确认记录与操作回执。
 - `project_asset_folders`、`project_asset_links`、`asset_versions`、`asset_representations` 和 `character_voice_bindings` 保存项目素材关系、角色版本、造型与音色绑定。绘图使用 `canvas_drawings`。`team_canvas_copy_receipts` 与 `team_canvas_imports` 用于核对复制和导入结果。
 
+### Rust 托管版个人项目与分镜
+
+- `projects.revision` 在制作内容或归属变化时递增。批量导入和重排在单个事务内完成。`canvas_projects.project_id` 保存画布当前所属项目，`canvas_unit_links` 保存一个画布和多个章节的关联。恢复历史画布时沿用当前归属。
+- `project_asset_candidates` 保存待确认项和确认结果。项目素材通过 `project_asset_links` 关联，角色造型和音色绑定到具体版本。三视图任务完成与角色版本写入使用同一事务。章节应用回执写入 `agent_op_records`，以工作区、任务号和请求内容摘要校验重放。
+- `shots.current_revision_id` 指向当前 `shot_revisions`，`shot_asset_references` 绑定素材版本。`shot_artifacts` 记录任务、修订、资源和选用状态。修改正文、修订单镜或调整镜头引用后，对应旧产物保留并标记为过期。整章替换在同一事务中删除旧镜头关系、写入新镜头和回执。
+- `workflow_template_versions`、`workflow_instances`、`workflow_step_instances` 和 `workflow_step_tasks` 分别保存模板版本、项目或章节实例、步骤状态及任务关系。`production_task_links` 记录原任务对应的画布、章节、镜头和产物类型。项目和章节详情优先返回在途任务，最多读取 200 条。读取时可补登记已完成且仍与当前步骤匹配的原任务，无需再次生成。
+
 ### 本地模型配置加密
 
 `local-model-config.json` 和它的 `.bak` 使用 `schemaVersion: 2` 外层封装，`encryptedConfig` 为 AES-GCM 密文。解密后仍使用原有 provider state、revision 与助手默认授权记录；保存冲突校验保持不变。API Key、Secret Key 和自定义 Header 值不以明文保存在这些文件或持久任务输入中。明文旧配置可以读取，在下一次成功保存时连同备份迁移。

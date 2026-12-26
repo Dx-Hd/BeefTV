@@ -38,7 +38,10 @@ pub async fn find_resource_references(
          UNION SELECT 'character_voice',v.id,COALESCE(a.title,'') FROM asset_versions v
          JOIN assets a ON a.id=v.asset_id JOIN character_voice_bindings b ON b.asset_version_id=v.id
          JOIN voice_profiles p ON p.id=b.voice_profile_id AND p.user_id=a.user_id
-         WHERE a.user_id=?1 AND p.sample_resource_id=?2",
+         WHERE a.user_id=?1 AND p.sample_resource_id=?2
+         UNION SELECT 'shot_artifact',r.id,coalesce(s.title,'') FROM shot_artifacts r
+         JOIN shots s ON s.id=r.shot_id AND s.project_id=r.project_id
+         JOIN projects p ON p.id=r.project_id WHERE p.user_id=?1 AND r.resource_id=?2",
     ).bind(user_id).bind(resource_id).fetch_all(pool).await?;
     for (entity_type, entity_id, label) in bound {
         refs.push(EntityReference {
@@ -210,6 +213,14 @@ pub async fn find_asset_references(
 ) -> Result<Vec<EntityReference>, DbError> {
     let mut refs = Vec::new();
     let pat = like_pattern(asset_id);
+    let linked: Vec<(String,String,String)>=sqlx::query_as(
+        "SELECT 'shot',s.id,coalesce(s.title,'') FROM shot_asset_references r
+         JOIN asset_versions v ON v.id=r.asset_version_id JOIN shots s ON s.id=r.shot_id
+         JOIN projects p ON p.id=s.project_id WHERE p.user_id=?1 AND v.asset_id=?2
+         UNION SELECT 'asset_candidate',a.id,coalesce(a.name,'') FROM project_asset_candidates a
+         JOIN projects p ON p.id=a.project_id WHERE p.user_id=?1 AND a.resolved_asset_id=?2")
+        .bind(user_id).bind(asset_id).fetch_all(pool).await?;
+    refs.extend(linked.into_iter().map(|(entity_type,entity_id,label)|EntityReference{entity_type,entity_id,label}));
     let projects:Vec<(String,String)>=sqlx::query_as(
         "SELECT p.id,COALESCE(p.name,'') FROM projects p JOIN project_asset_links l ON p.id=l.project_id
          WHERE p.user_id=? AND l.asset_id=?",

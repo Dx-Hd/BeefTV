@@ -14,6 +14,9 @@ mod routes_folders;
 mod routes_plugins;
 mod routes_pricing;
 mod routes_projects;
+mod routes_project_shots;
+mod routes_project_assets;
+mod routes_project_workflows;
 mod routes_providers;
 mod routes_r2_storage;
 mod routes_resources;
@@ -87,6 +90,8 @@ impl From<DbError> for ApiError {
             ))),
             DbError::NotFound(msg) => ApiError(AppError::not_found(msg)),
             DbError::Conflict(msg) => ApiError(AppError::conflict(msg)),
+            DbError::Invalid(msg) => ApiError(AppError::bad_request(msg)),
+            DbError::Forbidden(msg) => ApiError(AppError::forbidden(msg)),
             other => ApiError(AppError::internal(other)),
         }
     }
@@ -526,6 +531,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assets/{id}", get(get_asset).put(put_asset).delete(delete_asset))
         .merge(routes_tasks::routes())
         .merge(routes_projects::routes())
+        .merge(routes_project_shots::routes())
+        .merge(routes_project_assets::routes())
+        .merge(routes_project_workflows::routes())
         .merge(routes_resources::routes())
         .merge(routes_chunked_upload::routes())
         .merge(routes_ai_relay::routes())

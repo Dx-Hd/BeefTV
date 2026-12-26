@@ -246,8 +246,11 @@ async fn put_appearance(
 }
 
 async fn list_voice_profiles(State(state): State<AppState>) -> ApiResult<Value> {
-    let profiles = repo::list_voice_profiles(state.db.pool(), &state.workspace_id).await?;
-    Ok(ok(json!({ "profiles": profiles })))
+    Ok(ok(beeftv_db::repo_project_assets::voices(
+        state.db.pool(),
+        &state.workspace_id,
+    )
+    .await?))
 }
 
 #[derive(Debug, Deserialize)]
