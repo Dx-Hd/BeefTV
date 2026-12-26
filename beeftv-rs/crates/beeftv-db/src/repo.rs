@@ -372,7 +372,8 @@ pub async fn requeue_interrupted_tasks(pool: &SqlitePool) -> Result<u64, DbError
     let mut tx = pool.begin().await?;
     let res = sqlx::query(
         "UPDATE tasks SET status = 'queued', stage = 'retry_delivery', updated_at = ? \
-         WHERE status = 'running' AND (TRIM(COALESCE(provider_request_id, '')) <> '' OR \
+         WHERE status = 'running' AND ((type IN ('timeline_render','timeline_transcription') AND provider='local') OR \
+            TRIM(COALESCE(provider_request_id, '')) <> '' OR \
             (error_code IN ('DELIVERY_PENDING','BINDING_PENDING') AND COALESCE(result_json,'') <> ''))",
     )
     .bind(&now)

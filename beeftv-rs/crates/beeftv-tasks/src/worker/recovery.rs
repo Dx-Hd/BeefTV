@@ -274,7 +274,7 @@ async fn process_media(
                 &cached
             }
         };
-        if let Some(item) = materialize_output(db, storage, client, &task.user_id, out).await {
+        if let Some(item) = materialize_output(db, storage, client, task, out).await {
             progress.delivery_slots.insert(position, index);
             progress.outputs.insert(position, item);
             progress.save(db, task).await?;

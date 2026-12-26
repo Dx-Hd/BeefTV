@@ -3,18 +3,38 @@
 #[path = "workflow_video.rs"]
 mod workflow_video;
 
-use crate::{routes_canvas_workflows::parse_run_state, AppState};
-use beeftv_db::{models::CanvasWorkflowRunRow, repo, repo::CreateTaskInput};
-use beeftv_providers::client::{
-    stream_openai_chat_completions, ChatMessage, SafeHttpClient, TextGenerationRequest,
+mod outputs;
+use crate::{AppState, routes_canvas_workflows::parse_run_state};
+use beeftv_db::{
+    DbError,
+    models::{CanvasWorkflowRunRow, TaskRow},
+    repo,
+    repo::{CreateTaskInput, workflow_runs},
 };
-use serde_json::{json, Map, Value};
+pub(crate) use outputs::project_outputs;
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
-use uuid::Uuid;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_TASK_POLLS: usize = 600;
+const POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+pub(crate) fn resume(state: AppState) {
+    tokio::spawn(async move {
+        let Ok(ids) = workflow_runs::active_runs(state.db.pool(), &state.workspace_id).await else {
+            tracing::error!("无法读取待恢复的工作流");
+            return;
+        };
+        for id in ids {
+            match repo::get_workflow_run(state.db.pool(), &state.workspace_id, &id).await {
+                Ok(Some(row)) if matches!(row.status.as_str(), "queued" | "running") => {
+                    spawn_workflow_run(state.clone(), row)
+                }
+                Err(_) => tracing::warn!(run_id=%id,"工作流恢复读取失败"),
+                _ => {}
+            }
+        }
+    });
+}
 
 pub(crate) fn spawn_workflow_run(state: AppState, row: CanvasWorkflowRunRow) {
     tokio::spawn(async move {
@@ -53,7 +73,9 @@ pub(crate) fn topo_order(definition: &Value) -> Result<Vec<Value>, String> {
         let from = edge.get("fromNodeId").and_then(Value::as_str).unwrap_or("");
         let to = edge.get("toNodeId").and_then(Value::as_str).unwrap_or("");
         if exec_nodes.contains_key(from) && exec_nodes.contains_key(to) {
-            adj.entry(from.to_string()).or_default().push(to.to_string());
+            adj.entry(from.to_string())
+                .or_default()
+                .push(to.to_string());
             if let Some(d) = indegree.get_mut(to) {
                 *d += 1;
             }
@@ -131,7 +153,11 @@ struct StepInputs {
     ref_audios: Vec<Value>,
 }
 
-fn collect_step_inputs(node: &Value, edges: &[Value], outputs: &HashMap<String, Value>) -> StepInputs {
+fn collect_step_inputs(
+    node: &Value,
+    edges: &[Value],
+    outputs: &HashMap<String, Value>,
+) -> StepInputs {
     let node_id = node.get("id").and_then(Value::as_str).unwrap_or("");
     let cfg = node.get("config").or_else(|| node.get("params"));
     let mut prompt_parts: Vec<String> = Vec::new();
@@ -187,7 +213,7 @@ async fn resolve_media_channel(
     data_dir: &std::path::Path,
     kind: &str,
     model_option: &str,
-) -> Result<(String, String, String, String), String> {
+) -> Result<(String, String, String), String> {
     let stored = beeftv_core::model_config::load(data_dir)
         .map_err(|err| err.public_message().to_string())?;
     let cfg = &stored.config;
@@ -197,6 +223,32 @@ async fn resolve_media_channel(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
+    if kind == "text" && model_option.trim().is_empty() {
+        let configured = ["assistantModel", "textModel", "model", "activeModelId"]
+            .iter()
+            .find_map(|key| {
+                cfg[*key]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            });
+        if let Some(model) = configured.and_then(|id| id.strip_prefix("beeftv::")) {
+            if model.trim().is_empty() {
+                return Err("未指定文本模型名称".into());
+            }
+            return Ok(("beeftv".into(), model.trim().into(), "beeftv".into()));
+        }
+        let resolved = beeftv_agent::resolve_text_model(data_dir)
+            .await
+            .map_err(|err| err.message().to_owned())?;
+        let provider = channels
+            .iter()
+            .find(|c| c["id"] == resolved.channel_id)
+            .and_then(|c| c["provider"].as_str())
+            .unwrap_or(&resolved.channel_id)
+            .to_owned();
+        return Ok((provider, resolved.model, resolved.channel_id));
+    }
     let desired_model = if !model_option.trim().is_empty() {
         model_option.trim()
     } else {
@@ -211,6 +263,9 @@ async fn resolve_media_channel(
         Some((ch, m)) => (Some(ch.trim()), m.trim()),
         None => (None, desired_model),
     };
+    if explicit_ch == Some("beeftv") && !clean_model.is_empty() {
+        return Ok(("beeftv".into(), clean_model.to_owned(), "beeftv".into()));
+    }
 
     let ch = channels.iter().find(|c| {
         if !c.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
@@ -221,10 +276,10 @@ async fn resolve_media_channel(
             return cid == target;
         }
         if !clean_model.is_empty() {
-            let has_m = c
-                .get("models")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.iter().any(|m| m.as_str().map(str::trim) == Some(clean_model)));
+            let has_m = c.get("models").and_then(Value::as_array).is_some_and(|a| {
+                a.iter()
+                    .any(|m| m.as_str().map(str::trim) == Some(clean_model))
+            });
             if has_m {
                 return true;
             }
@@ -244,8 +299,13 @@ async fn resolve_media_channel(
     if base_url.is_empty() {
         return Err("对应模型渠道缺少 baseUrl".to_string());
     }
-    let channel_id = ch_obj.get("id").and_then(Value::as_str).map(str::trim)
-        .filter(|id| !id.is_empty()).ok_or("模型渠道缺少标识，请重新保存配置")?.to_owned();
+    let channel_id = ch_obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or("模型渠道缺少标识，请重新保存配置")?
+        .to_owned();
     let provider = ch_obj
         .get("provider")
         .or_else(|| ch_obj.get("id"))
@@ -257,276 +317,260 @@ async fn resolve_media_channel(
     } else {
         clean_model.to_string()
     };
-    Ok((provider, model, base_url, channel_id))
+    Ok((provider, model, channel_id))
 }
 
-async fn execute_step_text(state: &AppState, prompt: &str) -> Result<Value, String> {
-    let model = beeftv_agent::resolve_text_model(state.db.data_dir())
-        .await
-        .map_err(|_| "未配置可用的文本模型渠道，请先在设置中配置".to_string())?;
-    let client = SafeHttpClient::from_env().map_err(|_| "初始化 HTTP 客户端失败".to_string())?;
-    let req = TextGenerationRequest {
-        base_url: model.base_url,
-        api_key: model.api_key,
-        model: model.model,
-        messages: vec![ChatMessage {
-            role: "user".to_string(),
-            content: prompt.to_string(),
-        }],
-        temperature: Some(0.7),
-    };
-    let reply = stream_openai_chat_completions(&client, &req, |_delta| async { Ok(()) })
-        .await
-        .map_err(|e| format!("文本模型执行失败：{e}"))?;
-    Ok(json!({ "mediaType": "text", "text": reply }))
-}
-
-async fn execute_step_media(
+async fn request(
     state: &AppState,
-    row: &CanvasWorkflowRunRow,
     node: &Value,
     kind: &str,
     inputs: StepInputs,
-) -> Result<Value, String> {
-    let run_id = &row.id;
+) -> Result<CreateTaskInput, String> {
     let StepInputs {
         prompt,
         ref_images,
         ref_videos,
         ref_audios,
     } = inputs;
-    let cfg = node.get("config").or_else(|| node.get("params"));
-    let model_opt = cfg
-        .and_then(|c| c.get("modelOption"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let (provider, model, base_url, channel_id) =
-        resolve_media_channel(state.db.data_dir(), kind, model_opt).await?;
-
-    let task_input = json!({
-        "prompt": prompt,
-        "referenceImages": ref_images,
-        "referenceVideos": ref_videos,
-        "referenceAudios": ref_audios,
-        "config": {
-            "provider": provider,
-            "model": model,
-            "baseUrl": base_url,
-            "channelId": channel_id,
-            "size": cfg.and_then(|c| c.get("size")).cloned().unwrap_or(Value::Null),
-            "quality": cfg.and_then(|c| c.get("quality")).cloned().unwrap_or(Value::Null),
-            "videoSeconds": cfg.and_then(|c| c.get("videoSeconds")).cloned().unwrap_or(Value::Null),
-            "vquality": cfg.and_then(|c| c.get("vquality")).cloned().unwrap_or(Value::Null),
-        }
-    });
-
-    let task = repo::create_task(
-        state.db.pool(),
-        &state.workspace_id,
-        CreateTaskInput {
-            project_id: String::new(),
-            client_operation_id: Some(format!(
-                "wf:{run_id}:{}:{}",
-                node.get("id").and_then(Value::as_str).unwrap_or(""),
-                Uuid::new_v4().simple()
-            )),
-            task_type: format!("canvas_{kind}"),
-            prompt: prompt.to_string(),
-            operation: format!("generate.{kind}"),
-            provider,
-            model,
-            input_json: task_input.to_string(),
-        },
-    )
-    .await
-    .map_err(|e| format!("创建任务失败：{e}"))?;
-    state.worker.notify();
-
-    for _ in 0..MAX_TASK_POLLS {
-        tokio::time::sleep(POLL_INTERVAL).await;
-        if !is_current(state, row).await? {
-            let _ = repo::cancel_task(state.db.pool(), &state.workspace_id, &task.id).await;
-            return Err("工作流已取消".to_string());
-        }
-        let Some(cur_task) = repo::get_task(state.db.pool(), &state.workspace_id, &task.id)
-            .await
-            .map_err(|e| format!("查询任务失败：{e}"))?
-        else {
-            return Err("任务记录不存在".to_string());
-        };
-        match cur_task.status.as_str() {
-            "succeeded" => {
-                let res_val: Value =
-                    serde_json::from_str(&cur_task.result_json).unwrap_or_else(|_| json!({}));
-                let first = res_val
-                    .get("outputs")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first());
-                let resource_id = first
-                    .and_then(|o| o.get("resourceId"))
-                    .or_else(|| res_val.get("resourceId"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let url = first
-                    .and_then(|o| o.get("url"))
-                    .or_else(|| res_val.get("url"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                return Ok(json!({
-                    "mediaType": kind,
-                    "taskId": cur_task.id,
-                    "resourceId": resource_id,
-                    "url": url,
-                }));
-            }
-            "failed" | "cancelled" => {
-                let msg = if cur_task.error.trim().is_empty() {
-                    "下游任务执行失败".to_string()
-                } else {
-                    cur_task.error
-                };
-                return Err(msg);
-            }
-            _ => continue,
+    for (media, refs) in [
+        ("image", &ref_images),
+        ("video", &ref_videos),
+        ("audio", &ref_audios),
+    ] {
+        for item in refs {
+            outputs::ready(
+                state,
+                item["resourceId"].as_str().unwrap_or_default(),
+                media,
+            )
+            .await?;
         }
     }
-    Err("等待任务完成超时".to_string())
+    let cfg = node
+        .get("config")
+        .or_else(|| node.get("params"))
+        .unwrap_or(&Value::Null);
+    let option = cfg["modelOption"].as_str().unwrap_or_default();
+    let (provider, model, channel) =
+        resolve_media_channel(state.db.data_dir(), kind, option).await?;
+    let mut config = json!({"model":model,"channelId":channel,"provider":provider});
+    for key in [
+        "size",
+        "quality",
+        "videoSeconds",
+        "vquality",
+        "seed",
+        "count",
+    ] {
+        if cfg[key].is_number() || cfg[key].is_string() {
+            config[key] = cfg[key].clone();
+        }
+    }
+    if channel == "beeftv" {
+        config["credentialRef"] = json!("beeftv");
+    }
+    let mut body = json!({"prompt":prompt,"mode":kind,"config":config,
+        "referenceImages":ref_images,"referenceVideos":ref_videos,"referenceAudios":ref_audios});
+    let task_type = format!("canvas_{kind}");
+    beeftv_tasks::worker::bind_managed_task(state.db.data_dir(), &task_type, &model, &mut body)
+        .map_err(|e| e.public_message().to_string())?;
+    Ok(CreateTaskInput {
+        project_id: String::new(),
+        client_operation_id: None,
+        task_type,
+        prompt,
+        operation: format!("generate.{kind}"),
+        provider,
+        model,
+        input_json: body.to_string(),
+    })
 }
 
-async fn execute_workflow_run(state: AppState, mut row: CanvasWorkflowRunRow) -> Result<(), String> {
-    let definition: Value = serde_json::from_str(&row.definition_json).map_err(|_| "无法读取工作流定义")?;
-    let mut edges = definition["edges"].as_array().cloned().unwrap_or_default();
-    edges.sort_by_key(|e| e["order"].as_u64().unwrap_or(0));
-    let mut state_map = parse_run_state(&row.state_json);
-    let ordered = match topo_order(&definition) {
-        Ok(list) => list,
-        Err(err) => {
-            state_map.insert("error".to_string(), json!(err));
-            let _ = save_state(&state, &mut row, "failed", &state_map).await?;
-            return Ok(());
-        }
-    };
-
-    let mut node_outputs: HashMap<String, Value> = HashMap::new();
-    if let Some(inputs) = state_map.get("inputs").and_then(Value::as_object) {
-        for (k, v) in inputs {
-            node_outputs.insert(k.clone(), v.clone());
-        }
-    }
-    let mut succeeded_ids: HashSet<String> = HashSet::new();
-    if let Some(steps) = state_map.get("steps").and_then(Value::as_array) {
-        for step in steps {
-            if step.get("status").and_then(Value::as_str) == Some("succeeded")
-                && let Some(nid) = step.get("nodeId").and_then(Value::as_str)
-            {
-                succeeded_ids.insert(nid.to_string());
-                if let Some(out) = step.get("output") {
-                    node_outputs.insert(nid.to_string(), out.clone());
-                }
+async fn poll(
+    state: &AppState,
+    row: &CanvasWorkflowRunRow,
+    kind: &str,
+    mut task: TaskRow,
+) -> Result<Value, String> {
+    loop {
+        match task.status.as_str() {
+            "succeeded" => return outputs::task_output(state, kind, &task).await,
+            "failed" | "cancelled" => {
+                return Err(if task.error.trim().is_empty() {
+                    "任务已失败或取消".into()
+                } else {
+                    task.error
+                });
             }
+            "running" | "queued" => {}
+            _ => return Err("原任务状态不可用，请核对任务记录".into()),
         }
+        tokio::time::sleep(POLL_INTERVAL).await;
+        if !is_current(state, row).await? {
+            // Selecting an independent branch supersedes this executor but keeps the task.
+            return Err("工作流状态已更新".into());
+        }
+        task = repo::get_task(state.db.pool(), &state.workspace_id, &task.id)
+            .await
+            .map_err(|_| "无法读取原任务")?
+            .ok_or("原任务记录缺失，已停止重新提交")?;
     }
+}
 
-    if !save_state(&state, &mut row, "running", &state_map).await? {
+async fn generate(
+    state: &AppState,
+    row: &mut CanvasWorkflowRunRow,
+    run: &mut Map<String, Value>,
+    node: &Value,
+    kind: &str,
+    inputs: StepInputs,
+) -> Result<Value, String> {
+    let id = node["id"].as_str().unwrap_or_default();
+    let input = request(state, node, kind, inputs).await;
+    let task = workflow_runs::admit(state.db.pool(), row, id, kind, input)
+        .await
+        .map_err(|err| match err {
+            DbError::Invalid(msg) | DbError::Conflict(msg) => msg,
+            _ => "无法保存工作流步骤的原任务回执".to_string(),
+        })?;
+    *run = parse_run_state(&row.state_json);
+    if task.status == "queued" {
+        state.worker.notify();
+    }
+    poll(state, row, kind, task).await
+}
+
+async fn execute_workflow_run(
+    state: AppState,
+    mut row: CanvasWorkflowRunRow,
+) -> Result<(), String> {
+    if row.user_id != state.workspace_id || !matches!(row.status.as_str(), "queued" | "running") {
         return Ok(());
     }
-
-    for node in &ordered {
-        let node_id = node.get("id").and_then(Value::as_str).unwrap_or("");
-        if node_id.is_empty() || succeeded_ids.contains(node_id) {
-            continue;
-        }
-        let mut running_patch = Map::new();
-        running_patch.insert("status".to_string(), json!("running"));
-        update_step_field(&mut state_map, node_id, running_patch);
-        if !save_state(&state, &mut row, "running", &state_map).await? {
+    let definition: Value =
+        serde_json::from_str(&row.definition_json).map_err(|_| "无法读取工作流定义")?;
+    let mut edges = definition["edges"].as_array().cloned().unwrap_or_default();
+    edges.sort_by_key(|e| e["order"].as_u64().unwrap_or(0));
+    let mut run = parse_run_state(&row.state_json);
+    let ordered = match topo_order(&definition) {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            run.insert("error".into(), json!(e));
+            save_state(&state, &mut row, "failed", &run).await?;
             return Ok(());
         }
-
-        let op_id = node
-            .get("operationId")
-            .or_else(|| node.get("operation"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let inputs = collect_step_inputs(node, &edges, &node_outputs);
-
-        let result = match op_id {
-            "generate.text" => execute_step_text(&state, &inputs.prompt).await,
-            "generate.image" => execute_step_media(&state, &row, node, "image", inputs).await,
-            "generate.video" => execute_step_media(&state, &row, node, "video", inputs).await,
-            "generate.audio" => execute_step_media(&state, &row, node, "audio", inputs).await,
-            "video.trim" | "video.merge" => {
-                workflow_video::execute(&state, &row, node, &inputs.ref_videos).await
-            }
-            _ => Err(format!("不支持的工作流操作: {op_id}")),
+    };
+    if !save_state(&state, &mut row, "running", &run).await? {
+        return Ok(());
+    }
+    let mut values = outputs::completed(&run);
+    for node in &ordered {
+        let id = node["id"].as_str().ok_or("缺少步骤标识")?;
+        let step = run["steps"]
+            .as_array()
+            .and_then(|s| s.iter().find(|step| step["nodeId"] == id));
+        let Some(step) = step else {
+            run.insert("error".into(), json!("工作流步骤记录缺失，已停止执行"));
+            save_state(&state, &mut row, "failed", &run).await?;
+            return Ok(());
         };
-
-        match result {
-            Ok(out_val) => {
-                let mut ok_patch = Map::new();
-                ok_patch.insert("status".to_string(), json!("succeeded"));
-                ok_patch.insert("output".to_string(), out_val.clone());
-                for key in ["resourceId", "text", "taskId"] {
-                    if let Some(value) = out_val.get(key).filter(|v| !v.is_null()) {
-                        ok_patch.insert(key.to_string(), value.clone());
-                    }
-                }
-                update_step_field(&mut state_map, node_id, ok_patch);
-                node_outputs.insert(node_id.to_string(), out_val);
-                succeeded_ids.insert(node_id.to_string());
-                if !save_state(&state, &mut row, "running", &state_map).await? {
+        if matches!(
+            step["status"].as_str(),
+            Some("succeeded" | "waiting_selection")
+        ) {
+            continue;
+        }
+        if edges.iter().any(|e| {
+            e["toNodeId"] == id
+                && !values.contains_key(e["fromNodeId"].as_str().unwrap_or_default())
+        }) {
+            continue;
+        }
+        let operation = node["operationId"].as_str().unwrap_or_default();
+        let inputs = collect_step_inputs(node, &edges, &values);
+        let result = match operation {
+            "image.select" => outputs::choices(&state, id, &edges, &values).await,
+            "generate.image" | "generate.video" | "generate.audio" | "generate.text" => {
+                let kind = operation.strip_prefix("generate.").unwrap();
+                generate(&state, &mut row, &mut run, node, kind, inputs).await
+            }
+            "video.trim" | "video.merge" => {
+                update_step_field(
+                    &mut run,
+                    id,
+                    Map::from_iter([("status".into(), json!("running"))]),
+                );
+                if !save_state(&state, &mut row, "running", &run).await? {
                     return Ok(());
                 }
+                workflow_video::execute(&state, &row, node, &inputs.ref_videos).await
             }
-            Err(err_msg) => {
-                let mut fail_patch = Map::new();
-                fail_patch.insert("status".to_string(), json!("failed"));
-                fail_patch.insert("error".to_string(), json!(err_msg));
-                update_step_field(&mut state_map, node_id, fail_patch);
-                state_map.insert("error".to_string(), json!(err_msg));
-                let _ = save_state(&state, &mut row, "failed", &state_map).await?;
-                return Ok(());
+            _ => Err(format!("不支持的工作流操作: {operation}")),
+        };
+        let mut patch = Map::new();
+        let mut failed = false;
+        match result {
+            Ok(out) => {
+                let multiple = out["candidates"]
+                    .as_array()
+                    .is_some_and(|arr| arr.len() > 1);
+                for key in ["resourceId", "text", "taskId", "candidates", "outputIndex"] {
+                    if let Some(v) = out.get(key) {
+                        patch.insert(key.into(), v.clone());
+                    }
+                }
+                if operation == "image.select" && multiple {
+                    patch.insert("status".into(), json!("waiting_selection"));
+                } else if multiple
+                    && edges
+                        .iter()
+                        .filter(|edge| edge["fromNodeId"] == id)
+                        .any(|edge| {
+                            !ordered.iter().any(|target| {
+                                target["id"] == edge["toNodeId"]
+                                    && target["operationId"] == "image.select"
+                            })
+                        })
+                {
+                    patch.insert(
+                        "error".into(),
+                        json!("多张生成图片请先连接「选择图片结果」"),
+                    );
+                    failed = true;
+                } else {
+                    patch.insert("status".into(), json!("succeeded"));
+                    patch.insert("output".into(), out.clone());
+                    values.insert(id.to_owned(), out);
+                }
+            }
+            Err(error) => {
+                patch.insert("error".into(), json!(error));
+                failed = true;
             }
         }
+        if failed {
+            run.insert("error".into(), patch["error"].clone());
+            patch.insert("status".into(), json!("failed"));
+        }
+        update_step_field(&mut run, id, patch);
+        project_outputs(&definition, &mut run);
+        let status = if failed { "failed" } else { "running" };
+        if !save_state(&state, &mut row, status, &run).await? || failed {
+            return Ok(());
+        }
     }
-
-    let output_ids: Vec<String> = definition
-        .get("outputNodeIds")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let final_outputs: Vec<Value> = if !output_ids.is_empty() {
-        output_ids
-            .iter()
-            .filter_map(|id| {
-                node_outputs.get(id).map(|out| {
-                    let mut m = out.as_object().cloned().unwrap_or_default();
-                    m.insert("nodeId".to_string(), json!(id));
-                    Value::Object(m)
-                })
-            })
-            .collect()
-    } else if let Some(last) = ordered.last().and_then(|n| n.get("id").and_then(Value::as_str)) {
-        node_outputs
-            .get(last)
-            .map(|out| {
-                let mut m = out.as_object().cloned().unwrap_or_default();
-                m.insert("nodeId".to_string(), json!(last));
-                Value::Object(m)
-            })
-            .into_iter()
-            .collect()
+    run.remove("error");
+    let status = if project_outputs(&definition, &mut run) {
+        "succeeded"
+    } else if run["steps"]
+        .as_array()
+        .is_some_and(|steps| steps.iter().any(|s| s["status"] == "waiting_selection"))
+    {
+        "running"
     } else {
-        Vec::new()
+        run.insert("error".into(), json!("缺少上游工作流输入，已停止执行"));
+        "failed"
     };
-
-    state_map.insert("outputs".to_string(), Value::Array(final_outputs));
-    state_map.remove("error");
-    let _ = save_state(&state, &mut row, "succeeded", &state_map).await?;
+    save_state(&state, &mut row, status, &run).await?;
     Ok(())
 }

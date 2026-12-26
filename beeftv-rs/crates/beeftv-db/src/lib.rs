@@ -33,6 +33,7 @@ pub mod repo_team_ledger;
 pub mod repo_team_media;
 pub mod repo_team_projects;
 pub mod repo_team_workflows;
+pub mod repo_timeline;
 pub mod schema;
 
 use serde::Serialize;

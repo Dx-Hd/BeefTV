@@ -4,6 +4,7 @@ mod channel;
 mod managed;
 pub mod team_media;
 pub mod transcription;
+mod timeline;
 pub use managed::bind_managed_task;
 mod cancellation;
 #[cfg(test)]
@@ -261,15 +262,14 @@ async fn transcribe(
     storage: &LocalResourceStore,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<(), TaskRunError> {
-    if task.task_type == "team_transcription" {
+    if task.task_type == "team_transcription" || (task.task_type=="timeline_transcription" && task.provider=="beeftv"){
         if task.attempts > 1 {
             return Err(TaskRunError::failed(
                 "SUBMISSION_UNKNOWN",
                 "未重复提交云端识别请求",
             ));
         }
-        let (_, _, scene) = execution(db, task).await?;
-        if scene != "transcription" {
+        if task.task_type=="team_transcription" && execution(db, task).await?.2 != "transcription" {
             return Err(TaskRunError::failed("REQUEST_NOT_SENT", "转写回执不匹配"));
         }
     }
@@ -298,9 +298,11 @@ async fn execute_task(
     let production = !task.task_type.starts_with("team_")
         && [input.get("workflowStepId"), input["metadata"].get("workflowStepId")]
             .into_iter().flatten().any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()));
-    let result = if matches!(
+    let result = if task.task_type == "timeline_render" {
+        timeline::run(&db,&task,&input,&storage,&mut cancel_rx).await
+    } else if matches!(
         task.task_type.as_str(),
-        "team_transcription" | "team_local_transcription"
+        "team_transcription" | "team_local_transcription" | "timeline_transcription"
     ) {
         transcribe(&db, &task, &input, &storage, &mut cancel_rx).await
     } else if recovery::can_resume_locally(&task) {
@@ -422,7 +424,8 @@ async fn dispatch(
             })?;
     }
     let provider = resolve_task_provider(db, task, &input).await?;
-    if media && task.task_type.starts_with("team_") && provider.provider_label == "beeftv" {
+    if media && (task.task_type.starts_with("team_") || team_media::is_personal_upscale(task))
+        && provider.provider_label == "beeftv" {
         return team_media::run(db, storage, task, &provider, kind, &input, cancel_rx).await;
     }
     let client = provider.client(http_client)?;

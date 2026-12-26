@@ -1,8 +1,8 @@
-use crate::{AppState, ApiError};
+use crate::{ApiError, AppState};
 use beeftv_core::AppError;
 use beeftv_db::repo;
 use beeftv_media::ffmpeg::{resolve_ffmpeg, resolve_ffprobe};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
 pub(crate) const MAX_DURATION_MS: i64 = 12 * 60 * 60 * 1000;
@@ -37,7 +37,7 @@ fn unavailable_reason(operation: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn core_operations() -> Vec<Value> {
+pub(super) fn core_operations(team: bool) -> Vec<Value> {
     let generate_inputs = json!([
         { "id": "prompt", "label": "提示词", "mediaType": "text", "required": false, "multiple": true },
         { "id": "referenceImages", "label": "参考图片", "mediaType": "image", "required": false, "multiple": true },
@@ -46,6 +46,13 @@ pub(super) fn core_operations() -> Vec<Value> {
     ]);
 
     let mut ops = Vec::new();
+    if !team {
+        ops.push(json!({
+        "id":"image.select","version":1,"name":"选择图片结果","outputType":"image",
+        "inputs":[{"id":"images","label":"候选图片","mediaType":"image","required":true,"multiple":true}],
+        "fields":[]
+    }));
+    }
     for (kind, name) in [
         ("image", "生成图片"),
         ("video", "生成视频"),
@@ -60,6 +67,9 @@ pub(super) fn core_operations() -> Vec<Value> {
             json!({ "key": "videoSeconds", "label": "时长", "type": "number" }),
             json!({ "key": "seed", "label": "种子", "type": "number" }),
         ];
+        if kind == "image" && !team {
+            fields.push(json!({"key":"count","label":"生成数量","type":"number","min":1}));
+        }
         if kind == "video" {
             fields.push(json!({ "key": "vquality", "label": "清晰度", "type": "select" }));
         }
@@ -261,12 +271,14 @@ pub(super) fn normalize_definition(raw: Value) -> Result<Value, AppError> {
             continue;
         }
         let port = match node["operationId"].as_str() {
+            Some("image.select") => "images",
             Some("video.merge") => "videos",
             Some("video.trim") => "video",
             _ => continue,
         };
-        if node["mediaType"] != "video" {
-            return Err(AppError::bad_request("剪辑和合并操作只能输出视频"));
+        let input_type = if port == "images" { "image" } else { "video" };
+        if node["mediaType"] != input_type || node.get("operationVersion").is_some_and(|v| v != 1) {
+            return Err(AppError::bad_request("操作版本或输出类型不匹配"));
         }
         let mut count = 0;
         for edge in normalized_edges
@@ -275,14 +287,18 @@ pub(super) fn normalize_definition(raw: Value) -> Result<Value, AppError> {
         {
             if !normalized_nodes
                 .iter()
-                .any(|source| source["id"] == edge["fromNodeId"] && source["mediaType"] == "video")
+                .any(|source| source["id"] == edge["fromNodeId"] && source["mediaType"] == input_type)
                 || edge.get("toPort").is_some_and(|value| value != port)
+                || edge["fromPort"] != "output"
                 || edge.get("order").is_some_and(|value| !value.is_u64())
             {
-                return Err(AppError::bad_request("视频步骤的输入、端口或顺序无效"));
+                return Err(AppError::bad_request("操作步骤的输入、端口或顺序无效"));
             }
             edge["toPort"] = json!(port);
             count += 1;
+        }
+        if port == "images" && count == 0 {
+            return Err(AppError::bad_request("选图步骤至少需要一个图片输入"));
         }
         if port == "video" && count != 1 {
             return Err(AppError::bad_request("视频裁剪需要一个视频输入"));
@@ -314,7 +330,148 @@ pub(super) fn normalize_definition(raw: Value) -> Result<Value, AppError> {
     obj.insert("nodes".to_string(), Value::Array(normalized_nodes));
     obj.insert("edges".to_string(), Value::Array(normalized_edges));
     obj.insert("outputNodeIds".to_string(), Value::Array(normalized_outputs));
-    Ok(Value::Object(obj))
+    let definition = Value::Object(obj);
+    crate::workflow_executor::topo_order(&definition).map_err(AppError::bad_request)?;
+    Ok(definition)
+}
+
+fn image_count(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok()).filter(|n| *n > 0)
+}
+
+/// A saved canvas node can point to the task that produced it. Only freeze public
+/// generation parameters; credentials, old bindings and task output URLs stay private.
+pub(super) async fn prepare_images(state: &AppState, definition: &mut Value) -> Result<(), ApiError> {
+    let mut multiple = HashSet::new();
+    let mut selectors = HashSet::new();
+    let stored = beeftv_core::model_config::load(state.db.data_dir()).ok();
+    for node in definition["nodes"].as_array_mut().into_iter().flatten() {
+        if node["role"] != "operation" {
+            continue;
+        }
+        let id = node["id"].as_str().unwrap_or_default().to_owned();
+        if node["operationId"] == "image.select" {
+            selectors.insert(id);
+            continue;
+        }
+        if node["operationId"] != "generate.image" {
+            continue;
+        }
+        if node["mediaType"] != "image" {
+            return Err(AppError::bad_request("图片生成步骤必须输出图片").into());
+        }
+        let mut config = node
+            .get("config")
+            .or_else(|| node.get("params"))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut count = 0;
+        if let Some(task_id) = node["sourceTaskId"].as_str().filter(|s| !s.trim().is_empty()) {
+            let task = repo::get_task(state.db.pool(), &state.workspace_id, task_id)
+                .await?
+                .ok_or_else(|| AppError::not_found("原图片任务不存在或无权访问"))?;
+            if task.status != "succeeded" || !matches!(task.task_type.as_str(), "canvas_image" | "image")
+            {
+                return Err(AppError::bad_request("只能使用已成功的图片生成任务").into());
+            }
+            let input: Value = serde_json::from_str(&task.input_json)
+                .map_err(|_| AppError::bad_request("原图片任务参数损坏"))?;
+            let result: Value = serde_json::from_str(&task.result_json)
+                .map_err(|_| AppError::bad_request("原图片任务结果损坏"))?;
+            let cfg = &input["config"];
+            let model = cfg["model"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&task.model);
+            let channel = if cfg["credentialRef"] == "beeftv" {
+                "beeftv"
+            } else {
+                cfg["channelId"].as_str().unwrap_or_default().trim()
+            };
+            let original = if !channel.is_empty() && !model.contains("::") && !model.is_empty() {
+                format!("{channel}::{model}")
+            } else {
+                model.to_owned()
+            };
+            if !original.is_empty() {
+                config.entry("modelOption").or_insert(json!(original));
+            }
+            let edited = config
+                .get("modelOption")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v != original && v != model);
+            config.entry("prompt").or_insert_with(|| {
+                json!(
+                    input["prompt"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&task.prompt)
+                )
+            });
+            if !edited {
+                for key in ["size", "quality", "seed"] {
+                    if cfg[key].is_string() || cfg[key].is_number() {
+                        config.entry(key).or_insert_with(|| cfg[key].clone());
+                    }
+                }
+                count = ["images", "outputs"]
+                    .iter()
+                    .filter_map(|k| result[*k].as_array().map(Vec::len))
+                    .max()
+                    .unwrap_or(0) as u64;
+                for v in [
+                    &cfg["count"],
+                    &input["imageCount"],
+                    &input["n"],
+                    &cfg["capabilityConfig"]["image"]["fixedOutputs"],
+                ] {
+                    count = count.max(image_count(v).unwrap_or(0));
+                }
+            }
+        }
+        if let Some(n) = config.get("count") {
+            count = count
+                .max(image_count(n).ok_or_else(|| AppError::bad_request("图片生成数量必须是正整数"))?);
+        }
+        if let Some(stored) = &stored {
+            let target = config
+                .get("modelOption")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| stored.config["imageModel"].as_str())
+                .unwrap_or_default();
+            let (channel, model) = target.split_once("::").unwrap_or(("", target));
+            let profile = stored.config["channels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| c["enabled"] != false && (channel.is_empty() || c["id"] == channel))
+                .flat_map(|c| c["modelProfiles"].as_array().into_iter().flatten())
+                .find(|p| p["model"] == model);
+            if let Some(p) = profile {
+                count =
+                    count.max(image_count(&p["capabilityConfig"]["image"]["fixedOutputs"]).unwrap_or(0));
+            }
+        }
+        if count > 1 {
+            config.insert("count".to_owned(), json!(count));
+            multiple.insert(id);
+        }
+        if !config.is_empty() {
+            node["config"] = Value::Object(config);
+        }
+    }
+    for edge in definition["edges"].as_array().into_iter().flatten() {
+        if multiple.contains(edge["fromNodeId"].as_str().unwrap_or_default())
+            && !selectors.contains(edge["toNodeId"].as_str().unwrap_or_default())
+        {
+            return Err(
+                AppError::bad_request("多张生成图片请先连接「选择图片结果」，再连接处理步骤").into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// 素材类型由定义决定。请求只允许替换输入节点的值，不能把任意地址传入媒体进程。

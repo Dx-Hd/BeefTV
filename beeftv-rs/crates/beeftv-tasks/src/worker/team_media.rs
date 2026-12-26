@@ -1,5 +1,9 @@
-//! 团队官方媒体只使用受管任务协议。上传和下载采用独立的无账号凭据连接。
+//! 官方媒体共用受管提交、轮询与上传。个人超分单独绑定账号和报价。
+mod artifact;
+mod upscale;
 use super::*;
+pub(crate) use artifact::finish_upscale;
+pub use artifact::inspect_upscale;
 use beeftv_core::AppError;
 use beeftv_db::models::ResourceRow;
 use beeftv_media::r2;
@@ -9,6 +13,11 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use sha2::{Digest, Sha256};
+pub(crate) use upscale::download_legacy;
+pub use upscale::{
+    UPSCALE, bind_upscale, estimate_upscale, is_personal_upscale, upscale_target_matches,
+    validate_upscale_recovery,
+};
 
 pub async fn source(
     db: &Database,
@@ -86,9 +95,19 @@ impl<'a> Client<'a> {
         Ok(Self { provider, api })
     }
     async fn request(&self, path: &str, payload: Option<&Value>) -> Run<Value> {
+        self.request_with_key(path, payload, None).await
+    }
+    async fn request_with_key(
+        &self,
+        path: &str,
+        payload: Option<&Value>,
+        key: Option<&str>,
+    ) -> Run<Value> {
         let url = format!("{}{path}", self.provider.base_url.trim_end_matches('/'));
         let mut headers = HeaderMap::new();
-        headers.insert(HEADER, HeaderValue::from_static(PROTOCOL));
+        if !path.starts_with("/media-upscale/") {
+            headers.insert(HEADER, HeaderValue::from_static(PROTOCOL));
+        }
         headers.insert(
             "authorization",
             HeaderValue::from_str(&format!("Bearer {}", self.provider.api_key))
@@ -96,7 +115,7 @@ impl<'a> Client<'a> {
         );
         let method = if let Some(body) = payload {
             headers.insert("content-type", HeaderValue::from_static("application/json"));
-            if let Some(id) = body["task_ref"].as_str() {
+            if let Some(id) = key.or_else(|| body["task_ref"].as_str()) {
                 headers.insert(
                     "idempotency-key",
                     HeaderValue::from_str(id).map_err(|_| before())?,
@@ -117,7 +136,7 @@ impl<'a> Client<'a> {
             .await
             .map_err(|_| pending())?;
         if !response.status().is_success() {
-            if path == "/media/tasks"
+            if matches!(path, "/media/tasks" | "/media-upscale/tasks")
                 && matches!(
                     response.status().as_u16(),
                     400 | 401 | 403 | 413 | 415 | 422
@@ -235,6 +254,25 @@ impl<'a> Client<'a> {
         Ok(self.link(field(&confirmed, "url"))?.to_string())
     }
 
+    async fn supports(&self, mode: &str) -> Run<bool> {
+        let discovery = self.request("/models", None).await?;
+        let spec = &discovery["media_protocol"];
+        if spec["version"] != PROTOCOL
+            || spec["task_submit_url"] != "/v1/media/tasks"
+            || spec["task_query_url_template"] != "/v1/media/tasks/{task_ref}"
+            || spec["uploads_url"] != "/v1/media/uploads"
+        {
+            return Err(before());
+        }
+        let types = spec["supported_media_types"]
+            .as_array()
+            .ok_or_else(before)?;
+        if types.is_empty() || types.iter().any(|v| !v.is_string()) {
+            return Err(before());
+        }
+        Ok(types.iter().any(|v| v == mode))
+    }
+
     async fn prepare(
         &self,
         db: &Database,
@@ -243,17 +281,8 @@ impl<'a> Client<'a> {
         input: &Value,
         kind: &str,
     ) -> Run<Value> {
-        let discovery = self.request("/models", None).await?;
-        let spec = &discovery["media_protocol"];
         let mode = mode(t, kind);
-        if spec["version"] != PROTOCOL
-            || spec["task_submit_url"] != "/v1/media/tasks"
-            || spec["task_query_url_template"] != "/v1/media/tasks/{task_ref}"
-            || spec["uploads_url"] != "/v1/media/uploads"
-            || spec["supported_media_types"]
-                .as_array()
-                .is_none_or(|a| !a.iter().any(|v| v == mode))
-        {
+        if !is_personal_upscale(t) && !self.supports(mode).await? {
             return Err(before());
         }
         let mut sources = vec![];
@@ -289,8 +318,19 @@ impl<'a> Client<'a> {
             let url = self.upload(&r, &data, proof).await?;
             references.push(json!({"kind":ty,"role":role,"url":url}));
         }
+        if is_personal_upscale(t) && upscale::legacy(t, input)? {
+            return upscale::legacy_payload(
+                &self.provider.model,
+                kind,
+                input,
+                field(&references[0], "url"),
+            );
+        }
         let mut request = json!({"task_ref":t.id,"model":self.provider.model,"media_type":mode,"operation":operation,
             "input":{"prompt":t.prompt},"options":options});
+        if is_personal_upscale(t) {
+            request["input"] = json!({});
+        }
         if !references.is_empty() {
             request["input"]["references"] = json!(references)
         }
@@ -299,7 +339,7 @@ impl<'a> Client<'a> {
 }
 
 fn mode<'a>(task: &TaskRow, kind: &'a str) -> &'a str {
-    if task.task_type == "team_upscale" {
+    if task.task_type == "team_upscale" || is_personal_upscale(task) {
         "upscale"
     } else {
         kind
@@ -372,7 +412,9 @@ fn options<'a>(mode: &str, kind: &str, input: &'a Value, has_refs: bool) -> Run<
 }
 
 fn valid_receipt(t: &TaskRow, receipt: &Value, kind: &str) -> bool {
-    receipt["task_ref"] == t.id && receipt["media_type"] == mode(t, kind)
+    receipt["task_ref"] == t.id
+        && receipt["media_type"] == mode(t, kind)
+        && (!is_personal_upscale(t) || receipt.get("model").is_none_or(|v| v == &t.model))
 }
 pub(super) async fn observe(
     provider: &ResolvedTaskProvider,
@@ -383,6 +425,16 @@ pub(super) async fn observe(
     let Ok(c) = Client::new(provider) else {
         return Unavailable;
     };
+    if is_personal_upscale(task) {
+        let Ok(input) = serde_json::from_str(&task.input_json) else {
+            return Unavailable;
+        };
+        match upscale::legacy(task, &input) {
+            Ok(true) => return upscale::observe_legacy(&c, task, kind).await,
+            Err(_) => return Unavailable,
+            Ok(false) => {}
+        }
+    }
     if task.provider_request_id != task.id {
         return Unavailable;
     }
@@ -411,6 +463,7 @@ pub(super) async fn run(
     cancel: &mut watch::Receiver<bool>,
 ) -> Run<TaskOutcome> {
     let c = Client::new(provider)?;
+    let legacy = is_personal_upscale(task) && upscale::legacy(task, input)?;
     let mut first = None;
     if task.provider_request_id.is_empty() {
         let payload = tokio::select! {
@@ -420,6 +473,10 @@ pub(super) async fn run(
         if *cancel.borrow() {
             return Err(TaskRunError::Cancelled);
         }
+        if legacy {
+            let id = upscale::submit_legacy(&c, db, task, &payload).await?;
+            return upscale::poll_legacy(&c, &id, kind, cancel).await;
+        }
         // 固定任务号先落盘。即使 POST 途中断电，恢复也只能查询该编号。
         match repo::set_task_provider_request_id(db.pool(), &task.id, &task.id).await {
             Ok(true) => {}
@@ -427,6 +484,8 @@ pub(super) async fn run(
             Err(_) => return Err(before()),
         }
         first = Some(c.request("/media/tasks", Some(&payload)).await?);
+    } else if legacy {
+        return upscale::poll_legacy(&c, &task.provider_request_id, kind, cancel).await;
     } else if task.provider_request_id != task.id {
         return Err(pending());
     }

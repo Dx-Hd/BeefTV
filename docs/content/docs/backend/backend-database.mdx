@@ -113,6 +113,12 @@ Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并
 - 个人画布更新时，符合条件的历史版本与正文同事务保存。自动快照忽略单纯视口和时间戳变化，五分钟内不重复采集。保留上限为 20 份和累计 128 MiB，至少保留最新一份。`canvas_snapshot_resources` 按快照记录资源引用，删除快照时同步清理。`canvas_drawings` 按账号、画布与绘图标识管理笔画和版本。
 - `resources.upload_key` 记录工作区内的上传操作标识，`rs_upload_sessions` 保存分片元数据、校验值和完成回执。分片大小 8 MiB，会话空闲 90 分钟后过期。远程导入通过 `rs_import_receipts` 保存请求摘要。播放副本与原片分别保存，`playback_status`、`playback_object_key` 和 `playback_error` 记录准备进度与结果。
 
+### Rust 时间线任务和工作流回执
+
+`tasks` 记录 `timeline_render`、`timeline_transcription` 与个人超分的原操作号、输入摘要和产物。转写保存资源和服务连接指纹。成片在提交与执行时检查素材归属，文件完成后登记资源并更新任务结果。超分保留原上游任务标识，恢复时沿用该标识核对结果。
+
+`canvas_workflow_runs.state_json` 保存步骤对应的任务、候选资源、原始输出序号和用户选择。新生成任务与步骤回执在同一事务登记。执行器按原状态及版本条件推进，重启后继续等待原任务或人工选择。终止和并发选择不能覆盖已确认的结果。
+
 ### 本地模型配置加密
 
 `local-model-config.json` 和它的 `.bak` 使用 `schemaVersion: 2` 外层封装，`encryptedConfig` 为 AES-GCM 密文。解密后仍使用原有 provider state、revision 与助手默认授权记录；保存冲突校验保持不变。API Key、Secret Key 和自定义 Header 值不以明文保存在这些文件或持久任务输入中。明文旧配置可以读取，在下一次成功保存时连同备份迁移。

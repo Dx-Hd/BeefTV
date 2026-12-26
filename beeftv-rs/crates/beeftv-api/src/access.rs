@@ -189,6 +189,9 @@ pub(crate) struct WorkspaceGateway(Arc<Inner>);
 
 impl WorkspaceGateway {
     pub fn new(root: AppState, routes: Router<AppState>) -> Self {
+        if !root.security.require_auth {
+            crate::workflow_executor::resume(root.clone());
+        }
         let primary = routes.clone().with_state(root.clone());
         let gateway = Self(Arc::new(Inner {
             root,
@@ -274,7 +277,7 @@ impl WorkspaceGateway {
             workspace_id.clone(),
             Some(worker.clone()),
         ));
-        let app = self.0.routes.clone().with_state(AppState {
+        let state = AppState {
             db,
             workspace_id,
             text_replay,
@@ -282,7 +285,9 @@ impl WorkspaceGateway {
             worker,
             agent,
             ..root.clone()
-        });
+        };
+        crate::workflow_executor::resume(state.clone());
+        let app = self.0.routes.clone().with_state(state);
         apps.insert(id.to_string(), app.clone());
         Ok(app)
     }

@@ -99,7 +99,7 @@ async fn get_task(State(state): State<AppState>, Path(id): Path<String>) -> ApiR
     Ok(ok(view(owned_task(&state, &id).await?)))
 }
 
-fn operation_id(raw: Option<&Value>) -> Result<Option<String>, AppError> {
+pub(crate) fn operation_id(raw: Option<&Value>) -> Result<Option<String>, AppError> {
     let Some(value) = raw.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -346,6 +346,10 @@ async fn create_task(
         (None, None) => json!({}),
     };
     validate_generation(&req.task_type, &req.operation, &req.provider, &input)?;
+    if matches!(req.task_type.as_str(), "timeline_render" | "timeline_transcription")
+        || req.operation == "media.upscale.topaz" || input.get("upscale").is_some() {
+        return Err(AppError::bad_request("请通过对应的时间线或超分入口提交").into());
+    }
     let top = operation_id(req.client_operation_id.as_ref())?;
     let nested = operation_id(input.pointer("/metadata/clientOperationId"))?;
     if top.is_some() && nested.is_some() && top != nested {
@@ -422,7 +426,10 @@ async fn cancel_task(State(state): State<AppState>, Path(id): Path<String>) -> A
     Ok(ok(view(task)))
 }
 
-async fn resume(state: &AppState, row: &TaskRow, recover: bool) -> Result<TaskRow, ApiError> {
+pub(crate) async fn resume(state: &AppState, row: &TaskRow, recover: bool) -> Result<TaskRow, ApiError> {
+    if beeftv_tasks::worker::team_media::is_personal_upscale(row) {
+        beeftv_tasks::worker::team_media::validate_upscale_recovery(state.db.data_dir(), row, recover)?;
+    }
     let input = serde_json::from_str(&row.input_json)
         .map_err(|_| AppError::conflict("原任务输入无法读取，未重新提交"))?;
     validate_generation(&row.task_type, &row.operation, &row.provider, &input)?;

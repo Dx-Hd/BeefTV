@@ -148,7 +148,7 @@ async fn generation_capabilities(
 pub fn routes() -> Router<AppState> {
     let mut router = Router::new()
         .route("/media-upscale/capabilities", get(|| async {
-            ok(json!({"modes":pricing::upscale_modes(),"maxVideoDurationMs":300000,"cloudProcessing":false}))
+            ok(json!({"modes":pricing::upscale_modes(),"maxVideoDurationMs":300000,"cloudProcessing":true}))
         }))
         .route("/settings/{kind}", get(current_rates).put(save_rates))
         .route("/settings/catalog-price-reference", post(public_prices))

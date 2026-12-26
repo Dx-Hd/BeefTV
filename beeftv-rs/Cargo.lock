@@ -475,6 +475,7 @@ dependencies = [
  "beeftv-db",
  "beeftv-media",
  "beeftv-providers",
+ "image",
  "reqwest",
  "serde",
  "serde_json",

@@ -25,6 +25,8 @@ mod routes_resources;
 mod routes_settings_compat;
 mod routes_task_bind;
 mod routes_tasks;
+mod routes_timeline;
+mod routes_media_upscale;
 mod routes_team_canvas;
 mod routes_team_ai;
 mod routes_team_projects;
@@ -342,6 +344,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes_assets::routes())
         .merge(routes_creation::routes())
         .merge(routes_tasks::routes())
+        .merge(routes_timeline::routes())
+        .merge(routes_media_upscale::routes())
         .merge(routes_projects::routes())
         .merge(routes_project_shots::routes())
         .merge(routes_project_assets::routes())

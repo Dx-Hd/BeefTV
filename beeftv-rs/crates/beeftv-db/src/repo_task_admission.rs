@@ -128,7 +128,17 @@ pub(crate) async fn enqueue_in(
     fingerprint: &str,
     bindings: Vec<CreateTaskBindingInput>,
 ) -> Result<TaskRow, DbError> {
-    if !input.task_type.starts_with("team_") && !input.input_json.trim().is_empty() {
+    if matches!(input.task_type.as_str(), "timeline_render" | "timeline_transcription") {
+        let mut data: serde_json::Value = serde_json::from_str(&input.input_json)
+            .map_err(|_| DbError::Invalid("时间线任务输入格式无效".into()))?;
+        if input.task_type == "timeline_render" {
+            crate::repo_timeline::prepare_in(tx, user_id, &input.project_id, &mut data).await?;
+            input.input_json = data.to_string();
+        } else {
+            let source = serde_json::json!({"resourceId":data["resourceId"],"kind":"audio"});
+            crate::repo_timeline::validate_in(tx, user_id, &input.project_id, &[source]).await?;
+        }
+    } else if !input.task_type.starts_with("team_") && !input.input_json.trim().is_empty() {
         let data: serde_json::Value = serde_json::from_str(&input.input_json)
             .map_err(|_| DbError::Invalid("任务输入格式无效".into()))?;
         crate::repo_project_context::prepare(
@@ -241,6 +251,18 @@ pub async fn requeue_task(
     task: &TaskRow,
     recover: bool,
 ) -> Result<TaskRow, DbError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = requeue_in(&mut tx, user_id, task, recover).await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub(crate) async fn requeue_in(
+    tx: &mut SqliteConnection,
+    user_id: &str,
+    task: &TaskRow,
+    recover: bool,
+) -> Result<TaskRow, DbError> {
     let (outcome, action) = task.disposition();
     let (stage, code) = if recover {
         let plan = action
@@ -254,7 +276,6 @@ pub async fn requeue_task(
         ));
     };
     let now = now_rfc3339();
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let updated = sqlx::query(
         "UPDATE tasks SET status = 'queued', stage = ?, error = '', error_code = ?, progress = 0, \
          started_at = NULL, completed_at = NULL, updated_at = ? WHERE id = ? AND user_id = ? \
@@ -282,6 +303,5 @@ pub async fn requeue_task(
         .bind(&task.id)
         .fetch_one(&mut *tx)
         .await?;
-    tx.commit().await?;
     Ok(row.with_outcome())
 }

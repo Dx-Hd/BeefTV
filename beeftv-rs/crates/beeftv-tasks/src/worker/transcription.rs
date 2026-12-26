@@ -1,4 +1,4 @@
-//! 团队字幕转写。上传前再次核对操作者、节点、素材指纹和服务连接，绝不按请求体中的地址发出音频。
+//! 个人与团队字幕转写。上传前再次核对操作者、节点、素材指纹和服务连接，绝不按请求体中的地址发出音频。
 use super::{Database, LocalResourceStore, SafeHttpClient, TaskRow, TaskRunError};
 use beeftv_core::{connection, password::sha256_hex};
 use beeftv_db::{models::ResourceRow, repo};
@@ -36,9 +36,12 @@ pub fn local_config() -> Check<String> {
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || !(host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+        || !(host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()))
     {
-        return Err("团队本地转写只支持本机 whisper.cpp 服务地址");
+        return Err("本地转写只支持本机 whisper.cpp 服务地址");
     }
     Ok(base.to_string())
 }
@@ -48,6 +51,39 @@ fn string(v: &Value) -> &str {
 }
 
 pub async fn target(db: &Database, speech: &Value) -> Check<(ResourceRow, String)> {
+    if let Some(user) = speech["workspaceId"].as_str() {
+        if speech.get("teamId").is_some() || user.is_empty() {
+            return Err(CHANGED);
+        }
+        let row = repo::get_resource(db.pool(), user, string(&speech["resourceId"]))
+            .await
+            .map_err(|_| "转写素材暂时不可用")?
+            .ok_or("转写素材不存在或不属于当前工作区")?;
+        if row.status != "ready"
+            || !matches!(row.kind.as_str(), "audio" | "video")
+            || row.size <= 0
+            || row.size as u64 > SOURCE_LIMIT
+            || !matches!(row.provider.as_str(), "local" | "s3")
+        {
+            return Err("请选择已就绪的音视频素材");
+        }
+        demuxer(&row.mime_type)?;
+        let fingerprint = sha256_hex(
+            &json!([
+                row.user_id,
+                row.id,
+                row.object_key,
+                row.provider,
+                row.endpoint,
+                row.bucket,
+                row.size,
+                row.mime_type,
+                row.etag
+            ])
+            .to_string(),
+        );
+        return Ok((row, fingerprint));
+    }
     let team = string(&speech["teamId"]);
     let canvas = string(&speech["canvasId"]);
     let resource = string(&speech["resourceId"]);
@@ -125,12 +161,12 @@ pub async fn target(db: &Database, speech: &Value) -> Check<(ResourceRow, String
     Ok((row, fingerprint))
 }
 
-fn demuxer(mime: &str) -> Check<&'static str> {
+pub(super) fn demuxer(mime: &str) -> Check<&'static str> {
     Ok(match mime.split(';').next().unwrap_or_default().trim() {
         "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "wav",
         "audio/mpeg" | "audio/mp3" | "audio/x-mpeg" => "mp3",
-        "audio/mp4" | "audio/x-m4a" | "audio/m4a" | "video/mp4" | "video/quicktime" | "video/3gpp"
-        | "audio/3gpp" => "mov",
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" | "video/mp4" | "video/quicktime"
+        | "video/3gpp" | "audio/3gpp" => "mov",
         "audio/webm" | "video/webm" | "video/x-matroska" => "matroska",
         "audio/ogg" | "audio/opus" | "video/ogg" => "ogg",
         "audio/flac" | "audio/x-flac" => "flac",
@@ -139,21 +175,24 @@ fn demuxer(mime: &str) -> Check<&'static str> {
         "video/x-msvideo" => "avi",
         "video/mpeg" => "mpeg",
         "video/mp2t" => "mpegts",
-        _ => return Err("当前素材格式不支持团队转写"),
+        _ => return Err("当前素材格式不支持转写"),
     })
 }
 
-async fn feed(
+pub(super) async fn feed(
     db: &Database,
     store: &LocalResourceStore,
     row: &ResourceRow,
-    mut input: tokio::process::ChildStdin,
+    mut input: impl tokio::io::AsyncWrite + Unpin,
 ) -> Check<String> {
     let mut digest = Sha256::new();
     let mut total = 0;
     match row.provider.as_str() {
         "local" => {
-            let (mut file, length) = store.open_file(&row.object_key).await.map_err(|_| CHANGED)?;
+            let (mut file, length) = store
+                .open_file(&row.object_key)
+                .await
+                .map_err(|_| CHANGED)?;
             if length != row.size as u64 {
                 return Err(CHANGED);
             }
@@ -206,10 +245,15 @@ async fn feed(
     Ok(format!("{:x}", digest.finalize()))
 }
 
-async fn decode(db: &Database, store: &LocalResourceStore, speech: &Value) -> Check<(Value, Vec<u8>)> {
+async fn decode(
+    db: &Database,
+    store: &LocalResourceStore,
+    speech: &Value,
+) -> Check<(Value, Vec<u8>)> {
     let (row, fingerprint) = target(db, speech).await?;
     let format = demuxer(&row.mime_type)?;
-    let mut cmd = Command::new(resolve_ffmpeg().map_err(|_| "音频预处理依赖未安装（需要 FFmpeg）")?);
+    let mut cmd =
+        Command::new(resolve_ffmpeg().map_err(|_| "音频预处理依赖未安装（需要 FFmpeg）")?);
     cmd.kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -257,7 +301,11 @@ async fn decode(db: &Database, store: &LocalResourceStore, speech: &Value) -> Ch
     ]);
     let mut child = cmd.spawn().map_err(|_| DECODE)?;
     let stdin = child.stdin.take().ok_or(DECODE)?;
-    let mut stdout = child.stdout.take().ok_or(DECODE)?.take(PCM_LIMIT as u64 + 1);
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or(DECODE)?
+        .take(PCM_LIMIT as u64 + 1);
     let mut pcm = Vec::new();
     let read = async {
         let bytes = stdout.read_to_end(&mut pcm).await.map_err(|_| DECODE)?;
@@ -280,7 +328,11 @@ async fn decode(db: &Database, store: &LocalResourceStore, speech: &Value) -> Ch
 
 static DECODER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-async fn audio(db: &Database, store: &LocalResourceStore, speech: &Value) -> Check<(Value, Vec<u8>)> {
+async fn audio(
+    db: &Database,
+    store: &LocalResourceStore,
+    speech: &Value,
+) -> Check<(Value, Vec<u8>)> {
     let _permit = DECODER.acquire().await.map_err(|_| DECODE)?;
     tokio::time::timeout(Duration::from_secs(120), decode(db, store, speech))
         .await
@@ -291,15 +343,7 @@ pub async fn probe(db: &Database, store: &LocalResourceStore, speech: &Value) ->
     Ok(audio(db, store, speech).await?.0)
 }
 
-pub fn timestamp(ms: i64) -> String {
-    format!(
-        "{:02}:{:02}:{:02},{:03}",
-        ms / 3600000,
-        ms / 60000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    )
-}
+pub use beeftv_core::timeline::timestamp;
 
 fn parse(bytes: &[u8]) -> Check<Value> {
     let invalid = "未识别到带时间的字幕，请检查素材是否包含语音";
@@ -376,24 +420,69 @@ async fn execute(
 ) -> Result<Value, TaskRunError> {
     let reject = |message: &str| TaskRunError::failed("REQUEST_NOT_SENT", message);
     let speech = &input["speech"];
-    if speech["teamId"] != task.user_id || speech["canvasId"] != task.project_id {
+    let personal = task.task_type == "timeline_transcription";
+    if personal {
+        if speech["workspaceId"] != task.user_id
+            || speech["resourceId"] != input["resourceId"]
+            || speech["model"] != input["model"]
+            || speech.get("teamId").is_some()
+        {
+            return Err(reject("个人转写任务与原请求不匹配"));
+        }
+        let mut conn = db
+            .pool()
+            .acquire()
+            .await
+            .map_err(|_| reject("转写数据库不可用"))?;
+        beeftv_db::repo_timeline::require_scope_in(&mut conn, &task.user_id, &task.project_id)
+            .await
+            .map_err(|_| reject("转写项目或画布已变更"))?;
+    } else if speech["teamId"] != task.user_id
+        || speech["canvasId"] != task.project_id
+        || speech.get("workspaceId").is_some()
+    {
         return Err(reject(CHANGED));
     }
     let (receipt, pcm) = audio(db, store, speech).await.map_err(reject)?;
-    if receipt != speech["receipt"]
+    if (personal && receipt["resourceFingerprint"] != speech["resourceFingerprint"])
+        || (!personal && receipt != speech["receipt"])
         || target(db, speech).await.map_err(reject)?.1 != receipt["resourceFingerprint"]
     {
         return Err(reject(CHANGED));
     }
-    let cloud = task.task_type == "team_transcription";
+    let cloud = task.task_type == "team_transcription"
+        || (personal && !string(&speech["model"]).is_empty());
     let (url, model, key) = if cloud {
         let system = connection::system_dir(db.data_dir());
-        let dir = if speech["hosted"] == false {
+        let dir = if personal || speech["hosted"] == false {
             db.data_dir()
         } else {
             &system
         };
         let credential = connection::resolve(dir).map_err(|_| reject("转写连接不可用"))?;
+        if personal {
+            let connection =
+                connection::Snapshot::load(dir).map_err(|_| reject("转写目录不可用"))?;
+            let supported = connection.acked
+                && connection.status == "connected"
+                && connection.catalog.as_ref().is_some_and(|catalog| {
+                    catalog["connectionFingerprint"] == speech["connectionFingerprint"]
+                        && catalog["targetFingerprint"] == speech["targetFingerprint"]
+                        && catalog["models"].as_array().is_some_and(|models| {
+                            models.iter().any(|m| {
+                                m["id"] == speech["model"]
+                                    && m["supportedEndpointTypes"].as_array().is_some_and(
+                                        |endpoints| {
+                                            endpoints.iter().any(|e| e == "audio.transcriptions")
+                                        },
+                                    )
+                            })
+                        })
+                });
+            if !supported {
+                return Err(reject("转写模型已停用或官方连接已变化"));
+            }
+        }
         let (connection, target) = credential.fingerprints();
         let model = string(&speech["model"]);
         if model.is_empty()
@@ -429,8 +518,8 @@ async fn execute(
             .map_err(|_| reject("转写参数错误"))?,
     );
     if cloud {
-        let mut secret =
-            HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| reject("转写密钥格式无效"))?;
+        let mut secret = HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| reject("转写密钥格式无效"))?;
         secret.set_sensitive(true);
         headers.insert("authorization", secret);
     }

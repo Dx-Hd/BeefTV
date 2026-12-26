@@ -108,6 +108,20 @@ pub async fn create_resource_with_receipt(
     bucket: &str,
     receipt: Option<UploadCommit<'_>>,
 ) -> Result<ResourceRow, DbError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = create_resource_in(&mut tx, user_id, input, endpoint, bucket, receipt).await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub(crate) async fn create_resource_in(
+    tx: &mut sqlx::SqliteConnection,
+    user_id: &str,
+    input: CreateResourceInput,
+    endpoint: &str,
+    bucket: &str,
+    receipt: Option<UploadCommit<'_>>,
+) -> Result<ResourceRow, DbError> {
     let now = now_rfc3339();
     let id = input
         .id
@@ -148,7 +162,6 @@ pub async fn create_resource_with_receipt(
         updated_at: now,
     };
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let key = receipt.as_ref().map(|r| r.key);
     let inserted=sqlx::query(
         "INSERT INTO resources \
@@ -234,7 +247,6 @@ pub async fn create_resource_with_receipt(
             .bind(user_id)
             .fetch_one(&mut *tx)
             .await?;
-    tx.commit().await?;
     Ok(actual)
 }
 

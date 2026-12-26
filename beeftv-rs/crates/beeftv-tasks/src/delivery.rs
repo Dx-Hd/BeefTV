@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const MAX_REMOTE_MEDIA_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_REMOTE_MEDIA_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,9 +40,10 @@ pub(crate) async fn materialize_output(
     db: &Database,
     storage: &LocalResourceStore,
     http_client: &SafeHttpClient,
-    user_id: &str,
+    task: &TaskRow,
     out: &MediaOutput,
 ) -> Option<DeliveredItem> {
+    let user_id = &task.user_id;
     let (raw_bytes, mime_hint) = if !out.b64_json.trim().is_empty() {
         let Ok(bytes) = decode_base64_payload(&out.b64_json) else {
             tracing::warn!("failed to decode b64_json media output");
@@ -54,6 +55,8 @@ pub(crate) async fn materialize_output(
                 .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string),
         )
+    } else if crate::worker::team_media::is_personal_upscale(task) && out.url.is_empty() {
+        crate::worker::team_media::download_legacy(db, task).await?
     } else if !out.url.trim().is_empty() {
         match http_client
             .download_bytes_limited(out.url.trim(), MAX_REMOTE_MEDIA_BYTES)
@@ -86,6 +89,14 @@ pub(crate) async fn materialize_output(
     {
         return None;
     }
+    let (raw_bytes, mime_hint, verified) = if crate::worker::team_media::is_personal_upscale(task) {
+        let (bytes, mime, info) =
+            crate::worker::team_media::finish_upscale(db, storage, task, &out.kind, raw_bytes)
+                .await?;
+        (bytes, Some(mime), Some(info))
+    } else {
+        (raw_bytes, mime_hint, None)
+    };
     let resource_id = Uuid::new_v4().to_string();
     let default_mime = if out.kind == "video" {
         "video/mp4"
@@ -105,7 +116,13 @@ pub(crate) async fn materialize_output(
     };
 
     drop(raw_bytes);
-    let (width, height, duration_ms) = if out.width > 0 && out.height > 0 {
+    let (width, height, duration_ms) = if let Some(info) = verified {
+        (
+            i64::from(info.width),
+            i64::from(info.height),
+            info.duration_ms,
+        )
+    } else if out.width > 0 && out.height > 0 {
         (out.width, out.height, out.duration_ms)
     } else {
         match probe::probe_local(&stored.absolute_path).await {
@@ -183,7 +200,7 @@ pub(crate) async fn deliver_task_bindings(
         return false;
     };
     let primary_resource_id = items.first().map(|i| i.resource_id.as_str()).unwrap_or("");
-    let delivery_value = json!({
+    let mut delivery_value = json!({
         "taskId": task.id, "taskType": task.task_type,
         "status": "succeeded",
         "text": text_output.unwrap_or(""),
@@ -192,6 +209,13 @@ pub(crate) async fn deliver_task_bindings(
         "outputs": items,
     });
 
+    if crate::worker::team_media::is_personal_upscale(task) {
+        let Ok(input) = serde_json::from_str::<Value>(&task.input_json) else {
+            return false;
+        };
+        delivery_value["taskClientOperationId"] = json!(task.client_operation_id);
+        delivery_value["sourceResourceId"] = input["upscale"]["resourceId"].clone();
+    }
     let mut complete = true;
     for binding in bindings {
         if binding.status == "delivered" {
@@ -303,6 +327,19 @@ pub fn apply_delivery_to_canvas_json(
     let mut matched = false;
     for node in nodes.iter_mut() {
         if node.get("id").and_then(|v| v.as_str()) == Some(node_id) {
+            let target_changed = delivery_value["taskClientOperationId"]
+                .as_str()
+                .is_some_and(|operation| {
+                    let source = delivery_value["sourceResourceId"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let kind = delivery_value["outputs"][0]["kind"]
+                        .as_str()
+                        .unwrap_or_default();
+                    !crate::worker::team_media::upscale_target_matches(
+                        node, kind, operation, source,
+                    )
+                });
             let obj = node
                 .as_object_mut()
                 .ok_or_else(|| "画布节点格式无效".to_string())?;
@@ -325,6 +362,9 @@ pub fn apply_delivery_to_canvas_json(
             let effect_key = format!("attach-node:{task_id}:{node_id}:0");
             if node_has_effect_key(meta, &effect_key) {
                 return Ok(payload_json.to_owned());
+            }
+            if target_changed {
+                return Err("原超分输出节点已变化，已保留结果，未覆盖当前内容".into());
             }
             let primary = &delivery_value["outputs"][0];
             let rid = delivery_value["resourceId"].as_str().unwrap_or("");

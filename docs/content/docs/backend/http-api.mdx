@@ -132,6 +132,13 @@ Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可�
 - 上传和远程导入可传 `X-Idempotency-Key`。用稳定的操作号再次请求 `POST /resources/uploads` 可找回未过期的分片会话，按 `received` 跳过完好的分片，上传剩余部分后调用 `POST /resources/uploads/{uploadId}/complete`。同一操作号用于不同内容时会拒绝写入。
 - 对保存在服务端本地磁盘的视频，`POST /resources/{id}/playback` 准备 H.264 兼容副本。待 `playbackStatus` 为 `ready` 后访问 `/resources/{id}/file?variant=playback`。原文件仍使用不带该参数的地址。`DELETE /resources/playback-cache` 仅清理本账号的播放缓存。
 
+### Rust 个人剪辑与工作流
+
+- `POST /timeline/render-plan` 只编译计划。提交 `POST /timeline/renders` 时，时间线中的有效素材必须能解析到当前工作区的已保存资源。渲染按轨道可见性、静音、裁剪、音量和淡入淡出合成，空白段补黑。结果通过任务上的资源编号读取。Linux 烧录中文字幕需要带 libass 的 FFmpeg 和服务账号可见的中文字体。
+- `POST /timeline/transcriptions` 接收已保存的音视频 `resourceId`、语言和可选模型。省略模型走本机回环地址配置的 whisper.cpp，指定模型走个人连接公布的转写能力。任务结果的 `segments` 使用毫秒时间码，另有 `srt`。提交阶段和执行阶段都会检查资源与服务连接。
+- 个人超分先读取 `GET /media-upscale/capabilities`，逐项调用 `POST /media-upscale/estimate` 估算费用。确认后使用独立的 `clientOperationId` 提交 `POST /media-upscale/tasks`。遇到上游已受理或交付中断时，用 `POST /media-upscale/tasks/:id/recover` 核对原任务，避免重复提交。
+- 工作流把多个候选接到 `image.select` 后，选图步骤进入 `waiting_selection`，其下游暂停。用 `POST /canvas-workflow-runs/:id/select-image` 传入 `nodeId` 和候选的 `resourceId`。重复提交同一选择返回现有结果，试图改变已经确认的选择返回冲突。
+
 ## 核心路由组
 
 生成任务按协议的图片、视频、音频传输声明分别准备素材。自定义渠道可通过 `config.referenceMediaTransport` 覆盖对应类型，取值为 `auto`、`inline`、`url` 或 `link`；托管渠道不接受该覆盖。启用本地参考素材对象存储后，需要 URL 的本机资源在任务执行阶段上传，画布、创作页及其他后端任务入口共用同一流程。`link` 要求调用方提供现成链接，不自动上传。私有 S3 兼容桶将 `publicBaseURL` 留空，服务端为上传到 `beeftv/references/` 的对象签发一小时有效的 GET 链接，并实际读取文件前缀。只需要这个目录的上传和读取权限。显式填写的分发地址沿用原有读取方式。同地域云主机若将桶域名解析至链路本地网关，可把 S3 端点设为完整桶域名，并用服务环境变量 `CANVAS_PUBLIC_DNS_ROUTE=桶域名=公共DNS的IP` 为该域名单独选择公网解析。连接时校验公网地址和 TLS 证书。

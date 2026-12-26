@@ -11,6 +11,8 @@ use chrono::Utc;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+pub mod workflow_runs;
+
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
@@ -612,6 +614,16 @@ pub async fn transition_workflow_run(
     status: &str,
     state_json: String,
 ) -> Result<bool, DbError> {
+    let mut db = pool.acquire().await?;
+    transition_in(&mut db, row, status, state_json).await
+}
+
+async fn transition_in(
+    db: &mut sqlx::SqliteConnection,
+    row: &mut CanvasWorkflowRunRow,
+    status: &str,
+    state_json: String,
+) -> Result<bool, DbError> {
     let now = now_rfc3339();
     let changed = sqlx::query(
         "UPDATE canvas_workflow_runs SET status = ?, state_json = ?, updated_at = ? \
@@ -625,7 +637,7 @@ pub async fn transition_workflow_run(
     .bind(&row.status)
     .bind(&row.updated_at)
     .bind(&row.state_json)
-    .execute(pool)
+    .execute(db)
     .await?;
     if changed.rows_affected() == 0 {
         return Ok(false);

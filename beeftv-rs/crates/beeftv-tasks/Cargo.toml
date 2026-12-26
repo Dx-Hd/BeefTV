@@ -9,6 +9,7 @@ beeftv-core.workspace = true
 beeftv-db.workspace = true
 beeftv-media.workspace = true
 beeftv-providers.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

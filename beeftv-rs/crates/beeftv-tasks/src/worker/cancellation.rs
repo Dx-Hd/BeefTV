@@ -24,7 +24,9 @@ async fn observe(db: &Database, registry: &PluginRegistry, task: &TaskRow) -> Ob
     let Ok(provider) = resolve_task_provider(db, task, &input).await else {
         return Observation::Unavailable;
     };
-    if task.task_type.starts_with("team_") && provider.provider_label == "beeftv" {
+    if (task.task_type.starts_with("team_") || super::team_media::is_personal_upscale(task))
+        && provider.provider_label == "beeftv"
+    {
         return super::team_media::observe(&provider, task, &kind).await;
     }
     let Ok(client) = SafeHttpClient::from_env() else {
