@@ -267,8 +267,14 @@ export function WorkspaceSidebarNav({ collapsed, onNavigate, onOpenSearch, onExp
         });
     };
     useEffect(() => {
-        handleScroll();
-    }, [groups]);
+        const area = scrollRef.current;
+        if (!area) return;
+        // 权限和插件会重建菜单数组。只在实际尺寸变化时重新测量，分组增减时再绑定观察对象。
+        const observer = new ResizeObserver(handleScroll);
+        observer.observe(area);
+        for (const group of area.children) observer.observe(group);
+        return () => observer.disconnect();
+    }, [groups.length]);
 
     return (
         <div className={cn("app-workspace-sidebar-nav flex h-full shrink-0 flex-col", collapsed && "is-collapsed")}>
