@@ -1,12 +1,14 @@
 //! 运行时只从此处读取已解密的渠道。HTTP 回读只能使用 public_config。
 
+mod source;
+
 use crate::{AppError, Result, crypto};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    io::Write,
     path::Path,
     sync::Mutex,
 };
@@ -27,8 +29,12 @@ fn invalid() -> AppError {
     AppError::conflict("模型配置损坏或无法解密，请核对原工作区密钥与备份，已停止覆盖")
 }
 
-fn persist(dir: &Path, stored: &StoredModelConfig) -> Result<()> {
-    let raw = serde_json::to_string(stored).map_err(AppError::internal)?;
+fn persist(dir: &Path, stored: &StoredModelConfig, go_hash: Option<&str>) -> Result<()> {
+    let mut envelope = serde_json::to_value(stored).map_err(AppError::internal)?;
+    if let Some(hash) = go_hash {
+        envelope["goSourceSha256"] = json!(hash);
+    }
+    let raw = serde_json::to_string(&envelope).map_err(AppError::internal)?;
     let encrypted = crypto::encrypt(dir, &raw).map_err(AppError::internal)?;
     let tmp = dir.join(format!(".{FILE}.{}.tmp", Uuid::new_v4()));
     let mut options = OpenOptions::new();
@@ -52,25 +58,22 @@ fn persist(dir: &Path, stored: &StoredModelConfig) -> Result<()> {
     result.map_err(AppError::internal)
 }
 
-fn read_locked(dir: &Path) -> Result<StoredModelConfig> {
-    let raw = match fs::read_to_string(dir.join(FILE)) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(StoredModelConfig {
+fn read_locked(dir: &Path) -> Result<(StoredModelConfig, Option<String>)> {
+    let Some(source::Source {
+        value,
+        migrate: legacy,
+        go_hash,
+    }) = source::read(dir)?
+    else {
+        return Ok((
+            StoredModelConfig {
                 revision: 1,
                 config: json!({"channels": [], "activeChannelId": "", "activeModelId": ""}),
                 health: "default",
-            });
-        }
-        Err(e) => return Err(AppError::internal(e)),
+            },
+            None,
+        ));
     };
-    let legacy = !raw.starts_with(crypto::PREFIX);
-    let clear = if legacy {
-        raw
-    } else {
-        crypto::decrypt(dir, &raw).map_err(|_| invalid())?
-    };
-    let value: Value = serde_json::from_str(&clear).map_err(|_| invalid())?;
     let mut stored = if value.get("config").is_some() {
         let mut envelope = value;
         if legacy && envelope.get("revision").is_none() {
@@ -147,17 +150,17 @@ fn read_locked(dir: &Path) -> Result<StoredModelConfig> {
                 decode(dir, channel)?;
             }
         }
-        persist(dir, &stored)?;
+        persist(dir, &stored, go_hash.as_deref())?;
         stored.health = "migrated";
     } else {
         stored.health = "ready";
     }
-    Ok(stored)
+    Ok((stored, go_hash))
 }
 
 pub fn load(dir: &Path) -> Result<StoredModelConfig> {
     let _guard = LOCK.lock().map_err(|_| invalid())?;
-    read_locked(dir)
+    read_locked(dir).map(|(stored, _)| stored)
 }
 
 pub fn credential_key(key: &str) -> bool {
@@ -289,7 +292,7 @@ fn merge_credentials(next: &mut Map<String, Value>, old: Option<&Value>) -> Resu
 
 pub fn save(dir: &Path, mut config: Value, expected: i64) -> Result<i64> {
     let _guard = LOCK.lock().map_err(|_| invalid())?;
-    let current = read_locked(dir)?;
+    let (current, go_hash) = read_locked(dir)?;
     if expected != current.revision {
         return Err(AppError::conflict("模型配置版本已更新，请刷新后重试"));
     }
@@ -327,6 +330,7 @@ pub fn save(dir: &Path, mut config: Value, expected: i64) -> Result<i64> {
             config,
             health: "ready",
         },
+        go_hash.as_deref(),
     )?;
     Ok(revision)
 }

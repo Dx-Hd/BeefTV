@@ -1,7 +1,7 @@
 //! 团队账号、团队创建、邀请码加入、成员管理与积分协作路由（1:1 映射 Go `dxtv_*` SQLite 表）。
 //!
 //! 安全加固：
-//! - 密码采用 PBKDF2-HMAC-SHA256 慢哈希与常量时间校验
+//! - 新凭据采用 PBKDF2-HMAC-SHA256，保留已迁入的 Go bcrypt 密码
 //! - 会话 token 仅存储 SHA-256 摘要，带 7 天有效期
 //! - 连续登录失败 5 次锁定 15 分钟
 //! - 系统积分权限与团队成员角色独立校验。
@@ -25,7 +25,6 @@ use beeftv_db::{
     models::{TeamRow, TeamUserRow},
     repo, repo_team_admin, DbError,
 };
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -246,24 +245,7 @@ async fn team_account_login(
         return Err(AppError::bad_request("账号和密码不能为空").into());
     }
 
-    let user = repo::find_team_user_by_login(state.db.pool(), login)
-        .await?
-        .filter(|u| u.active)
-        .ok_or_else(|| AppError::unauthorized("账号或密码错误"))?;
-
-    if let Some(ref locked_until) = user.locked_until
-        && let Ok(ts) = DateTime::parse_from_rfc3339(locked_until)
-        && ts.with_timezone(&Utc) > Utc::now()
-    {
-        return Err(AppError::new(429, "登录失败次数过多，账号已临时锁定，请稍后重试").into());
-    }
-
-    if !password::verify_password(&user.password_hash, &req.password) {
-        let _ = repo::record_team_login_failure(state.db.pool(), &user.id).await;
-        return Err(AppError::unauthorized("账号或密码错误").into());
-    }
-
-    let _ = repo::reset_team_login_failures(state.db.pool(), &user.id).await;
+    let user = crate::account_credentials::account(&state, login, &req.password).await?;
     let raw_token = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
     let token_hash = password::sha256_hex(&raw_token);
     if !repo_team_admin::issue_session(state.db.pool(), &user, None, &token_hash).await? {
@@ -317,9 +299,7 @@ async fn team_account_change_password(
         return Err(AppError::bad_request("新密码长度必须在 12 至 72 字节之间").into());
     }
     let user = resolve_authed_user(&state, &headers).await?;
-    if !password::verify_password(&user.password_hash, &req.old_password) {
-        return Err(AppError::unauthorized("原密码错误").into());
-    }
+    crate::account_credentials::verify_account(&state, &user, &req.old_password).await?;
     let new_hash = password::hash_password(&req.new_password)
         .map_err(|_| AppError::new(500, "密码哈希生成失败"))?;
     repo_team_admin::change_password(state.db.pool(), &user.id, &user.password_hash, &new_hash).await?;
@@ -431,9 +411,7 @@ async fn team_join_by_code(
         let raw_token = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
         let token_hash = password::sha256_hex(&raw_token);
         let user = if let Some(existing) = repo::find_team_user_by_login(state.db.pool(), &login).await? {
-            if !existing.active || !password::verify_password(&existing.password_hash, &req.password) {
-                return Err(AppError::unauthorized("该账号已存在且密码不匹配").into());
-            }
+            crate::account_credentials::verify_account(&state, &existing, &req.password).await?;
             if !repo_team_admin::issue_session(state.db.pool(), &existing, None, &token_hash).await? {
                 return Err(AppError::unauthorized("账号状态已变化，请重新登录").into());
             }

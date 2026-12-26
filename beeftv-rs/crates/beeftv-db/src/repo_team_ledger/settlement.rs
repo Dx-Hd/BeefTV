@@ -66,6 +66,7 @@ struct Review {
     provider_request_id: String,
     not_started: bool,
     stage: String,
+    migration_hold: bool,
 }
 
 #[derive(Serialize)]
@@ -89,13 +90,14 @@ const REVIEW:&str="SELECT c.id,c.team_id,c.member_id,c.task_id,c.canvas_id,c.nod
     c.route_run,c.api_cost_micros,c.api_cost_micros_per_sec,c.api_cost_micros_per_thousand,c.image_reference_key,
     COALESCE(t.status,'') task_status,t.route_run task_route,LOWER(TRIM(t.beef_usage_state)) usage,
     LOWER(TRIM(t.beef_billing_state)) billing,COALESCE(t.provider_request_id,'') provider_request_id,
-    (t.started_at IS NULL) not_started,COALESCE(t.stage,'') stage
+    (t.started_at IS NULL) not_started,COALESCE(t.stage,'') stage,
+    EXISTS(SELECT 1 FROM rs_legacy_holds h WHERE h.kind='charge' AND h.owner_id=c.team_id AND h.identity=c.id) migration_hold
     FROM dxtv_team_generation_charges c LEFT JOIN tasks t ON t.id=c.task_id AND t.user_id=c.team_id
     WHERE c.team_id=?";
 
 impl Review {
     fn ready(&self) -> bool {
-        self.charge.status == "reserved"
+        !self.migration_hold && self.charge.status == "reserved"
             && matches!(
                 self.charge.kind.as_str(),
                 "image" | "video" | "audio" | "text" | "upscale" | "transcription"

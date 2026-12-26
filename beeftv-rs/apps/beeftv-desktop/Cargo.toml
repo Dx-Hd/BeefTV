@@ -8,6 +8,7 @@ anyhow.workspace = true
 axum.workspace = true
 beeftv-agent.workspace = true
 beeftv-api.workspace = true
+beeftv-core.workspace = true
 beeftv-db.workspace = true
 beeftv-media.workspace = true
 beeftv-ops.workspace = true

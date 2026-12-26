@@ -15,12 +15,13 @@ use beeftv_agent::AgentRuntime;
 use beeftv_api::{
     AppState,
     access::Account,
-    build_router,
+    build_application,
     security::{RateLimiter, SecurityConfig},
 };
 use beeftv_db::{Database, DbConfig, repo};
 use beeftv_media::storage::LocalResourceStore;
 use beeftv_ops::WorkspaceOps;
+#[cfg(test)]
 use beeftv_providers::plugin_runtime::PluginRegistry;
 use beeftv_tasks::{text_replay::TextReplayHub, worker::spawn_task_worker};
 use clap::Parser;
@@ -73,9 +74,12 @@ async fn main() -> Result<()> {
     let workspace = repo::ensure_default_workspace(db.pool()).await?;
     let schema = db.schema_status().await?;
 
-    let plugin_registry = PluginRegistry::with_builtins();
-    let external_plugins = plugin_registry.load_from_dir(cli.data_dir.join("plugins"))
-        + plugin_registry.load_from_dir(&cli.plugin_dir);
+    let security = SecurityConfig::from_env();
+    let require_auth = security.require_auth;
+    let plugin_registry = beeftv_api::load_plugin_registry(
+        &db, &workspace.id, require_auth, &cli.plugin_dir,
+    ).await?;
+    let external_plugins = plugin_registry.list_manifests().iter().filter(|p| !p.builtin).count();
 
     let text_replay = TextReplayHub::new();
     let storage = LocalResourceStore::from_data_dir(&cli.data_dir);
@@ -89,14 +93,12 @@ async fn main() -> Result<()> {
     let ops = WorkspaceOps::new(db.clone(), workspace.id.clone(), Some(worker.clone()));
     let agent = AgentRuntime::new(ops);
 
-    let security = SecurityConfig::from_env();
-    let require_auth = security.require_auth;
     if !require_auth {
         beeftv_ops::ensure_owner_token(db.data_dir())?;
     }
     let registration_enabled = security.registration_enabled;
     let workspace_id = workspace.id.clone();
-    let api_router = build_router(AppState {
+    let api_router = build_application(AppState {
         db: db.clone(),
         workspace_id: workspace_id.clone(),
         text_replay,
@@ -106,7 +108,7 @@ async fn main() -> Result<()> {
         agent,
         security,
         rate_limiter: RateLimiter::new(),
-    });
+    }).await?;
 
     let (app, ui_mode) = attach_web_ui(
         api_router,
@@ -401,7 +403,7 @@ mod tests {
             registration_enabled: false,
             ..SecurityConfig::default()
         };
-        let api_router = build_router(AppState {
+        let api_router = beeftv_api::build_router(AppState {
             db: db.clone(),
             workspace_id: ws.id.clone(),
             text_replay,

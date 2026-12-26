@@ -424,6 +424,14 @@ async fn dispatch(
             })?;
     }
     let provider = resolve_task_provider(db, task, &input).await?;
+    let selected = provider.plugin_id.as_deref().or_else(|| {
+        (!media).then(|| input.pointer("/config/apiFormat").and_then(Value::as_str).unwrap_or_default())
+    });
+    if !accepted
+        && let Some(reason) = selected.and_then(|id| plugin_registry.blocked_reason(id))
+    {
+        return Err(TaskRunError::failed("REQUEST_NOT_SENT", &reason));
+    }
     if media && (task.task_type.starts_with("team_") || team_media::is_personal_upscale(task))
         && provider.provider_label == "beeftv" {
         return team_media::run(db, storage, task, &provider, kind, &input, cancel_rx).await;
@@ -493,50 +501,59 @@ async fn dispatch(
     }
 }
 
-fn media_request(
+async fn media_request(
+    db: &Database,
     plugin_registry: &PluginRegistry,
     task: &TaskRow,
     kind: &str,
     provider: ResolvedTaskProvider,
     input_val: Value,
-) -> Result<MediaGenerateRequest, TaskRunError> {
-    let plugin_id = match provider
+) -> Result<(MediaGenerateRequest, PluginRegistry), TaskRunError> {
+    let plugin_id = provider
         .plugin_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .unwrap_or(if kind == "video" {
+            "async-video-generic"
+        } else {
+            "openai-images"
+        });
+    let (pinned, digest, enabled) = plugin_registry
+        .pin_media(plugin_id, &provider.base_url, kind, &provider.model)
+        .ok_or_else(|| TaskRunError::failed("PLUGIN_NOT_FOUND", "指定的协议插件不可用"))?;
+    if !beeftv_db::repo_plugins::check_binding(
+        db.pool(),
+        &task.user_id,
+        &task.id,
+        &task.provider_request_id,
+        &digest,
+        enabled,
+    )
+    .await
+    .map_err(|_| TaskRunError::failed("REQUEST_NOT_SENT", "未能核对任务与插件"))?
     {
-        Some("openai-image") if plugin_registry.get("openai-image").is_none() => {
-            Some("openai-images".to_string())
-        }
-        Some(id) => {
-            if plugin_registry.get(id).is_none() {
-                return Err(TaskRunError::Failed {
-                    code: "PLUGIN_NOT_FOUND".to_string(),
-                    message: format!(
-                        "未找到对应的协议插件: {id}（渠道 {}）",
-                        provider.provider_label
-                    ),
-                });
-            }
-            Some(id.to_string())
-        }
-        None => None,
-    };
-
-    Ok(MediaGenerateRequest {
-        resume_provider_request_id: (!task.provider_request_id.trim().is_empty())
-            .then(|| task.provider_request_id.clone()),
-        kind: kind.to_string(),
-        base_url: provider.base_url,
-        api_key: provider.api_key,
-        secret_key: provider.secret_key,
-        model: provider.model,
-        prompt: task.prompt.clone(),
-        input: input_val,
-        plugin_id,
-        extra_headers: provider.extra_headers,
-    })
+        return Err(TaskRunError::failed(
+            "REQUEST_NOT_SENT",
+            "插件已停用，或原任务与当前协议版本不符",
+        ));
+    }
+    Ok((
+        MediaGenerateRequest {
+            resume_provider_request_id: (!task.provider_request_id.trim().is_empty())
+                .then(|| task.provider_request_id.clone()),
+            kind: kind.to_string(),
+            base_url: provider.base_url,
+            api_key: provider.api_key,
+            secret_key: provider.secret_key,
+            model: provider.model,
+            prompt: task.prompt.clone(),
+            input: input_val,
+            plugin_id: Some(plugin_id.to_owned()),
+            extra_headers: provider.extra_headers,
+        },
+        pinned,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -550,7 +567,7 @@ async fn run_provider_media_task(
     input_val: Value,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<TaskOutcome, TaskRunError> {
-    let req = media_request(plugin_registry, task, kind, provider, input_val)?;
+    let (req, pinned) = media_request(db, plugin_registry, task, kind, provider, input_val).await?;
     let db_sub = db.clone();
     let task_id_sub = task.id.clone();
     let db_prog = db.clone();
@@ -558,7 +575,7 @@ async fn run_provider_media_task(
 
     let gen_result = execute_media_generation(
         http_client,
-        plugin_registry,
+        &pinned,
         &req,
         move |provider_req_id| {
             let db_inner = db_sub.clone();

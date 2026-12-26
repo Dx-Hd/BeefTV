@@ -211,7 +211,9 @@ pub async fn issue_session(
         sqlx::query(
             "INSERT INTO dxtv_team_sessions(secret_hash,member_id,expires_at,created_at)
              SELECT ?,m.id,?,? FROM dxtv_team_members m JOIN dxtv_team_users u ON m.user_id=u.id
-             WHERE m.id=? AND m.active=1 AND u.id=? AND u.password_hash=? AND u.active=1",
+             WHERE m.id=? AND m.active=1 AND u.id=? AND u.password_hash=? AND u.active=1
+               AND (u.locked_until IS NULL OR julianday(u.locked_until)<=julianday('now'))
+               AND (m.locked_until IS NULL OR julianday(m.locked_until)<=julianday('now'))",
         )
         .bind(hash)
         .bind(expires)
@@ -224,7 +226,8 @@ pub async fn issue_session(
     } else {
         sqlx::query(
             "INSERT INTO dxtv_team_user_sessions(secret_hash,user_id,expires_at,created_at)
-             SELECT ?,id,?,? FROM dxtv_team_users WHERE id=? AND password_hash=? AND active=1",
+             SELECT ?,id,?,? FROM dxtv_team_users WHERE id=? AND password_hash=? AND active=1
+               AND (locked_until IS NULL OR julianday(locked_until)<=julianday('now'))",
         )
         .bind(hash)
         .bind(expires)
@@ -234,6 +237,11 @@ pub async fn issue_session(
         .execute(&mut *tx)
         .await?
     };
+    if result.rows_affected() == 1 {
+        sqlx::query("UPDATE dxtv_team_users SET login_failures=0,locked_until=NULL,updated_at=?
+            WHERE id=? AND (login_failures<>0 OR locked_until IS NOT NULL)")
+            .bind(now.to_rfc3339()).bind(&user.id).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
     Ok(result.rows_affected() == 1)
 }

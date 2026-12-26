@@ -693,6 +693,7 @@ export type PluginInstallConfirmRequest = {
     /** npm registry chosen in the market: npmmirror or npmjs. */
     registry?: string;
     isUpdate?: boolean;
+    updateTarget?: { id: string; revision: string; remote: boolean };
 };
 
 export type BeefTVPluginHost = {

@@ -3,7 +3,7 @@
 //! 严格脱敏：仅输出计数、开关状态、版本与脱敏元信息，绝不包含 API 密钥或密文。
 
 use beeftv_core::AppError;
-use beeftv_db::{repo, Database, SchemaStatus};
+use beeftv_db::{repo, Database, migration::MigrationReport};
 use beeftv_media::ffmpeg;
 use beeftv_providers::plugin_runtime::PluginRegistry;
 use chrono::Utc;
@@ -15,7 +15,7 @@ pub struct DiagnosticsReport {
     pub generated_at: String,
     pub runtime: &'static str,
     pub workspace_id: String,
-    pub schema: SchemaStatus,
+    pub schema: MigrationReport,
     pub ffmpeg_available: bool,
     pub ffprobe_available: bool,
     pub protocol_plugins: Vec<String>,
@@ -31,7 +31,7 @@ pub async fn build_diagnostics_report(
     user_id: &str,
     plugins: &PluginRegistry,
 ) -> Result<DiagnosticsReport, AppError> {
-    let schema = db.schema_status().await.map_err(AppError::internal)?;
+    let schema = db.migration_report().await.map_err(AppError::internal)?;
     let providers = repo::list_provider_settings(db.pool(), user_id)
         .await
         .map_err(AppError::internal)?;

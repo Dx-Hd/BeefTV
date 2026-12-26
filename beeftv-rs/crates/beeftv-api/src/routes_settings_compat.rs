@@ -1,209 +1,19 @@
-//! 插件目录、外观偏好（`system_settings`）、配音档案（`voice_profiles`）与连接状态兼容路由。
+//! 外观偏好（`system_settings`）、配音档案（`voice_profiles`）与连接状态兼容路由。
 
 use crate::{ok, ApiResult, AppState};
 use axum::{
     extract::{Path, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{delete, get},
     Json, Router,
 };
 use beeftv_core::AppError;
 use beeftv_db::repo::{self, CreateVoiceProfileInput};
-use beeftv_providers::plugin_runtime::ProtocolPlugin;
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use serde_json::{json, Value};
 
 const APPEARANCE_KEY: &str = "appearance";
-const DISABLED_PLUGINS_KEY: &str = "plugin_disabled_ids";
-
-async fn load_disabled_plugins(state: &AppState) -> HashSet<String> {
-    repo::get_system_setting(state.db.pool(), DISABLED_PLUGINS_KEY)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-        .map(|v| v.into_iter().collect())
-        .unwrap_or_default()
-}
-
-async fn save_disabled_plugins(state: &AppState, set: &HashSet<String>) -> Result<(), AppError> {
-    let mut ids: Vec<&String> = set.iter().collect();
-    ids.sort();
-    let json = serde_json::to_string(&ids).map_err(AppError::internal)?;
-    repo::put_system_setting(state.db.pool(), DISABLED_PLUGINS_KEY, &json, &state.workspace_id)
-        .await
-        .map_err(AppError::internal)
-}
-
-fn build_plugin_manifest_json(plugin: &ProtocolPlugin) -> Value {
-    let m = &plugin.manifest;
-    if let Some(raw) = &plugin.raw_manifest
-        && let Some(mut obj) = raw.as_object().cloned()
-    {
-        obj.entry("apiVersion".to_string())
-            .or_insert_with(|| json!("beeftv.plugin/v2"));
-        obj.entry("id".to_string()).or_insert_with(|| json!(m.id));
-        obj.entry("name".to_string()).or_insert_with(|| json!(m.name));
-        obj.entry("version".to_string())
-            .or_insert_with(|| json!(m.version));
-        obj.entry("description".to_string())
-            .or_insert_with(|| json!(format!("{} ({})", m.name, m.kind)));
-        obj.entry("permissions".to_string())
-            .or_insert_with(|| json!(["generation.run", "media.read"]));
-        let contributes = obj
-            .entry("contributes".to_string())
-            .or_insert_with(|| json!({}));
-        if let Some(cobj) = contributes.as_object_mut() {
-            cobj.entry("providers".to_string())
-                .or_insert_with(|| json!([]));
-            cobj.entry("workflows".to_string())
-                .or_insert_with(|| json!([]));
-            cobj.entry("canvasNodes".to_string())
-                .or_insert_with(|| json!([]));
-        } else {
-            *contributes = json!({ "providers": [], "workflows": [], "canvasNodes": [] });
-        }
-        return Value::Object(obj);
-    }
-
-    let caps = if m.kind == "video" {
-        json!(["video"])
-    } else if m.kind == "audio" {
-        json!(["audio"])
-    } else {
-        json!(["image"])
-    };
-    let path = if m.kind == "video" {
-        "/videos/generations"
-    } else {
-        "/images/generations"
-    };
-    json!({
-        "apiVersion": "beeftv.plugin/v2",
-        "id": m.id,
-        "name": m.name,
-        "version": m.version,
-        "description": format!("{} ({})", m.name, m.kind),
-        "permissions": ["generation.run", "media.read"],
-        "contributes": {
-            "providers": [{
-                "id": m.id,
-                "label": m.name,
-                "capabilities": caps,
-                "scopes": ["admin.system-channel", "user.custom-channel", "canvas", "creation"],
-                "create": { "method": "POST", "path": path },
-                "response": { "resultKind": m.kind }
-            }],
-            "workflows": [],
-            "canvasNodes": []
-        }
-    })
-}
-
-fn plugin_state_json(id: &str, enabled: bool) -> Value {
-    json!({
-        "pluginId": id,
-        "platformAvailable": true,
-        "userEnabled": enabled,
-        "userConfigured": true,
-        "effectiveEnabled": enabled,
-        "canToggle": true,
-        "canConfigure": true
-    })
-}
-
-async fn list_plugins_compat(State(state): State<AppState>) -> ApiResult<Value> {
-    let disabled = load_disabled_plugins(&state).await;
-    let items = state.plugin_registry.list_plugins();
-    let mut plugins = Vec::with_capacity(items.len());
-    let mut states = Map::new();
-    for p in &items {
-        let m = &p.manifest;
-        let enabled = !disabled.contains(&m.id);
-        plugins.push(json!({
-            "manifest": build_plugin_manifest_json(p),
-            "source": if m.builtin { "bundled" } else { "package" },
-            "fileName": m.entry,
-            "package": m.id,
-            "sha256": "",
-            "installedAt": "",
-            "updatedAt": "",
-            "status": if enabled { "enabled" } else { "disabled" },
-            "management": {
-                "origin": if m.builtin { "system" } else { "official" },
-                "kind": "protocol",
-                "activationScope": "system",
-                "configurationScope": "user",
-                "builtInInterface": m.builtin
-            }
-        }));
-        states.insert(m.id.clone(), plugin_state_json(&m.id, enabled));
-    }
-    Ok(ok(json!({
-        "plugins": plugins,
-        "states": Value::Object(states)
-    })))
-}
-
-async fn plugin_status_compat(State(state): State<AppState>) -> ApiResult<Value> {
-    let disabled = load_disabled_plugins(&state).await;
-    let manifests = state.plugin_registry.list_manifests();
-    let mut states = Map::new();
-    for m in manifests {
-        states.insert(m.id.clone(), plugin_state_json(&m.id, !disabled.contains(&m.id)));
-    }
-    Ok(ok(json!({ "states": Value::Object(states) })))
-}
-
-#[derive(Debug, Deserialize)]
-struct PluginActivationRequest {
-    enabled: bool,
-}
-
-async fn set_plugin_activation(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<PluginActivationRequest>,
-) -> ApiResult<Value> {
-    let mut disabled = load_disabled_plugins(&state).await;
-    if req.enabled {
-        disabled.remove(&id);
-    } else {
-        disabled.insert(id.clone());
-    }
-    save_disabled_plugins(&state, &disabled).await?;
-    Ok(ok(json!({ "state": plugin_state_json(&id, req.enabled) })))
-}
-
-async fn enable_plugin(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
-    let mut disabled = load_disabled_plugins(&state).await;
-    disabled.remove(&id);
-    save_disabled_plugins(&state, &disabled).await?;
-    Ok(ok(json!({ "state": plugin_state_json(&id, true) })))
-}
-
-async fn disable_plugin(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
-    let mut disabled = load_disabled_plugins(&state).await;
-    disabled.insert(id.clone());
-    save_disabled_plugins(&state, &disabled).await?;
-    Ok(ok(json!({ "state": plugin_state_json(&id, false) })))
-}
-
-async fn report_plugin_load_error() -> ApiResult<Value> {
-    Ok(ok(json!({ "status": "recorded" })))
-}
-
-async fn plugin_updates_compat(State(state): State<AppState>) -> ApiResult<Value> {
-    let ids: Vec<String> = state
-        .plugin_registry
-        .list_manifests()
-        .into_iter()
-        .map(|m| m.id)
-        .collect();
-    Ok(ok(json!({ "updates": [], "upToDate": ids })))
-}
 
 async fn get_appearance(State(state): State<AppState>) -> ApiResult<Value> {
     let raw = repo::get_system_setting(state.db.pool(), APPEARANCE_KEY).await?;
@@ -314,13 +124,6 @@ async fn get_openapi_yaml() -> Response {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/openapi.yaml", get(get_openapi_yaml))
-        .route("/plugins", get(list_plugins_compat))
-        .route("/plugins/status", get(plugin_status_compat))
-        .route("/plugins/updates", get(plugin_updates_compat))
-        .route("/plugins/{id}/activation", put(set_plugin_activation))
-        .route("/plugins/{id}/enable", post(enable_plugin))
-        .route("/plugins/{id}/disable", post(disable_plugin))
-        .route("/plugins/{id}/load-error", post(report_plugin_load_error))
         .route(
             "/voice-profiles",
             get(list_voice_profiles).post(create_voice_profile),

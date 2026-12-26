@@ -18,7 +18,6 @@ use beeftv_db::{
     models::{TeamMemberRow, TeamRow, TeamUserRow},
     repo, repo_team_admin,
 };
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -311,26 +310,23 @@ async fn team_member_login(
     if login.is_empty() || req.password.is_empty() || req.team_id.trim().is_empty() {
         return Err(AppError::bad_request("团队编号、账号与密码不能为空").into());
     }
-    let user = repo::find_team_user_by_login(state.db.pool(), login)
-        .await?
-        .filter(|u| u.active)
-        .ok_or_else(|| AppError::unauthorized("账号或密码错误"))?;
-    if let Some(ref locked_until) = user.locked_until
-        && let Ok(ts) = DateTime::parse_from_rfc3339(locked_until)
-        && ts.with_timezone(&Utc) > Utc::now()
+    let team = req.team_id.trim();
+    let (member, session) = if let Some(pair) =
+        crate::account_credentials::legacy_session(&state, team, login, &req.password).await?
     {
-        return Err(AppError::new(429, "登录失败次数过多，账号已临时锁定，请稍后重试").into());
-    }
-    if !password::verify_password(&user.password_hash, &req.password) {
-        let _ = repo::record_team_login_failure(state.db.pool(), &user.id).await;
-        return Err(AppError::unauthorized("账号或密码错误").into());
-    }
-    let _ = repo::reset_team_login_failures(state.db.pool(), &user.id).await;
-    let member = repo::find_team_member_by_user(state.db.pool(), req.team_id.trim(), &user.id)
-        .await?
-        .filter(|m| m.active)
-        .ok_or_else(|| AppError::forbidden("该账号不是指定团队的有效成员"))?;
-    let session = issue_member_session(&state, &member, &user).await?;
+        pair
+    } else {
+        let user = crate::account_credentials::account(&state, login, &req.password).await?;
+        repo::get_team(state.db.pool(), &state.workspace_id, team)
+            .await?
+            .ok_or_else(|| AppError::forbidden("团队不存在或已无权访问"))?;
+        let member = repo::find_team_member_by_user(state.db.pool(), team, &user.id)
+            .await?
+            .filter(|m| m.active)
+            .ok_or_else(|| AppError::forbidden("该账号不是指定团队的有效成员"))?;
+        let session = issue_member_session(&state, &member, &user).await?;
+        (member, session)
+    };
     Ok(ok(
         json!({ "member": member_view(&member), "session": session }),
     ))

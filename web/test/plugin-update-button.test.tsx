@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { pluginUpdateRequest } from "@/pages/plugins/plugin-install-confirm-modal";
+import { findUpdateTarget, installSourceLabel, isLocalPlugin, pluginUpdateRequest } from "@/pages/plugins/plugin-install-confirm-modal";
 import { PluginUpdateButton } from "@/pages/plugins/plugin-update-button";
 import type { BackendPlugin } from "@/services/api/plugins";
 
@@ -16,6 +16,21 @@ test("update button shows the new version, hides when current, and falls back wh
     expect(render("from-github", "github:example/plugin")).toContain("更新");
     expect(render("current", "beeftv-plugin-current", false)).toContain("更新");
     expect(render("current", "/plugins/beeftv-plugin-current")).toContain("重新加载");
+});
+
+test("updates match the installed ID and revision even when a directory or URL stays server-side", () => {
+    const remote = { source: "package", updateSource: "remote", sha256: "one", manifest: { id: "stable-id", name: "同名" } } as BackendPlugin;
+    const other = { ...remote, manifest: { ...remote.manifest, id: "another" } };
+    const request = pluginUpdateRequest(remote);
+    expect(installSourceLabel(request)).toBe("远程包");
+    expect(findUpdateTarget([other, remote], request)).toBe(remote);
+    expect(findUpdateTarget([{ ...remote, sha256: "two" }], request)).toBeUndefined();
+    const local = { ...remote, updateSource: "local" as const };
+    expect(isLocalPlugin(local)).toBe(true);
+    expect(renderToStaticMarkup(<PluginUpdateButton pluginId="stable-id" local loading={false} onUpdate={() => {}} />)).toContain("重新加载");
+    const pinned = { ...remote, packageSpec: "@team/tool@1.0.0", updateSource: "registry" as const };
+    expect(findUpdateTarget([pinned], { source: "@team/tool" })).toBe(pinned);
+    expect(findUpdateTarget([pinned, { ...other, packageSpec: "@team/tool" }], { source: "@team/tool" })).toBeUndefined();
 });
 
 test("updating asks for the same confirmation as installing and shows the version change", () => {

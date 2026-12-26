@@ -8,6 +8,7 @@ use crate::{
 };
 use chrono::Utc;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
@@ -108,10 +109,14 @@ pub async fn find(pool: &SqlitePool, team: &str, id: &str, by_charge: bool) -> R
 
 pub async fn dispatch(pool: &SqlitePool, team: &str, member: &str, id: &str) -> Result<()> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    crate::repo_team_ai::check_member(&mut tx, team, member, false, true)
+        .await
+        .map_err(|_| LedgerError::Forbidden)?;
     check_budget(&mut tx, team, member, 0).await?;
     let status: Option<String> = sqlx::query_scalar(
         "SELECT t.status FROM rs_team_jobs j JOIN tasks t ON t.id=j.task_id AND t.user_id=j.team_id
-        WHERE j.team_id=? AND j.member_id=? AND j.task_id=? AND j.scene='assistant'",
+        WHERE j.team_id=? AND j.member_id=? AND j.task_id=? AND j.scene='assistant'
+        AND NOT EXISTS(SELECT 1 FROM rs_legacy_holds WHERE kind='task' AND owner_id=t.user_id AND identity=t.id)",
     )
     .bind(team)
     .bind(member)
@@ -135,14 +140,16 @@ pub async fn execution(
     team: &str,
     task_id: &str,
 ) -> Result<Option<(bool, i64, String)>> {
-    Ok(sqlx::query_as(
+    let active = crate::repo_team_ai::ACTIVE_MEMBER_SQL;
+    Ok(sqlx::query_as(&format!(
         "SELECT j.hosted,c.config_revision,j.scene FROM rs_team_jobs j
-        JOIN dxtv_team_generation_charges c ON j.task_id=c.task_id AND c.team_id=j.team_id
+        JOIN dxtv_team_generation_charges c ON j.task_id=c.task_id AND c.team_id=j.team_id AND c.member_id=j.member_id
         JOIN dxtv_team_members m ON j.team_id=m.team_id AND m.id=j.member_id
-        JOIN dxtv_team_users u ON u.id=m.user_id
-        WHERE j.team_id=? AND j.task_id=? AND c.status='reserved' AND m.active=1 AND u.active=1
+        LEFT JOIN dxtv_team_users u ON u.id=m.user_id
+        WHERE j.team_id=? AND j.task_id=? AND c.status='reserved' AND {active}
+        AND NOT EXISTS(SELECT 1 FROM rs_legacy_holds WHERE kind='charge' AND owner_id=c.team_id AND identity=c.id)
         AND m.role IN ('owner','admin','member','editor')",
-    )
+    ))
     .bind(team)
     .bind(task_id)
     .fetch_optional(pool)
@@ -391,6 +398,9 @@ async fn insert(
 pub async fn submit(pool: &SqlitePool, mut sub: Submission) -> Result<(Vec<Record>, bool)> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let team = &sub.canvas.user_id;
+    crate::repo_team_ai::check_member(&mut tx, team, &sub.member, false, true)
+        .await
+        .map_err(|_| LedgerError::Forbidden)?;
     let old = operation_rows(&mut tx, team, &sub.operation).await?;
     if !old.is_empty() {
         if old.iter().any(|r| {
@@ -403,6 +413,32 @@ pub async fn submit(pool: &SqlitePool, mut sub: Submission) -> Result<(Vec<Recor
         }
         tx.commit().await?;
         return Ok((old, true));
+    }
+    // Go batches store independent child identities. The child order's unique
+    // constraint cannot prevent an entire old batch from being issued again.
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM rs_schema_migrations WHERE version=1 AND source_version=59)",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        let upscale = format!(
+            "upscale-batch:{}",
+            hex::encode(Sha256::digest(format!("team-upscale-batch-v1\0{team}\0{}", sub.operation)))
+        );
+        let occupied = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM dxtv_team_generation_batches
+              WHERE team_id=?1 AND operation_id IN (?2,?3)
+              UNION ALL SELECT 1 FROM dxtv_team_generation_charges WHERE team_id=?1 AND operation_id=?2)",
+        )
+        .bind(team)
+        .bind(&sub.operation)
+        .bind(upscale)
+        .fetch_one(&mut *tx)
+        .await?;
+        if occupied {
+            return Err(LedgerError::OperationConflict);
+        }
     }
     if sub.items.is_empty()
         || sub.items.len() > 24

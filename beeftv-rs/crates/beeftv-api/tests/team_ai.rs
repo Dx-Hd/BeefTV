@@ -316,7 +316,7 @@ async fn grants_are_member_specific_versioned_and_checked_again_at_submission() 
         a,
         &f.account,
         "/api/skills",
-        json!({"name":"叙事节奏","instruction":"在对白后停顿","versionLabel":"1.2"}),
+        json!({"skillName":"叙事节奏","description":"对白节奏","instruction":"在对白后停顿"}),
     )
     .await;
     let skill_id = field(&skill["skill"], "skillId");
@@ -383,13 +383,16 @@ async fn grants_are_member_specific_versioned_and_checked_again_at_submission() 
     let mut renew = mutation;
     renew["expectedRevision"] = json!(2);
     post_ok(a, t, grants, renew).await;
-    post_ok(
+    let updated = ok(
         a,
         &f.account,
-        "/api/skills",
-        json!({"name":"叙事节奏","instruction":"另一版本的节奏","versionLabel":"1.3"}),
+        Method::PUT,
+        &format!("/api/skills/{skill_id}"),
+        json!({"skillName":"叙事节奏","description":"对白节奏","instruction":"另一版本的节奏"}),
     )
     .await;
+    assert_eq!(updated["skill"]["skillId"], skill_id);
+    assert_ne!(updated["skill"]["versionId"], item["versionId"]);
     assert!(
         repo_team_ai::resolve_skills(f.s.db.pool(), &team, &member, &ids)
             .await

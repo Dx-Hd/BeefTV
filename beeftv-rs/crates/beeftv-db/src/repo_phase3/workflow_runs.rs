@@ -17,13 +17,14 @@ pub fn step_operation(run: &str, node: &str) -> String {
 
 pub async fn active_runs(pool: &SqlitePool, user: &str) -> Result<Vec<String>, DbError> {
     // Legacy /workflows rows have the same physical table but no canvas steps.
-    Ok(sqlx::query_scalar(
+    let allowed = crate::migration::NATIVE_WORKFLOW;
+    Ok(sqlx::query_scalar(&format!(
         "SELECT id FROM canvas_workflow_runs WHERE user_id=?
-       AND status IN ('queued','running')
+       AND status IN ('queued','running') AND {allowed}
        AND CASE WHEN json_valid(definition_json) THEN json_type(definition_json,'$.nodes')='array' END
        AND CASE WHEN json_valid(state_json) THEN json_type(state_json,'$.steps')='array' END
        ORDER BY created_at,id",
-    )
+    ))
     .bind(user)
     .fetch_all(pool)
     .await?)

@@ -6,6 +6,7 @@
 //! - 单写连接池（max_connections = 1）避免并发 autosave / task 更新触发 SQLITE_BUSY
 //! - 迁移台账表：`local_schema_migrations`（如实读取，绝不向新库伪造 Go 的 v59 迁移记录）
 
+pub mod migration;
 pub mod models;
 pub mod repo;
 mod repo_agent;
@@ -37,6 +38,8 @@ pub mod repo_timeline;
 pub mod repo_skill_context;
 pub mod repo_operations;
 pub mod repo_turns;
+pub mod repo_plugins;
+pub mod repo_skills;
 pub mod schema;
 
 use serde::Serialize;
@@ -89,6 +92,14 @@ impl DbConfig {
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join(DEFAULT_DB_FILENAME)
     }
+
+    fn options(&self) -> Result<SqliteConnectOptions, DbError> {
+        if let Some(dsn) = self.dsn.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Ok(SqliteConnectOptions::from_str(dsn)?)
+        } else {
+            Ok(SqliteConnectOptions::new().filename(self.db_path()).create_if_missing(true))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,19 +117,15 @@ pub struct Database {
 
 impl Database {
     pub async fn open(config: &DbConfig) -> Result<Self, DbError> {
+        migration::inspect(config).await?.require_supported()?;
         std::fs::create_dir_all(&config.data_dir)?;
 
-        let options = if let Some(dsn) = config.dsn.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            SqliteConnectOptions::from_str(dsn)?
-        } else {
-            SqliteConnectOptions::new()
-                .filename(config.db_path())
-                .create_if_missing(true)
-        }
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
-        .foreign_keys(true)
-        .busy_timeout(Duration::from_millis(5000));
+        let options = config
+            .options()?
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_millis(5000));
 
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -145,7 +152,8 @@ impl Database {
     }
 
     pub async fn ensure_core_tables(&self) -> Result<(), DbError> {
-        schema::ensure_core_tables(&self.pool).await
+        schema::ensure_core_tables(&self.pool).await?;
+        repo_skills::migrate(self).await
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -158,28 +166,16 @@ impl Database {
 
     /// 如实检查 `local_schema_migrations` 表的当前版本，不伪造或破坏历史台账。
     pub async fn schema_status(&self) -> Result<SchemaStatus, DbError> {
-        let table_exists: Option<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'local_schema_migrations'",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let current = if table_exists.is_some() {
-            sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT MAX(version) FROM local_schema_migrations",
-            )
-            .fetch_one(&self.pool)
-            .await?
-            .unwrap_or(0)
-        } else {
-            0
-        };
-
+        let report = self.migration_report().await?;
         Ok(SchemaStatus {
-            current,
-            expected: CURRENT_SCHEMA_VERSION,
-            ready: current >= CURRENT_SCHEMA_VERSION,
+            current: report.current,
+            expected: report.expected,
+            ready: report.ready,
         })
+    }
+
+    pub async fn migration_report(&self) -> Result<migration::MigrationReport, DbError> {
+        migration::classify(&mut *self.pool.acquire().await?).await
     }
 }
 
@@ -276,37 +272,10 @@ mod tests {
         let db = Database::open_in_memory().await.unwrap();
         let pool = db.pool();
 
-        // 使用原 Go GORM 真实物理表名与列名建表，模拟打开既有 v59 SQLite 数据库
-        let go_v59_ddl = [
-            "CREATE TABLE local_schema_migrations (version INTEGER PRIMARY KEY, name TEXT, applied_at DATETIME)",
-            "INSERT INTO local_schema_migrations VALUES (59, 'go_v59_real', '2026-12-01T00:00:00Z')",
-            "CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE projects (id TEXT PRIMARY KEY, user_id TEXT, name TEXT, type TEXT, aspect_ratio TEXT, source_type TEXT, description TEXT, folder_id TEXT, cover_resource_id TEXT, style_preset_id TEXT, style_profile_json TEXT, default_image_model TEXT, default_video_model TEXT, status TEXT, revision INTEGER, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE project_units (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, kind TEXT, title TEXT, source_text TEXT, word_count INTEGER, status TEXT, position INTEGER, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE canvas_unit_links (id TEXT PRIMARY KEY, project_id TEXT, canvas_id TEXT, unit_id TEXT, role TEXT, created_at DATETIME)",
-            "CREATE TABLE canvas_projects (id TEXT PRIMARY KEY, user_id TEXT, project_id TEXT, library_folder_id TEXT, title TEXT, payload_json TEXT, revision INTEGER NOT NULL DEFAULT 1, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE canvas_snapshots (id TEXT PRIMARY KEY, canvas_id TEXT NOT NULL, user_id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT, node_count INTEGER, connection_count INTEGER, payload_bytes INTEGER, payload_json TEXT NOT NULL, reason TEXT, content_updated_at DATETIME, created_at DATETIME NOT NULL, UNIQUE(canvas_id, revision))",
-            "CREATE TABLE canvas_library_folders (id TEXT PRIMARY KEY, user_id TEXT, name TEXT, cover_resource_id TEXT, deleted_at DATETIME, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE asset_folders (id TEXT PRIMARY KEY, user_id TEXT, name TEXT, name_key TEXT, position INTEGER, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE project_folders (id TEXT PRIMARY KEY, user_id TEXT, parent_id TEXT, name TEXT, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE model_channels (id TEXT PRIMARY KEY, user_id TEXT, scope TEXT, enabled INTEGER, name TEXT, public_alias TEXT, sort_order INTEGER, base_url TEXT, api_key TEXT, secret_key TEXT, api_format TEXT, concurrency_limit INTEGER, models_json TEXT, retired_models_json TEXT, headers_json TEXT, created_at DATETIME, updated_at DATETIME, deleted_at DATETIME)",
-            "CREATE TABLE canvas_workflows (id TEXT PRIMARY KEY, user_id TEXT, revision INTEGER NOT NULL DEFAULT 1, name TEXT, description TEXT, definition_json TEXT, recipe_cipher TEXT, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE canvas_workflow_revisions (template_id TEXT, revision INTEGER, user_id TEXT, name TEXT, description TEXT, definition_json TEXT, recipe_cipher TEXT, PRIMARY KEY (template_id, revision))",
-            "CREATE TABLE canvas_workflow_runs (id TEXT PRIMARY KEY, user_id TEXT, client_operation_id TEXT, request_hash TEXT, template_id TEXT, template_revision INTEGER, template_name TEXT, definition_json TEXT, recipe_cipher TEXT, state_json TEXT, status TEXT, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE skills (id TEXT PRIMARY KEY, owner_id TEXT, author_name TEXT, name TEXT, description TEXT, instruction TEXT, version_label TEXT, source_type TEXT, status INTEGER, source INTEGER, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE dxtv_teams (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, name TEXT NOT NULL, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE dxtv_team_users (id TEXT PRIMARY KEY, login TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, active INTEGER NOT NULL, login_failures INTEGER NOT NULL DEFAULT 0, locked_until DATETIME, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE dxtv_team_user_sessions (secret_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at DATETIME NOT NULL, created_at DATETIME)",
-            "CREATE TABLE dxtv_team_members (id TEXT PRIMARY KEY, team_id TEXT NOT NULL, user_id TEXT, login TEXT NOT NULL, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, active INTEGER NOT NULL, login_failures INTEGER NOT NULL DEFAULT 0, locked_until DATETIME, created_at DATETIME, updated_at DATETIME, UNIQUE(team_id, login))",
-            "CREATE TABLE dxtv_team_invitations (id TEXT PRIMARY KEY, team_id TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE, role TEXT NOT NULL, expires_at DATETIME NOT NULL, used_at DATETIME, revoked_at DATETIME, created_at DATETIME)",
-            "CREATE TABLE dxtv_team_point_accounts (team_id TEXT PRIMARY KEY, balance INTEGER NOT NULL, updated_at DATETIME)",
-            "CREATE TABLE dxtv_team_point_events (id TEXT PRIMARY KEY, team_id TEXT NOT NULL, operation_id TEXT NOT NULL, actor_id TEXT NOT NULL, member_id TEXT, kind TEXT NOT NULL, amount INTEGER NOT NULL, note TEXT, created_at DATETIME, UNIQUE(team_id, operation_id))",
-            "CREATE TABLE system_settings (key TEXT PRIMARY KEY, value_json TEXT, updated_by TEXT, created_at DATETIME, updated_at DATETIME)",
-            "CREATE TABLE voice_profiles (id TEXT PRIMARY KEY, user_id TEXT, name TEXT, provider TEXT, voice_key TEXT, language TEXT, timbre TEXT, sample_resource_id TEXT, compatible_models_json TEXT, status TEXT, created_at DATETIME, updated_at DATETIME)",
-        ];
-        for stmt in go_v59_ddl {
-            sqlx::query(stmt).execute(pool).await.unwrap();
-        }
+        sqlx::raw_sql(include_str!("../tests/fixtures/go_v59_schema.sql"))
+            .execute(pool)
+            .await
+            .unwrap();
         // ensure_core_tables 不会破坏原有 v59 台账
         db.ensure_core_tables().await.unwrap();
         let status = db.schema_status().await.unwrap();

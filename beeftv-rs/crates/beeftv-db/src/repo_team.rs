@@ -2,7 +2,7 @@
 
 use crate::models::{TeamMemberRow, TeamPointEventRow, TeamRow, TeamUserRow};
 use crate::DbError;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use serde::Serialize;
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -25,246 +25,8 @@ fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
 
-pub const MAX_LOGIN_FAILURES: i64 = 5;
-pub const LOCKOUT_MINUTES: i64 = 15;
-pub const SESSION_TTL_DAYS: i64 = 7;
-
-// ---------- 团队账号与会话 ----------
-
-pub async fn count_team_users(pool: &SqlitePool) -> Result<i64, DbError> {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dxtv_team_users")
-        .fetch_one(pool)
-        .await?;
-    Ok(count)
-}
-
-pub async fn find_team_user_by_login(
-    pool: &SqlitePool,
-    login: &str,
-) -> Result<Option<TeamUserRow>, DbError> {
-    let row = sqlx::query_as::<_, TeamUserRow>(
-        "SELECT id, login, COALESCE(display_name, '') AS display_name, \
-         password_hash, COALESCE(active, 1) AS active, \
-         COALESCE(login_failures, 0) AS login_failures, \
-         CAST(locked_until AS TEXT) AS locked_until, \
-         CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at \
-         FROM dxtv_team_users WHERE LOWER(login) = LOWER(?) LIMIT 1",
-    )
-    .bind(login.trim())
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
-}
-
-pub async fn get_team_user(
-    pool: &SqlitePool,
-    id: &str,
-) -> Result<Option<TeamUserRow>, DbError> {
-    let row = sqlx::query_as::<_, TeamUserRow>(
-        "SELECT id, login, COALESCE(display_name, '') AS display_name, \
-         password_hash, COALESCE(active, 1) AS active, \
-         COALESCE(login_failures, 0) AS login_failures, \
-         CAST(locked_until AS TEXT) AS locked_until, \
-         CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at \
-         FROM dxtv_team_users WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
-}
-
-pub async fn is_first_team_user(pool: &SqlitePool, user_id: &str) -> Result<bool, DbError> {
-    let first_id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM dxtv_team_users ORDER BY created_at ASC, id ASC LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?;
-    Ok(first_id.as_deref() == Some(user_id))
-}
-
-pub async fn register_team_user_with_session(
-    pool: &SqlitePool,
-    login: String,
-    display_name: String,
-    password_hash: String,
-    session_secret_hash: String,
-) -> Result<TeamUserRow, DbError> {
-    let mut tx = pool.begin().await?;
-    let exists: Option<String> =
-        sqlx::query_scalar("SELECT id FROM dxtv_team_users WHERE LOWER(login) = LOWER(?) LIMIT 1")
-            .bind(&login)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if exists.is_some() {
-        return Err(DbError::Conflict("该账号已存在，请直接登录".to_string()));
-    }
-
-    let now = Utc::now();
-    let now_str = now.to_rfc3339();
-    let expires_str = (now + Duration::days(SESSION_TTL_DAYS)).to_rfc3339();
-    let user = TeamUserRow {
-        id: Uuid::new_v4().to_string(),
-        login,
-        display_name,
-        password_hash,
-        active: true,
-        login_failures: 0,
-        locked_until: None,
-        created_at: now_str.clone(),
-        updated_at: now_str.clone(),
-    };
-
-    sqlx::query(
-        "INSERT INTO dxtv_team_users \
-         (id, login, display_name, password_hash, active, login_failures, locked_until, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, 1, 0, NULL, ?, ?)",
-    )
-    .bind(&user.id)
-    .bind(&user.login)
-    .bind(&user.display_name)
-    .bind(&user.password_hash)
-    .bind(&user.created_at)
-    .bind(&user.updated_at)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "INSERT INTO dxtv_team_user_sessions (secret_hash, user_id, expires_at, created_at) \
-         VALUES (?, ?, ?, ?)",
-    )
-    .bind(&session_secret_hash)
-    .bind(&user.id)
-    .bind(&expires_str)
-    .bind(&now_str)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    Ok(user)
-}
-
-pub async fn create_team_user_session(
-    pool: &SqlitePool,
-    user_id: &str,
-    session_secret_hash: &str,
-) -> Result<(), DbError> {
-    let now = Utc::now();
-    let now_str = now.to_rfc3339();
-    let expires_str = (now + Duration::days(SESSION_TTL_DAYS)).to_rfc3339();
-    sqlx::query(
-        "INSERT INTO dxtv_team_user_sessions (secret_hash, user_id, expires_at, created_at) \
-         VALUES (?, ?, ?, ?)",
-    )
-    .bind(session_secret_hash)
-    .bind(user_id)
-    .bind(&expires_str)
-    .bind(&now_str)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn resolve_team_user_by_session_hash(
-    pool: &SqlitePool,
-    session_secret_hash: &str,
-) -> Result<Option<TeamUserRow>, DbError> {
-    #[derive(sqlx::FromRow)]
-    struct SessionLookup {
-        user_id: String,
-        expires_at: String,
-    }
-    let Some(sess) = sqlx::query_as::<_, SessionLookup>(
-        "SELECT user_id, CAST(expires_at AS TEXT) AS expires_at \
-         FROM dxtv_team_user_sessions WHERE secret_hash = ?",
-    )
-    .bind(session_secret_hash)
-    .fetch_optional(pool)
-    .await?
-    else {
-        return Ok(None);
-    };
-
-    if let Ok(exp) = DateTime::parse_from_rfc3339(&sess.expires_at)
-        && exp.with_timezone(&Utc) <= Utc::now()
-    {
-        let _ = sqlx::query("DELETE FROM dxtv_team_user_sessions WHERE secret_hash = ?")
-            .bind(session_secret_hash)
-            .execute(pool)
-            .await;
-        return Ok(None);
-    }
-
-    let user = get_team_user(pool, &sess.user_id).await?;
-    Ok(user.filter(|u| u.active))
-}
-
-pub async fn delete_team_user_session(
-    pool: &SqlitePool,
-    session_secret_hash: &str,
-) -> Result<(), DbError> {
-    sqlx::query("DELETE FROM dxtv_team_user_sessions WHERE secret_hash = ?")
-        .bind(session_secret_hash)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-pub async fn record_team_login_failure(pool: &SqlitePool, user_id: &str) -> Result<(), DbError> {
-    let now = Utc::now();
-    let current_failures: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(login_failures, 0) FROM dxtv_team_users WHERE id = ?",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?
-    .unwrap_or(0);
-    let next = current_failures + 1;
-    let locked_until = if next >= MAX_LOGIN_FAILURES {
-        Some((now + Duration::minutes(LOCKOUT_MINUTES)).to_rfc3339())
-    } else {
-        None
-    };
-    sqlx::query(
-        "UPDATE dxtv_team_users SET login_failures = ?, locked_until = ?, updated_at = ? \
-         WHERE id = ?",
-    )
-    .bind(next)
-    .bind(&locked_until)
-    .bind(now.to_rfc3339())
-    .bind(user_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn reset_team_login_failures(pool: &SqlitePool, user_id: &str) -> Result<(), DbError> {
-    sqlx::query(
-        "UPDATE dxtv_team_users SET login_failures = 0, locked_until = NULL, updated_at = ? \
-         WHERE id = ?",
-    )
-    .bind(now_rfc3339())
-    .bind(user_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn update_team_user_password(
-    pool: &SqlitePool,
-    user_id: &str,
-    new_password_hash: &str,
-) -> Result<bool, DbError> {
-    let res = sqlx::query(
-        "UPDATE dxtv_team_users SET password_hash = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(new_password_hash)
-    .bind(now_rfc3339())
-    .bind(user_id)
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected() > 0)
-}
+mod accounts;
+pub use accounts::*;
 
 // ---------- 团队 / 成员 / 邀请码 / 积分账本 ----------
 
@@ -548,7 +310,7 @@ pub async fn join_team_by_invite_hash(
     if invite.revoked_at.is_some() {
         return Ok(None);
     }
-    if !DateTime::parse_from_rfc3339(&invite.expires_at).is_ok_and(|exp| exp > Utc::now()) {
+    if accounts::auth_expired(&invite.expires_at) {
         return Ok(None);
     }
 
@@ -721,7 +483,7 @@ pub async fn append_team_credit(
 pub async fn list_all_team_users(pool: &SqlitePool) -> Result<Vec<TeamUserRow>, DbError> {
     let rows = sqlx::query_as::<_, TeamUserRow>(
         "SELECT id, login, COALESCE(display_name, '') AS display_name, password_hash, \
-         COALESCE(active, 1) AS active, COALESCE(login_failures, 0) AS login_failures, \
+         COALESCE(active, 0) AS active, COALESCE(login_failures, 0) AS login_failures, \
          CAST(locked_until AS TEXT) AS locked_until, \
          CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at \
          FROM dxtv_team_users ORDER BY created_at ASC",

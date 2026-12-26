@@ -7,6 +7,11 @@ on:
       - feat/beeftv-rs-vps
     paths:
       - "beeftv-rs/**"
+      - "backend/cmd/beeftv-schema-migrate/**"
+      - "backend/internal/database/**"
+      - "backend/internal/model/**"
+      - "backend/go.mod"
+      - "backend/go.sum"
       - "web/**"
       - "plugin-packages/**"
       - ".github/workflows/beeftv-rs-linux-bundle.yml"
@@ -34,6 +39,12 @@ jobs:
         with:
           workspaces: beeftv-rs
 
+      - name: Setup Go for the offline schema converter
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
       - name: Ensure FFmpeg for video workflow tests
         run: |
           if ! command -v ffmpeg || ! command -v ffprobe; then
@@ -48,8 +59,18 @@ jobs:
           cargo test --locked -p beeftv-api --test canvas_workflows_api workflow_video_trim_and_merge_preserve_audio_and_edge_order -- --ignored --exact
           cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Verify historical Go workspaces and the standalone converter
+        run: |
+          (
+            cd backend
+            go test -mod=readonly ./cmd/beeftv-schema-migrate ./internal/database
+            CGO_ENABLED=1 go build -mod=readonly -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/beeftv-schema-migrate" ./cmd/beeftv-schema-migrate
+          )
+          python3 beeftv-rs/crates/beeftv-db/tests/run_go_migration.py --cli "$RUNNER_TEMP/beeftv-schema-migrate"
+
       - name: Build Linux amd64 release bundle
         run: |
+          export BEEFTV_MIGRATION_TOOL="$RUNNER_TEMP/beeftv-schema-migrate"
           sed -i 's/\r$//' beeftv-rs/deploy/build-linux-bundle.sh
           bash beeftv-rs/deploy/build-linux-bundle.sh
           sha256sum beeftv-rs/beeftv-rs-linux-amd64.tar.gz > beeftv-rs/beeftv-rs-linux-amd64.tar.gz.sha256

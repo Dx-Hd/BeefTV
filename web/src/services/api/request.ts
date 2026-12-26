@@ -72,7 +72,7 @@ export function personalResourceUrl(url: string) {
     const account = personalAccountId();
     if (!account || typeof window === "undefined") return url;
     const target = new URL(url, window.location.href);
-    if (target.origin !== window.location.origin || !/^\/api\/resources\/[^/]+\/file$/u.test(target.pathname)) return url;
+    if (target.origin !== window.location.origin || !/^\/api\/(?:resources\/[^/]+\/file|skills\/[^/]+\/file\/raw)$/u.test(target.pathname)) return url;
     target.searchParams.set("account", account);
     return url.startsWith("/") ? `${target.pathname}${target.search}${target.hash}` : target.href;
 }

@@ -3,6 +3,7 @@
 //! 所有接口挂载在 `/api` 前缀下，响应统一遵循 `{ code, data, msg, reason, details }` 信封。
 
 pub mod access;
+mod account_credentials;
 mod assistant_access;
 mod routes_agent;
 mod routes_assistant;
@@ -16,8 +17,10 @@ mod routes_canvas_workflows;
 mod routes_chunked_upload;
 mod routes_connection;
 mod routes_domain;
+mod routes_skills;
 mod routes_folders;
 mod routes_plugins;
+pub mod routes_plugin_center;
 mod routes_pricing;
 mod routes_projects;
 mod routes_project_shots;
@@ -55,7 +58,7 @@ use beeftv_core::{ApiEnvelope, AppError};
 use beeftv_db::{
     models::{CanvasProjectRow, WorkspaceRow},
     repo,
-    Database, DbError, SchemaStatus,
+    Database, DbError, migration::MigrationReport,
 };
 use beeftv_media::storage::LocalResourceStore;
 use beeftv_providers::plugin_runtime::PluginRegistry;
@@ -130,7 +133,7 @@ struct HealthPayload {
 struct SystemStatusPayload {
     runtime: &'static str,
     workspace_id: String,
-    schema: SchemaStatus,
+    schema: MigrationReport,
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,7 +190,7 @@ async fn health() -> ApiResult<HealthPayload> {
 }
 
 async fn system_status(State(state): State<AppState>) -> ApiResult<SystemStatusPayload> {
-    let schema = state.db.schema_status().await?;
+    let schema = state.db.migration_report().await?;
     Ok(ok(SystemStatusPayload {
         runtime: "rust",
         workspace_id: state.workspace_id,
@@ -331,6 +334,31 @@ fn build_cors_layer() -> CorsLayer {
         .allow_credentials(true)
 }
 
+/// 启动任何恢复任务之前，先确定主工作区的插件归属和可执行协议。
+pub async fn load_plugin_registry(
+    db: &Database,
+    workspace_id: &str,
+    require_auth: bool,
+    directory: &std::path::Path,
+) -> Result<PluginRegistry, AppError> {
+    let registry = PluginRegistry::with_builtins();
+    let owner = if require_auth {
+        repo::first_team_user_id(db.pool()).await.map_err(AppError::internal)?
+    } else {
+        Some(workspace_id.to_owned())
+    };
+    if let Some(id) = owner {
+        registry.bind_primary_once(&id);
+    }
+    routes_plugin_center::bootstrap(db, &registry, directory).await?;
+    Ok(registry)
+}
+
+pub async fn build_application(state: AppState) -> Result<Router, AppError> {
+    routes_skills::seed(&state).await?;
+    Ok(build_router(state))
+}
+
 pub fn build_router(state: AppState) -> Router {
     let api_routes = Router::new()
         .route("/health", get(health))
@@ -361,7 +389,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes_providers::routes())
         .merge(routes_r2_storage::routes())
         .merge(routes_plugins::routes())
+        .merge(routes_plugin_center::routes())
         .merge(routes_domain::routes())
+        .merge(routes_skills::routes())
         .merge(routes_connection::routes())
         .merge(routes_pricing::routes())
         .merge(routes_agent::routes())

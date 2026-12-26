@@ -21,9 +21,10 @@ pub async fn append_replay_delta(
     content: String,
 ) -> Result<TaskTextDeltaRow, DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let owned: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND user_id=? AND status='text_replay')",
-    )
+    let allowed = crate::migration::NATIVE_TASK;
+    let owned: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND user_id=? AND status='text_replay' AND {allowed})",
+    ))
     .bind(id)
     .bind(user)
     .fetch_one(&mut *tx)
@@ -84,8 +85,9 @@ pub async fn complete_text_replay(
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let now = Utc::now();
     let result = serde_json::json!({"mode":"text","text":text}).to_string();
-    let update=sqlx::query("UPDATE tasks SET status='succeeded',stage='completed',progress=100,
-        text_draft='',result_json=?1,completed_at=?2,updated_at=?2 WHERE id=?3 AND user_id=?4 AND status='text_replay'")
+    let allowed = crate::migration::NATIVE_TASK;
+    let update=sqlx::query(&format!("UPDATE tasks SET status='succeeded',stage='completed',progress=100,
+        text_draft='',result_json=?1,completed_at=?2,updated_at=?2 WHERE id=?3 AND user_id=?4 AND status='text_replay' AND {allowed}"))
         .bind(result).bind(now.to_rfc3339()).bind(id).bind(user).execute(&mut *tx).await?;
     if update.rows_affected() != 1 {
         return Err(DbError::Conflict("该回放任务已结束或不可完成".into()));
@@ -253,9 +255,10 @@ pub async fn task_logs(pool: &SqlitePool, user: &str, id: &str) -> Result<Vec<Ta
 pub async fn claim_provider_cancellation(pool: &SqlitePool) -> Result<Option<TaskRow>, DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let now = Utc::now();
+    let allowed = crate::migration::NATIVE_TASK;
     let sql = format!(
         "{TASK_SELECT} WHERE status='cancelled' AND provider_cancel_status='requested'
-        AND provider_cancel_next_check_at<=? ORDER BY provider_cancel_next_check_at LIMIT 1"
+        AND {allowed} AND provider_cancel_next_check_at<=? ORDER BY provider_cancel_next_check_at LIMIT 1"
     );
     let Some(mut row) = sqlx::query_as::<_, TaskRow>(&sql)
         .bind(now.to_rfc3339())

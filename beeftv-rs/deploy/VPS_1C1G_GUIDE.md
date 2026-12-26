@@ -103,3 +103,26 @@ sudo chmod 600 /root/.beeftv-backup.pass
 # 0 3 * * * CANVAS_BACKUP_PASSPHRASE_FILE=/root/.beeftv-backup.pass /opt/beeftv/deploy/backup-sqlite.sh /opt/beeftv/data /opt/beeftv/backups
 ```
 请定期把 `/opt/beeftv/backups/*.enc` 同步到异地存储，并离线保管 `/root/.beeftv-backup.pass`（丢失 `.settings-key` 将无法解密渠道与 R2 密钥）。
+
+## 6. 从旧版 Go 工作区迁入
+
+GitHub Actions 的 Linux 发布包附带 `tools/beeftv-schema-migrate`。它只用于离线副本，不参与日常启动，Rust 原生库无需运行此工具。要在编译机自行构建，可在 `backend/` 执行 `CGO_ENABLED=1 go build -mod=readonly -trimpath -o beeftv-schema-migrate ./cmd/beeftv-schema-migrate`，手工打包时把 `BEEFTV_MIGRATION_TOOL` 设为对应 Linux 可执行文件的绝对路径。编译 Rust 时保留仓库中的 `backend/internal/skills/seed/skills.json`。
+
+1. 停止旧服务及写入程序，备份原程序和完整数据目录。保留 `.settings-key`、配置、个人工作区、资源、技能归档、插件文件及助手会话旁文件。另行保存对象存储中的实际内容。确认能够解密、恢复后，在新目录准备保留相对路径和权限的工作副本。
+2. 为每个工作区从一致的备份生成关闭状态的 SQLite 单文件。若仍有 `-wal`、`-shm` 或 `-journal`，先从包含它们的完整副本用 SQLite 备份命令生成新单文件，保留原日志。输出使用一个不存在的文件，目标目录须支持同卷硬链接。
+3. 以下示例假定 `cold/open_ai_canvas.db` 是已核对的冷备单库，`trial` 是准备好的工作目录，里面尚无同名数据库。
+
+```bash
+./tools/beeftv-schema-migrate --version
+./tools/beeftv-schema-migrate --inspect --source cold/open_ai_canvas.db
+./tools/beeftv-schema-migrate --source cold/open_ai_canvas.db --output trial/open_ai_canvas.db
+./tools/beeftv-schema-migrate --inspect --source trial/open_ai_canvas.db
+```
+
+只有识别为 Go 历史库或当前 Go 库的文件才可转换。工具以 Go 原生迁移流程生成副本，核对关键业务数据、引用、结构、台账与源文件摘要后发布新文件。检查输出中 `after.ready` 和 `after.current`，可在编译机从仓库根执行 `python3 beeftv-rs/crates/beeftv-db/tests/run_go_migration.py` 单独复核合成历史样本。
+
+从隔离的工作副本启动两次，核对管理员接口 `/api/system/status`、团队权限、项目、分镜、画布、资源及账务。核实 `schema.holds` 中的历史未完成项和原上游回执，避免重复生成或重复扣费。启用新服务前保留旧目录及启动配置。需要退回时先停止新服务，单独备份切换后的新增写入，再用旧版本与其配套的完整备份恢复。
+
+### 插件与技能联网
+
+技能的 GitHub 安装使用 `api.github.com` 和 `codeload.github.com`。只对勾选了自动更新的技能每 6 小时尝试一次同步。插件更新由管理员确认。可在服务端通过 `CANVAS_PLUGIN_NPM_REGISTRY`、`CANVAS_PLUGIN_CURATED_URL` 指定可信 HTTPS 插件源和精选目录。隔离验收使用的 `CANVAS_GITHUB_SKILL_TEST_SERVER` 仅允许 HTTP 回环地址，正常部署留空。托管服务不接受本机目录安装，不运行 npm 生命周期脚本或第三方 Node 供应商模块。

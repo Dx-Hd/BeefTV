@@ -25,7 +25,7 @@ pub fn manifest(files: &BTreeMap<String, Vec<u8>>) -> Result<(Vec<File>, String,
     let mut total = 0u64;
     let mut result = Vec::new();
     let mut names = HashSet::new();
-    if !files.contains_key("SKILL.md") {
+    if !files.contains_key("SKILL.md") || files.len() > package::MAX_FILES {
         return Err(invalid());
     }
     for (path, body) in files {
@@ -37,29 +37,8 @@ pub fn manifest(files: &BTreeMap<String, Vec<u8>>) -> Result<(Vec<File>, String,
         hash.update([0]);
         hash.update(body);
         hash.update([0]);
-        let kind = if path == "SKILL.md" {
-            "entry"
-        } else if package::script(path) {
-            "script"
-        } else {
-            "reference"
-        };
-        let mime = match path
-            .rsplit('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "md" => "text/markdown",
-            "js" | "mjs" | "cjs" => "text/javascript",
-            "json" => "application/json",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            _ if std::str::from_utf8(body).is_ok() => "text/plain",
-            _ => "application/octet-stream",
-        };
+        let kind = package::kind(path);
+        let mime = package::mime(path, body);
         result.push(File {
             path: path.clone(),
             kind: kind.into(),
@@ -129,7 +108,7 @@ pub async fn create(
         check_canvas(&mut tx, user, canvas).await?;
     }
     sqlx::query("INSERT INTO skills(id,owner_id,name,description,instruction,current_version_id,version_label,content_hash,file_count,total_bytes,
-        source_type,status,source,is_private,tag,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,0,1,'others',?,?)")
+        source_type,status,source,is_private,tag,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,1,1,'others',?,?)")
         .bind(&pin.skill_id).bind(user).bind(name).bind(description).bind(&entry).bind(&pin.version_id)
         .bind(&pin.version).bind(&pin.content_hash).bind(manifest.len() as i64).bind(total).bind(source).bind(&at).bind(&at)
         .execute(&mut *tx).await?;

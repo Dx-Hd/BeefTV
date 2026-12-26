@@ -84,18 +84,25 @@ fn changed() -> DbError {
     DbError::Conflict("授权状态或目标已变化，请重新读取".into())
 }
 
-async fn check_member(
+/// Unlinked Go members retain their own password. Once linked, only the active
+/// account can authorize a session or generation, even if the old hash remains.
+pub const ACTIVE_MEMBER_SQL: &str = "m.active=1 AND (
+    (COALESCE(m.user_id,'')='' AND length(m.password_hash)=60
+        AND substr(m.password_hash,1,4) IN ('$2a$','$2b$','$2y$'))
+    OR (m.user_id<>'' AND u.active=1))";
+
+pub(crate) async fn check_member(
     db: &mut SqliteConnection,
     team: &str,
     member: &str,
     admin: bool,
     write: bool,
 ) -> Result<(), DbError> {
-    let exists:bool=sqlx::query_scalar(
+    let exists:bool=sqlx::query_scalar(&format!(
         "SELECT EXISTS(SELECT 1 FROM dxtv_team_members m LEFT JOIN dxtv_team_users u ON u.id=m.user_id
-        WHERE m.id=? AND m.team_id=? AND m.active=1 AND (coalesce(m.user_id,'')='' OR u.active=1)
+        WHERE m.id=? AND m.team_id=? AND {ACTIVE_MEMBER_SQL}
         AND (m.role IN ('owner','admin') OR (?=0 AND m.role IN ('editor','member')) OR (?=0 AND m.role='viewer')))"
-    ).bind(member).bind(team).bind(admin).bind(admin||write).fetch_one(db).await?;
+    )).bind(member).bind(team).bind(admin).bind(admin||write).fetch_one(db).await?;
     if !exists {
         return Err(changed());
     }

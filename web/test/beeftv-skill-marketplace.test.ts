@@ -6,20 +6,19 @@ import { isOfficialBuiltinMarketSkill } from "../src/pages/skills/skill-market-i
 import { agentAssistantFailureText } from "../src/services/api/agent-assistant";
 import { isAssistantSettingsUnavailableError } from "../src/services/api/assistant-settings";
 import { ApiError } from "../src/services/api/request";
+import { buildWorkspaceNav } from "@/components/layout/workspace-nav-config";
+import { defaultFeatureAvailability } from "@/stores/use-user-store";
 
-async function source(path: string) {
-    return Bun.file(new URL(path, import.meta.url)).text();
-}
-
-test("implemented skill route is discoverable while reference experiments remain hidden", async () => {
-    const [router, sidebar] = await Promise.all([
-        source("../src/router.tsx"),
-        source("../src/components/layout/workspace-sidebar-nav.tsx"),
-    ]);
-    expect(router).toContain('{ path: "/skill", element: <Navigate to="/skills" replace /> }');
-    expect(router).toContain('{ path: "/skills", element: deferred(<SkillsPage />) }');
-    expect(router).not.toContain("SkillsReferencePage");
-    expect(sidebar).toContain('toolItem("skills", "/skills")');
+test("skill navigation is available independently of the plugin center", () => {
+    for (const personal of [true, false]) {
+        for (const pluginCenterEnabled of [true, false]) {
+            const { groups } = buildWorkspaceNav({ ...defaultFeatureAvailability, pluginCenterEnabled }, personal, "Test");
+            const items = groups.flatMap(group => group.items);
+            expect(items.filter(item => item.id === "skills").map(item => item.to)).toEqual(["/skills"]);
+            expect(items.some(item => item.to === "/skills/reference")).toBe(false);
+            expect(items.some(item => item.id === "plugins" && item.to === "/plugins")).toBe(pluginCenterEnabled);
+        }
+    }
     expect(isConfigSection("assistant")).toBe(false);
     expect(isConfigSection("channels")).toBe(true);
     expect(isConfigSection("storage")).toBe(true);

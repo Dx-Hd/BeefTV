@@ -209,3 +209,47 @@ async fn provider_saved_keys_never_move_to_a_different_endpoint() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn skill_inline_file_requires_the_owning_site_session_and_exact_account() {
+    let (app, owner) = account_app().await;
+    let id = bootstrap(&app, &owner).await["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status,body)=request(&app,Method::POST,"/api/skills",&owner,Some(json!({"skillName":"Demo","description":"sample","instruction":"one note","isPrivate":true}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let key = body["data"]["skill"]["skillId"].as_str().unwrap();
+    let other = register(&app, "other-user").await;
+    for (tail, token, expected) in [
+        (
+            "file/raw?path=SKILL.md".into(),
+            &owner,
+            StatusCode::CONFLICT,
+        ),
+        (
+            format!("file/raw?path=SKILL.md&account={id}"),
+            &owner,
+            StatusCode::OK,
+        ),
+        (
+            format!("file/raw?path=SKILL.md&account={id}&account=other"),
+            &owner,
+            StatusCode::CONFLICT,
+        ),
+        (
+            format!("file/raw?path=SKILL.md&account={id}"),
+            &other,
+            StatusCode::CONFLICT,
+        ),
+        (format!("files?account={id}"), &owner, StatusCode::CONFLICT),
+    ] {
+        let req = Request::builder()
+            .uri(format!("/api/skills/{key}/{tail}"))
+            .header("cookie", format!("dxtv_team_session={token}"))
+            .body(Body::empty())
+            .unwrap();
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), expected, "{tail}");
+    }
+}

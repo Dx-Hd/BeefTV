@@ -97,7 +97,11 @@ impl Account {
             }
         }
         if matches!(*req.method(), Method::GET | Method::HEAD)
-            && req.uri().path().starts_with("/resources/")
+            && (req.uri().path().starts_with("/resources/")
+                || matches!(
+                    req.uri().path().split('/').collect::<Vec<_>>().as_slice(),
+                    ["", "skills", id, "file", "raw"] if !id.is_empty()
+                ))
         {
             for (_, id) in
                 url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
@@ -109,11 +113,37 @@ impl Account {
                 bound = true;
             }
         }
-        if !team && !bound && !explicit {
+        if !team && !bound && !explicit && !same_origin_plugin_read(req) {
             return Err(AppError::conflict("当前页面未绑定账号，请刷新后重试"));
         }
         Ok(())
     }
+}
+
+// 原生 ES 模块、样式和随包市场的 fetch 不能由 http 拦截器补账号头。
+// 仅在站点会话已验证且浏览器声明同源时为这些只读资源放行。
+fn same_origin_plugin_read(req: &Request) -> bool {
+    if !matches!(*req.method(), Method::GET | Method::HEAD)
+        || !req
+            .headers()
+            .get("sec-fetch-site")
+            .is_some_and(|v| v == "same-origin")
+    {
+        return false;
+    }
+    match req.uri().path().split('/').collect::<Vec<_>>().as_slice() {
+        ["", "plugins", id, "files", file, ..] => !id.is_empty() && !file.is_empty(),
+        ["", "plugins", "market", "curated" | "search" | "readme"] => true,
+        _ => false,
+    }
+}
+
+fn personal_plugin_action(method: &Method, path: &str) -> bool {
+    matches!(
+        (method, path.split('/').collect::<Vec<_>>().as_slice()),
+        (&Method::PUT, ["", "plugins", _, "activation"])
+            | (&Method::POST, ["", "plugins", _, "load-error"])
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -188,8 +218,22 @@ struct Inner {
 pub(crate) struct WorkspaceGateway(Arc<Inner>);
 
 fn workspace_router(routes: Router<AppState>, s: AppState) -> Router {
-    crate::routes_assistant::resume(s.clone());
+    let sync = crate::routes_skills::SkillSync::new(&s);
+    let initial = sync.clone();
+    let background = s.clone();
+    crate::routes_skills::start_sync(&s);
+    tokio::spawn(async move {
+        // 无效技能包不能锁死管理员卸载入口。下一次访问技能相关接口时会再核对。
+        match initial.refresh().await {
+            Ok(()) => crate::routes_assistant::resume(background),
+            Err(err) => tracing::warn!(status = err.status, "插件技能未能同步，暂停助手自动恢复"),
+        }
+    });
     routes
+        .layer(axum::middleware::from_fn_with_state(
+            sync,
+            crate::routes_skills::refresh_plugins,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             s.clone(),
             crate::assistant_access::guard,
@@ -283,11 +327,12 @@ impl WorkspaceGateway {
             .id;
         let storage = LocalResourceStore::from_data_dir(&dir);
         let text_replay = TextReplayHub::new();
+        let plugin_registry = root.plugin_registry.for_user(id);
         let worker = root.worker.spawn_peer(
             db.clone(),
             text_replay.clone(),
             storage.clone(),
-            root.plugin_registry.clone(),
+            plugin_registry.clone(),
         );
         let agent = AgentRuntime::new(WorkspaceOps::new(
             db.clone(),
@@ -301,8 +346,10 @@ impl WorkspaceGateway {
             storage,
             worker,
             agent,
+            plugin_registry,
             ..root.clone()
         };
+        crate::routes_skills::seed(&state).await?;
         crate::workflow_executor::resume(state.clone());
         let app = workspace_router(self.0.routes.clone(), state);
         apps.insert(id.to_string(), app.clone());
@@ -338,6 +385,9 @@ impl WorkspaceGateway {
         // 中转请求的 Authorization 属于模型上游，不能代替本地账号。
         let account = Account::from_headers(&root.db, req.headers(), site_bearer(req)).await?;
         account.check_binding(req, team)?;
+        if account.owns_primary {
+            root.plugin_registry.bind_primary_once(&account.id);
+        }
         req.extensions_mut().insert(account.clone());
         if team {
             if at(path, "/team/account/point-admin") {
@@ -396,8 +446,16 @@ impl WorkspaceGateway {
         if path == "/points/estimate" {
             return Ok(self.0.primary.clone());
         }
-        if (at(path, "/plugins") && !matches!(*req.method(), Method::GET | Method::HEAD))
-            || at(path, "/system")
+        if at(path, "/plugins") {
+            if account.is_admin
+                || matches!(*req.method(), Method::GET | Method::HEAD)
+                || personal_plugin_action(req.method(), path)
+            {
+                return Ok(self.0.primary.clone());
+            }
+            return Err(AppError::forbidden("仅系统管理员可更改已安装的插件"));
+        }
+        if at(path, "/system")
             || at(path, "/diagnostics")
             || (path == "/assistant/host/restart" && !account.is_admin)
         {

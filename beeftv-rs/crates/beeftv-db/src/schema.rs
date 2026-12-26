@@ -467,6 +467,9 @@ const CORE_DDL: &[&str] = &[
 
 pub async fn ensure_core_tables(pool: &SqlitePool) -> Result<(), DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Recheck after acquiring the writer. A preflight result is not a write authorization.
+    let source = crate::migration::classify(&mut tx).await?;
+    source.require_supported()?;
     for ddl in CORE_DDL {
         sqlx::query(ddl).execute(&mut *tx).await?;
     }
@@ -481,6 +484,18 @@ pub async fn ensure_core_tables(pool: &SqlitePool) -> Result<(), DbError> {
             .execute(&mut *tx)
             .await?;
     }
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rs_assistant_turns')
+         AND NOT EXISTS(SELECT 1 FROM pragma_table_info('rs_assistant_turns') WHERE name='intent_revoked')",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        sqlx::query("ALTER TABLE rs_assistant_turns ADD COLUMN intent_revoked INTEGER NOT NULL DEFAULT 0")
+            .execute(&mut *tx)
+            .await?;
+    }
+    crate::migration::register(&mut tx, &source).await?;
     tx.commit().await?;
     crate::repo_team_admin::ensure_schema(pool).await?;
     crate::repo_team_ledger::ensure_schema(pool).await?;
@@ -499,5 +514,6 @@ pub async fn ensure_core_tables(pool: &SqlitePool) -> Result<(), DbError> {
     crate::repo_skill_context::ensure_schema(pool).await?;
     crate::repo_operations::ensure_schema(pool).await?;
     crate::repo_turns::ensure_schema(pool).await?;
+    crate::repo_plugins::ensure_schema(pool).await?;
     Ok(())
 }

@@ -3,7 +3,7 @@ import { WorkspacePage } from "@/components/layout/workspace-page";
 import { App, Button, Modal, Select, Typography } from "antd";
 import { Switch } from "@/components/ui/base/switch";
 import { Cable, PlugZap, RefreshCw, Settings2, SlidersHorizontal, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { EmptyState } from "@/components/ui/product/empty-state";
 import { AppModal } from "@/components/ui/product/app-modal";
@@ -28,6 +28,7 @@ import {
     type BackendPlugin,
     type PluginUpdateCheck,
 } from "@/services/api/plugins";
+import { personalAccountId } from "@/services/api/request";
 import { setPluginActivation, syncPluginsFromBackend } from "@/services/plugin-sync";
 import { usePluginStore } from "@/stores/use-plugin-store";
 import { useUserStore } from "@/stores/use-user-store";
@@ -36,7 +37,7 @@ import { workspaceCapabilities } from "@/services/workspace-mode";
 
 import { PLUGIN_PERMISSION_LABELS, PLUGIN_ORIGIN_LABELS, pluginOrigin } from "./plugin-documentation";
 import { PluginDetailsModal } from "./plugin-documentation-modals";
-import { isLocalFolderSource, PluginInstallConfirmModal, pluginUpdateRequest } from "./plugin-install-confirm-modal";
+import { findUpdateTarget, isLocalPlugin, PluginInstallConfirmModal, pluginUpdateRequest } from "./plugin-install-confirm-modal";
 import { PluginFieldsConfigForm } from "./plugin-fields-config-form";
 import { PluginUpdateButton } from "./plugin-update-button";
 import "./plugins.css";
@@ -67,6 +68,7 @@ export default function PluginsPage() {
     const user = useUserStore((state) => state.user);
     const features = useUserStore((state) => state.features);
     const localRuntime = isLocalRuntimeMode() || workspaceCapabilities().local;
+    const canManagePackages = user?.role === "admin" || (localRuntime && !personalAccountId());
     const visibleProtocolSectionMeta = interfaceSectionMeta;
     const installations = usePluginStore((state) => state.installations);
     const ensurePlugin = usePluginStore((state) => state.ensurePlugin);
@@ -97,17 +99,32 @@ export default function PluginsPage() {
         syncActiveClientPlugins();
     }, [builtinPlugins, ensurePlugin]);
 
+    const requestInstall = useCallback((request: PluginInstallConfirmRequest) => {
+        if (!canManagePackages) {
+            message.error("请联系系统管理员安装或更新插件");
+            return;
+        }
+        if (request.isUpdate) {
+            const current = findUpdateTarget(backendPlugins, { ...request, updateTarget: undefined });
+            if (!current) {
+                message.error("找不到唯一的已安装插件，请刷新后重试");
+                return;
+            }
+            setInstallPendingRequest({ ...pluginUpdateRequest(current, updateCheck), registry: request.registry });
+        } else {
+            setInstallPendingRequest(request);
+        }
+        setInstallModalOpen(true);
+    }, [backendPlugins, canManagePackages, message, updateCheck]);
+
     useEffect(() => {
         const handleRequest = (event: Event) => {
-            const custom = event as CustomEvent<PluginInstallConfirmRequest>;
-            if (custom.detail) {
-                setInstallPendingRequest(custom.detail);
-                setInstallModalOpen(true);
-            }
+            const { detail } = event as CustomEvent<PluginInstallConfirmRequest>;
+            if (detail) requestInstall(detail);
         };
         window.addEventListener(PLUGIN_INSTALL_REQUEST_EVENT, handleRequest);
         return () => window.removeEventListener(PLUGIN_INSTALL_REQUEST_EVENT, handleRequest);
-    }, []);
+    }, [requestInstall]);
 
     const reloadBackendPlugins = async () => {
         setBackendPluginsLoading(true);
@@ -225,11 +242,6 @@ export default function PluginsPage() {
             await setPluginActivation(plugin.manifest.id, enabled, remote?.management.activationScope);
             message.success(`${plugin.manifest.name}${enabled ? "已启用" : "已停用"}`);
         } catch (error) {
-            if (localRuntime) {
-                setEnabled(plugin.manifest.id, enabled);
-                message.success(`${plugin.manifest.name}${enabled ? "已启用" : "已停用"}`);
-                return;
-            }
             message.error(error instanceof Error ? error.message : "更新插件状态失败");
         }
     };
@@ -250,13 +262,13 @@ export default function PluginsPage() {
         }
     };
 
-    const updateInstalledPlugin = async (pluginId: string) => {
-        setUpdatingPluginId(pluginId);
+    const updateInstalledPlugin = async (plugin: BackendPlugin, registry?: string) => {
+        setUpdatingPluginId(plugin.manifest.id);
         try {
-            const updated = await updatePluginPackage(pluginId);
+            const updated = await updatePluginPackage(plugin.manifest.id, registry, plugin.sha256);
             deactivateClientPlugin(updated.manifest.id);
             message.success(
-                isLocalFolderSource(updated.packageSpec)
+                isLocalPlugin(updated)
                     ? `已从文件夹重新加载插件「${updated.manifest.name}」`
                     : `插件「${updated.manifest.name}」已更新到 v${updated.manifest.version}`,
             );
@@ -272,8 +284,8 @@ export default function PluginsPage() {
 
     // 文件夹里是用户自己的代码，「重新加载」不用确认；其他来源换的是别人发布的新代码。
     const handleUpdatePlugin = (plugin: BackendPlugin) => {
-        if (isLocalFolderSource(plugin.packageSpec)) {
-            void updateInstalledPlugin(plugin.manifest.id);
+        if (isLocalPlugin(plugin)) {
+            void updateInstalledPlugin(plugin);
             return;
         }
         setInstallPendingRequest(pluginUpdateRequest(plugin, updateCheck));
@@ -281,13 +293,13 @@ export default function PluginsPage() {
     };
 
     const handleUpdateConfirm = async (request: PluginInstallConfirmRequest) => {
-        const target = backendPlugins.find((plugin) => plugin.packageSpec === request.source);
+        const target = findUpdateTarget(backendPlugins, request);
         if (!target) {
-            message.error("这个插件已经不在了，刷新后再试");
+            message.error("待更新的插件已变更，请刷新后重新确认");
             return;
         }
         setInstalling(true);
-        const updated = await updateInstalledPlugin(target.manifest.id);
+        const updated = await updateInstalledPlugin(target, request.registry);
         setInstalling(false);
         if (updated) {
             setInstallModalOpen(false);
@@ -329,7 +341,7 @@ export default function PluginsPage() {
                         ]}
                         search={activeCustomSection ? undefined : { value: search, onChange: setSearch, placeholder: "搜索插件名称、描述或作者" }}
                         actions={<button type="button" className="assets-header-compact-button" aria-label="刷新插件" title="刷新插件" disabled={backendPluginsLoading} onClick={() => void reloadBackendPlugins()}><RefreshCw className={backendPluginsLoading ? "size-4 animate-spin" : "size-4"} /></button>}
-                        primaryAction={<button type="button" className="collection-header-create" onClick={() => { setInstallPendingRequest(null); setInstallModalOpen(true); }}>安装</button>}
+                        primaryAction={canManagePackages && <button type="button" className="collection-header-create" onClick={() => { setInstallPendingRequest(null); setInstallModalOpen(true); }}>安装</button>}
                         trailing={activeCustomSection ? null : <div className="plugins-header-filters">
                             <Select value={statusFilter} options={[{ value: "all", label: "全部状态" }, { value: "enabled", label: "已启用" }, { value: "disabled", label: "已停用" }]} onChange={setStatusFilter} aria-label="按状态筛选" />
                             <Select value={originFilter} options={[{ value: "all", label: "全部来源" }, ...Object.entries(PLUGIN_ORIGIN_LABELS).map(([value, label]) => ({ value, label }))]} onChange={setOriginFilter} aria-label="按来源筛选" />
@@ -348,10 +360,7 @@ export default function PluginsPage() {
                                     installedPlugins={registeredPlugins}
                                     pluginStates={pluginStates}
                                     reloadPlugins={reloadBackendPlugins}
-                                    requestInstallPlugin={(req) => {
-                                        setInstallPendingRequest(req);
-                                        setInstallModalOpen(true);
-                                    }}
+                                    requestInstallPlugin={requestInstall}
                                 />
                             </section>
                         ) : filteredPlugins.length ? (
@@ -379,8 +388,8 @@ export default function PluginsPage() {
                                                         const state = pluginStates[plugin.manifest.id];
                                                         const sourceLabel = PLUGIN_ORIGIN_LABELS[pluginOrigin(plugin)];
                                                         const canConfigure = canConfigurePlugin(plugin);
-                                                        const canToggle = localRuntime || user?.role === "admin" ? true : Boolean(state?.canToggle);
-                                                        const canUninstall = Boolean(remote && remote.source !== "bundled" && remote.source !== "system" && remote.source !== "official");
+                                                        const canToggle = canManagePackages || Boolean(state?.canToggle);
+                                                        const canUninstall = canManagePackages && Boolean(remote && remote.source !== "bundled" && remote.source !== "system" && remote.source !== "official");
                                                         return (
                                                             <PluginCard
                                                                 key={plugin.manifest.id}
@@ -403,10 +412,11 @@ export default function PluginsPage() {
                                                                         title={!canToggle ? state?.blockedReason : undefined}
                                                                         onChange={(checked) => void togglePlugin(plugin, checked)}
                                                                     />
-                                                                    {remote?.source === "package" && remote.packageSpec ? (
+                                                                    {canManagePackages && remote?.source === "package" && (remote.updateSource || remote.packageSpec) ? (
                                                                         <PluginUpdateButton
                                                                             pluginId={plugin.manifest.id}
                                                                             packageSpec={remote.packageSpec}
+                                                                            local={isLocalPlugin(remote)}
                                                                             check={updateCheck}
                                                                             loading={updatingPluginId === plugin.manifest.id}
                                                                             onUpdate={() => handleUpdatePlugin(remote)}

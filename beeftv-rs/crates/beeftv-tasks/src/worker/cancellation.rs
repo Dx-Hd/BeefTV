@@ -35,10 +35,10 @@ async fn observe(db: &Database, registry: &PluginRegistry, task: &TaskRow) -> Ob
     let Ok(client) = provider.client(&client) else {
         return Observation::Unavailable;
     };
-    let Ok(req) = media_request(registry, task, &kind, provider, input) else {
+    let Ok((req, pinned)) = media_request(db, registry, task, &kind, provider, input).await else {
         return Observation::Unavailable;
     };
-    match reconcile_cancellation(&client, registry, &req, task.provider_cancel_attempts == 1).await
+    match reconcile_cancellation(&client, &pinned, &req, task.provider_cancel_attempts == 1).await
     {
         Ok(ProviderCancellation::Confirmed) => Observation::Confirmed,
         Ok(ProviderCancellation::Completed) => Observation::Completed,

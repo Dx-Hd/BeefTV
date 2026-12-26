@@ -29,10 +29,11 @@ function notifyLifecycle(pluginId?: string): void {
 }
 
 type BackendPluginEntry = { manifest: PluginManifest | PluginManifestV2; enabled: boolean };
+type StoredInstallation = PluginInstallation & { fromBackend?: boolean };
 
 type PluginStore = {
     hydrated: boolean;
-    installations: PluginInstallation[];
+    installations: StoredInstallation[];
     runtimeStatuses: Record<string, string>;
     pluginStates: Record<string, PluginState>;
     ensurePlugin: (manifest: PluginManifest | PluginManifestV2) => void;
@@ -89,18 +90,28 @@ export const usePluginStore = create<PluginStore>()(
             // 整张表一次写完。每次写入都会把所有清单存一遍，逐个插件写会让页面卡住好几秒。
             syncBackendPlugins: (plugins, states) => {
                 set((state) => {
-                    const installations = new Map(state.installations.map((item) => [item.manifest.id, item]));
+                    const incoming = new Set(plugins.map(({ manifest }) => manifest.id));
+                    const runtimeStatuses = { ...state.runtimeStatuses };
+                    const installations = new Map<string, StoredInstallation>();
+                    for (const item of state.installations) {
+                        const id = item.manifest.id;
+                        if ((item.fromBackend || item.manifest.revision) && !incoming.has(id) && !getRegisteredPlugin(id)) {
+                            delete runtimeStatuses[id];
+                            continue;
+                        }
+                        installations.set(id, item);
+                    }
                     const timestamp = now();
                     for (const { manifest, enabled } of plugins) {
                         const current = installations.get(manifest.id);
                         installations.set(
                             manifest.id,
                             current
-                                ? { ...current, manifest: sameManifestRevision(current.manifest, manifest) ? current.manifest : manifest, enabled, updatedAt: timestamp, lastError: undefined }
-                                : { manifest, enabled, config: {}, installedAt: timestamp, updatedAt: timestamp },
+                                ? { ...current, fromBackend: true, manifest: sameManifestRevision(current.manifest, manifest) ? current.manifest : manifest, enabled, updatedAt: timestamp, lastError: undefined }
+                                : { manifest, fromBackend: true, enabled, config: {}, installedAt: timestamp, updatedAt: timestamp },
                         );
                     }
-                    return { hydrated: true, pluginStates: states, installations: [...installations.values()] };
+                    return { hydrated: true, pluginStates: states, runtimeStatuses, installations: [...installations.values()] };
                 });
                 notifyLifecycle();
             },

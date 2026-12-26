@@ -12,7 +12,22 @@ export function isLocalFolderSource(source: string | undefined): boolean {
 
 // Requests come from plugins too, so nothing in them can waive the risk confirmation.
 export function installSourceLabel(request: PluginInstallConfirmRequest): string {
+    if (request.updateTarget?.remote || /^(github:|https?:\/\/)/i.test(request.source)) return "远程包";
     return isLocalFolderSource(request.source) ? "本地目录" : "npm 包";
+}
+
+export function isLocalPlugin(plugin: BackendPlugin): boolean {
+    return plugin.updateSource === "local" || isLocalFolderSource(plugin.packageSpec);
+}
+
+export function findUpdateTarget(plugins: BackendPlugin[], request: PluginInstallConfirmRequest) {
+    const target = request.updateTarget;
+    if (target) return plugins.find(plugin => plugin.manifest.id === target.id && plugin.sha256 === target.revision);
+    // 市场插件只传包名，已安装的 npm 包可能还带有原先固定的版本号。
+    const matches = plugins.filter(plugin => plugin.source === "package" &&
+        (plugin.packageSpec === request.source || plugin.manifest.id === request.source
+            || plugin.packageSpec?.startsWith(request.source + "@")));
+    return matches.length === 1 ? matches[0] : undefined;
 }
 
 /** 更新换的是另一份代码，和安装一样要确认。 */
@@ -25,6 +40,7 @@ export function pluginUpdateRequest(plugin: BackendPlugin, check?: PluginUpdateC
         author: plugin.manifest.author,
         description: plugin.manifest.description,
         isUpdate: true,
+        updateTarget: { id: plugin.manifest.id, revision: plugin.sha256, remote: plugin.updateSource === "remote" },
     };
 }
 

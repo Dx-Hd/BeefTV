@@ -12,6 +12,7 @@ export type BackendPlugin = {
     status: "enabled" | "disabled" | "invalid" | string;
     error?: string;
     packageSpec?: string;
+    updateSource?: "local" | "registry" | "remote";
     management: PluginManagement;
 };
 
@@ -60,8 +61,8 @@ export async function installPluginPackage(payload: { source: string; registry?:
     return result.plugin;
 }
 
-export async function updatePluginPackage(id: string, registry?: string) {
-    const result = await http.post<{ plugin: BackendPlugin }>(`/plugins/${encodeURIComponent(id)}/update`, { registry }, { timeout: PACKAGE_INSTALL_TIMEOUT_MS });
+export async function updatePluginPackage(id: string, registry?: string, expectedRevision?: string) {
+    const result = await http.post<{ plugin: BackendPlugin }>(`/plugins/${encodeURIComponent(id)}/update`, { registry, expectedRevision }, { timeout: PACKAGE_INSTALL_TIMEOUT_MS });
     return result.plugin;
 }
 
@@ -73,8 +74,8 @@ export async function fetchPluginUpdates(signal?: AbortSignal) {
     return http.get<PluginUpdateCheck>("/plugins/updates", { signal, timeout: 15_000 });
 }
 
-export async function reportPluginLoadError(id: string, error: string) {
-    return http.post<{ status?: string }>(`/plugins/${encodeURIComponent(id)}/load-error`, { error });
+export async function reportPluginLoadError(id: string, error: string, revision?: string) {
+    return http.post<{ plugin: BackendPlugin }>(`/plugins/${encodeURIComponent(id)}/load-error`, { error, revision });
 }
 
 export async function setUserPluginEnabled(id: string, enabled: boolean) {

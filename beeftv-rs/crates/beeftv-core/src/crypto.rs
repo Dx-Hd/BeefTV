@@ -98,6 +98,9 @@ fn key_path(data_dir: &Path) -> PathBuf {
 }
 
 fn read_key(path: &Path) -> Result<[u8; KEY_LEN], CryptoError> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(CryptoError::NotRegularFile);
+    }
     let file = File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {

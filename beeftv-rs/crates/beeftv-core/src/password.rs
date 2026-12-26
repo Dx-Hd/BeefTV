@@ -1,6 +1,6 @@
-//! 密码慢哈希与摘要工具：PBKDF2-HMAC-SHA256 + 常量时间比较 + SHA-256 十六进制摘要。
+//! 新密码使用 PBKDF2-HMAC-SHA256，迁入的 Go 凭据由 bcrypt 库验证。
 
-use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use rand::RngCore;
 use ring::pbkdf2;
 use sha2::{Digest, Sha256};
@@ -34,6 +34,17 @@ pub fn hash_password(password: &str) -> Result<String, &'static str> {
 }
 
 pub fn verify_password(stored_hash: &str, candidate: &str) -> bool {
+    // Go 拒绝超过 72 字节的密码，不能截断后当作相同凭据。
+    if stored_hash.starts_with("$2") {
+        return stored_hash.len() == 60
+            && matches!(stored_hash.get(..4), Some("$2a$" | "$2b$" | "$2y$"))
+            && stored_hash
+                .get(4..6)
+                .and_then(|c| c.parse::<u8>().ok())
+                .is_some_and(|c| (4..=14).contains(&c))
+            && (1..=72).contains(&candidate.len())
+            && bcrypt::verify(candidate, stored_hash).unwrap_or(false);
+    }
     let parts: Vec<&str> = stored_hash.split('$').collect();
     if parts.len() != 4 || parts[0] != PREFIX {
         return false;
@@ -81,6 +92,18 @@ mod tests {
         assert!(verify_password(&hashed, "strong-secret-!@#"));
         assert!(!verify_password(&hashed, "wrong-password"));
         assert!(!verify_password("plain-text", "plain-text"));
+    }
+
+    #[test]
+    fn imports_go_accounts_and_checks_password_byte_length() {
+        let candidate = "中".repeat(24);
+        let salt = bcrypt::hash(&candidate, 4)
+            .unwrap()
+            .replacen("$2b$", "$2a$", 1);
+        assert!(verify_password(&salt, &candidate));
+        assert!(!verify_password(&salt, &(candidate + "x")));
+        assert!(!verify_password(&salt, "other"));
+        assert!(!verify_password("$2a$10$invalid", "other"));
     }
 
     #[test]

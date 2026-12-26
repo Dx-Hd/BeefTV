@@ -1,4 +1,4 @@
-import { ApiError, http, apiBaseURL, compactApiParams, serializeApiParams, type ApiParams } from "@/services/api/request";
+import { ApiError, http, apiBaseURL, personalResourceUrl, compactApiParams, serializeApiParams, type ApiParams } from "@/services/api/request";
 import { getActiveUserScope } from "@/lib/user-scope";
 import type { MarketRelease } from "./skill-market";
 
@@ -219,7 +219,7 @@ export function syncSkill(id: string) {
 
 export function skillFileRawURL(id: string, path: string) {
     const base = String(apiBaseURL).replace(/\/$/, "");
-    return `${base}/skills/${encodeURIComponent(id)}/file/raw?path=${encodeURIComponent(path)}`;
+    return personalResourceUrl(`${base}/skills/${encodeURIComponent(id)}/file/raw?path=${encodeURIComponent(path)}`);
 }
 
 export function updateSkill(id: string, input: SkillMutationInput) {

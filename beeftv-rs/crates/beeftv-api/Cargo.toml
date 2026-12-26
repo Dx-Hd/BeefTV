@@ -15,12 +15,15 @@ beeftv-ops.workspace = true
 beeftv-providers.workspace = true
 beeftv-tasks.workspace = true
 chrono.workspace = true
+flate2 = "1"
+tar = "0.4"
 futures.workspace = true
 hex.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng = "0.10"
 sha2.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 tokio.workspace = true

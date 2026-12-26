@@ -1,10 +1,10 @@
 //! 协议插件注册表、统一沙箱/声明式引擎调试与任务结果绑定路由。
 
-use crate::{ok, ApiResult, AppState};
+use crate::{ApiResult, AppState, ok};
 use axum::{
+    Json, Router,
     extract::{Path, State},
     routing::{get, post},
-    Json, Router,
 };
 use beeftv_core::AppError;
 use beeftv_db::{
@@ -47,14 +47,23 @@ fn default_fn_name() -> String {
 
 async fn list_protocol_plugins(
     State(state): State<AppState>,
+    account: Option<axum::Extension<crate::access::Account>>,
 ) -> ApiResult<Vec<ProtocolPluginManifest>> {
-    Ok(ok(state.plugin_registry.list_manifests()))
+    let registry = crate::routes_plugin_center::protocol_registry(&state, account, false).await?;
+    Ok(ok(registry.list_manifests()))
 }
 
 async fn test_protocol_plugin(
     State(state): State<AppState>,
+    account: Option<axum::Extension<crate::access::Account>>,
     Json(req): Json<TestProtocolPluginRequest>,
 ) -> ApiResult<Value> {
+    let registry = crate::routes_plugin_center::protocol_registry(&state, account, true).await?;
+    if !req.plugin_id.trim().is_empty()
+        && let Some(reason) = registry.blocked_reason(&req.plugin_id)
+    {
+        return Err(AppError::forbidden(reason).into());
+    }
     if !matches!(
         req.function.as_str(),
         "buildSubmitRequest" | "parseSubmitResponse" | "buildPollRequest" | "parsePollResponse"
@@ -66,8 +75,7 @@ async fn test_protocol_plugin(
         JsProtocolSandbox::call_function(&req.script, &req.function, &req.input, 1500)
             .map_err(|e| AppError::bad_request(e.to_string()))?
     } else {
-        let plugin = state
-            .plugin_registry
+        let plugin = registry
             .get(req.plugin_id.trim())
             .ok_or_else(|| AppError::not_found("指定的协议插件不存在"))?;
         plugin

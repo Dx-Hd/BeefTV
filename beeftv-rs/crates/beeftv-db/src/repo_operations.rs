@@ -138,9 +138,21 @@ async fn lookup(db: &mut SqliteConnection, op: &Operation) -> Result<Option<Valu
     )
     .bind(&op.user)
     .bind(&op.id)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?
     else {
+        let paid = matches!(op.op.as_str(), "canvas.generation.submit" | "canvas.generation.regenerate");
+        if paid && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM agent_op_records
+              WHERE user_id=?1 AND (op_id=?2 OR op_id='generation-order:go-'||?2))",
+        )
+        .bind(&op.user)
+        .bind(&op.id)
+        .fetch_one(db)
+        .await?
+        {
+            return Err(DbError::Conflict("此操作标识已有旧版生成回执，已阻止重复提交".into()));
+        }
         return Ok(None);
     };
     for (key, expected) in [

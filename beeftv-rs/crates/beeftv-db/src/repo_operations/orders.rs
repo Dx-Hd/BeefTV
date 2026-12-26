@@ -131,7 +131,31 @@ pub async fn list_orders(
 ) -> Result<Value, DbError> {
     let page = page.clamp(1, 1000000);
     let size = if size <= 0 { 50 } else { size.min(100) };
-    let filter = "FROM operation_generation_orders WHERE user_id=?1 AND (?2='' OR canvas_id=?2) AND (?3='' OR status=?3)";
+    // A historical Go authorization cannot authorize a Rust submission. Keep
+    // only the user-visible summary in list results, outside the approval store.
+    let filter = "FROM (
+        SELECT id,canvas_id,status,order_json,created_at FROM operation_generation_orders WHERE user_id=?1
+        UNION ALL
+        SELECT substr(a.op_id,18),a.payload_hash,
+            CASE WHEN a.status='order:submitted' THEN 'submitted' ELSE 'rejected' END,
+            json_object('proposalId',substr(a.op_id,18),'orderId',substr(a.op_id,18),
+                'canvasId',a.payload_hash,'legacy',json('true'),'readOnly',json('true'),
+                'legacyStatus',substr(a.status,7),
+                'status',CASE WHEN a.status='order:submitted' THEN 'submitted' ELSE 'rejected' END,
+                'callerKind',coalesce(a.caller_kind,'external'),
+                'kind',json_extract(a.result_json,'$.kind'),'model',json_extract(a.result_json,'$.model'),
+                'modelKey',json_extract(a.result_json,'$.modelKey'),
+                'nodeIds',(SELECT json_group_array(i.value) FROM json_each(a.result_json,'$.nodeIds') i WHERE i.type='text'),
+                'taskIds',(SELECT json_group_array(t.id) FROM json_each(a.result_json,'$.taskIds') i
+                     JOIN tasks t ON t.id=i.value AND t.user_id=a.user_id WHERE i.type='text'),
+                'createdAt',a.created_at,'updatedAt',a.updated_at),
+            a.created_at
+        FROM agent_op_records a WHERE a.user_id=?1 AND a.op='canvas.generation.order'
+        AND substr(a.op_id,1,17)='generation-order:' AND length(a.op_id)>17
+        AND a.status IN ('order:submitted','order:pending','order:approved')
+        AND CASE WHEN json_valid(a.result_json) THEN json_extract(a.result_json,'$.canvasId')=a.payload_hash ELSE 0 END
+        AND NOT EXISTS(SELECT 1 FROM operation_generation_orders n WHERE n.user_id=a.user_id AND n.id=substr(a.op_id,18))
+    ) WHERE (?2='' OR canvas_id=?2) AND (?3='' OR status=?3)";
     let mut tx = pool.begin().await?;
     let total = sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) {filter}"))
         .bind(user)

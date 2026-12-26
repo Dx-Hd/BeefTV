@@ -20,6 +20,12 @@ Wails / local dev
   -> external model APIs
 ```
 
+### Rust 托管服务的迁入和扩展
+
+- `beeftv-rs/crates/beeftv-db/src/migration` 与 `migration.rs` 在写入前检查库来源和历史版本，建表时登记独立台账及未完成历史任务。离线工具入口为 `backend/cmd/beeftv-schema-migrate`，复用 Go 原生迁移。操作步骤见 `beeftv-rs/deploy/VPS_1C1G_GUIDE.md`。
+- `beeftv-core/src/model_config/source.rs` 读取 Go 模型配置并核对来源。`beeftv-api/src/account_credentials.rs` 和 `beeftv-db/src/repo_member_sessions.rs` 区分网站账号与历史团队登录。
+- `beeftv-api/src/routes_skills`、`beeftv-db/src/repo_skills` 处理文件、技能版本和工作区持有状态。`beeftv-api/src/routes_plugin_center` 管理插件归档和前端资源，`beeftv-providers/src/plugin_runtime/catalog.rs` 管理执行侧协议及各账号可见的插件技能。
+
 ## 主要目录
 
 | 边界 | 位置 | 职责 |

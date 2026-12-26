@@ -351,7 +351,8 @@ pub async fn cancel_task(
 ) -> Result<Option<TaskRow>, DbError> {
     let now = now_rfc3339();
     // 在同一条写入中检查最新的受理号，避免读取和取消之间恰好收到上游回执。
-    sqlx::query(
+    let allowed = crate::migration::NATIVE_TASK;
+    sqlx::query(&format!(
         "UPDATE tasks SET status='cancelled', stage='cancelled', completed_at=?1, updated_at=?1,
           provider_cancel_attempts=0, provider_cancelled_at=NULL,
           provider_cancel_requested_at=CASE WHEN status='running' OR COALESCE(provider_request_id,'')<>'' THEN ?1 END,
@@ -364,8 +365,8 @@ pub async fn cancel_task(
             WHEN COALESCE(error_code,'') IN ('BINDING_PENDING','DELIVERY_PENDING') THEN '上游已有产物，已停止本地交付'
             WHEN COALESCE(provider_request_id,'')='' AND status='running' AND stage NOT IN ('running','queued')
               THEN '没有上游任务号，无法确认上游取消' ELSE '' END
-         WHERE id=?2 AND user_id=?3 AND status IN ('queued','running','text_replay','held')",
-    )
+         WHERE id=?2 AND user_id=?3 AND status IN ('queued','running','text_replay','held') AND {allowed}",
+    ))
     .bind(now)
     .bind(id)
     .bind(user_id)
@@ -379,21 +380,22 @@ pub async fn cancel_task(
 pub async fn requeue_interrupted_tasks(pool: &SqlitePool) -> Result<u64, DbError> {
     let now = now_rfc3339();
     let mut tx = pool.begin().await?;
-    let res = sqlx::query(
+    let allowed = crate::migration::NATIVE_TASK;
+    let res = sqlx::query(&format!(
         "UPDATE tasks SET status = 'queued', stage = 'retry_delivery', updated_at = ? \
-         WHERE status = 'running' AND ((type IN ('timeline_render','timeline_transcription') AND provider='local') OR \
+         WHERE status = 'running' AND {allowed} AND ((type IN ('timeline_render','timeline_transcription') AND provider='local') OR \
             TRIM(COALESCE(provider_request_id, '')) <> '' OR \
             (error_code IN ('DELIVERY_PENDING','BINDING_PENDING') AND COALESCE(result_json,'') <> ''))",
-    )
+    ))
     .bind(&now)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
+    sqlx::query(&format!(
         "UPDATE tasks SET status = 'failed', stage = 'submission_unknown', \
          error = '服务重启时未取得提交回执，请核对上游记录，未自动重新生成', \
          error_code = 'SUBMISSION_UNKNOWN', completed_at = ?, updated_at = ? \
-         WHERE status = 'running'",
-    )
+         WHERE status = 'running' AND {allowed}",
+    ))
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -404,7 +406,8 @@ pub async fn requeue_interrupted_tasks(pool: &SqlitePool) -> Result<u64, DbError
 
 /// 原子认领队列中最早的一条 `queued` 任务并流转为 `running`。
 pub async fn claim_next_queued_task(pool: &SqlitePool) -> Result<Option<TaskRow>, DbError> {
-    let sql = format!("{TASK_SELECT} WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1");
+    let allowed = crate::migration::NATIVE_TASK;
+    let sql = format!("{TASK_SELECT} WHERE status = 'queued' AND {allowed} ORDER BY created_at ASC LIMIT 1");
     let Some(mut task) = sqlx::query_as::<_, TaskRow>(&sql)
         .fetch_optional(pool)
         .await?
@@ -413,11 +416,11 @@ pub async fn claim_next_queued_task(pool: &SqlitePool) -> Result<Option<TaskRow>
     };
 
     let now = now_rfc3339();
-    let res = sqlx::query(
+    let res = sqlx::query(&format!(
         "UPDATE tasks SET status = 'running', stage = 'running', attempts = attempts + 1, \
          started_at = COALESCE(started_at, ?), updated_at = ? \
-         WHERE id = ? AND status = 'queued'",
-    )
+         WHERE id = ? AND status = 'queued' AND {allowed}",
+    ))
     .bind(&now)
     .bind(&now)
     .bind(&task.id)

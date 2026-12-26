@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { buildWorkspaceNav } from "@/components/layout/workspace-nav-config";
+import { defaultFeatureAvailability } from "@/stores/use-user-store";
 
 const appProviders = readFileSync(new URL("../src/components/layout/app-providers.tsx", import.meta.url), "utf8");
 const hydrator = readFileSync(new URL("../src/components/workspace/workspace-bootstrap-hydrator.tsx", import.meta.url), "utf8");
 const workspaceApi = readFileSync(new URL("../src/services/api/workspace.ts", import.meta.url), "utf8");
 const router = readFileSync(new URL("../src/router.tsx", import.meta.url), "utf8");
 const userSession = readFileSync(new URL("../src/lib/user-session.ts", import.meta.url), "utf8");
-const sidebarNav = readFileSync(new URL("../src/components/layout/workspace-sidebar-nav.tsx", import.meta.url), "utf8");
 const imageStorage = readFileSync(new URL("../src/services/image-storage.ts", import.meta.url), "utf8");
 const fileStorage = readFileSync(new URL("../src/services/file-storage.ts", import.meta.url), "utf8");
 const homeDashboard = readFileSync(new URL("../src/pages/home/home-dashboard.tsx", import.meta.url), "utf8");
@@ -41,8 +42,9 @@ test("local workspace bootstrap is the product startup contract", () => {
     expect(userSession).not.toContain("installRemoteUserDataAutoSync");
     expect(userSession).not.toContain("syncRemoteUserData");
     expect(userSession).not.toContain("getModelCatalogForSession");
-    expect(sidebarNav).toContain("footer: []");
-    expect(sidebarNav).not.toContain('title: "退出登录"');
+    const { groups, footer } = buildWorkspaceNav(defaultFeatureAvailability, true, "Test");
+    expect(footer).toEqual([]);
+    expect(groups.flatMap(group => group.items.map(item => item.title))).not.toContain("退出登录");
     expect(imageStorage).toContain("const localRuntime = isLocalRuntimeMode();");
     expect(imageStorage).toContain("The desktop Go resource service is local storage");
     expect(imageStorage).not.toContain("if (!localOnly) try");

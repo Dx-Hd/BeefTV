@@ -11,6 +11,15 @@ func TestTeamPointLedgerMigrationLinksOnlyProvenHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	// This database contains the columns present in v58, before the ledger links existed.
 	statements := []string{
 		"CREATE TABLE dxtv_team_point_events(id TEXT PRIMARY KEY, team_id TEXT, operation_id TEXT, kind TEXT, note TEXT, created_at DATETIME)",

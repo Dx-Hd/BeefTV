@@ -252,9 +252,10 @@ pub async fn finish_workflow_run(
     state_json: &str,
 ) -> Result<bool, DbError> {
     let now = now_rfc3339();
-    let res = sqlx::query(
-        "UPDATE canvas_workflow_runs SET status = ?, state_json = ?, updated_at = ? WHERE id = ?",
-    )
+    let allowed = crate::migration::NATIVE_WORKFLOW;
+    let res = sqlx::query(&format!(
+        "UPDATE canvas_workflow_runs SET status = ?, state_json = ?, updated_at = ? WHERE id = ? AND {allowed}",
+    ))
     .bind(status)
     .bind(state_json)
     .bind(&now)
@@ -625,10 +626,11 @@ async fn transition_in(
     state_json: String,
 ) -> Result<bool, DbError> {
     let now = now_rfc3339();
-    let changed = sqlx::query(
+    let allowed = crate::migration::NATIVE_WORKFLOW;
+    let changed = sqlx::query(&format!(
         "UPDATE canvas_workflow_runs SET status = ?, state_json = ?, updated_at = ? \
-         WHERE id = ? AND user_id = ? AND status = ? AND updated_at = ? AND state_json = ?",
-    )
+         WHERE id = ? AND user_id = ? AND status = ? AND updated_at = ? AND state_json = ? AND {allowed}",
+    ))
     .bind(status)
     .bind(&state_json)
     .bind(&now)
@@ -656,10 +658,11 @@ pub async fn update_workflow_run_state(
     state_json: &str,
 ) -> Result<Option<CanvasWorkflowRunRow>, DbError> {
     let now = now_rfc3339();
-    let res = sqlx::query(
+    let allowed = crate::migration::NATIVE_WORKFLOW;
+    let res = sqlx::query(&format!(
         "UPDATE canvas_workflow_runs SET status = ?, state_json = ?, updated_at = ? \
-         WHERE id = ? AND user_id = ?",
-    )
+         WHERE id = ? AND user_id = ? AND {allowed}",
+    ))
     .bind(status)
     .bind(state_json)
     .bind(&now)

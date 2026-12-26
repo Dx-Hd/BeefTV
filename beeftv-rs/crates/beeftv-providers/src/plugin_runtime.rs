@@ -9,11 +9,13 @@ use crate::plugin_v2::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+
+mod catalog;
+pub use catalog::{PluginCatalog, PluginRegistry, PluginSkillPackage};
 
 const MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STACK_BYTES: usize = 1024 * 1024;
@@ -336,7 +338,7 @@ impl JsProtocolSandbox {
         })?;
 
         serde_json::from_str(&raw_output)
-            .map_err(|e| PluginRuntimeError::InvalidOutput(format!("{e}: {raw_output}")))
+            .map_err(|_| PluginRuntimeError::InvalidOutput("协议脚本返回了无效 JSON".into()))
     }
 
     #[cfg(not(feature = "js-sandbox"))]
@@ -350,11 +352,6 @@ impl JsProtocolSandbox {
     }
 }
 
-#[derive(Clone)]
-pub struct PluginRegistry {
-    plugins: Arc<RwLock<HashMap<String, ProtocolPlugin>>>,
-}
-
 impl Default for PluginRegistry {
     fn default() -> Self {
         Self::with_builtins()
@@ -363,9 +360,7 @@ impl Default for PluginRegistry {
 
 impl PluginRegistry {
     pub fn with_builtins() -> Self {
-        let registry = Self {
-            plugins: Arc::new(RwLock::new(HashMap::new())),
-        };
+        let registry = Self::empty();
         registry.register(ProtocolPlugin {
             manifest: ProtocolPluginManifest {
                 id: "openai-images".to_string(),
@@ -393,57 +388,58 @@ impl PluginRegistry {
         registry
     }
 
-    pub fn register(&self, plugin: ProtocolPlugin) {
-        if let Ok(mut guard) = self.plugins.write() {
-            guard.insert(plugin.manifest.id.clone(), plugin);
-        }
-    }
-
-    pub fn get(&self, id: &str) -> Option<ProtocolPlugin> {
-        self.plugins
-            .read()
-            .ok()
-            .and_then(|guard| guard.get(id).cloned())
-    }
-
-    pub fn list_manifests(&self) -> Vec<ProtocolPluginManifest> {
-        let mut items: Vec<ProtocolPluginManifest> = self
-            .plugins
-            .read()
-            .map(|guard| guard.values().map(|p| p.manifest.clone()).collect())
-            .unwrap_or_default();
-        items.sort_by(|a, b| a.id.cmp(&b.id));
-        items
-    }
-
-    pub fn list_plugins(&self) -> Vec<ProtocolPlugin> {
-        let mut items: Vec<ProtocolPlugin> = self
-            .plugins
-            .read()
-            .map(|guard| guard.values().cloned().collect())
-            .unwrap_or_default();
-        items.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
-        items
-    }
-
     pub fn load_from_dir(&self, dir: impl AsRef<Path>) -> usize {
+        if self.bundled_dir().is_some() {
+            // 启动后只能由插件中心校验并替换整份快照。
+            return 0;
+        }
         let Ok(entries) = std::fs::read_dir(dir.as_ref()) else {
             return 0;
         };
         let mut loaded = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            if !path.is_dir() || path.is_symlink() {
                 continue;
             }
             let manifest_path = path.join("manifest.json");
+            if manifest_path.is_symlink()
+                || !manifest_path
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= 512 << 10)
+            {
+                continue;
+            }
             let Ok(manifest_raw) = std::fs::read_to_string(&manifest_path) else {
                 continue;
             };
 
-            if let Ok(mut manifest) = serde_json::from_str::<ProtocolPluginManifest>(&manifest_raw) {
+            let Ok(raw) = serde_json::from_str::<Value>(&manifest_raw) else {
+                continue;
+            };
+            if raw["enabled"] == false {
+                continue;
+            }
+            if raw["apiVersion"].is_null()
+                && let Ok(mut manifest) =
+                    serde_json::from_str::<ProtocolPluginManifest>(&manifest_raw)
+            {
                 let script_path = path.join(&manifest.entry);
-                if let Ok(script) = std::fs::read_to_string(&script_path) {
+                if manifest.entry.ends_with(".js")
+                    && !manifest.entry.contains([':', '\\'])
+                    && !Path::new(&manifest.entry).is_absolute()
+                    && !Path::new(&manifest.entry)
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                    && !script_path.is_symlink()
+                    && script_path
+                        .metadata()
+                        .is_ok_and(|meta| meta.is_file() && meta.len() <= 2 << 20)
+                    && let (Ok(target), Ok(root)) =
+                        (script_path.canonicalize(), path.canonicalize())
+                    && target.starts_with(root)
+                    && let Ok(script) = std::fs::read_to_string(target)
+                {
                     manifest.builtin = false;
                     self.register(ProtocolPlugin {
                         manifest,
@@ -456,8 +452,11 @@ impl PluginRegistry {
             }
 
             if let Ok(providers) = parse_v2_manifest_providers(&manifest_raw) {
-                let parsed_raw = serde_json::from_str::<Value>(&manifest_raw).ok();
+                let parsed_raw = Some(raw);
                 for (name, version, spec) in providers {
+                    if spec.create.is_none() {
+                        continue;
+                    }
                     let kind = spec.primary_kind();
                     let id = spec.id.clone();
                     self.register(ProtocolPlugin {

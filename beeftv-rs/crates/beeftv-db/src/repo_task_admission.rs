@@ -100,10 +100,11 @@ pub async fn admit_task(
         return Ok(existing);
     }
     if let Some(parent) = retry_parent {
-        let unchanged: bool = sqlx::query_scalar(
+        let allowed = crate::migration::NATIVE_TASK;
+        let unchanged: bool = sqlx::query_scalar(&format!(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND user_id=? AND updated_at=? \
-              AND status=? AND COALESCE(input_json, '{}')=? AND COALESCE(error_code,'')=?)",
-        )
+              AND status=? AND COALESCE(input_json, '{{}}')=? AND COALESCE(error_code,'')=? AND {allowed})",
+        ))
         .bind(&parent.id)
         .bind(user_id)
         .bind(&parent.updated_at)
@@ -276,12 +277,13 @@ pub(crate) async fn requeue_in(
         ));
     };
     let now = now_rfc3339();
-    let updated = sqlx::query(
+    let allowed = crate::migration::NATIVE_TASK;
+    let updated = sqlx::query(&format!(
         "UPDATE tasks SET status = 'queued', stage = ?, error = '', error_code = ?, progress = 0, \
          started_at = NULL, completed_at = NULL, updated_at = ? WHERE id = ? AND user_id = ? \
          AND status = ? AND updated_at = ? AND COALESCE(error_code,'') = ? \
-         AND COALESCE(provider_request_id,'') = ? AND COALESCE(result_json,'') = ?",
-    )
+         AND COALESCE(provider_request_id,'') = ? AND COALESCE(result_json,'') = ? AND {allowed}",
+    ))
     .bind(stage)
     .bind(code)
     .bind(&now)

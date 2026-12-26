@@ -3,6 +3,7 @@ import { getRegisteredPlugin, listRegisteredPlugins } from "@/lib/plugins/plugin
 import type { BeefTVPluginHost, PluginManifest, PluginManifestV2 } from "@/lib/plugins/plugin-types";
 import { disposePluginContributions } from "@/lib/plugins/slot-registry";
 import { reportPluginLoadError } from "@/services/api/plugins";
+import { useUserStore } from "@/stores/use-user-store";
 import {
     isPluginEffectivelyEnabled,
     onPluginStoreLifecycleChange,
@@ -21,7 +22,8 @@ export type ClientPluginModule = {
 };
 
 const activeCleanups = new Map<string, () => void>();
-const activatingPromises = new Map<string, Promise<boolean>>();
+type Loading = { entry?: string; cancelled: boolean; promise: Promise<boolean> };
+const loading = new Map<string, Loading>();
 /** 每个已激活插件加载的入口地址；从文件夹重新安装后地址变了，就要换成新代码。 */
 const loadedEntries = new Map<string, string>();
 const failedEntries = new Map<string, string>();
@@ -75,66 +77,91 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, pluginId: string
     });
 }
 
+type ActivationOptions = {
+    manifest?: PluginManifest | PluginManifestV2;
+    timeoutMs?: number;
+    reportBackendError?: boolean;
+    isCurrent?: () => boolean;
+};
+
+function errorMessage(error: unknown): string {
+    // 模块导入错误经常附带完整 URL。错误既会存浏览器，也可能上报宿主。
+    const raw = error instanceof Error ? error.message : String(error);
+    const user = useUserStore.getState().user;
+    const identified = user && [user.id, user.username, user.email, user.displayName, user.identityUsername]
+        .some((name) => name && raw.toLowerCase().includes(name.toLowerCase()));
+    if (identified || /[\\/@]|(?:api[-_ ]?key|authorization|bearer|cookie|password|secret|token|username|sk-|密钥|密码|用户名)|[A-Za-z0-9_-]{32}/i.test(raw)) {
+        return "插件加载失败，已隐藏敏感信息";
+    }
+    return raw.trim().slice(0, 500) || "插件加载失败";
+}
+
+async function recordFailure(pluginId: string, err: unknown, options: ActivationOptions): Promise<false> {
+    if (options.isCurrent?.() === false) {
+        disposePluginContributions(pluginId);
+        return false;
+    }
+    const message = errorMessage(err);
+    disposePluginContributions(pluginId);
+    activeCleanups.delete(pluginId);
+    const state = usePluginStore.getState();
+    state.setError(pluginId, message);
+    const runtime = state.pluginStates[pluginId];
+    if (runtime?.effectiveEnabled) {
+        state.setPluginStates({ ...state.pluginStates, [pluginId]: { ...runtime, effectiveEnabled: false } });
+    }
+    state.setRuntimeStatuses({ ...state.runtimeStatuses, [pluginId]: "invalid" });
+    if (options.reportBackendError !== false) {
+        const revision = options.manifest?.revision;
+        try {
+            await reportPluginLoadError(pluginId, message, revision);
+        } catch {
+            const installation = usePluginStore.getState().installations.find((item) => item.manifest.id === pluginId);
+            if (installation?.lastError === message && installation.manifest.revision === revision) {
+                state.setError(pluginId, message + "（未能上报加载错误）");
+            }
+        }
+    }
+    return false;
+}
+
 export async function activateClientPluginModule(
     pluginId: string,
     mod: ClientPluginModule,
-    options?: {
-        manifest?: PluginManifest | PluginManifestV2;
-        timeoutMs?: number;
-        reportBackendError?: boolean;
-    },
+    options: ActivationOptions = {},
 ): Promise<boolean> {
-    if (activeCleanups.has(pluginId)) {
-        deactivateClientPlugin(pluginId);
-    }
-
-    const timeoutMs = options?.timeoutMs ?? CLIENT_ENTRY_TIMEOUT_MS;
-    const host = createBeefTVPluginHost(pluginId, options?.manifest);
-    const activator = resolveModuleActivator(mod);
-    const deactivator = resolveModuleDeactivator(mod);
-
-    if (!activator) {
-        return false;
-    }
-
+    if (options.isCurrent?.() === false) return false;
+    if (activeCleanups.has(pluginId)) deactivateClientPlugin(pluginId);
     try {
+        const host = createBeefTVPluginHost(pluginId, options.manifest);
+        const activator = resolveModuleActivator(mod);
+        if (!activator) throw new Error("插件缺少 activate 或默认入口");
+        const deactivator = resolveModuleDeactivator(mod);
         const maybeDisposer = await withTimeout(
-            Promise.resolve().then(() => activator(host)),
-            timeoutMs,
+            Promise.resolve().then(() => options.isCurrent?.() === false ? undefined : activator(host)),
+            options.timeoutMs ?? CLIENT_ENTRY_TIMEOUT_MS,
             pluginId,
         );
 
-        activeCleanups.set(pluginId, () => {
+        const cleanup = () => {
             try {
-                if (typeof maybeDisposer === "function") {
-                    maybeDisposer();
-                } else if (deactivator) {
-                    void deactivator();
-                }
-            } catch (err) {
-                console.warn(`[plugin-client-loader] Error during cleanup of "${pluginId}":`, err);
+                if (typeof maybeDisposer === "function") maybeDisposer();
+                else if (deactivator) void deactivator();
+            } catch {
+                console.warn("插件清理失败");
             } finally {
                 disposePluginContributions(pluginId);
             }
-        });
+        };
+        if (options.isCurrent?.() === false) {
+            cleanup();
+            return false;
+        }
+        activeCleanups.set(pluginId, cleanup);
         usePluginStore.getState().setError(pluginId, undefined);
         return true;
     } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        disposePluginContributions(pluginId);
-        activeCleanups.delete(pluginId);
-        usePluginStore.getState().setError(pluginId, message);
-        const state = usePluginStore.getState();
-        state.setRuntimeStatuses({
-            ...state.runtimeStatuses,
-            [pluginId]: "invalid",
-        });
-        if (options?.reportBackendError !== false) {
-            void reportPluginLoadError(pluginId, message).catch(() => {
-                // ignore network error in offline/test environments
-            });
-        }
-        return false;
+        return recordFailure(pluginId, err, options);
     }
 }
 
@@ -143,72 +170,63 @@ export async function loadAndActivateClientPlugin(
     options?: {
         manifest?: PluginManifest | PluginManifestV2;
         timeoutMs?: number;
+        importModule?: (url: string) => Promise<ClientPluginModule>;
     },
 ): Promise<boolean> {
     if (activeCleanups.has(pluginId)) return true;
-    const existingPromise = activatingPromises.get(pluginId);
-    if (existingPromise) return existingPromise;
+    const registered = getRegisteredPlugin(pluginId);
+    const manifest = options?.manifest ?? registered?.manifest;
+    const entry = clientEntryFor(pluginId, manifest);
+    const existing = loading.get(pluginId);
+    if (existing && !existing.cancelled && existing.entry === entry) return existing.promise;
+    if (existing) existing.cancelled = true;
+    const current: Loading = { entry, cancelled: false, promise: Promise.resolve(false) };
+    const isCurrent = () => !current.cancelled;
+    const timeoutMs = options?.timeoutMs ?? CLIENT_ENTRY_TIMEOUT_MS;
 
-    const run = (async () => {
-        const registered = getRegisteredPlugin(pluginId);
-        const manifest = options?.manifest ?? registered?.manifest;
-
+    // 插槽按插件 ID 隔离。等旧激活完成清理再装新版本，防止旧清理误删新插槽。
+    const run = async () => {
+        if (existing) await existing.promise;
+        if (!isCurrent()) return false;
         if (registered?.setup) {
-            return activateClientPluginModule(
-                pluginId,
-                { activate: registered.setup },
-                { manifest, timeoutMs: options?.timeoutMs, reportBackendError: false },
-            );
-        }
-
-        const clientEntry = clientEntryFor(pluginId, manifest);
-        if (!clientEntry || failedEntries.get(pluginId) === clientEntry) {
-            return false;
-        }
-
-        try {
-            const timeoutMs = options?.timeoutMs ?? CLIENT_ENTRY_TIMEOUT_MS;
-            const mod = await withTimeout(
-                import(/* @vite-ignore */ clientEntry) as Promise<ClientPluginModule>,
-                timeoutMs,
-                pluginId,
-            );
-            const activated = await activateClientPluginModule(pluginId, mod, {
-                manifest,
-                timeoutMs,
-                reportBackendError: true,
+            return activateClientPluginModule(pluginId, { activate: registered.setup }, {
+                manifest, timeoutMs, isCurrent, reportBackendError: false,
             });
+        }
+        if (!entry || failedEntries.get(pluginId) === entry) return false;
+        try {
+            const imported = options?.importModule
+                ? options.importModule(entry)
+                : import(/* @vite-ignore */ entry) as Promise<ClientPluginModule>;
+            const mod = await withTimeout(imported, timeoutMs, pluginId);
+            if (!isCurrent()) return false;
+            const activated = await activateClientPluginModule(pluginId, mod, { manifest, timeoutMs, isCurrent });
+            if (!isCurrent()) return false;
             if (activated) {
-                loadedEntries.set(pluginId, clientEntry);
+                loadedEntries.set(pluginId, entry);
                 failedEntries.delete(pluginId);
             } else {
-                failedEntries.set(pluginId, clientEntry);
+                failedEntries.set(pluginId, entry);
             }
             return activated;
         } catch (err) {
-            failedEntries.set(pluginId, clientEntry);
-            const message = err instanceof Error ? err.message : String(err);
-            disposePluginContributions(pluginId);
-            usePluginStore.getState().setError(pluginId, message);
-            const state = usePluginStore.getState();
-            state.setRuntimeStatuses({
-                ...state.runtimeStatuses,
-                [pluginId]: "invalid",
-            });
-            void reportPluginLoadError(pluginId, message).catch(() => {});
-            return false;
+            if (!isCurrent()) return false;
+            failedEntries.set(pluginId, entry);
+            return recordFailure(pluginId, err, { manifest, isCurrent });
         }
-    })();
-
-    activatingPromises.set(pluginId, run);
+    };
+    current.promise = Promise.resolve().then(run);
+    loading.set(pluginId, current);
     try {
-        return await run;
+        return await current.promise;
     } finally {
-        activatingPromises.delete(pluginId);
+        if (loading.get(pluginId) === current) loading.delete(pluginId);
     }
 }
 
 export function deactivateClientPlugin(pluginId: string): void {
+    const pending = loading.get(pluginId);
+    if (pending) pending.cancelled = true;
     const cleanup = activeCleanups.get(pluginId);
     activeCleanups.delete(pluginId);
     loadedEntries.delete(pluginId);
@@ -222,7 +240,7 @@ export function deactivateClientPlugin(pluginId: string): void {
 
 export function deactivateAllClientPlugins(): void {
     failedEntries.clear();
-    for (const pluginId of Array.from(activeCleanups.keys())) {
+    for (const pluginId of new Set([...activeCleanups.keys(), ...loading.keys()])) {
         deactivateClientPlugin(pluginId);
     }
 }
@@ -239,8 +257,18 @@ export function activateRegisteredSetupSync(pluginId: string): boolean {
     try {
         const result = registered.setup(host);
         if (result && typeof (result as Promise<unknown>).then === "function") {
+            const pending = () => disposePluginContributions(pluginId);
+            activeCleanups.set(pluginId, pending);
             void (result as Promise<(() => void) | void>).then(
                 (disposer) => {
+                    if (activeCleanups.get(pluginId) !== pending) {
+                        try {
+                            if (typeof disposer === "function") disposer();
+                        } finally {
+                            if (!activeCleanups.has(pluginId)) pending();
+                        }
+                        return;
+                    }
                     activeCleanups.set(pluginId, () => {
                         try {
                             if (typeof disposer === "function") disposer();
@@ -250,22 +278,22 @@ export function activateRegisteredSetupSync(pluginId: string): boolean {
                     });
                 },
                 (err) => {
-                    const message = err instanceof Error ? err.message : String(err);
+                    if (activeCleanups.get(pluginId) !== pending) {
+                        if (!activeCleanups.has(pluginId)) pending();
+                        return;
+                    }
                     disposePluginContributions(pluginId);
                     activeCleanups.delete(pluginId);
-                    usePluginStore.getState().setError(pluginId, message);
+                    usePluginStore.getState().setError(pluginId, errorMessage(err));
                 },
             );
-            activeCleanups.set(pluginId, () => {
-                disposePluginContributions(pluginId);
-            });
             return true;
         }
         activeCleanups.set(pluginId, () => {
             try {
                 if (typeof result === "function") result();
-            } catch (err) {
-                console.warn(`[plugin-client-loader] Error during cleanup of "${pluginId}":`, err);
+            } catch {
+                console.warn("插件清理失败");
             } finally {
                 disposePluginContributions(pluginId);
             }
@@ -273,10 +301,9 @@ export function activateRegisteredSetupSync(pluginId: string): boolean {
         usePluginStore.getState().setError(pluginId, undefined);
         return true;
     } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
         disposePluginContributions(pluginId);
         activeCleanups.delete(pluginId);
-        usePluginStore.getState().setError(pluginId, message);
+        usePluginStore.getState().setError(pluginId, errorMessage(err));
         return false;
     }
 }
@@ -302,6 +329,8 @@ export function syncActiveClientPlugins(changedPluginId?: string): void {
     const allIds = new Set<string>([
         ...registeredById.keys(),
         ...installationsById.keys(),
+        ...activeCleanups.keys(),
+        ...loading.keys(),
     ]);
 
     for (const pluginId of allIds) {
@@ -309,7 +338,11 @@ export function syncActiveClientPlugins(changedPluginId?: string): void {
         const inst = installationsById.get(pluginId);
         const manifest = plugin?.manifest ?? inst?.manifest;
         const localEnabled = inst ? inst.enabled : false;
-        const effective = isPluginEffectivelyEnabled(pluginId, localEnabled);
+        const effective = Boolean(inst || plugin) && isPluginEffectivelyEnabled(pluginId, localEnabled);
+        const pending = loading.get(pluginId);
+        if (pending && (!effective || pending.entry !== clientEntryFor(pluginId, manifest))) {
+            pending.cancelled = true;
+        }
 
         if (effective) {
             const loadedEntry = loadedEntries.get(pluginId);

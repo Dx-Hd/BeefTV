@@ -11,14 +11,13 @@ use anyhow::Result;
 use axum::response::Html;
 use beeftv_agent::AgentRuntime;
 use beeftv_api::{
-    build_router,
+    build_application,
     security::{RateLimiter, SecurityConfig},
     AppState,
 };
 use beeftv_db::{repo, Database, DbConfig};
 use beeftv_media::storage::LocalResourceStore;
 use beeftv_ops::WorkspaceOps;
-use beeftv_providers::plugin_runtime::PluginRegistry;
 use beeftv_tasks::{text_replay::TextReplayHub, worker::spawn_task_worker};
 use clap::Parser;
 use serde_json::json;
@@ -70,11 +69,13 @@ async fn main() -> Result<()> {
     let cli = DesktopCli::parse();
     let db = Database::open(&DbConfig::from_data_dir(&cli.data_dir)).await?;
     db.ensure_core_tables().await?;
+    beeftv_core::model_config::load(db.data_dir())?;
     let workspace = repo::ensure_default_workspace(db.pool()).await?;
 
-    let plugin_registry = PluginRegistry::with_builtins();
-    let external_plugins = plugin_registry.load_from_dir(cli.data_dir.join("plugins"))
-        + plugin_registry.load_from_dir("../plugin-packages");
+    let plugin_registry = beeftv_api::load_plugin_registry(
+        &db, &workspace.id, false, std::path::Path::new("../plugin-packages"),
+    ).await?;
+    let external_plugins = plugin_registry.list_manifests().iter().filter(|p| !p.builtin).count();
 
     let text_replay = TextReplayHub::new();
     let storage = LocalResourceStore::from_data_dir(&cli.data_dir);
@@ -91,7 +92,7 @@ async fn main() -> Result<()> {
     agent.desktop = true;
 
     let workspace_id = workspace.id.clone();
-    let api_router = build_router(AppState {
+    let api_router = build_application(AppState {
         db,
         workspace_id: workspace_id.clone(),
         text_replay,
@@ -101,7 +102,7 @@ async fn main() -> Result<()> {
         agent,
         security: SecurityConfig::default(),
         rate_limiter: RateLimiter::new(),
-    });
+    }).await?;
 
     let index_html = cli.web_dir.join("index.html");
     let (app, ui_mode) = if index_html.is_file() {
