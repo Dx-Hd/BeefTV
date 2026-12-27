@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 
 import { projectPreviewMedia, projectPreviewMediaCandidates } from "@/components/canvas/canvas-project-card";
 import * as workspaceProject from "@/lib/canvas/canvas-workspace-project";
+import { mergeCanvasDirectory } from "@/services/workspace-canvas-directory";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 const node = (id: string, type: CanvasNodeType, metadata: CanvasNodeData["metadata"] = {}): CanvasNodeData => ({
@@ -45,9 +46,13 @@ describe("project library covers", () => {
     });
 
     test("home recents use the same complete project preview as the library", () => {
-        const home = readFileSync(new URL("../src/pages/home/index.tsx", import.meta.url), "utf8");
-        const dashboard = readFileSync(new URL("../src/pages/home/home-dashboard.tsx", import.meta.url), "utf8");
-        expect(home).toContain("previewNodesForWorkspaceProject(localProjects, project.id)");
-        expect(dashboard).toContain("<ProjectPreview project={{ id: project.id, nodes: project.previewNodes }}");
+        const image = node("cover", CanvasNodeType.Image, { storageKey: "resource:cover" });
+        const root = { id: "root", title: "主页", createdAt: "2026", updatedAt: "2026", nodeCount: 0, previewNodes: [] };
+        const child = { ...root, id: "child", workspaceProjectId: root.id, nodeCount: 1, previewNodes: [image] };
+        const cached = new Map([[root.id, root], [child.id, child]]);
+        const home = mergeCanvasDirectory([], cached, { recent: true }, true);
+        const library = mergeCanvasDirectory([], cached, { folderId: "root" }, true);
+        expect(home).toEqual(library);
+        expect(projectPreviewMedia(home[0].previewNodes)?.storageKey).toBe("resource:cover");
     });
 });

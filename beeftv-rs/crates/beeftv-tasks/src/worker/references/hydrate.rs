@@ -56,7 +56,7 @@ async fn materialize(
     config: Option<&ReferenceStorageConfig>,
     row: &ResourceRow,
     transport: MediaTransport,
-) -> Result<String> {
+) -> Result<(String, Option<r2::ReferenceLease>)> {
     let mime = mime(row)?;
     let remote = if row.provider == "s3" {
         Some(
@@ -78,23 +78,31 @@ async fn materialize(
     if transport != MediaTransport::Inline
         && let Some(link) = remote.as_ref()
     {
-        return Ok(link.clone());
+        return Ok((link.clone(), None));
     }
     if transport == MediaTransport::Url {
-        return r2::upload_reference(
+        let (url, lease) = r2::prepare_reference(
             http,
             config.ok_or_else(storage_error)?,
             store,
-            &row.object_key,
-            mime,
-            row.size,
-            &row.id,
+            r2::ReferenceSource {
+                owner: &row.user_id,
+                resource_id: &row.id,
+                object_key: &row.object_key,
+                content_type: mime,
+                size: row.size,
+                etag: &row.etag,
+            },
         )
         .await
-        .map_err(|_| storage_error());
+        .map_err(|_| storage_error())?;
+        return Ok((url, Some(lease)));
     }
     let raw = bytes(store, row, remote.as_deref(), http).await?;
-    Ok(format!("data:{mime};base64,{}", STANDARD.encode(&raw)))
+    Ok((
+        format!("data:{mime};base64,{}", STANDARD.encode(&raw)),
+        None,
+    ))
 }
 
 fn assign(media: &mut Value, url: String, row: Option<&ResourceRow>, pos: Position) -> Result<()> {
@@ -140,7 +148,8 @@ impl Plan {
         input: &mut Value,
         store: &LocalResourceStore,
         http: &SafeHttpClient,
-    ) -> Result<()> {
+    ) -> Result<Vec<r2::ReferenceLease>> {
+        let mut leases = Vec::new();
         for slot in &self.slots {
             let pos = slot.pos;
             if slot.ark_auto
@@ -152,13 +161,17 @@ impl Plan {
             }
             let url = match &slot.row {
                 Some(row) => {
-                    materialize(store, http, self.storage.as_ref(), row, slot.transport).await?
+                    let (url, lease) =
+                        materialize(store, http, self.storage.as_ref(), row, slot.transport)
+                            .await?;
+                    leases.extend(lease);
+                    url
                 }
                 None => supplied(pos.get(input)).to_owned(),
             };
             assign(pos.take(input), url, slot.row.as_ref(), pos)?;
         }
-        Ok(())
+        Ok(leases)
     }
 
     pub(in crate::worker) async fn finish(
@@ -179,7 +192,7 @@ impl Plan {
             if field(pos.get(input), "storageKey").is_empty() {
                 continue;
             }
-            let url = materialize(
+            let (url, _) = materialize(
                 store,
                 http,
                 self.storage.as_ref(),

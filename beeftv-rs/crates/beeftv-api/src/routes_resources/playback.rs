@@ -1,5 +1,5 @@
 //! 原片在 resources 中，浏览器播放副本仅允许写到 playback/<资源 ID>.mp4。
-//! 对象发布、缓存清理和删除共享短锁；FFmpeg 在锁外执行，全进程最多一个实例。
+//! 对象发布、缓存清理和删除共享短锁。FFmpeg 在锁外执行，使用全进程共享转码名额。
 use super::{
     ApiError, ApiResult, AppError, AppState, Path, ResourceRow, State, Value, json, ok, repo,
 };
@@ -10,15 +10,11 @@ use std::{
     path::PathBuf,
     sync::{LazyLock, Mutex as StdMutex},
 };
-use tokio::{
-    fs,
-    sync::{Mutex, Semaphore},
-};
+use tokio::{fs, sync::Mutex};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, ApiError>;
 pub(super) static CACHE: Mutex<()> = Mutex::const_new(());
-static TRANSCODES: Semaphore = Semaphore::const_new(1);
 static RUNNING: LazyLock<StdMutex<HashSet<PathBuf>>> = LazyLock::new(StdMutex::default);
 struct Running(PathBuf);
 impl Drop for Running {
@@ -83,6 +79,7 @@ async fn location(s: &AppState, r: &ResourceRow, create: bool) -> Result<PathBuf
 }
 
 async fn original(s: &AppState, row: &ResourceRow) -> Result<PathBuf> {
+    beeftv_tasks::delivery::check_local_source(&s.db, &s.storage, row).await?;
     let path = s
         .storage
         .resolve_path(&row.object_key)
@@ -153,12 +150,13 @@ pub(super) async fn clear(State(s): State<AppState>) -> ApiResult<Value> {
 }
 
 async fn run(s: AppState, row: ResourceRow, source: PathBuf, job: Running) -> Result<()> {
-    let _slot = TRANSCODES.acquire().await.map_err(AppError::internal)?;
+    let _slot = ffmpeg::transcode_permit().await;
     let temporary = Temp(
         job.0
             .with_file_name(format!(".{}-{}.tmp.mp4", row.id, Uuid::new_v4())),
     );
     let result = ffmpeg::transcode_playback(&source, &temporary.0).await;
+    drop(_slot);
     let _cache = CACHE.lock().await;
     let Some(current) = repo::get_resource(s.db.pool(), &row.user_id, &row.id).await? else {
         return Ok(());
@@ -187,7 +185,7 @@ async fn run(s: AppState, row: ResourceRow, source: PathBuf, job: Running) -> Re
     Ok(())
 }
 
-async fn begin(s: &AppState, id: &str, recovery: bool) -> Result<ResourceRow> {
+pub(crate) async fn begin(s: &AppState, id: &str, recovery: bool) -> Result<ResourceRow> {
     let _cache = CACHE.lock().await;
     let row = repo::get_resource(s.db.pool(), &s.workspace_id, id)
         .await?
@@ -256,7 +254,7 @@ pub(super) async fn automatic(s: &AppState, row: ResourceRow) -> Result<Resource
     }
 }
 
-pub(super) async fn recover(s: &AppState, row: ResourceRow) -> Result<ResourceRow> {
+pub(crate) async fn recover(s: &AppState, row: ResourceRow) -> Result<ResourceRow> {
     if row.playback_status == "processing" && row.kind == "video" && row.provider == "local" {
         return begin(s, &row.id, true).await;
     }

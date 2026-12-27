@@ -102,6 +102,36 @@ test("Create refresh subscriptions share one durable scheduler observation witho
 });
 
 
+test("last subscriber releases pending reads and a later visit gets a fresh receipt", async () => {
+    let reads = 0, cancelled = 0;
+    const running: GenerationTask = { id: "shot", type: "canvas_image", status: "running", prompt: "sample", attempts: 1, createdAt: "1", updatedAt: "1" };
+    const service = createGenerationTaskSubscriptionService({
+        async queryTask() { return ++reads === 1 ? running : { ...running, status: "succeeded" }; },
+        async waitTask(_id, options) {
+            return new Promise<GenerationTask>((_resolve, reject) => options?.signal?.addEventListener("abort", () => {
+                cancelled++;
+                reject(new DOMException("Aborted","AbortError"));
+            }, { once: true }));
+        },
+    });
+    const statuses: string[] = [];
+    const callback = (task: GenerationTask) => statuses.push(task.status);
+    const first = service.subscribe(["shot"], callback);
+    const second = service.subscribe(["shot"], callback);
+    await Promise.resolve();
+    first();
+    await Promise.resolve();
+    expect(cancelled).toBe(0);
+    second();
+    await Promise.resolve();
+    expect(cancelled).toBe(1);
+    const third = service.subscribe(["shot"], callback);
+    await Promise.resolve();
+    third();
+    expect(reads).toBe(2);
+    expect(statuses).toEqual(["running","running","succeeded"]);
+});
+
 test("task subscription can reconnect after an observation failure", async () => {
     let queryCalls = 0;
     let rejectFirst!: (error: Error) => void;

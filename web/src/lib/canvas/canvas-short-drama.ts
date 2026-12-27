@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 
 import { createCanvasNode } from "@/lib/canvas/canvas-project-domain";
+import { deriveStoryboardPipelineProgress, pipelineStatusLabel } from "@/lib/canvas/canvas-storyboard-progress";
 import { scopedLocalStorage } from "@/lib/user-scope";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type Position } from "@/types/canvas";
 
@@ -81,22 +82,19 @@ export function deriveShortDramaProgress(nodes: CanvasNodeData[], connections: C
     const storyNode = storyInputNode || agentScriptNode;
     const scriptNode = storyboardScripts.find((node) => meaningfulStoryboardRows(node).length > 0) || storyboardScripts[0];
     const meaningfulRows = scriptNode ? meaningfulStoryboardRows(scriptNode) : [];
-    const nodeById = new Map(nodes.map((node) => [node.id, node]));
+    const final = scriptNode ? deriveStoryboardPipelineProgress(scriptNode, nodes, connections).final : undefined;
     const successfulVideoNodeIds = new Set(nodes.filter(isSuccessfulVideoNode).map((node) => node.id));
     const completedShotVideos = nodes.filter((node) => isSuccessfulVideoNode(node) && (node.metadata?.workflowKind === "shot" || connections.some((connection) => shotNodes.some((shot) => shot.id === connection.fromNodeId) && connection.toNodeId === node.id)));
-    const finalNode = finalNodes.find((node) => node.metadata?.status === "success" && Boolean(node.metadata.content));
+    const finalNode = final ? finalNodes.find((node) => final.success && node.id === final.currentNodeId)
+        : finalNodes.find((node) => node.metadata?.status === "success" && Boolean(node.metadata.content));
 
     const storyText = (storyNode?.metadata?.content || "").trim();
     // 手工流水线要求输入真实连到分镜脚本；Agent 协议的风格板和剧本没有这条连线，按领域节点本身判断。
     const styleDone = Boolean((styleNode?.metadata?.content || styleNode?.metadata?.prompt || "").trim() && (hasAgentPipeline || !scriptNode || isConnectedToStoryboard(styleNode!.id)));
     const storyDone = Boolean(storyText && storyNode && (storyNode === agentScriptNode || !scriptNode || isConnectedToStoryboard(storyNode.id)));
     const storyboardDone = meaningfulRows.length > 0 || shotNodes.length > 0;
-    const rowsWithVideo = meaningfulRows.filter((row) => row.videoNodeId && nodeById.get(row.videoNodeId)?.type === CanvasNodeType.Video);
-    const videoDone = meaningfulRows.length > 0
-        ? rowsWithVideo.length === meaningfulRows.length && rowsWithVideo.every((row) => {
-              const videoNode = nodeById.get(row.videoNodeId!);
-              return videoNode?.metadata?.status === "success" && Boolean(videoNode.metadata.content);
-          })
+    const videoDone = final
+        ? final.required > 0 && final.included === final.required
         : shotNodes.length > 0 && shotNodes.every((shot) => connections.some((connection) => connection.fromNodeId === shot.id && successfulVideoNodeIds.has(connection.toNodeId)));
     const done = [styleDone, storyDone, storyboardDone, videoDone, Boolean(finalNode)];
     const firstIncomplete = done.findIndex((value) => !value);
@@ -106,7 +104,11 @@ export function deriveShortDramaProgress(nodes: CanvasNodeData[], connections: C
         { id: "story", label: "输入故事", nodeId: storyNode?.id },
         { id: "storyboard", label: "生成分镜", nodeId: scriptNode?.id || firstShotNode?.id },
         { id: "video", label: "生成视频", nodeId: scriptNode?.id || firstShotNode?.id || completedShotVideos[0]?.id },
-        { id: "final", label: "合并成片", nodeId: finalNode?.id || finalNodes[0]?.id || completedShotVideos[0]?.id },
+        {
+            id: "final",
+            label: final && final.state !== "none" ? pipelineStatusLabel(final) : "合并成片",
+            nodeId: finalNode?.id || scriptNode?.id || finalNodes[0]?.id || completedShotVideos[0]?.id,
+        },
     ];
     const steps = definitions.map((step, index): CanvasShortDramaStep => ({
         ...step,

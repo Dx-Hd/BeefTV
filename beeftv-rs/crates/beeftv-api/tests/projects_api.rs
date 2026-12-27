@@ -50,6 +50,46 @@ impl Client<'_> {
 }
 
 #[tokio::test]
+async fn library_filters_all_matches_before_sorting_and_slicing() {
+    let (app, owner) = account_app().await;
+    let c = Client(&app, &owner);
+    let first = c
+        .post(
+            "/projects",
+            json!({"name":"A light","description":"Daybreak","type":"short-drama"}),
+        )
+        .await;
+    let last=c.post("/projects",json!({"name":"Z scene","styleProfileJson":"{\"title\":\"Daybreak\"}","type":"short-drama"})).await;
+    c.project("Outside").await;
+    let id = last["project"]["id"].as_str().unwrap();
+    let chapter = c.chapter(id).await;
+    c.call(
+        Method::PATCH,
+        &format!("/projects/{id}/units/{chapter}"),
+        json!({"status":"completed"}),
+        200,
+    )
+    .await;
+    let best = c
+        .get("/projects?page=1&pageSize=1&sort=progress&status=active&q=daybreak")
+        .await;
+    assert_eq!(best["total"], 2);
+    assert_eq!(best["hasMore"], true);
+    assert_eq!(best["projects"][0]["project"]["id"], id);
+    assert_eq!(best["projects"][0]["completedUnitCount"], 1);
+    let by_name = c
+        .get("/projects?pageSize=1&sort=name&status=all&q=Daybreak")
+        .await;
+    assert_eq!(by_name["projects"][0]["project"]["id"], first["project"]["id"]);
+    let inactive = c.get("/projects?status=archived&pageSize=5").await;
+    assert_eq!(inactive["total"], 0);
+    assert_eq!(
+        c.get("/projects?q=mismatch&page=1").await["projects"],
+        json!([])
+    );
+}
+
+#[tokio::test]
 async fn project_copy_keeps_settings_and_chapter_tree_with_new_ids() {
     let (app, owner) = account_app().await;
     let c = Client(&app, &owner);

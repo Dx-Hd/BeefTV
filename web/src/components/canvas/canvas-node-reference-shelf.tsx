@@ -1,5 +1,6 @@
 import { Image as AntImage, Popover } from "antd";
 import { Fragment, useState } from "react";
+import { useExpandedResourceImage } from "@/components/cached-resource-image";
 import { ArrowLeftRight, AtSign, FileText, GripVertical, ImageIcon, Link2, Maximize2, Music2, Pencil, SlidersHorizontal, UserRound, Video, X } from "lucide-react";
 
 import { Tooltip } from "@/components/ui/base/tooltip";
@@ -229,6 +230,7 @@ export function ConnectedReferenceShelf({
 }) {
     const activeReferences = references.filter((item) => item.active && item.kind !== "skill");
     const [imagePreview, setImagePreview] = useState<CanvasResourceReference | null>(null);
+    const original = useExpandedResourceImage(imagePreview?.previewUrl, imagePreview?.kind === "video" ? imagePreview.previewStorageKey : imagePreview?.storageKey);
     const [hoveredPreviewId, setHoveredPreviewId] = useState<string | null>(null);
     const [draggedReferenceId, setDraggedReferenceId] = useState<string | null>(null);
     const [dropTargetReferenceId, setDropTargetReferenceId] = useState<string | null>(null);
@@ -591,7 +593,7 @@ export function ConnectedReferenceShelf({
             </div>
             {imagePreview?.previewUrl ? (
                 <AntImage
-                    src={imagePreview.previewUrl}
+                    src={original}
                     alt={previewImagesOnClick ? imagePreview.label : imagePreview.title || imagePreview.label}
                     style={{ display: "none" }}
                     preview={{

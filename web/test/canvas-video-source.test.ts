@@ -6,24 +6,28 @@ const resources = await import("../src/services/api/resources");
 let config: HttpRequestConfig | undefined;
 let resolvePlayback!: (value: ResourcePlayback) => void;
 let pending: Promise<ResourcePlayback>;
+let started: Promise<void>;
+let start!: () => void;
 mock.module("../src/services/api/resources", () => ({
     ...resources,
     refreshResource: async () => ({ id: "video", playbackStatus: "ready" }),
-    getResourcePlayback: (_key: string, requestConfig?: HttpRequestConfig) => { config = requestConfig; return pending; },
+    getResourcePlayback: (_key: string, requestConfig?: HttpRequestConfig) => { config = requestConfig; start(); return pending; },
 }));
 const { acquireCanvasVideoSource } = await import("../src/services/canvas-video-source");
 
 beforeEach(() => {
     config = undefined;
+    started = new Promise<void>(resolve => { start = resolve; });
     pending = new Promise((resolve) => { resolvePlayback = resolve; });
 });
 
 test("preview forwards cancellation to the full download", async () => {
     const controller = new AbortController();
     const request = acquireCanvasVideoSource("resource:video", "", controller.signal);
-    await Promise.resolve();
-    expect(config?.signal).toBe(controller.signal);
+    await started;
+    expect(config?.signal?.aborted).toBe(false);
     controller.abort();
+    expect(config?.signal?.aborted).toBe(true);
     resolvePlayback({ blob: new Blob(["bytes"]), compatible: false });
     await expect(request).rejects.toMatchObject({ name: "AbortError" });
 });

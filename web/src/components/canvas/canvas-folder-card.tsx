@@ -3,6 +3,9 @@ import { LoaderCircle, MoreHorizontal } from "lucide-react";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 
 import { ProjectPreview } from "@/components/canvas/canvas-project-card";
+import { useCanvasCoverVisible } from "./use-canvas-cover-visible";
+import { syncLocalCanvasProjectToBackend } from "@/services/local-workspace-repository";
+import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 import { LibraryCardShell } from "@/components/canvas/library-card-shell";
 import { localForageStorageForScope } from "@/lib/localforage-storage";
 import { flushCanvasStorePersistence, useCanvasStore } from "@/stores/canvas/use-canvas-store";
@@ -40,9 +43,13 @@ export function CanvasFolderCard({ project, projectName, folders = [], onMoveToF
     const selected = selectedIds.includes(project.id);
     const coverInputRef = useRef<HTMLInputElement>(null);
     const [coverUrl, setCoverUrl] = useState<string>();
+    const cover = useCanvasCoverVisible();
+    const [coverRead, setCoverRead] = useState(false);
 
     useEffect(() => {
+        if (!cover.visible) return;
         let active = true;
+        setCoverRead(false);
         const coverKey = `beeftv-project-cover:${project.id}`;
         const storage = localForageStorageForScope();
         void Promise.resolve(storage.getItem(coverKey))
@@ -74,11 +81,11 @@ export function CanvasFolderCard({ project, projectName, folders = [], onMoveToF
                 } catch {
                     /* private browsing */
                 }
-            });
+            }).finally(() => { if (active) setCoverRead(true); });
         return () => {
             active = false;
         };
-    }, [project.id]);
+    }, [project.id, cover.visible]);
 
     const changeCover = (event: ChangeEvent<HTMLInputElement>) => {
         const file = event.target.files?.[0];
@@ -116,10 +123,11 @@ export function CanvasFolderCard({ project, projectName, folders = [], onMoveToF
         if (!editing) return;
         stopEditing();
         try {
-            await loadCanvasProjectForEditing(project.id);
+            if (!await loadCanvasProjectForEditing(project.id)) throw new Error("未找到待重命名的画布");
             renameProject(project.id, editingTitle);
             await flushCanvasStorePersistence();
             if (hasRemoteUserDataSyncSession()) await saveRemoteUserDataNow();
+            else if (!usesBrowserLocalResourceStore()) await syncLocalCanvasProjectToBackend(project.id);
         } catch (error) { message.error(error instanceof Error ? error.message : "重命名失败"); }
     };
 
@@ -135,8 +143,8 @@ export function CanvasFolderCard({ project, projectName, folders = [], onMoveToF
             onPointerDown={onPrefetch}
             onFocusCapture={onPrefetch}
             cover={
-                <div className="canvas-collection-preview-content">
-                    <ProjectPreview project={{ id: project.id, nodes: project.previewNodes }} emptyVariant="libtv" />
+                <div className="canvas-collection-preview-content" ref={cover.ref}>
+                    {coverRead && !coverUrl ? <ProjectPreview project={{ id: project.id, nodes: project.previewNodes, updatedAt: project.updatedAt }} emptyVariant="libtv" /> : null}
                     {coverUrl ? <img className="canvas-collection-custom-cover" src={coverUrl} alt="" /> : null}
                     {opening ? <div className="canvas-collection-opening"><LoaderCircle className="size-5 animate-spin" /><span>正在打开</span></div> : null}
                 </div>

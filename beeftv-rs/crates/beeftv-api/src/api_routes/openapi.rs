@@ -1,4 +1,5 @@
 //! 只把实际挂载的 HTTP 操作放进规范。共享的字段说明也用于业务工具发现。
+mod canvas;
 mod pricing;
 mod transport;
 use super::Catalog;
@@ -23,6 +24,9 @@ pub(crate) fn parameters(path: &str) -> Vec<&str> {
 }
 
 pub(crate) fn body_schema(method: &str, path: &str) -> Value {
+    if let Some(body) = canvas::body(method, path) {
+        return body;
+    }
     let mut properties = json!({});
     let mut required = vec![];
     let fields: &[(&str, &str, bool)] = match (method, path) {
@@ -74,7 +78,7 @@ pub(crate) fn body_schema(method: &str, path: &str) -> Value {
             ("project", "object", false),
             ("expectedRevision", "integer", false),
         ],
-        ("POST", "/ops/{op}") => &[("opId", "string", false), ("params", "object", false)],
+        ("POST", "/ops/{op}") => &[("opId", "string", false), ("params", "object", false), ("projectionRevision","integer",false)],
         ("PUT", "/settings/ark-private-assets") => &[
             ("enabled", "boolean", true),
             ("region", "string", false),
@@ -107,6 +111,14 @@ pub(crate) fn body_schema(method: &str, path: &str) -> Value {
 
 pub(crate) fn summary(method: &str, path: &str) -> String {
     let action = match (method, path) {
+        ("PATCH", "/canvas-projects/{id}" | "/team/canvases/{id}") => "按版本保存画布增量",
+        ("POST", "/task-batches/{id}") => "受理已确认的普通画布批次",
+        ("POST", "/task-batches/{id}/changes") => "等待批次任务变化",
+        ("POST", "/task-batches/{id}/control") => "控制已确认的画布批次",
+        ("POST", "/team/generation/batch/status") => "按画布读取成员任务和积分结算",
+        ("GET", "/resources/{id}/thumbnail" | "/team/resources/{id}/thumbnail") => "读取图片缩略图或视频封面",
+        ("POST", "/team/resources/{id}/playback-access") => "申请当前成员的短时播放授权",
+        ("POST", "/canvas-workflow-runs/changes") => "等待工作流状态变化",
         ("GET", "/health/live") => "检查 HTTP 进程存活",
         ("GET", "/health/startup") => "检查服务启动状态",
         ("GET", "/health" | "/health/ready") => "检查存储、任务进程、数据库和迁移状态",
@@ -136,6 +148,9 @@ fn binary(path: &str) -> Option<&'static str> {
     }
     if path.ends_with("/events") || path.ends_with("/text-events") {
         return Some("text/event-stream");
+    }
+    if matches!(path, "/resources/{id}/thumbnail" | "/team/resources/{id}/thumbnail") {
+        return Some("image/jpeg");
     }
     if path == "/openapi.yaml" {
         return Some("application/yaml");
@@ -169,6 +184,7 @@ fn operation(path: &str, method: &str, hosted: bool) -> Value {
         .map(|k| json!({"in":"path","name":k,"required":true,"schema":{"type":"string"}}))
         .collect::<Vec<_>>();
     parameters.extend(transport::parameters());
+    parameters.extend(canvas::query(method, raw));
     if path.ends_with("/text-events") {
         parameters
             .push(json!({"in":"query","name":"after","schema":{"type":"integer","minimum":0}}));
@@ -186,6 +202,8 @@ fn operation(path: &str, method: &str, hosted: bool) -> Value {
         json!([{"sessionCookie":[],"uiSession":[]},{"bearer":[],"uiSession":[]}])
     } else if path == "/business/tools" {
         json!([{"bearer":[],"clientId":[]}])
+    } else if path == "/team/resources/{id}/file" && matches!(method, "GET" | "HEAD") {
+        json!([{"bearer":[]},{"mediaCookie":[]}])
     } else if path.starts_with("/team/") && !path.starts_with("/team/account/") {
         json!([{"bearer":[]}])
     } else {
@@ -259,6 +277,7 @@ fn document(tree: &Catalog, hosted: bool) -> Value {
         "servers":[{"url":"/api"}],"paths":paths,
         "components":{"securitySchemes":{
             "sessionCookie":{"type":"apiKey","in":"cookie","name":security::TEAM_SESSION_COOKIE},
+            "mediaCookie":{"type":"apiKey","in":"cookie","name":crate::routes_team_media::playback_access::NAME},
             "bearer":{"type":"http","scheme":"bearer"},
             "uiSession":{"type":"apiKey","in":"header","name":"X-Beeftv-Ui-Session"},
             "clientId":{"type":"apiKey","in":"header","name":"X-Beeftv-Client"}},

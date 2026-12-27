@@ -94,7 +94,7 @@ export async function uploadImage(input: string | Blob, onProgress?: (uploadedBy
             };
         } catch (error) {
             // 鉴权失效、越权、体积超限这类失败重传也是同样结果，不能退化成"稍后自动同步"。
-            if (team || (error instanceof ResourceUploadError && error.permanent)) throw error;
+            if (team || (error instanceof DOMException && error.name === "AbortError") || (error instanceof ResourceUploadError && error.permanent)) throw error;
             remoteUploadError = error instanceof Error ? error.message : "图片直传失败";
         }
         // 本地服务暂时不可用时退回浏览器本地缓存，确保当前创作不中断。

@@ -43,12 +43,13 @@ export type CanvasWorkflow = {
 export type WorkflowOutput = WorkflowValue & { nodeId: string; mediaType: WorkflowMediaType };
 export type WorkflowRun = {
     id: string;
+    version?: number;
     templateId: string;
     templateName: string;
     templateRevision?: number;
-    status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+    status: "queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled";
     error?: string;
-    steps: Array<WorkflowValue & { nodeId: string; title: string; status: "pending" | "running" | "waiting_selection" | "succeeded" | "failed" | "cancelled"; taskId?: string; error?: string; candidates?: WorkflowValue[] }>;
+    steps: Array<WorkflowValue & { nodeId: string; title: string; status: "pending" | "running" | "waiting_selection" | "blocked" | "succeeded" | "failed" | "cancelled"; taskId?: string; error?: string; candidates?: WorkflowValue[] }>;
     outputs: WorkflowOutput[];
     createdAt: string;
     updatedAt: string;
@@ -95,8 +96,13 @@ export const deleteCanvasWorkflow = (id: string, config?: HttpRequestConfig) => 
 export const listWorkflowRuns = (id: string, config?: HttpRequestConfig) => personalRunRequest(() => http.get<{ runs: WorkflowRun[] }>(`${workflowPath(id)}/runs`, config));
 export const startWorkflowRun = (id: string, input: { clientOperationId: string; templateRevision?: number; inputs: Record<string, WorkflowValue> }, config?: HttpRequestConfig) => personalRunRequest(() => http.post<WorkflowRun>(`${workflowPath(id)}/runs`, input, config));
 export const getWorkflowRun = (id: string, config?: HttpRequestConfig) => personalRunRequest(() => http.get<WorkflowRun>(runPath(id), config));
+export const waitWorkflowChanges = (items: { id: string; version?: number }[], signal: AbortSignal) => personalRunRequest(() =>
+    http.post<{ runs: WorkflowRun[] }>("/canvas-workflow-runs/changes", { items, waitMs: 15_000 }, { signal, timeout: 22_000 }));
+export const pauseWorkflowRun = (id: string, config?: HttpRequestConfig) => personalRunRequest(() => http.post<WorkflowRun>(`${runPath(id)}/pause`, {}, config));
+export const resumeWorkflowRun = (id: string, config?: HttpRequestConfig) => personalRunRequest(() => http.post<WorkflowRun>(`${runPath(id)}/resume`, {}, config));
 export const selectWorkflowImage = (id: string, input: { nodeId: string; resourceId: string }, config?: HttpRequestConfig) => personalRunRequest(() => http.post<WorkflowRun>(`${runPath(id)}/select-image`, input, config));
-export const retryWorkflowRun = (id: string, config?: HttpRequestConfig) => personalRunRequest(() => http.post<WorkflowRun>(`${runPath(id)}/retry`, {}, config));
+export const retryWorkflowRun = (id: string, expectedVersion?: number, config?: HttpRequestConfig) => personalRunRequest(() =>
+    http.post<WorkflowRun>(`${runPath(id)}/retry`, { expectedVersion }, config));
 export const cancelWorkflowRun = (id: string, config?: HttpRequestConfig) => personalRunRequest(() => http.post<WorkflowRun>(`${runPath(id)}/cancel`, {}, config));
 export const getWorkflowEditor = (id: string, revision?: number, config?: HttpRequestConfig) => workflowRequest({ ...config, params: revision ? { revision } : undefined }, (prefix, options) => http.get<{ workflow: CanvasWorkflow; operations: WorkflowOperation[] }>(`${prefix}${workflowPath(id)}/editor`, options));
 export const updateCanvasWorkflow = (id: string, input: { name: string; description: string; definition: WorkflowDefinition; expectedRevision: number }, config?: HttpRequestConfig) => workflowRequest(config, (prefix, options) => http.put<CanvasWorkflow>(`${prefix}${workflowPath(id)}`, input, options));

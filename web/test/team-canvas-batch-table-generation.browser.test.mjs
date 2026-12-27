@@ -1,8 +1,22 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
 
 const origin = process.env.TEAM_UNIFIED_FIXTURE_URL;
+const jpeg = await readFile(new URL("../public/short-drama-styles/urban-live-action.jpg", import.meta.url));
+
+function publicBrandOrTeamCover(route, request, url) {
+    if (request.method() !== "GET") return;
+    if (url.pathname === "/api/public/appearance") {
+        assert.equal(request.headers().authorization, undefined);
+        return route.fulfill({ json: { code: 0, data: {}, msg: "ok" } });
+    }
+    if (/^\/api\/team\/resources\/[^/]+\/thumbnail$/.test(url.pathname)) {
+        assert.equal(request.headers().authorization, "Bearer fixture-session");
+        return route.fulfill({ contentType: "image/jpeg", body: jpeg });
+    }
+}
 const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7cpssAAAAASUVORK5CYII=", "base64");
 
 test("团队批量创作表按行确认积分并在断线后恢复原操作", { skip: !origin, timeout: 150000 }, async () => {
@@ -27,6 +41,8 @@ test("团队批量创作表按行确认积分并在断线后恢复原操作", { 
         const request = route.request(), url = new URL(request.url());
         if (url.origin !== origin) return route.abort();
         if (!url.pathname.startsWith("/api/")) return route.continue();
+        const cover = publicBrandOrTeamCover(route, request, url);
+        if (cover) return cover;
         calls.push(`${request.method()} ${url.pathname}`);
         const reply = (data) => route.fulfill({ json: { code: 0, data, msg: "ok" } });
         if (url.pathname === "/api/team/login") return reply({ member, session: "fixture-session" });
@@ -157,6 +173,8 @@ test("团队批量创作表展示任务状态并阻止重复生成", { skip: !or
         const request = route.request(), url = new URL(request.url());
         if (url.origin !== origin) return route.abort();
         if (!url.pathname.startsWith("/api/")) return route.continue();
+        const cover = publicBrandOrTeamCover(route, request, url);
+        if (cover) return cover;
         calls.push(`${request.method()} ${url.pathname}`);
         const reply = data => route.fulfill({ json: { code: 0, data, msg: "ok" } });
         if (url.pathname === "/api/team/login") return reply({ member, session: "fixture-session" });

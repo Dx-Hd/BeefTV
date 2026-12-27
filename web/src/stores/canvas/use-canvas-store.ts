@@ -6,10 +6,13 @@ import { sameCanvasContent, sameCanvasDocument } from "@/lib/canvas/canvas-conte
 import { traceCanvasGraph } from "@/lib/canvas/canvas-graph-trace";
 import { DEFAULT_CANVAS_BACKGROUND_MODE, normalizeCanvasAppearance, readCanvasAppearanceDefault, type CanvasAppearance } from "@/lib/canvas/canvas-appearance";
 import { decideExternalCanvasRevision } from "@/lib/canvas/canvas-external-revision";
-import { parseCanvasStorageDocument, rebaseCanvasProjects, serializeCanvasStorageDocument, type CanvasStorageDocument } from "@/lib/canvas/canvas-storage-revision";
+import type { CanvasStorageDocument } from "@/lib/canvas/canvas-storage-revision";
+import { CANVAS_STORE_KEY, hydrateCanvasCache, readCanvasCache, removeCanvasCache, saveCanvasCache } from "@/lib/canvas/canvas-cache-partitions";
+import { normalizeLocalCanvasProject } from "@/lib/local-workspace-migration";
 import { localForageStorageForScope } from "@/lib/localforage-storage";
 import { getActiveUserScope, scopedLocalStorage } from "@/lib/user-scope";
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
+import { projectSyncProgress, useSyncProgressStore } from "@/stores/use-sync-progress-store";
 import type { CanvasBackgroundMode } from "@/lib/canvas-theme";
 import type { CanvasStarterMode } from "@/lib/canvas/canvas-starter";
 import type { CanvasAssistantSession, CanvasConnection, CanvasNodeData, ViewportTransform } from "@/types/canvas";
@@ -55,6 +58,7 @@ export type CanvasFolder = {
 
 type CanvasStore = {
     hydrated: boolean;
+    storageScope?: string;
     projects: CanvasProject[];
     folders: CanvasFolder[];
     createProject: (title?: string, projectId?: string, workspaceProjectId?: string) => string;
@@ -121,7 +125,7 @@ function writeCanvasFolders(folders: CanvasFolder[]) {
 }
 
 const initialViewport: ViewportTransform = { x: 0, y: 0, k: 1 };
-export const CANVAS_STORE_KEY = "infinite-canvas:canvas_store";
+export { CANVAS_STORE_KEY };
 
 function cloneCanvasValue<T>(value: T): T {
     if (value == null) return value;
@@ -136,7 +140,7 @@ function cloneCanvasValue<T>(value: T): T {
 
 type PersistedCanvasState = Pick<CanvasStore, "projects">;
 type QueuedCanvasPersist = {
-    name: string;
+    ids: Set<string>;
     scope: string;
     baseProjects: CanvasProject[];
     baseRevision: number;
@@ -147,11 +151,15 @@ type QueuedCanvasPersist = {
 type ObservedCanvasPersist = {
     projects: CanvasProject[];
     revision: number;
+    // Last local input can differ from the durable merge when another tab
+    // changed a disjoint field. Never interpret that difference as a new edit.
+    localBase?: CanvasProject[];
 };
 
 let suppressCanvasStorePersistence = 0;
 const canvasMemoryStates = new Map<string, PersistedCanvasState>();
 const observedCanvasPersists = new Map<string, ObservedCanvasPersist>();
+const archivedConflictBranches = new WeakSet<CanvasProject>();
 const queuedCanvasPersists = new Map<string, QueuedCanvasPersist>();
 const canvasSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const canvasPersistTokens = new Map<string, number>();
@@ -216,6 +224,30 @@ function clearCanvasSaveTimer(scope: string) {
 /** 该作用域最近一次落进浏览器存储的画布内容；没有记录返回 undefined。 */
 export function canvasDurableSnapshot(scope: string, projectId: string) {
     return observedCanvasPersists.get(scope)?.projects.find((project) => project.id === projectId);
+}
+
+/** Project only this canvas into live editable state, never a directory summary. */
+export async function restoreCachedCanvas(id: string, scope = getActiveUserScope()) {
+    const live = () => useCanvasStore.getState().openProject(id);
+    if (live()) return live();
+    return withCanvasStorePersistenceLock(scope, async () => {
+        if (getActiveUserScope() !== scope || queuedCanvasPersists.get(scope)?.ids.has(id)) return null;
+        if (live()) return live();
+        const cached = await readCanvasCache(scope, [id]);
+        if (getActiveUserScope() !== scope || queuedCanvasPersists.get(scope)?.ids.has(id)) return null;
+        if (live()) return live();
+        const source = cached.state.projects[0];
+        if (!source) return null;
+        const project = normalizeLocalCanvasProject(source);
+        const loaded = observedCanvasPersists.get(scope)?.projects.filter((p) => p.id !== id) || [];
+        const prior = observedCanvasPersists.get(scope)?.localBase || loaded;
+        observedCanvasPersists.set(scope, {
+            projects: [...loaded, project], revision: cached.storageRevision,
+            localBase: [...prior.filter((p) => p.id !== id), project],
+        });
+        withCanvasStorePersistenceSuppressed(() => useCanvasStore.setState((state) => ({ projects: [...state.projects, project] })));
+        return project;
+    });
 }
 
 type CanvasDocumentBase = {
@@ -351,11 +383,20 @@ export function acceptCanvasExternalRevisionCandidate(
     const conflict = canvasExternalRevisionState.conflicts.get(canvasExternalRevisionKey(scope, projectId));
     if (!conflict) return undefined;
     const previous = useCanvasStore.getState().projects.find((project) => project.id === projectId);
-    return applyCanvasExternalDecision(scope, decideExternalCanvasRevision({
+    const decision = applyCanvasExternalDecision(scope, decideExternalCanvasRevision({
         remote: conflict.candidate,
         local: previous,
         hasLocalEdits: false,
     }), previous, options.onApplied);
+    // The user approved replacing both archived branches. Use precisely the
+    // durable branch saved with those drafts as the baseline. A newer edit
+    // in a different tab will still cause a new three-way comparison.
+    const queued = queuedCanvasPersists.get(scope);
+    const archived = canvasDurableSnapshot(scope, projectId);
+    if (decision.kind === "apply" && queued && archived && archivedConflictBranches.has(archived)) {
+        queued.baseProjects = queued.baseProjects.map((p) => p.id === projectId ? archived : p);
+    }
+    return decision;
 }
 
 function applyCanvasExternalDecision(
@@ -398,27 +439,49 @@ export function recordCanvasStorageDocument(scope: string, document: CanvasStora
 }
 
 export async function commitPendingCanvasStorePersistenceLocked(scope: string) {
-    const storage = localForageStorageForScope(scope);
     let committed: CanvasStorageDocument | null = null;
 
     while (true) {
         const queued = queuedCanvasPersists.get(scope);
         if (!queued) return committed;
 
-        const durable = parseCanvasStorageDocument(await storage.getItem(queued.name), queued.baseProjects);
-        const rebased = rebaseCanvasProjects({
-            document: durable,
-            baseProjects: queued.baseProjects,
-            localProjects: queued.state.projects,
-            baseRevision: queued.baseRevision,
-        }).document;
-        await storage.setItem(queued.name, serializeCanvasStorageDocument(rebased));
+        let unresolved: ReadonlySet<string> | undefined;
+        const { durable, document: rebased, conflicts } = await saveCanvasCache(scope, {
+            base: queued.baseProjects.filter((project) => queued.ids.has(project.id)),
+            projects: queued.state.projects.filter((project) => queued.ids.has(project.id)),
+            revision: queued.baseRevision,
+            held: new Set([...queued.ids].filter((id) => projectSyncProgress(id, scope)?.phase === "conflict")),
+            onConflict: (ids) => { unresolved = ids; },
+            draft: (project) => {
+                const base = canvasDocumentBase(project.id, scope)?.snapshot;
+                return !base || !sameCanvasDocument(project, base);
+            },
+        }).catch((error) => {
+            unresolved?.forEach((id) => useSyncProgressStore.getState().setProjectProgress(id, {
+                phase: "conflict", message: "画布存在多窗口冲突，本地草稿写入失败。请保留此页，下载当前内容后重试。",
+            }, scope));
+            throw error;
+        });
         for (const project of rebased.state.projects) {
             const previous = durable.state.projects.find((item) => item.id === project.id);
             if (previous?.connections?.length !== project.connections?.length) traceCanvasGraph("cache.commit", { previous, queued: queued.state.projects.find((item) => item.id === project.id), saved: project });
         }
         committed = rebased;
-        recordCanvasStorageDocument(scope, rebased);
+        const unchanged = observedCanvasPersists.get(scope)?.projects.filter((p) => !queued.ids.has(p.id)) || [];
+        observedCanvasPersists.set(scope, {
+            projects: [...unchanged, ...rebased.state.projects], revision: rebased.storageRevision,
+            localBase: queued.state.projects,
+        });
+        // The original branches are now recoverable. Pause this tab's backend
+        // submission without re-enqueuing the same conflicting local snapshot.
+        conflicts?.forEach((drafts, id) => {
+            const archived = canvasDurableSnapshot(scope, id);
+            if (archived) archivedConflictBranches.add(archived);
+            useSyncProgressStore.getState().setProjectProgress(id, {
+                phase: "conflict", draftCount: drafts.length,
+                message: "其他窗口也修改了这张画布。自动提交已暂停，冲突内容已保留在本地草稿中。",
+            }, scope);
+        });
 
         const latest = queuedCanvasPersists.get(scope);
         if (!latest || latest.token === queued.token) {
@@ -458,7 +521,7 @@ export function registerCanvasGenerationPersistenceAttempt(scope: string, projec
     if (queued) {
         const latestMemory = canvasMemoryStates.get(scope)?.projects ?? queued.state.projects;
         const durableProjects = observedCanvasPersists.get(scope)?.projects ?? queued.baseProjects;
-        queued.state = ordinaryCanvasPersistenceState(scope, { projects: latestMemory }, durableProjects);
+        queued.state = ordinaryCanvasPersistenceState(scope, { projects: latestMemory }, durableProjects, queued.ids);
     }
     return () => {
         if (attempts.get(effectKey) !== attempt) return;
@@ -660,48 +723,54 @@ function sameGenerationEffectKeys(left?: readonly string[], right?: readonly str
     return left.every((value, index) => value === right[index]);
 }
 
-function ordinaryCanvasPersistenceState(scope: string, state: PersistedCanvasState, durableProjects: CanvasProject[]) {
+function ordinaryCanvasPersistenceState(scope: string, state: PersistedCanvasState, durableProjects: CanvasProject[], ids: Set<string>) {
     const durableById = new Map(durableProjects.map((project) => [project.id, project]));
     return {
-        projects: state.projects.map((project) => ordinaryCanvasProjectSnapshot(scope, project, durableById.get(project.id))),
+        projects: state.projects.map((project) => ids.has(project.id) ? ordinaryCanvasProjectSnapshot(scope, project, durableById.get(project.id)) : project),
     };
 }
 
 const canvasStorage: PersistStorage<CanvasStore> = {
-    getItem: async (name) => {
+    getItem: async () => {
         const scope = getActiveUserScope();
-        const value = await localForageStorageForScope(scope).getItem(name);
-        if (!value) {
-            canvasMemoryStates.set(scope, { projects: [] });
-            observedCanvasPersists.set(scope, { projects: [], revision: 0 });
-            return null;
-        }
-        const document = parseCanvasStorageDocument(value);
-        const state = document.state as PersistedCanvasState;
+        const document = await withCanvasStorePersistenceLock(scope, async () => {
+            const current = canvasMemoryStates.get(scope)?.projects || [];
+            return hydrateCanvasCache(scope, current.map((p) => p.id));
+        });
+        const state = { projects: document.state.projects.map(normalizeLocalCanvasProject), storageScope: scope };
         for (const project of state.projects) traceCanvasGraph("cache.rehydrate", { project });
         canvasMemoryStates.set(scope, state);
         recordCanvasStorageDocument(scope, document);
-        return document as unknown as StorageValue<CanvasStore>;
+        return { state, version: document.version } as unknown as StorageValue<CanvasStore>;
     },
-    setItem: (name, value) => {
+    setItem: (_name, value) => {
         const scope = getActiveUserScope();
         const nextState = value.state as PersistedCanvasState;
-        if (canvasMemoryStates.get(scope)?.projects === nextState.projects) return;
+        const previous = canvasMemoryStates.get(scope)?.projects;
+        if (previous === nextState.projects) return;
         canvasMemoryStates.set(scope, nextState);
         if (suppressCanvasStorePersistence) return;
 
         const queued = queuedCanvasPersists.get(scope);
         const observed = observedCanvasPersists.get(scope);
+        const ids = new Set(queued?.ids);
+        const previousById = new Map((previous || observed?.projects || []).map((project) => [project.id, project]));
+        for (const project of nextState.projects) {
+            if (previousById.get(project.id) !== project) ids.add(project.id);
+            previousById.delete(project.id);
+        }
+        for (const id of previousById.keys()) ids.add(id);
+        if (!ids.size) return;
         const token = (canvasPersistTokens.get(scope) || 0) + 1;
         canvasPersistTokens.set(scope, token);
-        const baseProjects = queued?.baseProjects ?? observed?.projects ?? [];
+        const baseProjects = queued?.baseProjects ?? observed?.localBase ?? observed?.projects ?? [];
         queuedCanvasPersists.set(scope, {
-            name,
+            ids,
             scope,
             baseProjects,
             baseRevision: queued?.baseRevision ?? observed?.revision ?? 0,
             // generationEffectKeys 由专用 generation durable commit 管理；普通队列只能携带已确认 stamp。
-            state: ordinaryCanvasPersistenceState(scope, nextState, observed?.projects ?? baseProjects),
+            state: ordinaryCanvasPersistenceState(scope, nextState, observed?.projects ?? baseProjects, ids),
             token,
         });
         clearCanvasSaveTimer(scope);
@@ -714,9 +783,9 @@ const canvasStorage: PersistStorage<CanvasStore> = {
         }, 400);
         canvasSaveTimers.set(scope, timer);
     },
-    removeItem: (name) => {
+    removeItem: () => {
         const scope = getActiveUserScope();
-        return localForageStorageForScope(scope).removeItem(name);
+        return withCanvasStorePersistenceLock(scope, () => removeCanvasCache(scope));
     },
 };
 
@@ -862,6 +931,8 @@ export const useCanvasStore = create<CanvasStore>()(
             storage: canvasStorage,
             merge: (persisted, current) => {
                 const persistedState = (persisted ?? {}) as Partial<CanvasStore>;
+                if (persistedState.storageScope && persistedState.storageScope !== getActiveUserScope()) return current;
+                if (current.storageScope && current.storageScope !== persistedState.storageScope) return { ...current, ...persistedState };
                 const cachedProjects = persistedState.projects;
                 if (!Array.isArray(cachedProjects) || cachedProjects.length === 0 || current.projects.length === 0) {
                     return { ...current, ...persistedState };

@@ -128,7 +128,7 @@ async fn task(s: &AppState, id: &str) -> Result<TaskRow> {
         .ok_or_else(|| issue(404, "task_not_found", "任务不存在"))
 }
 
-pub(super) async fn check_binding(s: &AppState, p: &Value) -> Result<TaskRow> {
+pub(super) async fn check_binding(s: &AppState, p: &Value) -> Result<(TaskRow, Option<beeftv_tasks::canvas_binding::ResolvedBindOutput>)> {
     let row = task(s, required(p, "taskId")?).await?;
     let canvas = canvas_row(s, required(p, "canvasId")?).await?;
     let raw = serde_json::from_str::<Value>(&row.input_json).unwrap_or_default();
@@ -140,20 +140,22 @@ pub(super) async fn check_binding(s: &AppState, p: &Value) -> Result<TaskRow> {
     if row.status == "succeeded" {
         let result: Value = serde_json::from_str(&row.result_json).map_err(AppError::internal)?;
         let index = p["outputIndex"].as_u64().unwrap_or(0) as usize;
-        let output = crate::routes_task_bind::resolve_task_output(&result, &row, index);
+        let mut output = crate::routes_task_bind::resolve_task_output(&result, &row, index);
         if output.media_type != "text" {
             let resource = ready(s, &output.resource_id).await?;
             if resource.kind != output.media_type {
                 return Err(issue(400, "node_kind_mismatch", "任务与文件类型不一致"));
             }
+            crate::routes_task_bind::complete_output(&mut output, resource);
         }
         if let Ok(n) = canvas::node(&canvas_row_to_frontend_project(&canvas), text(p, "nodeId"))
             && n["type"] != output.media_type
         {
             return Err(issue(400, "node_kind_mismatch", "任务产物与目标节点类型不匹配"));
         }
+        return Ok((row, Some(output)));
     }
-    Ok(row)
+    Ok((row,None))
 }
 
 pub(super) async fn authorize_assistant(s: &AppState, a: &Actor, op: &str, p: &Value) -> Result<()> {

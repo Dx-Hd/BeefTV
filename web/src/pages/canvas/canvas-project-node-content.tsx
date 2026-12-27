@@ -87,7 +87,7 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
         generateBatchRows, generateScriptImages, generateScriptRows, generateScriptVideos,
         handleGenerateNode, moveBatchReferenceCell, patchBatchTable, removeBatchReferenceColumn,
         removeBatchRow, removeScriptRow, reorderBatchReferenceColumns, retryFailedBatchItems,
-        runningNodeId, stopRemainingBatchItems, updateBatchRow, updateScriptRow } = generation;
+        runningNodeId, stopRemainingBatchItems, toggleBatchPause, updateBatchRow, updateScriptRow } = generation;
     const workspaceMode = "professional";
     const canvasIdRef = useRef(projectId);
     canvasIdRef.current = projectId;
@@ -122,6 +122,8 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
                 onFillRows={() => fillRowsFromConnections(contentNode.id)}
                 onGenerate={(rowIds) => void generateBatchRows(contentNode.id, rowIds)}
                 onRetryItem={(batchId, itemId) => retryFailedBatchItems(contentNode.id, batchId, itemId)}
+                onToggleBatchPause={(batchId) => toggleBatchPause(contentNode.id, batchId)}
+                onStopBatch={(batchId) => stopRemainingBatchItems(contentNode.id, batchId)}
                 onAddReferenceColumn={() => addBatchReferenceColumn(contentNode.id)}
                 onRemoveReferenceColumn={() => removeBatchReferenceColumn(contentNode.id)}
                 onFocusOutput={(nodeId) => focusCanvasImageNode(nodeId)}
@@ -167,9 +169,14 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
                 onGenerateImages={(rowIds) => void generateScriptImages(contentNode.id, rowIds)}
                 onGenerateVideos={(rowIds) => (contentNode.metadata?.storyboardVideoInputMode === "keyframe" && teamSelectedVideoSupportsFirstFrame(getTeamCanvasSession(), buildGenerationConfig(effectiveConfig, undefined, "video").model) ? void generateScriptVideos(contentNode.id, rowIds) : void createAndGenerateScriptVideos(contentNode.id, rowIds))}
                 onVideoInputModeChange={(storyboardVideoInputMode) => handleConfigNodeChange(contentNode.id, { storyboardVideoInputMode })}
-                onMergeVideos={() => void mergeVideosByIds(pipeline.successfulVideoNodeIds)}
+                merging={mediaTools.mergingStoryboardNodeId === contentNode.id}
+                mergeBusy={Boolean(mediaTools.mergeVideoProgress && mediaTools.mergeVideoProgress.phase !== "done")}
+                onMergeVideos={() => {
+                    if (!readOnlyRef.current) void mergeVideosByIds(pipeline.successfulVideoNodeIds, pipeline.composition);
+                }}
                 onCreateActionBoards={() => void createScriptActionBoards(contentNode.id)}
                 onRetryBatch={(batchId) => retryFailedBatchItems(contentNode.id, batchId)}
+                onToggleBatchPause={(batchId) => toggleBatchPause(contentNode.id, batchId)}
                 onRetryBatchItem={(batchId, itemId) => retryFailedBatchItems(contentNode.id, batchId, itemId)}
                 onStopBatch={(batchId) => stopRemainingBatchItems(contentNode.id, batchId)}
                 onAddRow={() => addScriptRow(contentNode.id)}

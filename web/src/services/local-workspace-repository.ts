@@ -1,22 +1,22 @@
 import { acceptCanvasExternalRevisionCandidate, applyExternalCanvasRevision, canvasDocumentBase, canvasDurableSnapshot, canvasExternalRevisionConflict, clearCanvasDocumentBase, clearCanvasExternalRevisionConflict, flushCanvasStorePersistence, recordCanvasDocumentBase, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { useCanvasHistoryStore } from "@/stores/canvas/use-canvas-history-store";
 import { ApiError, http } from "@/services/api/request";
-import { beginCanvasHydration,finishCanvasHydration } from "./canvas-hydration-health";
 import { commitCanvasDocument } from "@/services/api/operations";
-import { restoreCanvasHistory } from "@/services/api/workspace-data";
 import { notifyCanvasRefresh } from "@/services/local-workspace-sync";
 import { canvasBackendSubmitPaused, CanvasBackendSubmitPausedError, clearCanvasBackendSaveProgress, handleRejectedCanvasBackendSave, isCanvasRevisionConflict, isCanvasSubmitControlError, pauseCanvasBackendSubmit, preserveCanvasConflictDraft, resumeCanvasBackendSubmit } from "@/services/canvas-revision-conflict";
-import { CanvasJournalError, clearCanvasOperationJournal, clearCanvasPendingProjection, loadCanvasOperationJournal, newCanvasCommitOperationId, peekCanvasOperationJournal, recordConfirmedCanvasCommit, updateCanvasOperationJournal } from "@/services/canvas-operation-journal";
+import { clearCanvasOperationJournal, clearCanvasPendingProjection, loadCanvasOperationJournal, newCanvasCommitOperationId, peekCanvasOperationJournal, recordConfirmedCanvasCommit, updateCanvasOperationJournal, type CanvasCommitPayload } from "@/services/canvas-operation-journal";
+import { buildCanvasDelta } from "@/services/canvas-document-delta";
 import { CanvasProjectionError, incompleteCanvasProjection } from "@/services/canvas-projection-error";
 import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { getActiveUserScope } from "@/lib/user-scope";
 import { getTeamCanvasSession } from "@/services/team-canvas-session";
-import { assertCanvasSaveOwner, forgetCanvasSaveOperation, ownsCanvasSaveOperation, rememberCanvasSaveOperation, resetCanvasSaveOperations, type CanvasSaveOwner } from "@/services/canvas-backend-save-owner";
+import { assertCanvasSaveOwner, captureCanvasSaveOwner, forgetCanvasSaveOperation, ownsCanvasSaveOperation, rememberCanvasSaveOperation, resetCanvasSaveOperations, type CanvasSaveOwner } from "@/services/canvas-backend-save-owner";
 import { createCanvasBackendSaveQueue } from "@/services/canvas-backend-save-queue";
 import { commitTeamCanvasProject, readTeamCanvasProject } from "@/services/team-canvas-repository";
 import { normalizeTeamCanvasProject } from "@/services/team-canvas-document";
 import { remoteRebaseConflicts, selectPreferredCanvasProject } from "@/services/workspace-canvas-comparison";
-import { readLocalCanvasProjectFromBackend } from "@/services/workspace-canvas-read";
+import { createWorkspaceCanvasReader, readLocalCanvasProjectFromBackend, type RemoteReconcileOutcome } from "@/services/workspace-canvas-read";
+import { invalidateCanvasDirectory } from "@/services/workspace-canvas-directory";
 export { selectPreferredCanvasProject } from "@/services/workspace-canvas-comparison";
 export { readLocalCanvasProjectFromBackend } from "@/services/workspace-canvas-read";
 import { normalizeCanvasProjectGraph, sameCanvasDocument } from "@/lib/canvas/canvas-content";
@@ -266,10 +266,6 @@ export function holdExternalCanvasRevisionForEditor(project: CanvasProject, scop
     pauseForExternalCandidate(project.id, candidate, scope);
 }
 
-type RemoteReconcileOutcome =
-    | { kind: "stale" | "held" | "deferred" | "skipped" }
-    | { kind: "applied"; project: CanvasProject | undefined; unconfirmed: boolean };
-
 /**
  * 在投影锁内把一份更新的服务端文档并进本地。调用方必须已持有该画布的投影锁。
  *
@@ -435,10 +431,15 @@ async function applyAcceptedCanvasSave(id: string, submitted: CanvasProject, sav
     assertCurrent();
     const scope = owner.team ? owner.scope : getActiveUserScope();
     const confirmed = saved.revision != null ? { ...submitted, revision: saved.revision, updatedAt: saved.updatedAt ?? submitted.updatedAt } : submitted;
+    const previous = canvasDocumentBase(id, scope)?.snapshot;
     const pendingExternal = canvasExternalRevisionConflict(scope, id);
     const journal = await recordConfirmedCanvasCommit(confirmed, scope, ackOperationId ? { ackOperationId } : {});
     assertCurrent();
     recordServerConfirmedCanvas(journal.confirmedSnapshot ?? confirmed, scope);
+    if (!owner.team && (!previous || previous.title !== confirmed.title || previous.canvasTitle !== confirmed.canvasTitle ||
+        previous.folderId !== confirmed.folderId || previous.workspaceProjectId !== confirmed.workspaceProjectId || previous.projectId !== confirmed.projectId)) {
+        invalidateCanvasDirectory();
+    }
     useCanvasStore.setState((state) => ({
         projects: state.projects.map((current) => current.id === id
             ? {
@@ -498,7 +499,7 @@ async function commitLiveCanvasDocumentUnlocked(id: string, owner: CanvasSaveOwn
     const scope = owner.team ? owner.scope : getActiveUserScope();
     await replayPendingCanvasProjection(id, scope, { throwOnFailure: true, assertCurrent });
     assertCurrent();
-    const journal = await loadCanvasOperationJournal(id, scope);
+    const journal = await loadCanvasOperationJournal(id, scope, { forSubmission: true });
     assertCurrent();
     // 一次提交过程最多因 revision 过时读取并合并一次服务端最新内容；再被拒就暂停。
     let rebaseAllowed = true;
@@ -564,6 +565,7 @@ async function queueAndSendLiveCanvasDocument(id: string, confirmed: CanvasProje
                     canvasId: id,
                     expectedRevision,
                     document: structuredClone(settled),
+                    delta: buildCanvasDelta(base, settled, expectedRevision, Boolean(team)),
                 },
             },
         };
@@ -611,7 +613,7 @@ async function rebaseAfterRejectedCanvasCommit(id: string, rejectedRevision: num
 async function recoverPriorTeamCanvasCommit(
     id: string,
     operationId: string,
-    payload: { canvasId: string; expectedRevision: number; document: CanvasProject },
+    payload: CanvasCommitPayload,
     owner: CanvasSaveOwner,
 ): Promise<CanvasCommitOutcome> {
     const assertCurrent = () => assertCanvasSaveOwner(owner, id);
@@ -634,7 +636,7 @@ async function recoverPriorTeamCanvasCommit(
 async function sendCanvasDocumentCommit(
     id: string,
     operationId: string,
-    payload: { canvasId: string; expectedRevision: number; document: CanvasProject },
+    payload: CanvasCommitPayload,
     owner: CanvasSaveOwner,
     rebaseAllowed = false,
 ): Promise<CanvasCommitOutcome> {
@@ -646,7 +648,7 @@ async function sendCanvasDocumentCommit(
         const submitted = owner.team ? normalizeTeamCanvasProject(payload.document, true) : payload.document;
         let saved: CanvasSaveSummary;
         if (owner.team) {
-            const document = await commitTeamCanvasProject(owner.team, submitted, payload.expectedRevision);
+            const document = await commitTeamCanvasProject(owner.team, submitted, payload.expectedRevision, { operationId, delta: payload.delta });
             assertCurrent();
             saved = { id, title: document.title ?? submitted.title, createdAt: submitted.createdAt, updatedAt: (document as Partial<CanvasProject>).updatedAt ?? submitted.updatedAt, revision: document.revision };
         } else {
@@ -655,6 +657,7 @@ async function sendCanvasDocumentCommit(
                 canvasId: payload.canvasId,
                 expectedRevision: payload.expectedRevision,
                 document: submitted as unknown as Record<string, unknown>,
+                delta: payload.delta,
             });
             assertCurrent();
             saved = { id, title: result.result?.title ?? submitted.title, createdAt: submitted.createdAt, updatedAt: result.result?.updatedAt ?? submitted.updatedAt, revision: result.revision || result.result?.revision };
@@ -753,63 +756,94 @@ export async function persistCanvasTimeline(id: string, timeline: NonNullable<Ca
  * 当前 live：本地删除与未冲突编辑保留，未改动的服务端字段（含生成媒体）采纳。
  * 这里只更新 store/journal；编辑器节点由 bind 调用方在 isCurrent 时 setNodes(adopted.nodes)，不 notifyCanvasRefresh。
  */
-export async function adoptServerConfirmedGenerationPatch(rawProject: CanvasProject): Promise<CanvasProject | undefined> {
-    const project = normalizeCanvasProjectGraph(rawProject), journalScope = getActiveUserScope();
-    return withCanvasProjection(journalScope, project.id, async () => {
-        const incomingRevision = typeof project.revision === "number" && Number.isInteger(project.revision) && project.revision >= 0
-            ? project.revision
-            : -1;
-        const journal = await loadCanvasOperationJournal(project.id, journalScope);
-        if (canvasDeleting.has(saveKey(journalScope, project.id))) return undefined;
-        if (incomingRevision < 0 || incomingRevision < journal.confirmedRevision) {
-            return openLocalCanvasProject(project.id) ?? undefined;
-        }
-        if (incomingRevision === journal.confirmedRevision && journal.confirmedSnapshot && sameCanvasDocument(journal.confirmedSnapshot, project)) {
-            if (journal.pendingProjection) {
-                return replayPendingCanvasProjection(project.id, journalScope, { throwOnFailure: true });
-            }
-            const live = openLocalCanvasProject(project.id);
-            if (!live) return undefined;
-            // 同一份绑定回执也可能晚于编辑器的 loading/error 状态：
-            // 版本没变仍须结算同任务结果，不解除已有冲突或覆盖用户编辑。
-            const settled = settleInFlightGenerationOverlay({ base: journal.confirmedSnapshot, local: live, remote: project });
-            if (settled !== live) {
-                applyLiveCanvasProject(project.id, settled, false);
-                void flushCanvasStorePersistence().catch((error) => {
-                    console.error("画布本地缓存写入失败，生成结果已保存到桌面数据库", { id: project.id, error });
-                });
-            }
-            return settled;
-        }
-        const liveAtStart = openLocalCanvasProject(project.id);
-        const existed = Boolean(liveAtStart);
-        const base = journal.pendingProjection?.base ?? journal.confirmedSnapshot ?? canvasDocumentBase(project.id, journalScope)?.snapshot ?? null;
-        const dirty = Boolean(liveAtStart && (!base || !sameCanvasDocument(base, liveAtStart)));
-        if (dirty && !base) {
-            pauseForExternalCandidate(project.id, project, journalScope);
-            return liveAtStart ?? undefined;
-        }
-        let confirmed;
-        try {
-            confirmed = await confirmRemoteDocument(project, journalScope);
-        } catch (error) {
-            throw incompleteCanvasProjection(project.id, journalScope, journal.pendingProjection?.identity, error);
-        }
-        if (canvasDeleting.has(saveKey(journalScope, project.id))) return undefined;
-        if (incomingRevision < confirmed.confirmedRevision) {
-            return openLocalCanvasProject(project.id) ?? undefined;
-        }
-        const aligned = alignLiveAfterConfirmedRemote({
-            id: project.id,
-            scope: journalScope,
-            remote: project,
-            base,
-            hadLive: existed,
-        });
-        if (!openLocalCanvasProject(project.id)) return undefined;
-        await persistProjectedCanvas(project.id, journalScope, confirmed.pendingProjection?.identity, { throwOnFailure: true });
-        return aligned ?? openLocalCanvasProject(project.id) ?? undefined;
+export function adoptServerConfirmedGenerationPatch(rawProject: CanvasProject): Promise<CanvasProject | undefined> {
+    const scope = getActiveUserScope();
+    return withCanvasProjection(scope, rawProject.id, () => adoptGenerationPatchUnlocked(rawProject, scope));
+}
+
+function confirmedBindingBase(id: string, scope: string) {
+    if (getTeamCanvasSession() || canvasSubmitBlocked(id, scope)) return;
+    const journal = peekCanvasOperationJournal(id, scope);
+    if (!journal || journal.inFlight || journal.pendingProjection || !journal.confirmedSnapshot
+        || journal.confirmedSnapshot.id !== id || journal.confirmedSnapshot.revision !== journal.confirmedRevision) return;
+    return journal.confirmedSnapshot;
+}
+
+/** The bind POST changes the same revision as a canvas save. Keep the server
+ * mutation, journal projection and visible node update in one queue slot.
+ * Media hydration, healing, retries and their pre-save run outside this lock. */
+export function withCanvasGenerationBinding(id: string, run: (adopt: typeof adoptServerConfirmedGenerationPatch, baseline: () => CanvasProject | undefined) => Promise<void>) {
+    const owner = captureCanvasSaveOwner();
+    const check = () => {
+        assertCanvasSaveOwner(owner, id);
+        if (owner.scope !== getActiveUserScope()) throw new DOMException("Aborted", "AbortError");
+    };
+    return withCanvasProjection(owner.scope, id, async () => {
+        check();
+        if (canvasDeleting.has(saveKey(owner.scope, id))) throw new DOMException("Aborted", "AbortError");
+        await run((project) => {
+            check();
+            if (project.id !== id) throw new Error("生成回执与画布不匹配");
+            return adoptGenerationPatchUnlocked(project, owner.scope);
+        }, () => confirmedBindingBase(id, owner.scope));
     });
+}
+
+async function adoptGenerationPatchUnlocked(rawProject: CanvasProject, journalScope: string): Promise<CanvasProject | undefined> {
+    const project = normalizeCanvasProjectGraph(rawProject);
+    const incomingRevision = typeof project.revision === "number" && Number.isInteger(project.revision) && project.revision >= 0
+        ? project.revision
+        : -1;
+    const journal = await loadCanvasOperationJournal(project.id, journalScope);
+    if (canvasDeleting.has(saveKey(journalScope, project.id))) return undefined;
+    if (incomingRevision < 0 || incomingRevision < journal.confirmedRevision) {
+        return openLocalCanvasProject(project.id) ?? undefined;
+    }
+    if (incomingRevision === journal.confirmedRevision && journal.confirmedSnapshot && sameCanvasDocument(journal.confirmedSnapshot, project)) {
+        if (journal.pendingProjection) {
+            return replayPendingCanvasProjection(project.id, journalScope, { throwOnFailure: true });
+        }
+        const live = openLocalCanvasProject(project.id);
+        if (!live) return undefined;
+        // 同一份绑定回执也可能晚于编辑器的 loading/error 状态：
+        // 版本没变仍须结算同任务结果，不解除已有冲突或覆盖用户编辑。
+        const settled = settleInFlightGenerationOverlay({ base: journal.confirmedSnapshot, local: live, remote: project });
+        if (settled !== live) {
+            applyLiveCanvasProject(project.id, settled, false);
+            void flushCanvasStorePersistence().catch((error) => {
+                console.error("画布本地缓存写入失败，生成结果已保存到桌面数据库", { id: project.id, error });
+            });
+        }
+        return settled;
+    }
+    const liveAtStart = openLocalCanvasProject(project.id);
+    const existed = Boolean(liveAtStart);
+    const base = journal.pendingProjection?.base ?? journal.confirmedSnapshot ?? canvasDocumentBase(project.id, journalScope)?.snapshot ?? null;
+    const dirty = Boolean(liveAtStart && (!base || !sameCanvasDocument(base, liveAtStart)));
+    if (dirty && !base) {
+        pauseForExternalCandidate(project.id, project, journalScope);
+        return liveAtStart ?? undefined;
+    }
+    let confirmed;
+    try {
+        confirmed = await confirmRemoteDocument(project, journalScope);
+    } catch (error) {
+        throw incompleteCanvasProjection(project.id, journalScope, journal.pendingProjection?.identity, error);
+    }
+    if (canvasDeleting.has(saveKey(journalScope, project.id))) return undefined;
+    if (incomingRevision < confirmed.confirmedRevision) {
+        return openLocalCanvasProject(project.id) ?? undefined;
+    }
+    const aligned = alignLiveAfterConfirmedRemote({
+        id: project.id,
+        scope: journalScope,
+        remote: project,
+        base,
+        hadLive: existed,
+    });
+    if (!openLocalCanvasProject(project.id)) return undefined;
+    await persistProjectedCanvas(project.id, journalScope, confirmed.pendingProjection?.identity, { throwOnFailure: true });
+    return aligned ?? openLocalCanvasProject(project.id) ?? undefined;
 }
 
 export function scheduleLocalCanvasBackendSync(id: string) {
@@ -817,6 +851,7 @@ export function scheduleLocalCanvasBackendSync(id: string) {
 }
 
 export function resetLocalCanvasBackendSaveState() {
+    invalidateCanvasDirectory();
     backendSaveQueue.reset();
     resetCanvasSaveOperations();
     canvasProjectionLocks.clear();
@@ -829,228 +864,17 @@ export function openLocalCanvasProject(id: string) {
     return useCanvasStore.getState().openProject(id);
 }
 
-/**
- * Best-effort bridge for the browser preview. The Go local runtime is the
- * canonical store when it is available; IndexedDB remains the offline
- * fallback so a stopped backend never prevents the UI from opening.
- */
-export async function hydrateLocalCanvasProjectsFromBackend() {
-    const scope = getActiveUserScope();
-    const attempt=beginCanvasHydration();
-    let failure="";
-    try {
-        const summaries: Array<Pick<CanvasProject, "id">> = [];
-        let page = 1;
-        let hasMore = true;
-        while (hasMore) {
-            const response = await http.get<{ projects: Array<Pick<CanvasProject, "id">>; hasMore?: boolean }>("/canvas-projects", {
-                params: { page, pageSize: 50, sort: "updated" },
-            });
-            const batch = Array.isArray(response.projects) ? response.projects : [];
-            hasMore = response.hasMore === true;
-            if (hasMore && batch.length === 0) throw new Error("项目分页未返回内容，请重试");
-            summaries.push(...batch);
-            page += 1;
-        }
-        if (summaries.length === 0) return false;
-        const projects = (await Promise.all(summaries.map(async (summary) => {
-            const detail = await http.get<{ project: CanvasProject }>(`/canvas-projects/${encodeURIComponent(summary.id)}`);
-            if (!detail.project) throw new Error("项目内容未返回");
-            return normalizeCanvasProjectGraph(detail.project);
-        }))).filter((project): project is CanvasProject => Boolean(project));
-        if (projects.length === 0) return false;
-        const current = useCanvasStore.getState().projects;
-        const byId = new Map(current.map((project) => [project.id, project]));
-        const existedIds = new Set(current.map((project) => project.id));
-        for (const [index, project] of projects.entries()) {
-            // Warm journals can resolve entirely in microtasks. Give React a
-            // render turn between batches so large libraries cannot exhaust
-            // its nested-update limit while applying individual projections.
-            if (index > 0 && index % 16 === 0) {
-                await new Promise<void>((resolve) => setTimeout(resolve, 0));
-            }
-            try {
-                await loadCanvasOperationJournal(project.id, scope);
-                await replayPendingCanvasProjection(project.id, scope);
-            } catch (error) {
-                if (!(error instanceof CanvasJournalError) && !(error instanceof CanvasProjectionError)) throw error;
-            }
-            const applied = await applyBackendCanvasRead(byId.get(project.id), project, existedIds.has(project.id));
-            if (existedIds.has(project.id) && !openLocalCanvasProject(project.id)) {
-                byId.delete(project.id);
-                continue;
-            }
-            byId.set(project.id, applied);
-        }
-        // A user may create a canvas while this older backend snapshot is
-        // loading. Keep projects added after `byId` was captured.
-        useCanvasStore.setState((state) => ({ projects: [
-            ...state.projects.filter((project) => !byId.has(project.id)),
-            ...byId.values(),
-        ] }));
-        await flushCanvasStorePersistence();
-        return true;
-    } catch (error) {
-        console.error("项目列表同步失败", error);
-        failure="项目暂时无法读取，现有数据已保留。请重试或在设置中导出问题记录。";
-        return false;
-    } finally {
-        finishCanvasHydration(attempt,failure);
-    }
-}
-
-export async function openLocalCanvasProjectFromBackend(id: string) {
-    const scope = getActiveUserScope();
-    const existed = Boolean(openLocalCanvasProject(id));
-    try {
-        try {
-            await loadCanvasOperationJournal(id, scope);
-            await replayPendingCanvasProjection(id, scope);
-        } catch (error) {
-            if (!(error instanceof CanvasJournalError) && !(error instanceof CanvasProjectionError)) throw error;
-        }
-        const backendProject = await readLocalCanvasProjectFromBackend(id);
-        if (!backendProject) return openLocalCanvasProject(id);
-        const project = await applyBackendCanvasRead(openLocalCanvasProject(id), backendProject, existed);
-        if (existed && !openLocalCanvasProject(id)) return openLocalCanvasProject(id);
-        // 读取结果已在投影锁内落到本地，这里只补上缺失的画布，不再整份覆盖：
-        // 等待期间编辑器可能已经把新的编辑并进本地文档，整份覆盖会把它们冲掉。
-        if (!openLocalCanvasProject(id)) {
-            useCanvasStore.setState((state) => state.projects.some((item) => item.id === id) ? state : { projects: [...state.projects, project] });
-        }
-        await flushCanvasStorePersistence();
-        return openLocalCanvasProject(id) ?? project;
-    } catch (error) {
-        if (getTeamCanvasSession()) throw error;
-        return openLocalCanvasProject(id);
-    }
-}
-
-function restoreHistoryRequestError(snapshotId: unknown, revision: unknown) {
-    const identity = typeof snapshotId === "string" ? snapshotId.trim() : "";
-    if (!identity) throw new Error("历史版本不存在或已过期，请刷新历史列表");
-    if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 0) {
-        throw new Error("请先刷新画布版本再恢复");
-    }
-    return { snapshotId: identity, revision };
-}
-
-function restoreDidNotApply() {
-    return new Error("恢复没有完成，画布内容没有被替换。");
-}
-
-/**
- * 用户显式恢复历史版本。走服务端 RestoreCanvasHistory CAS；失败必须抛出，
- * 不能退回 openLocalCanvasProjectFromBackend（它会吞错并打开当前稿）。
- */
-export async function restoreLocalCanvasProjectFromHistory(
-    id: string,
-    historyRestore: { snapshotId: string; revision: number },
-): Promise<CanvasProject> {
-    const canvasId = id.trim();
-    if (!canvasId) throw new Error("画布不存在或无权访问");
-    const { snapshotId, revision } = restoreHistoryRequestError(historyRestore.snapshotId, historyRestore.revision);
-    return withCanvasProjection(getActiveUserScope(), canvasId, () => restoreLocalCanvasProjectFromHistoryUnlocked(canvasId, snapshotId, revision));
-}
-
-async function restoreLocalCanvasProjectFromHistoryUnlocked(
-    id: string,
-    snapshotId: string,
-    revision: number,
-): Promise<CanvasProject> {
-    const scope = getActiveUserScope();
-    if (canvasDeleting.has(saveKey(scope, id))) {
-        throw new CanvasBackendSubmitPausedError("画布正在删除，未提交");
-    }
-    let receipt;
-    try {
-        const response = await restoreCanvasHistory(id, snapshotId, revision);
-        receipt = response?.project;
-    } catch (error) {
-        if (isCanvasRevisionConflict(error)) {
-            throw new Error("当前画布已有更新，这次没有恢复。请重新打开版本记录后再试。");
-        }
-        throw error;
-    }
-    if (!receipt || receipt.id !== id) throw restoreDidNotApply();
-    const restoredRevision = receipt.revision;
-    if (typeof restoredRevision !== "number" || !Number.isInteger(restoredRevision) || restoredRevision <= revision) {
-        throw restoreDidNotApply();
-    }
-    const backendProject = await readLocalCanvasProjectFromBackend(id);
-    if (backendProject.id !== id || (backendProject.revision ?? 0) !== restoredRevision) {
-        throw new Error("恢复后没有读到新版本，请重试。");
-    }
-    await updateCanvasOperationJournal(id, scope, (current) => ({
-        ...current,
-        confirmedRevision: restoredRevision,
-        confirmedSnapshot: structuredClone(backendProject),
-        inFlight: null,
-        pendingProjection: null,
-    }));
-    recordServerConfirmedCanvas(backendProject, scope);
-    clearCanvasExternalRevisionConflict(scope, id);
-    resumeCanvasBackendSubmit(id, scope);
-    applyLiveCanvasProject(id, backendProject, true);
-    await projectionStoreFlush();
-    const live = openLocalCanvasProject(id);
-    if (!live || (live.revision ?? 0) !== restoredRevision) throw restoreDidNotApply();
-    return live;
-}
-
-/**
- * 外部写入（内置助手回合、CLI/MCP 操作）后把服务端内容投影到本地编辑器。
- *
- * 与 `openLocalCanvasProjectFromBackend` 的区别：这里不假设本地一定服从服务端。
- * 有服务端尚未确认的编辑时，按已确认基线三路合并：改的是不同字段就两边都保留，
- * 并排一次提交把本地改动带着新 revision 写回；同一字段两边都改过才保留本地内容、
- * 把远端留作候选并暂停自动提交。
- *
- * 合并判断在 GET 返回之后、投影锁之内进行：等待网络期间用户仍可能继续编辑，
- * 用请求发出时的判断会漏掉这些新编辑。
- */
-export async function refreshLocalCanvasProjectIfChanged(id: string, assertCurrent?: () => void) {
-    assertCurrent?.();
-    const scope = getActiveUserScope();
-    const existed = Boolean(openLocalCanvasProject(id));
-    try {
-        try {
-            await loadCanvasOperationJournal(id, scope);
-            assertCurrent?.();
-            await replayPendingCanvasProjection(id, scope, { throwOnFailure: false, assertCurrent });
-            assertCurrent?.();
-        } catch (error) {
-            assertCurrent?.();
-            if (!(error instanceof CanvasJournalError)) throw error;
-            return undefined;
-        }
-        assertCurrent?.();
-        const remote = await readLocalCanvasProjectFromBackend(id);
-        assertCurrent?.();
-        if (existed && !openLocalCanvasProject(id)) return undefined;
-        const result = await withCanvasProjection(scope, id, async () => {
-            assertCurrent?.();
-            if (existed && !openLocalCanvasProject(id)) return undefined;
-            // 读取可能早于本机提交回执：在同一投影锁内对照已确认版本，相同或更旧的快照直接忽略。
-            const outcome = await reconcileRemoteCanvasUnlocked({
-                id,
-                remote,
-                hadLive: Boolean(openLocalCanvasProject(id)) || existed,
-                onApplied: notifyCanvasRefresh,
-                assertCurrent,
-            });
-            assertCurrent?.();
-            // 合并后仍有本地改动，或在途提交等待重放：排一次提交，不必等用户下一次编辑。
-            if (outcome.kind === "deferred" || (outcome.kind === "applied" && outcome.unconfirmed)) scheduleLocalCanvasBackendSync(id);
-            return outcome.kind === "applied" ? outcome.project : undefined;
-        });
-        assertCurrent?.();
-        return result;
-    } catch {
-        assertCurrent?.();
-        return undefined;
-    }
-}
+export const {
+    hydrateLocalCanvasProjectsFromBackend,
+    openLocalCanvasProjectFromBackend,
+    restoreLocalCanvasProjectFromHistory,
+    refreshLocalCanvasProjectIfChanged,
+} = createWorkspaceCanvasReader({
+    withCanvasProjection, applyBackendCanvasRead, replayPendingCanvasProjection, reconcileRemoteCanvasUnlocked,
+    projectionStoreFlush: () => projectionStoreFlush(), recordServerConfirmedCanvas, applyLiveCanvasProject,
+    isDeleting: (scope, id) => canvasDeleting.has(saveKey(scope, id)),
+    scheduleLocalCanvasBackendSync, openLocalCanvasProject, saveKey,
+});
 
 /**
  * 用户显式选择以最新内容为准：用冲突时保留的远端候选替换本地文档。
@@ -1115,17 +939,31 @@ async function waitForCanvasBackendIdle(id: string, scope: string) {
 export async function deleteLocalCanvasProjects(ids: readonly string[]) {
     const scope = getActiveUserScope();
     const selected = [...new Set(ids)];
-    const snapshots = selected
-        .map((id) => useCanvasStore.getState().openProject(id))
-        .filter((project): project is CanvasProject => Boolean(project));
+    // A directory card alone cannot restore a project from the recycle bin.
+    for (const id of selected) {
+        if (!openLocalCanvasProject(id) && !await openLocalCanvasProjectFromBackend(id)) throw new Error("无法完整读取待删除画布，已停止删除");
+        if (scope !== getActiveUserScope()) throw new DOMException("Aborted", "AbortError");
+    }
     for (const id of selected) canvasDeleting.add(saveKey(scope, id));
     try {
         await Promise.all(selected.map((id) => waitForCanvasBackendIdle(id, scope)));
+        if (scope !== getActiveUserScope()) throw new DOMException("Aborted", "AbortError");
+        const snapshots: CanvasProject[] = [];
+        for (const id of selected) {
+            const journal = await loadCanvasOperationJournal(id, scope, { forSubmission: true });
+            const snapshot = useCanvasStore.getState().openProject(id);
+            if (!snapshot || canvasSubmitBlocked(id, scope) || journal.inFlight || journal.pendingProjection
+                || journal.confirmedRevision > (snapshot.revision ?? 0)) throw new Error("画布有待核对的改动，请刷新后再删除");
+            snapshots.push(snapshot);
+        }
         const deleted: string[] = [];
         const failures: unknown[] = [];
-        for (const id of selected) {
+        for (const snapshot of snapshots) {
+            const id = snapshot.id;
             try {
-                await http.delete(`/canvas-projects/${encodeURIComponent(id)}`);
+                await http.delete(`/canvas-projects/${encodeURIComponent(id)}`, {
+                    params: { expectedRevision: snapshot.revision ?? 0 },
+                });
                 await clearCanvasOperationJournal(id, scope);
                 clearCanvasDocumentBase(id, scope);
                 serverConfirmedCanvasSnapshots.delete(saveKey(scope, id));
@@ -1135,12 +973,12 @@ export async function deleteLocalCanvasProjects(ids: readonly string[]) {
                 console.error("画布后端删除失败", { id, error });
                 failures.push(error);
                 if (!useCanvasStore.getState().openProject(id)) {
-                    const snapshot = snapshots.find((item) => item.id === id);
-                    if (snapshot) useCanvasStore.getState().restoreProject(snapshot);
+                    useCanvasStore.getState().restoreProject(snapshot);
                 }
             }
         }
         if (deleted.length) {
+            invalidateCanvasDirectory();
             useCanvasStore.getState().deleteProjects(deleted);
             const removed = snapshots.filter((item) => deleted.includes(item.id));
             if (removed.length) useCanvasHistoryStore.getState().recordDeletedProjects(removed);

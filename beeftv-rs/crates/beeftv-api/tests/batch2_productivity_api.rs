@@ -238,7 +238,7 @@ async fn batch2_workflow_executor_advances_run_out_of_queued() {
         &app,
         Method::POST,
         &format!("/api/canvas-workflows/{wf_id}/runs"),
-        Some(json!({ "inputs": {} })),
+        Some(json!({ "clientOperationId": "dag-run", "inputs": {} })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);

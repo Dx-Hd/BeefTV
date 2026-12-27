@@ -18,6 +18,7 @@ async function nextPaint(frame) {
 }
 
 test("团队 iframe 在会话和模块切换期间不请求个人资源", { timeout: 120000 }, async () => {
+    const preview = await readFile(path.join(root, "public/short-drama-styles/urban-live-action.jpg"));
     const sandbox = await mkdtemp(path.join(tmpdir(), "team-resource-fixture-"));
     const vite = await createServer({ root, configFile: false, envDir: sandbox, cacheDir: path.join(sandbox, "vite-cache"), envPrefix: "SYNTHETIC_FIXTURE_", resolve: { alias: { "@": path.join(root, "src") } }, esbuild: { jsx: "automatic" }, server: { host: "127.0.0.1", port: 0, strictPort: true, watch: { ignored: ["**/*"] } }, logLevel: "silent" });
     let browser;
@@ -53,6 +54,13 @@ test("团队 iframe 在会话和模块切换期间不请求个人资源", { time
             if (url.origin !== origin) return route.abort();
             if (!url.pathname.startsWith("/api/")) return route.continue();
             apiRequests.push({ path: url.pathname, type: request.resourceType(), authorization: request.headers().authorization || "", scope: request.frame().parentFrame() ? "team" : "personal" });
+            if (url.pathname.endsWith("/thumbnail") && (!url.pathname.startsWith("/api/team/") || !failTeam)) {
+                return route.fulfill({ contentType: "image/jpeg", body: preview });
+            }
+            if (url.pathname.endsWith("/playback-access")) return route.fulfill({ status: 404, json: { code: 404, msg: "legacy server" } });
+            if (["/api/resources/linked-video-personal/file", "/api/team/resources/linked-video-ok/file", "/api/team/resources/story-video/file"].includes(url.pathname)) {
+                return route.fulfill({ contentType: "video/mp4", body: await readFile(path.join(root, "../backend/internal/app/testdata/reference-fragmented-30fps.mp4")) });
+            }
             if (url.pathname === "/api/team/resources" && request.method() === "POST") {
                 const body = request.postDataBuffer();
                 const boundary = request.headers()["content-type"].match(/boundary=([^;]+)/)?.[1];
@@ -90,12 +98,16 @@ test("团队 iframe 在会话和模块切换期间不请求个人资源", { time
         assert.equal(await page.locator(".canvas-angle-scene img").getAttribute("src"), "/api/resources/angle-personal/file");
         await page.evaluate(() => window.resourceFixture.composer("/api/resources/composer-personal/file"));
         await page.locator('[data-reference-node-id="config-image"] img').waitFor({ state: "attached" });
-        assert.equal(await page.locator('[data-reference-node-id="config-image"] img').getAttribute("src"), "/api/resources/composer-personal/file");
+        assert.match(await page.locator('[data-reference-node-id="config-image"] img').getAttribute("src"), /^blob:/);
+        assert.ok(apiRequests.some((r) => r.path === "/api/resources/composer-personal/thumbnail" && r.scope === "personal"));
         await page.evaluate(() => window.resourceFixture.folderBrowser("personal"));
         await page.locator('[data-folder-browser-card]').first().waitFor({ state: "attached" });
-        assert.equal(await page.locator('img[alt="image-personal"]').getAttribute("src"), "/api/resources/image-personal/file");
-        assert.equal(await page.locator("video").getAttribute("src"), "/api/resources/video-personal/file");
-        assert.equal(await page.locator("video").getAttribute("poster"), "/api/resources/poster-personal/file");
+        for (const name of ["image-personal", "video-personal"]) {
+            assert.match(await page.locator(`img[alt="${name}"]`).getAttribute("src"), /^blob:/);
+            assert.ok(apiRequests.some((r) => r.path === `/api/resources/${name}/thumbnail` && r.scope === "personal"));
+            assert.ok(!apiRequests.some((r) => r.path === `/api/resources/${name}/file`));
+        }
+        assert.equal(await page.locator("video").count(), 0);
         assert.equal(await page.locator("audio").getAttribute("src"), "/api/resources/audio-personal/file");
         await page.evaluate(() => window.resourceFixture.extended("personal"));
         await page.locator('[data-test="extended-compare"] img').first().waitFor();
@@ -109,7 +121,8 @@ test("团队 iframe 在会话和模块切换期间不请求个人资源", { time
         for (const [type, tag] of [["image", "img"], ["video", "video"], ["audio", "audio"]]) {
             await page.evaluate((kind) => window.resourceFixture.linkedPreview(kind, "personal"), type);
             await page.locator(`[data-test="linked-preview"] ${tag}`).waitFor({ state: "attached" });
-            assert.equal(await page.locator(`[data-test="linked-preview"] ${tag}`).getAttribute("src"), `/api/resources/linked-${type}-personal/file`);
+            const expected = `/api/resources/linked-${type}-personal/file` + (type === "video" ? "?variant=playback&proxy=1" : "");
+            await page.waitForFunction(([tag, url]) => document.querySelector(`[data-test="linked-preview"] ${tag}`)?.getAttribute("src") === url, [tag, expected]);
         }
         await page.evaluate(() => window.resourceFixture.directorModel("/api/resources/model-personal/file"));
         await page.waitForFunction(() => document.querySelector('[data-test="director-model-ready"]')?.textContent === "ready", null, { timeout: 10000 }).catch(async (error) => {
@@ -128,6 +141,12 @@ test("团队 iframe 在会话和模块切换期间不请求个人资源", { time
         assert.equal(apiRequests.some((request) => request.path.includes("model-no-session")), false);
         for (const [type, tag] of [["image", "img"], ["video", "video"], ["audio", "audio"]]) {
             await frame.evaluate((kind) => window.resourceFixture.linkedPreview(kind, "wait"), type);
+            if (type === "video") {
+                await frame.locator('[data-test="linked-preview"] [role="status"]').waitFor({ state: "attached" });
+                assert.equal(await frame.locator('[data-test="linked-preview"] video[src]').count(), 0);
+                assert.equal(apiRequests.some((request) => request.path.includes("linked-video-wait")), false);
+                continue;
+            }
             await frame.locator(`[data-test="linked-preview"] ${tag}`).waitFor({ state: "attached" });
             await nextPaint(frame);
             assert.equal(await frame.locator(`[data-test="linked-preview"] ${tag}`).getAttribute("src"), null);
@@ -151,8 +170,7 @@ test("团队 iframe 在会话和模块切换期间不请求个人资源", { time
         await frame.evaluate(() => window.resourceFixture.folderBrowser("wait"));
         await frame.locator('[data-folder-browser-card]').first().waitFor({ state: "attached" });
         await nextPaint(frame);
-        assert.equal(await frame.locator("video").getAttribute("src"), null);
-        assert.equal(await frame.locator("video").getAttribute("poster"), null);
+        assert.equal(await frame.locator("video, img[alt='video-wait']").count(), 0);
         assert.equal(await frame.locator("audio").getAttribute("src"), null);
         const before = await frame.evaluate(async () => {
             const fixture = window.resourceFixture;
@@ -229,9 +247,9 @@ test("团队 iframe 在会话和模块切换期间不请求个人资源", { time
         await frame.locator('[data-folder-browser-card]').filter({ hasText: "image-ok" }).scrollIntoViewIfNeeded();
         await frame.waitForFunction(() => {
             const image = document.querySelector('img[alt="image-ok"]');
-            const video = document.querySelector("video");
+            const video = document.querySelector('img[alt="video-ok"]');
             const audio = document.querySelector("audio");
-            return image?.getAttribute("src")?.startsWith("blob:") && video?.getAttribute("src")?.startsWith("blob:") && video?.getAttribute("poster")?.startsWith("blob:") && audio?.getAttribute("src")?.startsWith("blob:");
+            return image?.getAttribute("src")?.startsWith("blob:") && video?.getAttribute("src")?.startsWith("blob:") && !document.querySelector("video") && audio?.getAttribute("src")?.startsWith("blob:");
         }, null, { timeout: 7000 }).catch(async () => {
             const media = await frame.evaluate(() => [...document.querySelectorAll('[data-folder-browser-card] img, [data-folder-browser-card] video, [data-folder-browser-card] audio')].map((element) => ({ tag: element.tagName, alt: element.getAttribute("alt"), src: element.getAttribute("src"), poster: element.getAttribute("poster") })));
             throw new Error(`folder media did not load: ${JSON.stringify({ media, requests: apiRequests.filter((request) => request.path.includes("-ok")), errors })}`);
@@ -243,6 +261,8 @@ test("团队 iframe 在会话和模块切换期间不请求个人资源", { time
         await frame.evaluate(() => window.resourceFixture.compare("/api/resources/compare-ok/file"));
         await frame.waitForFunction(() => document.querySelector('img[alt="版本图片"]')?.getAttribute("src")?.startsWith("blob:"));
         await frame.evaluate(() => window.resourceFixture.storyboard("video", "/api/resources/story-video/file", "/api/resources/story-poster/file"));
+        await frame.getByRole("button", { name: "预览分镜素材" }).locator("img").waitFor({ state: "attached" });
+        assert.ok(!apiRequests.some((request) => request.path === "/api/team/resources/story-video/file"));
         await frame.getByRole("button", { name: "预览分镜素材" }).click();
         await frame.waitForFunction(() => document.querySelector(".ant-modal video")?.getAttribute("src")?.startsWith("blob:"));
         const billboardRequest = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/team/resources/billboard-ok/file");
@@ -276,16 +296,19 @@ test("团队 iframe 在会话和模块切换期间不请求个人资源", { time
             await frame.evaluate((kind) => window.resourceFixture.linkedPreview(kind, "failure"), type);
             await failedLinked;
             await nextPaint(frame);
-            assert.equal(await frame.locator(`[data-test="linked-preview"] ${tag}`).getAttribute("src"), null);
+            if (type === "video") {
+                await frame.locator('[data-test="linked-preview"] [role="status"]').waitFor();
+                assert.equal(await frame.locator('[data-test="linked-preview"] video[src]').count(), 0);
+            } else assert.equal(await frame.locator(`[data-test="linked-preview"] ${tag}`).getAttribute("src"), null);
         }
         await frame.evaluate(() => window.resourceFixture.clear());
-        const failedReads = Promise.all(["image", "video", "audio", "poster"].map((kind) => page.waitForResponse((response) => new URL(response.url()).pathname === `/api/team/resources/${kind}-failure/file`)));
+        const failedReads = Promise.all(["image", "video", "audio"].map((kind) => page.waitForResponse((response) => new URL(response.url()).pathname === `/api/team/resources/${kind}-failure/${kind === "audio" ? "file" : "thumbnail"}`)));
         await frame.evaluate(() => window.resourceFixture.folderBrowser("failure"));
         await frame.locator('[data-folder-browser-card]').filter({ hasText: "image-failure" }).scrollIntoViewIfNeeded();
         await failedReads;
         await nextPaint(frame);
-        assert.equal(await frame.locator("video").getAttribute("src"), null);
-        assert.equal(await frame.locator("video").getAttribute("poster"), null);
+        assert.equal(await frame.locator("video, img[alt='video-failure']").count(), 0);
+        assert.equal(apiRequests.some((request) => request.path === "/api/team/resources/video-failure/file"), false);
         assert.equal(await frame.locator("audio").getAttribute("src"), null);
         assert.equal(await frame.locator('img[alt="image-failure"]').count(), 0);
         await frame.evaluate(() => window.resourceFixture.clear());
@@ -295,17 +318,17 @@ test("团队 iframe 在会话和模块切换期间不请求个人资源", { time
         const oldLinkedPreview = await frame.locator('img[alt="linked-image"]').getAttribute("src");
         await frame.evaluate(() => { window.resourceFixture.end(); window.resourceFixture.start(); window.resourceFixture.linkedPreview("image", "reauth"); });
         await frame.waitForFunction((previous) => { const src = document.querySelector('img[alt="linked-image"]')?.getAttribute("src"); return src?.startsWith("blob:") && src !== previous; }, oldLinkedPreview);
-        const legacy = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/team/resources/legacy-only/file");
+        const legacy = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/team/resources/legacy-only/thumbnail");
         await frame.evaluate(() => window.resourceFixture.reference("/api/resources/legacy-only/file"));
         await legacy;
         await frame.waitForFunction(() => document.querySelector('[data-test="reference"]')?.getAttribute("src")?.startsWith("blob:"));
-        const linked = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/team/resources/linked/file");
+        const linked = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/team/resources/linked/thumbnail");
         await frame.evaluate(() => window.resourceFixture.reference("", "resource:linked"));
         await linked;
         await frame.waitForFunction(() => document.querySelector('[data-test="reference"]')?.getAttribute("src")?.startsWith("blob:"));
         const oldUrl = await frame.locator('[data-test="reference"]').getAttribute("src");
         await frame.evaluate(() => { window.resourceFixture.end(); window.resourceFixture.start(); });
-        const linkedAgain = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/team/resources/linked/file");
+        const linkedAgain = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/team/resources/linked/thumbnail");
         await frame.evaluate(() => window.resourceFixture.reference("", "resource:linked"));
         await linkedAgain;
         await frame.waitForFunction((previous) => { const src = document.querySelector('[data-test="reference"]')?.getAttribute("src"); return src?.startsWith("blob:") && src !== previous; }, oldUrl);
@@ -346,7 +369,11 @@ test("团队 iframe 在会话和模块切换期间不请求个人资源", { time
         assert.equal(afterReload.fresh.startsWith("/api/team/resources/"), true);
         assert.equal(afterReload.context, true);
         assert.deepEqual(personalRequests, []);
-        for (const id of ["success", "direct-team", "node-active", "angle-ok", "composer-ok", "image-ok", "video-ok", "poster-ok", "audio-ok", "character-ok", "search-ok", "compare-ok", "story-video", "story-poster"]) {
+        for (const id of ["composer-ok", "image-ok", "video-ok", "story-poster"]) {
+            assert.ok(apiRequests.some((request) => request.path === `/api/team/resources/${id}/thumbnail` && request.authorization === "Bearer synthetic-session"));
+            assert.equal(apiRequests.some((request) => request.path === `/api/team/resources/${id}/file`), false);
+        }
+        for (const id of ["success", "direct-team", "node-active", "angle-ok", "audio-ok", "character-ok", "search-ok", "compare-ok", "story-video"]) {
             assert.ok(apiRequests.some((request) => request.path === `/api/team/resources/${id}/file` && request.authorization === "Bearer synthetic-session"), `missing authenticated read for ${id}`);
         }
         assert.deepEqual(errors, []);

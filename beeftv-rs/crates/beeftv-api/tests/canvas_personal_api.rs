@@ -1,5 +1,9 @@
 #[allow(dead_code)]
 mod support;
+#[path = "canvas_personal_api/delta.rs"]
+mod delta;
+#[path = "canvas_personal_api/batches.rs"]
+mod batches;
 use axum::{
     Router,
     http::{Method, StatusCode},

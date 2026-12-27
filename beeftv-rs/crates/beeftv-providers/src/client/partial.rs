@@ -9,7 +9,47 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::{Arc, LazyLock, Mutex};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use url::Url;
+
+pub async fn download_permit() -> SemaphorePermit<'static> {
+    static SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
+        let count = std::env::var("CANVAS_MEDIA_DOWNLOAD_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=8).contains(n))
+            .unwrap_or(2);
+        Semaphore::new(count)
+    });
+    SLOTS.acquire().await.expect("download slots never close")
+}
+
+/// An already-authorized binary GET, held only until the worker takes its
+/// response stream. Neither its URL nor its authentication material is logged.
+pub struct Transfer {
+    pub client: SafeHttpClient,
+    pub source: String,
+    pub headers: HeaderMap,
+    pub response: Response,
+    pub slot: SemaphorePermit<'static>,
+}
+
+#[derive(Clone)]
+pub struct BinaryTransfer(Arc<Mutex<Option<Transfer>>>);
+impl std::fmt::Debug for BinaryTransfer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BinaryTransfer")
+    }
+}
+impl BinaryTransfer {
+    pub fn new(transfer: Transfer) -> Self {
+        Self(Arc::new(Mutex::new(Some(transfer))))
+    }
+    pub fn take(&self) -> Option<Transfer> {
+        self.0.lock().ok()?.take()
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct PartialDownload {
@@ -54,14 +94,29 @@ fn matches_range(response: &Response, start: usize, total: usize) -> bool {
 }
 
 impl PartialDownload {
+    pub fn start(&mut self, response: &Response, max: usize) -> bool {
+        self.accept(response, 0, max)
+    }
     pub fn resumable(&self, max: usize) -> bool {
-        !self.bytes.is_empty()
-            && self.bytes.len() < self.total
-            && self.total <= max
-            && validator(&self.etag)
+        self.resumable_at(self.bytes.len(), max)
     }
 
-    fn accept(&mut self, response: &Response, max: usize) -> bool {
+    pub fn resumable_at(&self, offset: usize, max: usize) -> bool {
+        offset > 0 && offset < self.total && self.total <= max && validator(&self.etag)
+    }
+
+    pub fn complete(&self, offset: usize) -> bool {
+        offset > 0 && (self.total == 0 || offset == self.total)
+    }
+
+    pub fn expected_length(&self) -> Option<usize> {
+        (self.total > 0).then_some(self.total)
+    }
+    pub fn mime(&self) -> Option<&str> {
+        self.mime.as_deref()
+    }
+
+    fn accept(&mut self, response: &Response, offset: usize, max: usize) -> bool {
         let value = |key| {
             response
                 .headers()
@@ -75,10 +130,10 @@ impl PartialDownload {
         let target = hex::encode(Sha256::digest(response.url().as_str()));
         let etag = value(ETAG);
         if response.status() == StatusCode::PARTIAL_CONTENT {
-            return self.resumable(max)
+            return self.resumable_at(offset, max)
                 && self.etag == etag
                 && self.target == target
-                && matches_range(response, self.bytes.len(), self.total);
+                && matches_range(response, offset, self.total);
         }
         if response.status() != StatusCode::OK || response.headers().contains_key(CONTENT_RANGE) {
             return false;
@@ -106,6 +161,51 @@ impl PartialDownload {
 }
 
 impl SafeHttpClient {
+    /// Opens an independently verifiable response. Returning 200 always means
+    /// the caller must truncate its sink; a 206 is accepted only for the
+    /// exact persisted target, strong validator, length and offset.
+    pub async fn open_partial(
+        &self,
+        source: &str,
+        headers: &HeaderMap,
+        progress: &mut PartialDownload,
+        offset: usize,
+        max: usize,
+    ) -> Option<Response> {
+        let url = Url::parse(source).ok()?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        loop {
+            let mut request = headers.clone();
+            request.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+            request.remove(RANGE);
+            request.remove(IF_RANGE);
+            let resume = progress.resumable_at(offset, max);
+            if resume {
+                request.insert(
+                    RANGE,
+                    HeaderValue::from_str(&format!("bytes={offset}-")).ok()?,
+                );
+                request.insert(IF_RANGE, HeaderValue::from_str(&progress.etag).ok()?);
+            }
+            let response = self
+                .send_json(Method::GET, source, request, None)
+                .await
+                .ok()?;
+            if response.status().is_success() && progress.accept(&response, offset, max) {
+                return Some(response);
+            }
+            if !resume
+                || !(response.status().is_success()
+                    || matches!(response.status().as_u16(), 400 | 412 | 416))
+            {
+                return None;
+            }
+            *progress = PartialDownload::default();
+        }
+    }
+
     pub async fn download_image(
         &self,
         source: &str,
@@ -113,47 +213,18 @@ impl SafeHttpClient {
         progress: &mut PartialDownload,
         max: usize,
     ) -> Option<(Vec<u8>, Option<String>)> {
-        let url = Url::parse(source).ok()?;
-        if !url.username().is_empty() || url.password().is_some() {
-            return None;
-        }
         for _ in 0..3 {
-            let mut request = headers.clone();
-            request.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-            request.remove(RANGE);
-            request.remove(IF_RANGE);
-            let resume = progress.resumable(max);
-            if resume {
-                request.insert(
-                    RANGE,
-                    HeaderValue::from_str(&format!("bytes={}-", progress.bytes.len())).ok()?,
-                );
-                request.insert(IF_RANGE, HeaderValue::from_str(&progress.etag).ok()?);
-            }
             use crate::evidence::{Kind, capture};
             enum Incomplete {
                 Retry,
                 Stop,
             }
             let step = capture(Kind::Download, async {
+                let offset = progress.bytes.len();
                 let mut response = self
-                    .send_json(Method::GET, source, request, None)
+                    .open_partial(source, headers, progress, offset, max)
                     .await
-                    .map_err(|_| Incomplete::Stop)?;
-                if !response.status().is_success() {
-                    if resume && matches!(response.status().as_u16(), 400 | 412 | 416) {
-                        *progress = PartialDownload::default();
-                        return Err(Incomplete::Retry);
-                    }
-                    return Err(Incomplete::Stop);
-                }
-                if !progress.accept(&response, max) {
-                    *progress = PartialDownload::default();
-                    if resume {
-                        return Err(Incomplete::Retry);
-                    }
-                    return Err(Incomplete::Stop);
-                }
+                    .ok_or(Incomplete::Stop)?;
                 let before = progress.bytes.len();
                 loop {
                     match response.chunk().await {

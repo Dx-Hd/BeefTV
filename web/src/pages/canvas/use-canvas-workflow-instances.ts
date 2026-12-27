@@ -2,13 +2,16 @@ import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, t
 import { nanoid } from "nanoid";
 import { App } from "antd";
 import { canvasNodeResourceId } from "@/lib/canvas/canvas-resource-id";
-import { isWorkflowMaterialSource, canExportWorkflowResult, createWorkflowResultNode, upgradeWorkflowInstance, workflowAtPoint, createWorkflowInstance, normalizeWorkflowContainers, workflowDropSlot, workflowInstanceInputs, workflowInstanceLocked, type WorkflowInstanceAction } from "@/lib/canvas/reusable-workflow-instance";
-import { cancelWorkflowRun, getWorkflowEditor, getWorkflowRun, selectWorkflowImage, retryWorkflowRun, startWorkflowRun, type CanvasWorkflow, type WorkflowRun, type WorkflowValue } from "@/services/api/canvas-workflows";
+import { isWorkflowMaterialSource, canExportWorkflowResult, createWorkflowResultNode, upgradeWorkflowInstance, workflowAtPoint, createWorkflowInstance, normalizeWorkflowContainers, workflowDropSlot, workflowInstanceInputs, workflowInstanceLocked, workflowRunActive, workflowRunCanApply, type WorkflowInstanceAction } from "@/lib/canvas/reusable-workflow-instance";
+import { cancelWorkflowRun, getWorkflowEditor, pauseWorkflowRun, resumeWorkflowRun, selectWorkflowImage, retryWorkflowRun, startWorkflowRun, type CanvasWorkflow, type WorkflowRun, type WorkflowValue } from "@/services/api/canvas-workflows";
+import { observeWorkflowRuns } from "@/services/workflow-run-observer";
+import { ApiError } from "@/services/api/request";
 import { getResource, resourceFileUrl } from "@/services/api/resources";
 import { submissionAcceptanceUnknown } from "@/services/api/generation-submission";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import type { CanvasConnection, CanvasNodeData, Position } from "@/types/canvas";
 import { isTeamCanvasContext } from "@/services/team-canvas-session";
+import { confirmCanvasGeneration } from "./canvas-generation-preflight";
 import { useTeamCanvasWorkflowInstances } from "./use-team-canvas-workflow-instances";
 
 export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly, nodes, nodesRef, setNodes, connectionsRef, setConnections, getCanvasCenter, focusNode, persist, onError }: {
@@ -26,9 +29,15 @@ export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly
     const locks = useRef(new Set<string>());
     const uploads = useRef(new Set<string>());
     const syncing = useRef(new Set<string>());
+    const decisions = useRef(new AbortController());
     const teamInstances = useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, nodesRef, connectionsRef, persist, onError });
     const config = {};
     useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, [canvasId]);
+    useEffect(() => {
+        const current = new AbortController();
+        decisions.current = current;
+        return () => current.abort();
+    }, [canvasId, readOnly]);
     useEffect(() => {
         if (readOnly) return;
         const normalized = normalizeWorkflowContainers(nodesRef.current);
@@ -98,7 +107,7 @@ export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly
     };
     const syncRun = async (instanceId: string, run: WorkflowRun) => {
         const control = nodesRef.current.find(node => node.id === instanceId);
-        if (!control?.metadata?.reusableWorkflow) return;
+        if (!workflowRunCanApply(control?.metadata?.reusableWorkflow?.run, run)) return false;
         const replacements = new Map<string, CanvasNodeData>();
         for (const step of run.steps) {
             const node = nodesRef.current.find(item => item.metadata?.workflowSlot?.instanceId === instanceId && item.metadata.workflowSlot.nodeId === step.nodeId);
@@ -109,8 +118,7 @@ export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly
         }
         commit(current => {
             const previous = current.find(node => node.id === instanceId)?.metadata?.reusableWorkflow?.run;
-            if (previous?.id !== run.id || Date.parse(previous.updatedAt) > Date.parse(run.updatedAt)) return current;
-            if (!["queued", "running"].includes(previous.status) && ["queued", "running"].includes(run.status)) return current;
+            if (!workflowRunCanApply(previous, run)) return current;
             return current.map(node => {
                 if (node.id === instanceId) return { ...node, metadata: { ...node.metadata, reusableWorkflow: { ...node.metadata!.reusableWorkflow!, run, runApplied: true, error: undefined } } };
                 if (node.metadata?.workflowSlot?.instanceId !== instanceId) return node;
@@ -120,12 +128,17 @@ export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly
                 return { ...node, metadata: { ...(value?.metadata || node.metadata), workflowSlot: { ...node.metadata.workflowSlot, status: step.status, error: step.error } } };
             });
         });
+        return true;
     };
     const action = async (instanceId: string, kind: WorkflowInstanceAction) => {
-        if (isTeamCanvasContext()) return teamInstances.action(instanceId, kind);
-        if (kind !== "start" && kind !== "retry" && kind !== "cancel") return;
+        if (isTeamCanvasContext()) {
+            if (kind !== "pause" && kind !== "resume") return teamInstances.action(instanceId, kind);
+            return;
+        }
+        if (kind !== "start" && kind !== "retry" && kind !== "cancel" && kind !== "pause" && kind !== "resume") return;
         if (locks.current.has(instanceId)) return;
         locks.current.add(instanceId);
+        let retrySent = false;
         try {
             assertCurrent();
             const control = nodesRef.current.find(node => node.id === instanceId);
@@ -134,7 +147,7 @@ export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly
             if (nodesRef.current.some(node => node.metadata?.workflowSlot?.instanceId === instanceId && (locks.current.has(node.id) || uploads.current.has(node.id)))) throw new Error("素材正在保存，请稍后运行");
             let run: WorkflowRun;
             if (kind === "start") {
-                if (state.run?.status === "queued" || state.run?.status === "running") return;
+                if (workflowRunActive(state.run)) return;
                 for (const source of state.definition.nodes) {
                     if (nodesRef.current.filter(node => node.metadata?.workflowSlot?.instanceId === instanceId && node.metadata.workflowSlot.nodeId === source.id).length !== 1) throw new Error("工作流节点重复或缺失，请从模板库重新添加");
                 }
@@ -151,8 +164,26 @@ export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly
                 }
             } else {
                 if (!state.run) return;
-                if (kind === "retry" && state.inputsChanged) throw new Error("输入已更换，请开始新一轮运行");
-                run = kind === "retry" ? await retryWorkflowRun(state.run.id, config) : await cancelWorkflowRun(state.run.id, config);
+                if (kind === "retry") {
+                    if (state.inputsChanged) throw new Error("输入已更换，请开始新一轮运行");
+                    const accepted = await confirmCanvasGeneration(callbacks => modal.confirm({
+                        title: "继续本次工作流？",
+                        content: "保留已完成的步骤和选片结果。优先取回原任务，重新生成失败步骤和执行后续步骤可能产生费用。",
+                        okText: "确认继续", cancelText: "取消", centered: true, ...callbacks,
+                    }), decisions.current.signal);
+                    if (!accepted) return;
+                    assertCurrent();
+                    const latest = nodesRef.current.find(node => node.id === instanceId)?.metadata?.reusableWorkflow;
+                    if (latest?.inputsChanged || latest?.run?.id !== state.run.id || latest.run.version !== state.run.version)
+                        throw new Error("工作流已变化，请核对最新状态后重试");
+                    retrySent = true;
+                }
+                const send = { cancel: cancelWorkflowRun, pause: pauseWorkflowRun, resume: resumeWorkflowRun };
+                // 旧运行没有版本字段，服务端将其首次变更前的版本标为 0。
+                run = kind === "retry" ? await retryWorkflowRun(state.run.id, state.run.version ?? 0, config)
+                    : await send[kind](state.run.id, config);
+                const latest = nodesRef.current.find(node => node.id === instanceId)?.metadata?.reusableWorkflow?.run;
+                if (!workflowRunCanApply(latest, run)) return;
             }
             commit(current => current.map(node => {
                 if (node.id === instanceId) return { ...node, metadata: { ...node.metadata, reusableWorkflow: { ...node.metadata!.reusableWorkflow!, intent: undefined, run, runApplied: false, inputsChanged: false, error: undefined } } };
@@ -164,37 +195,54 @@ export function useCanvasWorkflowInstances({ canvasId, domainProjectId, readOnly
         } catch (cause) {
             const error = cause instanceof Error ? cause.message : "工作流操作失败";
             if (alive.current && identity.current === canvasId) {
-                try { commit(current => current.map(node => node.id === instanceId ? { ...node, metadata: { ...node.metadata, reusableWorkflow: { ...node.metadata!.reusableWorkflow!, error } } } : node)); } catch { /* Canvas changed; no writes to the new canvas. */ }
+                const checkOriginal = retrySent && (submissionAcceptanceUnknown(cause) || cause instanceof ApiError && cause.status === 409);
+                try { commit(current => current.map(node => node.id === instanceId ? { ...node, metadata: { ...node.metadata, reusableWorkflow: { ...node.metadata!.reusableWorkflow!, error, ...(checkOriginal ? { runApplied: false } : {}) } } } : node)); } catch { /* Canvas changed; no writes to the new canvas. */ }
                 onError(error);
             }
         } finally { locks.current.delete(instanceId); }
     };
-    const runningKey = isTeamCanvasContext() ? "" : nodes.filter(node => node.metadata?.reusableWorkflow?.run && (!node.metadata.reusableWorkflow.runApplied || ["queued", "running"].includes(node.metadata.reusableWorkflow.run.status))).map(node => `${node.id}:${node.metadata!.reusableWorkflow!.run!.id}`).join("|");
+    const tracked = isTeamCanvasContext() ? [] : nodes.flatMap(node => {
+        const state = node.metadata?.reusableWorkflow;
+        return state?.run && (!state.runApplied || workflowRunActive(state.run)) ? [[node.id, state.run.id]] : [];
+    });
+    const runningKey = tracked.length ? JSON.stringify(tracked) : "";
     useEffect(() => {
         if (readOnly || !runningKey) return;
-        let cancelled = false;
-        let timer: ReturnType<typeof setTimeout>;
-        const poll = async () => {
-            for (const token of runningKey.split("|")) {
-                const [instanceId, runId] = token.split(":");
-                if (cancelled) return;
-                if (locks.current.has(instanceId) || syncing.current.has(instanceId)) continue;
-                syncing.current.add(instanceId);
+        const controller = new AbortController();
+        const instances = new Map(JSON.parse(runningKey) as [string, string][]);
+        void observeWorkflowRuns({
+            signal: controller.signal,
+            pending: () => nodesRef.current.flatMap(node => {
+                const state = node.metadata?.reusableWorkflow;
+                const run = state?.run;
+                if (!state || !run || instances.get(node.id) !== run.id || state.runApplied && !workflowRunActive(run)) return [];
+                return [{ id: run.id, version: state.runApplied && !state.error ? run.version : undefined }];
+            }),
+            apply: async run => {
+                let busy = false;
+                for (const [instanceId, id] of instances) {
+                    if (id !== run.id || controller.signal.aborted) continue;
+                    if (syncing.current.has(instanceId) || locks.current.has(instanceId)) { busy = true; continue; }
+                    syncing.current.add(instanceId);
+                    try { if (!await syncRun(instanceId, run)) busy = true; }
+                    finally { syncing.current.delete(instanceId); }
+                }
+                return !busy;
+            },
+            failed: (id, cause) => {
+                if (controller.signal.aborted) return;
+                const error = `${cause instanceof Error ? cause.message : "同步失败"}，稍后会自动核对原工作流`;
                 try {
-                    const run = await getWorkflowRun(runId, config);
-                    if (cancelled) return;
-                    await syncRun(instanceId, run);
-                } catch (cause) {
-                    if (!cancelled) {
-                        try { commit(current => current.map(node => node.id === instanceId ? { ...node, metadata: { ...node.metadata, reusableWorkflow: { ...node.metadata!.reusableWorkflow!, error: `${cause instanceof Error ? cause.message : "同步失败"}；后台仍会继续运行` } } } : node)); } catch { /* Canvas changed. */ }
-                    }
-                } finally { syncing.current.delete(instanceId); }
-            }
-            if (!cancelled) timer = setTimeout(() => void poll(), 2000);
-        };
-        void poll();
-        return () => { cancelled = true; clearTimeout(timer); };
-        // Poll instances, not the selected or currently visible node.
+                    commit(current => current.map(node => {
+                        const state = node.metadata?.reusableWorkflow;
+                        if (instances.get(node.id) !== id || state?.run?.id !== id || state.error === error) return node;
+                        return { ...node, metadata: { ...node.metadata, reusableWorkflow: { ...state, error } } };
+                    }));
+                } catch { /* Canvas changed. */ }
+            },
+        });
+        return () => controller.abort();
+        // Changing versions advances the existing subscription. Only replace it when the set of runs changes.
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [runningKey, canvasId, readOnly]);
     const drop = useCallback((dragged: string[], point: Position) => {

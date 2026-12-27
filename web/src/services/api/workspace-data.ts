@@ -15,12 +15,18 @@ export type AssetFolder = {
 export type CanvasLibrarySummary = Pick<CanvasProject, "id" | "workspaceProjectId" | "projectId" | "folderId" | "title" | "revision" | "createdAt" | "updatedAt"> & {
     nodeCount: number;
     previewNodes: CanvasProject["nodes"];
+    canvasCount?: number;
+    canvasTitle?: string;
 };
 
-export function listWorkspaceCanvasProjectsPage(options: { page: number; pageSize: number; projectId?: string; query?: string; sort?: string; signal?: AbortSignal }) {
+export function listWorkspaceCanvasProjectsPage(options: {
+    page: number; pageSize: number; projectId?: string; query?: string; sort?: string; signal?: AbortSignal;
+    groupBy?: "workspace"; workspaceProjectId?: string; folderId?: string;
+}) {
     return http.get<{ projects: CanvasLibrarySummary[]; page: number; pageSize: number; total: number; hasMore: boolean }>("/canvas-projects", {
         signal: options.signal,
-        params: compactApiParams({ page: options.page, pageSize: options.pageSize, projectId: options.projectId, q: options.query, sort: options.sort }),
+        params: compactApiParams({ page: options.page, pageSize: options.pageSize, projectId: options.projectId, q: options.query, sort: options.sort,
+            groupBy: options.groupBy, folderId: options.folderId, workspaceProjectId: options.workspaceProjectId }),
     });
 }
 

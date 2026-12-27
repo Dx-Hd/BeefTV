@@ -9,8 +9,10 @@ use serde_json::{Value, json};
 use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
+pub(crate) mod delta;
 pub mod drawings;
 mod page;
+mod summary;
 #[cfg(test)]
 mod tests;
 pub use page::{CanvasQuery, page};
@@ -52,7 +54,7 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), DbError> {
     ] {
         sqlx::query(statement).execute(pool).await?;
     }
-    Ok(())
+    summary::install(pool).await
 }
 
 pub(crate) const SELECT:&str="SELECT id,user_id,coalesce(project_id,'') project_id,coalesce(library_folder_id,'') library_folder_id,
@@ -64,8 +66,13 @@ pub(crate) async fn read_in(
     user: &str,
     id: &str,
 ) -> Result<Option<CanvasProjectRow>, DbError> {
-    Ok(sqlx::query_as(&format!("{SELECT} WHERE id=? AND user_id=?"))
-        .bind(id).bind(user).fetch_optional(db).await?)
+    Ok(
+        sqlx::query_as(&format!("{SELECT} WHERE id=? AND user_id=?"))
+            .bind(id)
+            .bind(user)
+            .fetch_optional(db)
+            .await?,
+    )
 }
 
 async fn folder_check(db: &mut SqliteConnection, user: &str, folder: &str) -> Result<(), DbError> {
@@ -76,7 +83,7 @@ async fn folder_check(db: &mut SqliteConnection, user: &str, folder: &str) -> Re
     Ok(())
 }
 
-fn parse_document(payload: &str) -> Result<Value, DbError> {
+pub(crate) fn parse_document(payload: &str) -> Result<Value, DbError> {
     let mut doc = serde_json::from_str::<Value>(payload)
         .ok()
         .filter(Value::is_object)
@@ -98,9 +105,7 @@ fn normalized(row: &CanvasProjectRow) -> Result<Value, DbError> {
     doc["title"] = json!(row.title);
     doc["folderId"] = json!(row.library_folder_id);
     doc["projectId"] = json!(row.project_id);
-    if row.project_id.is_empty() {
-        doc.as_object_mut().unwrap().remove("workspaceProjectId");
-    } else {
+    if !row.project_id.is_empty() {
         doc["workspaceProjectId"] = json!(row.project_id);
     }
     doc["revision"] = json!(row.revision);
@@ -125,6 +130,9 @@ pub async fn create_in(
     row.payload_json =
         repo_project_context::align_payload(db, row.payload_json, &row.project_id).await?;
     crate::repo_user_data::check_size(db, row.payload_json.len()).await?;
+    if row.payload_json.len() >= 4096 {
+        row.payload_json = delta::encode(&parse_document(&row.payload_json)?)?.0;
+    }
     row.revision = 1;
     if row.created_at.is_empty() {
         row.created_at = Utc::now().to_rfc3339()
@@ -277,31 +285,85 @@ pub async fn save_in(
         });
     }
     let restore = reason == "before_restore";
-    let mut folder = before.library_folder_id.clone();
     let payload = if let Some(payload) = payload_json {
         let doc = parse_document(&payload)?;
         if restore {
             snapshot_resources(db, user, &doc, true, None).await?;
         }
-        if matches!(reason, "save" | "commit" | "before_restore")
-            && let Some(field) = doc.get("folderId")
-        {
-            folder = match field {
-                Value::Null => String::new(),
-                Value::String(s) => s.trim().to_owned(),
-                _ => return Err(DbError::Invalid("画布文件夹标识无效".into())),
-            };
-            if folder != before.library_folder_id {
-                folder_check(db, user, &folder).await?
-            }
-        }
         let aligned = repo_project_context::align_payload(db, payload, &before.project_id).await?;
-        crate::repo_user_data::check_size(db, aligned.len()).await?;
-        aligned
+        let len = aligned.len();
+        let encoded = if doc["nodes"]
+            .as_array()
+            .is_some_and(|items| items.len() >= 64)
+        {
+            delta::encode(&parse_document(&aligned)?)?.0
+        } else {
+            aligned
+        };
+        Prepared { doc, encoded, len }
     } else {
-        before.payload_json.clone()
+        Prepared {
+            doc: Value::Null,
+            encoded: before.payload_json.clone(),
+            len: 0,
+        }
     };
-    let now = Utc::now().to_rfc3339();
+    save_prepared(db, before, title, payload, reason)
+        .await
+        .map(Some)
+}
+
+pub(crate) struct Prepared {
+    pub doc: Value,
+    pub encoded: String,
+    pub len: usize,
+}
+
+// 画布操作已持有解析后的文档，直接编码并沿用同一条版本、配额和历史保存路径。
+pub(crate) fn prepare_document(mut doc: Value, before: &CanvasProjectRow) -> Result<Prepared, DbError> {
+    if !doc["nodes"].is_array() || !doc["connections"].is_array() {
+        return Err(DbError::Invalid("画布节点或连线无效".into()));
+    }
+    if before.project_id.is_empty() {
+        doc.as_object_mut().unwrap().remove("projectId");
+    } else {
+        doc["projectId"] = json!(before.project_id);
+        doc.as_object_mut().unwrap().remove("workspaceProjectId");
+    }
+    let (encoded, len) = delta::encode(&doc)?;
+    Ok(Prepared { doc, encoded, len })
+}
+
+pub(crate) async fn save_prepared(
+    db: &mut SqliteConnection,
+    before: CanvasProjectRow,
+    title: Option<String>,
+    prepared: Prepared,
+    reason: &str,
+) -> Result<CanvasProjectRow, DbError> {
+    let user = &before.user_id;
+    let id = &before.id;
+    let Prepared {
+        doc,
+        encoded: payload,
+        len,
+    } = prepared;
+    crate::repo_user_data::check_size(db, len).await?;
+    let restore = reason == "before_restore";
+    let mut folder = before.library_folder_id.clone();
+    if matches!(reason, "save" | "commit" | "before_restore")
+        && let Some(field) = doc.get("folderId")
+    {
+        folder = match field {
+            Value::Null => String::new(),
+            Value::String(s) => s.trim().to_owned(),
+            _ => return Err(DbError::Invalid("画布文件夹标识无效".into())),
+        };
+        if folder != before.library_folder_id {
+            folder_check(db, user, &folder).await?
+        }
+    }
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, false);
     let after = CanvasProjectRow {
         id: before.id.clone(),
         user_id: before.user_id.clone(),
@@ -329,7 +391,11 @@ pub async fn save_in(
             db,
             &before,
             &before.title,
-            if restore { "before_restore" } else { "automatic" },
+            if restore {
+                "before_restore"
+            } else {
+                "automatic"
+            },
             &now,
         )
         .await?;
@@ -342,7 +408,7 @@ pub async fn save_in(
     if result.rows_affected() != 1 {
         return Err(DbError::Conflict("画布版本已变化".into()));
     }
-    Ok(Some(after))
+    Ok(after)
 }
 
 pub async fn save(
@@ -355,7 +421,16 @@ pub async fn save(
     reason: &str,
 ) -> Result<Option<CanvasProjectRow>, DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let result = save_in(&mut tx, user, id, title, payload_json, expected_revision, reason).await?;
+    let result = save_in(
+        &mut tx,
+        user,
+        id,
+        title,
+        payload_json,
+        expected_revision,
+        reason,
+    )
+    .await?;
     tx.commit().await?;
     Ok(result)
 }

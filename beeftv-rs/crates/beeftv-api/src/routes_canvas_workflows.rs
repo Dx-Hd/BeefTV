@@ -6,6 +6,8 @@
 //! - `GET /api/canvas-workflows/{id}/editor`
 //! - `GET/POST /api/canvas-workflows/{id}/runs`
 //! - `GET /api/canvas-workflow-runs/{id}`
+//! - `POST /api/canvas-workflow-runs/changes`
+//! - `POST /api/canvas-workflow-runs/{id}/pause` 和 `/resume`
 //! - `POST /api/canvas-workflow-runs/{id}/retry`
 //! - `POST /api/canvas-workflow-runs/{id}/cancel`
 //! - `POST /api/canvas-workflow-runs/{id}/select-image`
@@ -26,6 +28,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 #[path = "workflow_definition.rs"]
 pub(crate) mod definition;
+mod runs;
 use definition::{
     input_values, normalize_definition, operations, parse_stored_definition, recipes,
     validate_metadata,
@@ -183,6 +186,7 @@ fn build_initial_run_state(definition: &Value, inputs: Value) -> Value {
         }
     }
     json!({
+        "runVersion": 1,
         "steps": steps,
         "outputs": [],
         "inputs": inputs,
@@ -204,6 +208,13 @@ pub(crate) fn parse_run_state(state_json: &str) -> Map<String, Value> {
     map
 }
 
+fn run_version(state: &Map<String, Value>) -> u64 {
+    state
+        .get("runVersion")
+        .and_then(Value::as_u64)
+        .unwrap_or_default()
+}
+
 fn run_row_to_dto(row: &CanvasWorkflowRunRow) -> Value {
     let state = parse_run_state(&row.state_json);
     let mut obj = Map::new();
@@ -215,15 +226,20 @@ fn run_row_to_dto(row: &CanvasWorkflowRunRow) -> Value {
         json!(row.template_revision.max(1)),
     );
     obj.insert("status".to_string(), json!(row.status));
+    obj.insert("version".to_string(), json!(run_version(&state)));
     if let Some(err) = state.get("error").and_then(Value::as_str)
         && !err.is_empty()
     {
         obj.insert("error".to_string(), json!(err));
     }
-    obj.insert(
-        "steps".to_string(),
-        state.get("steps").cloned().unwrap_or_else(|| json!([])),
-    );
+    let mut steps = state["steps"].clone();
+    for step in steps.as_array_mut().into_iter().flatten() {
+        if let Some(fields) = step.as_object_mut() {
+            fields.remove("attemptId");
+            fields.remove("requiresReceipt");
+        }
+    }
+    obj.insert("steps".to_string(), steps);
     obj.insert(
         "outputs".to_string(),
         state.get("outputs").cloned().unwrap_or_else(|| json!([])),
@@ -423,6 +439,9 @@ async fn start_workflow_run(
         .ok_or_else(|| AppError::not_found("工作流不存在"))?;
 
     let client_op = req.client_operation_id.trim();
+    if client_op.is_empty() || client_op.chars().any(char::is_control) {
+        return Err(AppError::bad_request("缺少有效的工作流运行标识").into());
+    }
     if client_op.len() > 128 {
         return Err(AppError::bad_request("工作流运行标识过长").into());
     }
@@ -448,10 +467,8 @@ async fn start_workflow_run(
         }
         Ok(ok(run_row_to_dto(&existing)))
     };
-    if !client_op.is_empty()
-        && let Some(existing) =
-            repo::get_workflow_run_by_operation(state.db.pool(), &state.workspace_id, client_op)
-                .await?
+    if let Some(existing) =
+        repo::get_workflow_run_by_operation(state.db.pool(), &state.workspace_id, client_op).await?
     {
         return replay(existing);
     }
@@ -503,12 +520,11 @@ async fn start_workflow_run(
     let mut state_value = build_initial_run_state(&definition, inputs);
     state_value["requestHash"] = json!(fingerprint);
     let state_json = serde_json::to_string(&state_value).map_err(AppError::internal)?;
-    let op_id = (!client_op.is_empty()).then(|| client_op.to_string());
 
     let run = match repo::create_workflow_run_with_op(
         state.db.pool(),
         &state.workspace_id,
-        op_id.clone(),
+        Some(client_op.to_owned()),
         &id,
         target_rev,
         target_name,
@@ -520,10 +536,9 @@ async fn start_workflow_run(
     {
         Ok(row) => row,
         Err(err) => {
-            if let Some(op) = op_id
-                && let Some(existing) =
-                    repo::get_workflow_run_by_operation(state.db.pool(), &state.workspace_id, &op)
-                        .await?
+            if let Some(existing) =
+                repo::get_workflow_run_by_operation(state.db.pool(), &state.workspace_id, client_op)
+                    .await?
             {
                 return replay(existing);
             }
@@ -545,31 +560,25 @@ async fn get_workflow_run(
     Ok(ok(run_row_to_dto(&row)))
 }
 
-async fn transition(
-    state: &AppState,
-    mut row: CanvasWorkflowRunRow,
-    status: &str,
-    run_state: Map<String, Value>,
-) -> Result<CanvasWorkflowRunRow, ApiError> {
-    let next_state = Value::Object(run_state).to_string();
-    if !repo::transition_workflow_run(state.db.pool(), &mut row, status, next_state).await? {
-        return Err(AppError::conflict("工作流运行状态已变更，请刷新后重试").into());
-    }
-    Ok(row)
-}
-
 async fn retry_workflow_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Json(body): Json<Value>,
 ) -> ApiResult<Value> {
     let mut row = repo::get_workflow_run(state.db.pool(), &state.workspace_id, &id)
         .await?
         .ok_or_else(|| AppError::not_found("工作流或运行记录不存在"))?;
+    let expected = body["expectedVersion"]
+        .as_u64()
+        .ok_or_else(|| AppError::bad_request("请提供待重试的工作流运行版本"))?;
+    let mut run_state = parse_run_state(&row.state_json);
+    if run_version(&run_state) != expected {
+        return Err(AppError::conflict("运行记录已更新，请核对原任务后重试").into());
+    }
     if !matches!(row.status.as_str(), "failed" | "cancelled") {
         return Err(AppError::bad_request("当前运行状态不支持重试").into());
     }
 
-    let mut run_state = parse_run_state(&row.state_json);
     // 用本次运行冻结的模板重新确认输入归属，不依赖前端附带媒体类型。
     let definition = normalize_definition(parse_stored_definition(&row.definition_json), false)?;
     let inputs = input_values(
@@ -584,14 +593,15 @@ async fn retry_workflow_run(
         for step in steps {
             if let Some(obj) = step.as_object_mut() {
                 let st = obj.get("status").and_then(Value::as_str).unwrap_or("");
-                if matches!(st, "failed" | "cancelled") {
+                if matches!(st, "failed" | "cancelled" | "blocked") {
                     obj.insert("status".to_string(), json!("pending"));
                     obj.remove("error");
+                    obj.remove("attemptId");
                 }
             }
         }
     }
-    let next = serde_json::to_string(&run_state).map_err(AppError::internal)?;
+    let next = Value::Object(run_state);
     repo::workflow_runs::retry(state.db.pool(), &mut row, next).await?;
     state.worker.notify();
     crate::workflow_executor::spawn_workflow_run(state, row.clone());
@@ -602,44 +612,25 @@ async fn cancel_workflow_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Value> {
-    let row = repo::get_workflow_run(state.db.pool(), &state.workspace_id, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("工作流或运行记录不存在"))?;
-    if row.status == "cancelled" {
-        return Ok(ok(run_row_to_dto(&row)));
-    }
-    if matches!(row.status.as_str(), "succeeded" | "failed") {
-        return Err(AppError::bad_request("当前运行已结束，无法取消").into());
-    }
-
-    let mut run_state = parse_run_state(&row.state_json);
-    if let Some(steps) = run_state.get_mut("steps").and_then(Value::as_array_mut) {
-        for step in steps {
-            if let Some(obj) = step.as_object_mut() {
-                let st = obj.get("status").and_then(Value::as_str).unwrap_or("");
-                if matches!(st, "pending" | "running" | "waiting_selection") {
-                    obj.insert("status".to_string(), json!("cancelled"));
-                }
-            }
-        }
-    }
-    let tasks: Vec<_> = run_state["steps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|step| step["status"] == "cancelled")
-        .filter_map(|step| step["taskId"].as_str().map(str::to_owned))
-        .collect();
-    let updated = transition(&state, row, "cancelled", run_state).await?;
-    for task_id in tasks {
-        if repo::cancel_task(state.db.pool(), &state.workspace_id, &task_id)
+    for _ in 0..8 {
+        let mut row = repo::get_workflow_run(state.db.pool(), &state.workspace_id, &id)
             .await?
-            .is_some_and(|task| task.status == "cancelled")
-        {
-            state.worker.cancel(&task_id).await;
+            .ok_or_else(|| AppError::not_found("工作流运行记录不存在"))?;
+        if row.status == "cancelled" {
+            return Ok(ok(run_row_to_dto(&row)));
+        }
+        if matches!(row.status.as_str(), "succeeded" | "failed") {
+            return Err(AppError::bad_request("当前运行已结束，无法取消").into());
+        }
+        if let Some(tasks) = repo::workflow_runs::cancel(state.db.pool(), &mut row).await? {
+            for task_id in tasks {
+                state.worker.cancel(&task_id).await;
+            }
+            crate::workflow_executor::spawn_workflow_run(state, row.clone());
+            return Ok(ok(run_row_to_dto(&row)));
         }
     }
-    Ok(ok(run_row_to_dto(&updated)))
+    Err(AppError::conflict("工作流状态已变化，请重新核对").into())
 }
 
 async fn select_workflow_image(
@@ -699,12 +690,10 @@ async fn select_workflow_image(
         step["output"] = output;
         let done = crate::workflow_executor::project_outputs(&definition, &mut run);
         let status = if done { "succeeded" } else { "running" };
-        let next = serde_json::to_string(&run).map_err(AppError::internal)?;
+        let next = Value::Object(run);
         if repo::workflow_runs::select(state.db.pool(), &mut row, resource_id, status, next).await?
         {
-            if !done {
-                crate::workflow_executor::spawn_workflow_run(state, row.clone());
-            }
+            crate::workflow_executor::spawn_workflow_run(state, row.clone());
             return Ok(ok(run_row_to_dto(&row)));
         }
     }
@@ -737,6 +726,9 @@ pub(crate) fn routes() -> crate::ApiRoutes {
             get(list_workflow_runs).post(start_workflow_run),
         )
         .route("/canvas-workflow-runs/{id}", get(get_workflow_run))
+        .route("/canvas-workflow-runs/changes", post(runs::changes))
+        .route("/canvas-workflow-runs/{id}/pause", post(runs::pause))
+        .route("/canvas-workflow-runs/{id}/resume", post(runs::resume))
         .route("/canvas-workflow-runs/{id}/retry", post(retry_workflow_run))
         .route(
             "/canvas-workflow-runs/{id}/cancel",

@@ -12,7 +12,7 @@ export const useOperationProgress = create<ProgressStore>((set) => ({
     }),
 }));
 
-export function startOperation(title: string, options: { detail?: string; totalBytes?: number; totalFiles?: number; target?: CanvasOperationTarget } = {}) {
+export function startOperation(title: string, options: { detail?: string; totalBytes?: number; totalFiles?: number; target?: CanvasOperationTarget; cancel?: () => void } = {}) {
     const id = nanoid();
     const startedAt = Date.now();
     const sample = createTransferSampler(startedAt);
@@ -27,10 +27,10 @@ export function startOperation(title: string, options: { detail?: string; totalB
         });
     };
     useOperationProgress.setState(state => ({ entries: { ...state.entries, [id]: {
-        id, title, target: options.target, detail: options.detail || "正在准备文件", phase: "preparing", totalBytes: options.totalBytes, totalFiles: options.totalFiles, startedAt, updatedAt: startedAt,
+        id, title, target: options.target, cancel: options.cancel, detail: options.detail || "正在准备文件", phase: "preparing", totalBytes: options.totalBytes, totalFiles: options.totalFiles, startedAt, updatedAt: startedAt,
     } } }));
     const settle = (phase: "done" | "error", detail: string) => {
-        update({ phase, detail, bytesPerSecond: 0 });
+        update({ phase, detail, bytesPerSecond: 0, cancel: undefined });
         finished = true;
         if (phase === "done") setTimeout(() => useOperationProgress.getState().remove(id), 4500);
     };

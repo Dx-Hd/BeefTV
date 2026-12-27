@@ -5,6 +5,9 @@ import { useNavigate } from "react-router";
 import { appHref } from "@/lib/app-routing";
 import { canvasWorkspaceProjectId } from "@/lib/canvas/canvas-workspace-project";
 import { deleteWorkspaceCanvasProjects } from "@/services/workspace-project-repository";
+import { loadCanvasProjectForEditing } from "@/services/local-workspace-sync";
+import { syncLocalCanvasProjectToBackend } from "@/services/local-workspace-repository";
+import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 import { flushCanvasStorePersistence, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 
 /** 画布当前编辑中的内容；复制当前画布时要带上还没写回存储的改动。 */
@@ -54,13 +57,15 @@ export function useCanvasProjectMenu({ projectId, currentProject, canvasProjects
     }, []);
 
     const renameCanvas = useCallback(async (canvasId: string, canvasTitle: string) => {
+        if (!useCanvasStore.getState().openProject(canvasId) && !await loadCanvasProjectForEditing(canvasId)) throw new Error("画布不存在或已被删除");
         updateProject(canvasId, { canvasTitle });
         await flushCanvasStorePersistence();
+        if (!usesBrowserLocalResourceStore()) await syncLocalCanvasProjectToBackend(canvasId);
         message.success("画布已重命名");
     }, [message, updateProject]);
 
     const duplicateCanvas = useCallback(async (canvasId: string) => {
-        const source = useCanvasStore.getState().openProject(canvasId);
+        const source = useCanvasStore.getState().openProject(canvasId) || await loadCanvasProjectForEditing(canvasId);
         if (!source) {
             message.error("画布不存在或已被删除");
             return;
@@ -68,7 +73,7 @@ export function useCanvasProjectMenu({ projectId, currentProject, canvasProjects
         const sourceSnapshot = canvasId === projectId ? { ...source, ...readLiveContent() } : source;
         const fallbackTitle = canvasProjects.find((canvas) => canvas.id === canvasId)?.title || "画布";
         const now = new Date().toISOString();
-        importCanvasProject({
+        const copyId = importCanvasProject({
             ...sourceSnapshot,
             canvasTitle: `${sourceSnapshot.canvasTitle?.trim() || fallbackTitle} 副本`,
             revision: 0,
@@ -77,6 +82,7 @@ export function useCanvasProjectMenu({ projectId, currentProject, canvasProjects
             updatedAt: now,
         }, canvasWorkspaceProjectId(sourceSnapshot));
         await flushCanvasStorePersistence();
+        if (!usesBrowserLocalResourceStore()) await syncLocalCanvasProjectToBackend(copyId);
         message.success("画布副本已创建");
     }, [canvasProjects, importCanvasProject, message, projectId, readLiveContent]);
 

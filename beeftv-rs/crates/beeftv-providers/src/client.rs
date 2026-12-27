@@ -8,7 +8,7 @@
 
 mod assistant_stream;
 mod partial;
-pub use partial::PartialDownload;
+pub use partial::{BinaryTransfer, PartialDownload, Transfer, download_permit};
 mod unique;
 pub use assistant_stream::{
     AssistantInputError, check_assistant_inputs, stream_assistant, stream_assistant_protocol,
@@ -54,6 +54,7 @@ pub enum ProviderClientError {
 pub struct SafeHttpClient {
     policy: OutboundPolicy,
     fixed_origin: Option<Url>,
+    pub(crate) stream_results: bool,
 }
 
 impl SafeHttpClient {
@@ -62,16 +63,36 @@ impl SafeHttpClient {
     }
 
     pub fn new(policy: OutboundPolicy) -> Result<Self, ProviderClientError> {
-        Ok(Self { policy, fixed_origin: None })
+        Ok(Self {
+            policy,
+            fixed_origin: None,
+            stream_results: false,
+        })
+    }
+
+    /// Task workers can take ownership of a provider result GET. The standalone
+    /// protocol API keeps its existing, bounded in-memory response contract.
+    pub fn streaming_media(&self) -> Self {
+        Self {
+            stream_results: true,
+            ..self.clone()
+        }
     }
 
     /// 受管渠道的授权仅限原服务。协议插件不能覆盖来源或跟随重定向。
     pub fn for_origin(&self, origin: &str) -> Result<Self, ProviderClientError> {
         let origin = Url::parse(origin).map_err(|_| ProviderClientError::InvalidRedirect)?;
-        if self.fixed_origin.as_ref().is_some_and(|current| !same_origin(current, &origin)) {
+        if self
+            .fixed_origin
+            .as_ref()
+            .is_some_and(|current| !same_origin(current, &origin))
+        {
             return Err(ProviderClientError::InvalidRedirect);
         }
-        Ok(Self { policy: self.policy.clone(), fixed_origin: Some(origin) })
+        Ok(Self {
+            fixed_origin: Some(origin),
+            ..self.clone()
+        })
     }
 
     async fn validate_and_resolve(&self, url: &Url) -> Result<(String, Vec<SocketAddr>), ProviderClientError> {

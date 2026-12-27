@@ -14,7 +14,7 @@ mock.module("@/services/local-workspace-repository", () => ({ hydrateLocalCanvas
 mock.module("@/services/appearance-bootstrap", () => ({ bootstrapAppearance: async () => { calls.push("appearance"); } }));
 mock.module("../src/application", () => { calls.push("application"); return {}; });
 
-test("startup finishes asynchronous browser cache hydration before backend projection and mounting", async () => {
+test("startup finishes browser cache hydration and leaves backend reads to the selected workspace", async () => {
     const originalDocument = globalThis.document;
     globalThis.document = { querySelector: () => null } as unknown as Document;
     try {
@@ -27,7 +27,7 @@ test("startup finishes asynchronous browser cache hydration before backend proje
             releaseCache();
             await startup;
         }
-        expect(calls).toEqual(["runtime", "cache-start", "cache-end", "backend", "appearance", "application"]);
+        expect(calls).toEqual(["runtime", "cache-start", "cache-end", "appearance", "application"]);
     } finally {
         globalThis.document = originalDocument;
     }

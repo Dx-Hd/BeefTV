@@ -15,6 +15,7 @@ use beeftv_db::{
     models::{CanvasProjectRow, CanvasSnapshotRow},
     repo, repo_canvas,
 };
+pub(crate) mod delta;
 mod drawings;
 use futures::stream::Stream;
 use serde::Deserialize;
@@ -59,7 +60,7 @@ pub(crate) fn canvas_row_to_frontend_project(row: &CanvasProjectRow) -> Value {
     obj.insert("createdAt".to_string(), json!(row.created_at));
     obj.insert("updatedAt".to_string(), json!(row.updated_at));
     if row.project_id.is_empty() {
-        obj.remove("workspaceProjectId");
+        // 普通画布的工作区分组不授予业务项目权限。
         obj.remove("projectId");
     } else {
         obj.insert("projectId".to_string(), json!(row.project_id));
@@ -71,8 +72,10 @@ pub(crate) fn canvas_row_to_frontend_project(row: &CanvasProjectRow) -> Value {
         obj.remove("folderId");
     }
     obj.entry("nodes".to_string()).or_insert_with(|| json!([]));
-    obj.entry("connections".to_string()).or_insert_with(|| json!([]));
-    obj.entry("chatSessions".to_string()).or_insert_with(|| json!([]));
+    obj.entry("connections".to_string())
+        .or_insert_with(|| json!([]));
+    obj.entry("chatSessions".to_string())
+        .or_insert_with(|| json!([]));
     Value::Object(obj)
 }
 
@@ -137,7 +140,10 @@ struct UpsertCanvasCompatRequest {
 impl UpsertCanvasCompatRequest {
     fn unpack(mut self) -> Result<Self, AppError> {
         let mut doc = if let Some(s) = self.payload_json.take() {
-            Some(serde_json::from_str::<Value>(&s).map_err(|_| AppError::bad_request("画布文档无效"))?)
+            Some(
+                serde_json::from_str::<Value>(&s)
+                    .map_err(|_| AppError::bad_request("画布文档无效"))?,
+            )
         } else {
             self.project.take().or(self.document.take())
         };
@@ -148,14 +154,16 @@ impl UpsertCanvasCompatRequest {
             let field = |key: &str| value[key].as_str().map(str::to_owned);
             self.title = self.title.or_else(|| field("title"));
             self.id = self.id.or_else(|| field("id"));
-            self.project_id = self
-                .project_id
-                .or_else(|| field("projectId"))
-                .or_else(|| field("workspaceProjectId"));
-            if value.get("revision").is_some_and(|v| !v.is_null() && !v.is_i64()) {
+            self.project_id = self.project_id.or_else(|| field("projectId"));
+            if value
+                .get("revision")
+                .is_some_and(|v| !v.is_null() && !v.is_i64())
+            {
                 return Err(AppError::bad_request("画布版本无效"));
             }
-            self.expected_revision = self.expected_revision.or_else(|| value["revision"].as_i64());
+            self.expected_revision = self
+                .expected_revision
+                .or_else(|| value["revision"].as_i64());
             if let Some(folder) = &self.folder_id {
                 value["folderId"] = json!(folder);
             } else {
@@ -248,14 +256,41 @@ async fn put_canvas_project_compat(
     Ok(ok(json!({"project":canvas_row_to_frontend_project(&row)})))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeleteCanvasQuery {
+    expected_revision: Option<i64>,
+}
+
+impl DeleteCanvasQuery {
+    pub(crate) async fn delete(self, state: &AppState, id: &str) -> Result<(), crate::ApiError> {
+        if self
+            .expected_revision
+            .is_some_and(|r| !(0..=9_007_199_254_740_991).contains(&r))
+        {
+            return Err(AppError::bad_request("画布版本无效").into());
+        }
+        if !repo::delete_canvas_project(
+            state.db.pool(),
+            &state.workspace_id,
+            id,
+            self.expected_revision,
+        )
+        .await
+        .map_err(canvas_write_error)?
+        {
+            return Err(AppError::not_found("画布工程不存在").into());
+        }
+        Ok(())
+    }
+}
+
 async fn delete_canvas_project_compat(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<DeleteCanvasQuery>,
 ) -> ApiResult<Value> {
-    let deleted = repo::delete_canvas_project(state.db.pool(), &state.workspace_id, &id).await?;
-    if !deleted {
-        return Err(AppError::not_found("画布工程不存在").into());
-    }
+    query.delete(&state, &id).await?;
     Ok(ok(json!({ "id": id, "deleted": true })))
 }
 
@@ -333,8 +368,10 @@ async fn get_canvas_history_snapshot(
         .or_insert_with(|| json!(snap.created_at));
     obj.insert("updatedAt".to_string(), json!(updated_at));
     obj.entry("nodes".to_string()).or_insert_with(|| json!([]));
-    obj.entry("connections".to_string()).or_insert_with(|| json!([]));
-    obj.entry("chatSessions".to_string()).or_insert_with(|| json!([]));
+    obj.entry("connections".to_string())
+        .or_insert_with(|| json!([]));
+    obj.entry("chatSessions".to_string())
+        .or_insert_with(|| json!([]));
     Ok(ok(json!({
         "snapshot": snapshot_row_to_summary(&snap),
         "project": Value::Object(obj),
@@ -351,11 +388,16 @@ async fn restore_canvas_history_snapshot(
         .as_i64()
         .filter(|v| *v > 0)
         .ok_or_else(|| AppError::bad_request("请提供画布当前版本号"))?;
-    let restored =
-        repo::restore_canvas_snapshot(state.db.pool(), &state.workspace_id, &id, &snapshot_id, revision)
-            .await
-            .map_err(canvas_write_error)?
-            .ok_or_else(|| AppError::not_found("画布或历史快照不存在"))?;
+    let restored = repo::restore_canvas_snapshot(
+        state.db.pool(),
+        &state.workspace_id,
+        &id,
+        &snapshot_id,
+        revision,
+    )
+    .await
+    .map_err(canvas_write_error)?
+    .ok_or_else(|| AppError::not_found("画布或历史快照不存在"))?;
     notify_canvas_updated(&restored);
     Ok(ok(json!({
         "project": canvas_row_to_frontend_project(&restored),
@@ -400,6 +442,7 @@ pub(crate) fn routes() -> crate::ApiRoutes {
             "/canvas-projects/{id}",
             get(get_canvas_project_compat)
                 .put(put_canvas_project_compat)
+                .patch(delta::personal)
                 .delete(delete_canvas_project_compat),
         )
         .route("/canvas-projects/{id}/events", get(canvas_project_events))

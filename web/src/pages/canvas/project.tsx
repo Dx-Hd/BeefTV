@@ -52,7 +52,7 @@ import { CanvasLodLayer } from "@/components/canvas/canvas-lod-layer";
 import { CanvasFreeformEmptyState, CanvasLinkedProjectEmptyState, CanvasShortDramaEmptyState, CanvasShortDramaGuide } from "@/components/canvas/canvas-short-drama-entry";
 import { resolveCanvasEmptyStateKind } from "@/lib/canvas/canvas-starter";
 import { createCanvasNode } from "@/lib/canvas/canvas-project-domain";
-import { listCanvasWorkspaceProjectCanvases } from "@/lib/canvas/canvas-workspace-project";
+import { useWorkspaceCanvasGroup } from "./use-workspace-canvas-group";
 import { batchSourceRestriction } from "@/lib/canvas/canvas-batch-connection";
 import { CanvasSyncStatus } from "./canvas-sync-status";
 import { CanvasVersionHistory, useCanvasVersionHistory } from "./canvas-version-history";
@@ -151,11 +151,7 @@ function InfiniteCanvasPage() {
     const storageMode = useUserStore((state) => state.storageMode);
     const user = useUserStore((state) => state.user);
     const localOnly = isLocalWorkspaceMode() || storageMode === "local" || user?.username === "local" || import.meta.env.VITE_CANVAS_LOCAL_MODE !== "false";
-    const storedCanvasProjects = useCanvasStore((state) => state.projects);
-    const workspaceCanvases = useMemo(
-        () => listCanvasWorkspaceProjectCanvases(storedCanvasProjects, projectId),
-        [projectId, storedCanvasProjects],
-    );
+    const { members: workspaceCanvases, pagination: canvasPagination } = useWorkspaceCanvasGroup(projectId, Boolean(teamSession));
     const workspaceProject = workspaceCanvases[0] || null;
     const canvasProjects = useMemo(
         () => workspaceCanvases.map((project, index) => ({
@@ -1398,6 +1394,7 @@ function InfiniteCanvasPage() {
                                 onCreateCanvas={teamSession ? () => void teamCanvases.createCanvas() : createAndOpenCanvas}
                                 projectCanvases={teamSession ? (teamCanvases.canvases.length ? teamCanvases.canvases.map((canvas) => canvas.id === projectId ? { ...canvas, title: currentProject?.title || canvas.title } : canvas) : [{ id: projectId, title: currentProject?.title || "未命名画布" }]) : canvasProjects}
                                 currentCanvasId={projectId}
+                                canvasPagination={canvasPagination}
                                 onSwitchCanvas={(id) => { if (teamSession) void teamCanvases.switchCanvas(id); else navigate(`/canvas/${id}`); }}
                                 onOpenCanvasInNewWindow={teamSession ? undefined : projectMenu.openCanvasInNewWindow}
                                 onRenameCanvas={teamSession ? (id, title) => { if (id === projectId) return renameCurrentProject(title); return teamCanvases.renameCanvas(id, title); } : projectMenu.renameCanvas}

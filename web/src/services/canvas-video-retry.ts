@@ -34,7 +34,7 @@ async function retryStoredTask(taskId: string, mode: StoredCanvasMode, signal: A
     if (task.status === "failed" || task.status === "cancelled") {
         const outcome = requireRetryableNewTaskOutcome(task);
         if (isRegenerateConfirm(outcome)) throw new Error(taskOutcomeCopy(outcome).message);
-        task = await dependencies.retryGenerationTask(taskId, { signal });
+        task = await dependencies.retryGenerationTask(taskId, { signal, expectedUpdatedAt: task.updatedAt });
         check();
         if (task.id !== taskId || task.type !== `canvas_${mode}` || (identity && task.projectId !== identity.projectId)) {
             throw new Error("原任务状态不一致，请查询任务后再继续");

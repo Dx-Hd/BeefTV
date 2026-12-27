@@ -1,4 +1,8 @@
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type StoryboardRow } from "@/types/canvas";
+import {
+    compositionMatches, includedVideoIds, requiredShotCount, storyboardComposition,
+    type StoryboardVideoChoice, type VideoCompositionPlan,
+} from "./canvas-storyboard-composition";
 
 export type StoryboardPipelineItemState = "missing" | "idle" | "loading" | "success" | "error";
 
@@ -18,13 +22,22 @@ export type StoryboardPipelineRow = {
     imageState: StoryboardPipelineItemState;
     videoNode?: CanvasNodeData;
     videoState: StoryboardPipelineItemState;
+    composition: StoryboardVideoChoice;
+};
+
+export type StoryboardFinalStage = StoryboardPipelineStage & {
+    state: "none" | "preview" | "stale" | "complete";
+    included: number;
+    required: number;
+    currentNodeId?: string;
 };
 
 export type CanvasStoryboardPipelineProgress = {
     rows: StoryboardPipelineRow[];
     images: StoryboardPipelineStage;
     videos: StoryboardPipelineStage;
-    final: StoryboardPipelineStage;
+    final: StoryboardFinalStage;
+    composition: VideoCompositionPlan;
     successfulVideoNodeIds: string[];
     finalNodeIds: string[];
 };
@@ -32,7 +45,8 @@ export type CanvasStoryboardPipelineProgress = {
 export function deriveStoryboardPipelineProgress(scriptNode: CanvasNodeData, nodes: CanvasNodeData[], connections: CanvasConnection[]): CanvasStoryboardPipelineProgress {
     const rows = scriptNode.metadata?.storyboard?.rows || [];
     const nodeById = new Map(nodes.map((node) => [node.id, node]));
-    const pipelineRows = rows.map((row): StoryboardPipelineRow => {
+    const { plan, choices } = storyboardComposition(scriptNode, nodeById);
+    const pipelineRows = rows.map((row, index): StoryboardPipelineRow => {
         const imageNode = row.imageNodeId ? nodeById.get(row.imageNodeId) : undefined;
         const videoNode = row.videoNodeId ? nodeById.get(row.videoNodeId) : undefined;
         return {
@@ -41,28 +55,25 @@ export function deriveStoryboardPipelineProgress(scriptNode: CanvasNodeData, nod
             imageState: nodePipelineState(imageNode, CanvasNodeType.Image),
             videoNode: videoNode?.type === CanvasNodeType.Video ? videoNode : undefined,
             videoState: nodePipelineState(videoNode, CanvasNodeType.Video),
+            composition: choices[index],
         };
     });
-    const imageNodes = pipelineRows.flatMap((item) => item.imageNode ? [item.imageNode] : []);
-    const videoNodes = pipelineRows.flatMap((item) => item.videoNode ? [item.videoNode] : []);
-    const videoNodeIds = new Set(videoNodes.map((node) => node.id));
-    const linkedFinalNodes = nodes.filter((node) => node.type === CanvasNodeType.Video
-        && node.metadata?.workflowKind === "final"
-        && connections.some((connection) => connection.toNodeId === node.id && (connection.fromNodeId === scriptNode.id || videoNodeIds.has(connection.fromNodeId))));
-    const successfulVideoNodeIds = pipelineRows.flatMap((item) => item.videoState === "success" && item.videoNode ? [item.videoNode.id] : []);
+    const successfulVideoNodeIds = includedVideoIds(plan);
+    const final = summarizeFinalStage(plan, nodes, connections, pipelineRows, successfulVideoNodeIds);
     return {
         rows: pipelineRows,
         images: summarizeStage(pipelineRows.map((item) => ({ state: item.imageState, node: item.imageNode })), rows.length),
         videos: summarizeStage(pipelineRows.map((item) => ({ state: item.videoState, node: item.videoNode })), rows.length),
-        final: summarizeFinalStage(linkedFinalNodes, rows.length > 0 || linkedFinalNodes.length > 0),
+        composition: plan,
+        final,
         successfulVideoNodeIds,
-        finalNodeIds: linkedFinalNodes.map((node) => node.id),
+        finalNodeIds: final.nodeIds,
     };
 }
 
 function nodePipelineState(node: CanvasNodeData | undefined, expectedType: CanvasNodeType): StoryboardPipelineItemState {
     if (!node || node.type !== expectedType) return "missing";
-    if (node.metadata?.status === "success" && node.metadata.content) return "success";
+    if (node.metadata?.status === "success" && (node.metadata.content || node.metadata.storageKey)) return "success";
     if (node.metadata?.status === "loading") return "loading";
     if (node.metadata?.status === "error") return "error";
     return "idle";
@@ -84,24 +95,54 @@ function summarizeStage(items: Array<{ state: StoryboardPipelineItemState; node?
     };
 }
 
-function summarizeFinalStage(nodes: CanvasNodeData[], enabled: boolean): StoryboardPipelineStage {
-    if (!enabled) return { total: 0, created: 0, success: 0, failed: 0, loading: 0, incomplete: 0, nodeIds: [] };
-    const states = nodes.map((node) => nodePipelineState(node, CanvasNodeType.Video));
-    const success = states.includes("success") ? 1 : 0;
-    const loading = success ? 0 : states.includes("loading") ? 1 : 0;
-    const failed = success || loading ? 0 : states.includes("error") ? 1 : 0;
+function summarizeFinalStage(plan: VideoCompositionPlan, nodes: CanvasNodeData[], connections: CanvasConnection[], rows: StoryboardPipelineRow[], ids: string[]): StoryboardFinalStage {
+    const required = requiredShotCount(plan);
+    const included = ids.length;
+    const sourceIds = new Set([plan.storyboardNodeId, ...ids, ...rows.map((item) => item.videoNode?.id)]);
+    const linked = new Set(connections.filter((c) => sourceIds.has(c.fromNodeId)).map((c) => c.toNodeId));
+    const candidates = nodes.filter((node) => {
+        if (node.type !== CanvasNodeType.Video || node.metadata?.workflowKind !== "final") return false;
+        const receipt = node.metadata.videoComposition;
+        if (receipt) return receipt.storyboardNodeId === plan.storyboardNodeId;
+        return linked.has(node.id) || node.metadata.videoMergeSourceNodeIds?.some((id) => sourceIds.has(id));
+    });
+    const outputs = candidates.filter((node) => nodePipelineState(node, CanvasNodeType.Video) === "success");
+    const current = included > 0 && outputs.find(({ metadata }) => {
+        if (!metadata) return false;
+        const sources = metadata.videoMergeSourceNodeIds;
+        if (!Array.isArray(sources) || sources.length !== included || !sources.every((id, i) => id === ids[i])) return false;
+        // A legacy ordered list can account for a partial preview, but cannot
+        // prove a final cut used today's versions, edits and audio tracks.
+        return metadata.videoComposition
+            ? compositionMatches(metadata.videoComposition, plan, metadata)
+            : included < required;
+    });
+    const state = current ? included === required ? "complete" : "preview" : outputs.length ? "stale" : "none";
+    const success = state === "complete" ? 1 : 0;
+    const loading = !success && candidates.some((node) => node.metadata?.status === "loading") ? 1 : 0;
+    const failed = !success && !loading && candidates.some((node) => node.metadata?.status === "error") ? 1 : 0;
+    const total = rows.length || candidates.length ? 1 : 0;
     return {
-        total: 1,
-        created: nodes.length ? 1 : 0,
-        success,
-        failed,
-        loading,
-        incomplete: success ? 0 : 1,
-        nodeIds: nodes.map((node) => node.id),
+        state, required, included, currentNodeId: current ? current.id : undefined,
+        total, created: candidates.length ? 1 : 0, success, failed, loading, incomplete: total - success,
+        nodeIds: candidates.map((node) => node.id),
     };
 }
 
-export function pipelineStatusLabel(stage: StoryboardPipelineStage) {
+export function storyboardMergeAction(stage: StoryboardFinalStage) {
+    if (stage.state === "complete") return { label: "正式成片已完成", disabled: true };
+    if (!stage.included) return { label: stage.required ? "合成成片（暂无可用视频）" : "合成成片（未选用镜头）", disabled: true };
+    const verb = stage.state === "stale" || stage.state === "preview" ? "重新合成" : "合成";
+    const target = stage.included < stage.required ? `部分预览（${stage.included}/${stage.required} 镜）` : `正式成片（${stage.included} 镜）`;
+    return { label: verb + target, disabled: Boolean(stage.loading) };
+}
+
+export function pipelineStatusLabel(stage: StoryboardPipelineStage | StoryboardFinalStage) {
+    if ("state" in stage) {
+        if (stage.state === "preview") return "部分预览";
+        if (stage.state === "stale") return "待更新";
+        if (stage.state === "complete") return "正式成片";
+    }
     if (!stage.total) return "待开始";
     if (stage.success >= stage.total) return "已完成";
     if (stage.loading) return `${stage.success}/${stage.total} · 进行中`;

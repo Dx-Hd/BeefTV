@@ -11,6 +11,7 @@ use axum::{
 };
 use beeftv_core::{AppError, password::sha256_hex};
 use beeftv_db::repo::{self, UploadSession};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,7 +20,10 @@ use std::{
     io::ErrorKind,
     path::{Path as FsPath, PathBuf},
 };
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::{
+    fs,
+    io::{AsyncReadExt, AsyncWriteExt},
+};
 use uuid::Uuid;
 
 const CHUNK: i64 = 8 << 20;
@@ -139,23 +143,53 @@ fn unpack(row: &UploadSession) -> Result<(Start, Parts)> {
 fn part(dir: &FsPath, index: i64) -> PathBuf {
     dir.join(format!("chunk-{index}.part"))
 }
-fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-async fn verified(dir: &FsPath, index: i64, size: usize, parts: &Parts) -> Result<Option<Vec<u8>>> {
+async fn verified(
+    dir: &FsPath,
+    index: i64,
+    size: usize,
+    parts: &Parts,
+    mut destination: Option<&mut beeftv_media::storage::StreamingWriter>,
+) -> Result<bool> {
     let Some(expected) = parts.get(&index) else {
-        return Ok(None);
+        return Ok(false);
     };
-    let file = part(dir, index);
-    match fs::symlink_metadata(&file).await {
-        Ok(meta) if !meta.file_type().is_file() => return Err(unsafe_path().into()),
-        Ok(meta) if meta.len() != size as u64 => return Ok(None),
+    let path = part(dir, index);
+    match fs::symlink_metadata(&path).await {
+        Ok(meta) if !meta.is_file() => return Err(unsafe_path().into()),
+        Ok(meta) if meta.len() != size as u64 => return Ok(false),
         Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(AppError::internal(e).into()),
     }
-    let bytes = fs::read(&file).await.map_err(AppError::internal)?;
-    Ok((digest(&bytes) == *expected).then_some(bytes))
+    let mut file = fs::File::open(&path).await.map_err(AppError::internal)?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 128 << 10];
+    let mut count = 0;
+    loop {
+        let n = file.read(&mut buf).await.map_err(AppError::internal)?;
+        if n == 0 {
+            break;
+        }
+        count += n;
+        if count > size {
+            return Ok(false);
+        }
+        hash.update(&buf[..n]);
+        if let Some(ref mut writer) = destination {
+            writer
+                .write_chunk(&buf[..n])
+                .await
+                .map_err(AppError::internal)?;
+        }
+    }
+    Ok(count == size && &hex::encode(hash.finalize()) == expected)
+}
+
+struct Fragment(PathBuf);
+impl Drop for Fragment {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 async fn refresh(
@@ -243,7 +277,7 @@ async fn start(
             }
         };
         for &i in parts.keys() {
-            if verified(&dir, i, req.length(i)?, &parts).await?.is_some() {
+            if verified(&dir, i, req.length(i)?, &parts, None).await? {
                 received.push(i);
             }
         }
@@ -261,16 +295,59 @@ async fn put_chunk(
     let index = index
         .parse::<i64>()
         .map_err(|_| AppError::bad_request("分片序号无效"))?;
-    let body = to_bytes(request.into_body(), CHUNK as usize)
+    // Bound temporary files, not the overall upload duration. Do not hold a
+    // session lock while waiting for a slow client or block cancellation.
+    static INGRESS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let _slot = INGRESS.acquire().await.map_err(AppError::internal)?;
+    let (size, mut staged) = {
+        let (_guard, row) = refresh(&s, &id).await?;
+        let (meta, _) = unpack(&row)?;
+        let size = meta.length(index)?;
+        let temp = if row.resource_id.is_none() {
+            let path = directory(&s, &id, true)
+                .await?
+                .join(format!(".chunk-{index}-{}.tmp", Uuid::new_v4()));
+            let file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .await
+                .map_err(AppError::internal)?;
+            Some((file, Fragment(path)))
+        } else {
+            None
+        };
+        (size, temp)
+    };
+    let mut data = request.into_body().into_data_stream();
+    let mut count = 0;
+    let mut hash = Sha256::new();
+    while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(120), data.next())
         .await
-        .map_err(|_| AppError::new(413, "上传分片过大或不完整"))?;
-    let (_guard, row) = refresh(&s, &id).await?;
-    let (meta, mut parts) = unpack(&row)?;
-    let size = meta.length(index)?;
-    if body.len() != size {
+        .map_err(|_| AppError::new(408, "本分片长时间未收到数据，请继续上传"))?
+    {
+        let chunk = chunk.map_err(|_| AppError::bad_request("上传分片中断，请继续上传"))?;
+        count += chunk.len();
+        if count > CHUNK as usize {
+            return Err(AppError::new(413, "上传分片过大").into());
+        }
+        if count > size {
+            return Err(AppError::bad_request("分片字节数与声明不一致").into());
+        }
+        hash.update(&chunk);
+        if let Some((file, _)) = &mut staged {
+            file.write_all(&chunk).await.map_err(AppError::internal)?;
+        }
+    }
+    if count != size {
         return Err(AppError::bad_request("分片字节数与声明不一致").into());
     }
-    let checksum = digest(&body);
+    let checksum = hex::encode(hash.finalize());
+    let (_guard, row) = refresh(&s, &id).await?;
+    let (meta, mut parts) = unpack(&row)?;
+    if size != meta.length(index)? {
+        return Err(upload::conflict().into());
+    }
     let answer = ok(json!({"index":index}));
     if row.resource_id.is_some() {
         if parts.get(&index) != Some(&checksum) {
@@ -278,29 +355,24 @@ async fn put_chunk(
         }
         return Ok(answer);
     }
-    let dir = directory(&s, &id, true).await?;
-    if let Some(existing) = verified(&dir, index, size, &parts).await? {
-        if existing.as_slice() != body.as_ref() {
+    let dir = directory(&s, &id, false).await?;
+    if verified(&dir, index, size, &parts, None).await? {
+        if parts.get(&index) != Some(&checksum) {
             return Err(upload::conflict().into());
         }
     } else {
-        let temp = dir.join(format!(".chunk-{index}-{}.tmp", Uuid::new_v4()));
-        let write = async {
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temp)
-                .await?;
-            file.write_all(&body).await?;
-            file.sync_all().await?;
-            drop(file);
-            fs::rename(&temp, part(&dir, index)).await
+        let (file, tmp) = staged.ok_or_else(unsafe_path)?;
+        file.sync_all().await.map_err(AppError::internal)?;
+        drop(file);
+        if !fs::symlink_metadata(&tmp.0)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() == size as u64)
+        {
+            return Err(unsafe_path().into());
         }
-        .await;
-        if let Err(e) = write {
-            let _ = fs::remove_file(temp).await;
-            return Err(AppError::internal(e).into());
-        }
+        fs::rename(&tmp.0, part(&dir, index))
+            .await
+            .map_err(AppError::internal)?;
         parts.insert(index, checksum);
     }
     let parts = serde_json::to_string(&parts).map_err(AppError::internal)?;
@@ -331,13 +403,9 @@ async fn finish(s: &AppState, id: &str) -> ApiResult<Value> {
         .await
         .map_err(AppError::internal)?;
     for i in 0..meta.count() {
-        let data = verified(&dir, i, meta.length(i)?, &parts)
-            .await?
-            .ok_or_else(|| AppError::bad_request(format!("分片 {i} 缺失或损坏，请续传")))?;
-        writer
-            .write_chunk(&data)
-            .await
-            .map_err(AppError::internal)?;
+        if !verified(&dir, i, meta.length(i)?, &parts, Some(&mut writer)).await? {
+            return Err(AppError::bad_request(format!("分片 {i} 缺失或损坏，请续传")).into());
+        }
     }
     let mut stored = writer.finish().await.map_err(AppError::internal)?;
     stored.kind = meta.kind;

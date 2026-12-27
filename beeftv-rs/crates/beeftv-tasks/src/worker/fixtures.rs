@@ -1,11 +1,8 @@
 //! 仅单元测试可用的显式模拟渠道。
 use super::*;
-use base64::Engine as _;
 use beeftv_providers::plugin_runtime::MediaOutput;
 const MOCK_PNG_1X1_B64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-// 最小 ftyp mp4 头部字节（仅用于本地 mock 视频资源落盘）
-const MOCK_MP4_PLACEHOLDER: &[u8] = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
 
 pub(super) async fn run_mock_media_task(
     db: &Database,
@@ -32,7 +29,7 @@ pub(super) async fn run_mock_media_task(
     }
 
     let raw_outputs = if kind == "video" {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(MOCK_MP4_PLACEHOLDER);
+        let b64 = samples::VIDEO.to_owned();
         vec![MediaOutput {
             kind: "video".to_string(),
             url: String::new(),
@@ -55,6 +52,7 @@ pub(super) async fn run_mock_media_task(
     };
 
     Ok(TaskOutcome::Media(MediaGenerationResult {
+        binary: None,
         direct: false,
         provider_request_id: mock_req_id,
         outputs: raw_outputs,

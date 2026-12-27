@@ -25,6 +25,7 @@ import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import type { DirectorScene } from "@/types/director";
 import { hasCancellableCanvasNodeTask } from "@/lib/canvas/canvas-node-task-state";
 import { cancelWorkflowRun } from "@/services/api/canvas-workflows";
+import { workflowRunActive } from "@/lib/canvas/reusable-workflow-instance";
 import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import { setTeamWorkflowState, teamWorkflowLocked, teamWorkflowState } from "@/services/team-canvas-workflow-state";
 import { cancelGenerationTask } from "@/services/api/task-center";
@@ -467,7 +468,7 @@ export function useCanvasNodeOperations({
         if (blockLockedTeamWorkflows(removedNodes)) return;
         const activeBatchItems = removedNodes.flatMap((node) => node.metadata?.generationBatches?.flatMap((batch) =>
             batch.items.filter((item) => ["waiting", "submitting", "queued", "running"].includes(item.status))) || []);
-        const hasActiveWorkflow = removedNodes.some(node => ["queued", "running"].includes(node.metadata?.reusableWorkflow?.run?.status || "") || node.metadata?.reusableWorkflow?.intent);
+        const hasActiveWorkflow = removedNodes.some(node => workflowRunActive(node.metadata?.reusableWorkflow?.run) || node.metadata?.reusableWorkflow?.intent);
         if (!hasActiveWorkflow && !removedNodes.some((node) => hasCancellableCanvasNodeTask(node)) && !activeBatchItems.length) {
             removeNodes(requestedIds);
             return;
@@ -496,7 +497,7 @@ export function useCanvasNodeOperations({
                 // Start cancellation before removing nodes; failures must not block deletion.
                 const workflowRuns = new Set(currentRemovedNodes.flatMap(node => {
                     const run = node.metadata?.reusableWorkflow?.run;
-                    return run && ["queued", "running"].includes(run.status) ? [run.id] : [];
+                    return run && workflowRunActive(run) ? [run.id] : [];
                 }));
                 const cancellations = [...[...taskIds].map((id) => cancelGenerationTask(id)), ...[...workflowRuns].map(id => cancelWorkflowRun(id))];
                 removeNodes(requestedIds);

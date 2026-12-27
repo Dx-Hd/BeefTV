@@ -98,6 +98,48 @@ test("normal output readiness retries emit one request and retain the earlier re
     expect(events.some(event => event.code === "retained-conflict")).toBe(true);
 });
 
+test("同画布绑定直到发布回执才释放队列，等待期间已重投的节点禁止旧任务绑定", async () => {
+    const nodes = ["one", "two"].map((id) => canvasNode(id, id, { taskId: "task-" + id, status: "loading" }));
+    const project = canvasProject("race", nodes, 3);
+    useCanvasStore.setState({ projects: [project] });
+    const events: string[] = [];
+    let release!: () => void;
+    let adopting!: () => void;
+    const entered = new Promise<void>((resolve) => { adopting = resolve; });
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    let ownsSecond = true;
+    const bind = (nodeId: string) => bindBackendCanvasGenerationResult({
+        canvasId: "race", nodeId, task: { ...succeededTask(), id: "task-" + nodeId },
+        isCurrent: () => true, isNodeOwned: () => nodeId !== "two" || ownsSecond,
+        nodesRef: { current: nodes }, setNodes: () => { events.push("show:" + nodeId); },
+        runtime: {
+            hydrateOutputs: async () => undefined,
+            persistDocument: async () => undefined,
+            bindOutput: async (input) => {
+                events.push("bind:" + nodeId);
+                const confirmed = { ...project, revision: 4 };
+                return { op: "canvas.task.bind", opId: input.operationId, replayed: false, revision: 4,
+                    result: bindReceipt(confirmed, nodeId, { taskId: input.taskId, effectKey: input.operationId }) };
+            },
+            adoptConfirmedProjection: async (confirmed) => {
+                events.push("adopt:" + nodeId);
+                if (nodeId === "one") { adopting(); await hold; }
+                return confirmed;
+            },
+        },
+    });
+    const first = bind("one");
+    await entered;
+    const second = bind("two");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(events).toEqual(["bind:one", "adopt:one"]);
+    ownsSecond = false;
+    release();
+    await first;
+    await expect(second).rejects.toMatchObject({ name: "AbortError" });
+    expect(events).toEqual(["bind:one", "adopt:one", "show:one"]);
+});
+
 describe("backend canvas bind cutover", () => {
     test("use-canvas-generation binds succeeded backend tasks without snapshot doublewrite", () => {
         const applyStart = generationSource.indexOf("const applyGenerationTaskResult = useCallback(");
@@ -118,7 +160,7 @@ describe("backend canvas bind cutover", () => {
 
     test("bind helper flushes the journal then binds generation fields only", () => {
         const bindStart = consumerSource.indexOf("export async function bindBackendCanvasGenerationResult");
-        const bindEnd = consumerSource.indexOf("async function defaultAdoptConfirmedProjection", bindStart);
+        const bindEnd = consumerSource.indexOf("function canonicalCanvasFromReceipt", bindStart);
         const bind = consumerSource.slice(bindStart, bindEnd);
         expect(bind).toContain("persistDocument");
         expect(bind).toContain("bindOutput");
@@ -135,7 +177,6 @@ describe("backend canvas bind cutover", () => {
         expect(bind).not.toContain("applyExternalCanvasRevision");
         expect(consumerSource).not.toContain("overlayBoundGenerationOnLiveCanvas");
         expect(consumerSource).toContain("runtime.persistDocument ?? persistCanvasDocument");
-        expect(consumerSource).toContain("return adopt(project);");
     });
 
     test("message consumers hydrate backend outputs instead of rematerializing", () => {

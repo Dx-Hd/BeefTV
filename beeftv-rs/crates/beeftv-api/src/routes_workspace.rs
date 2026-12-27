@@ -30,7 +30,9 @@ async fn workspace_bootstrap(
         "capabilities": {
             "localAssets": true,
             "providerCalls": availability.provider_calls,
-            "backendResources": true
+            "backendResources": true,
+            "canvasDelta": true,
+            "canvasBatches": true
         },
         "workspace": {
             "id": ws_id,

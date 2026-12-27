@@ -1,8 +1,8 @@
 import { localForageStorage } from "@/lib/localforage-storage";
-import { normalizeLocalAsset, normalizeLocalCanvasProject } from "@/lib/local-workspace-migration";
-import { scopedLocalStorage, setWorkspaceStorageScope } from "@/lib/user-scope";
+import { normalizeLocalAsset } from "@/lib/local-workspace-migration";
+import { getActiveUserScope, scopedLocalStorage, setWorkspaceStorageScope } from "@/lib/user-scope";
 import { CANVAS_HISTORY_STORE_KEY, useCanvasHistoryStore } from "@/stores/canvas/use-canvas-history-store";
-import { CANVAS_STORE_KEY, flushCanvasStorePersistence, useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { flushCanvasStorePersistence, useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { ASSET_STORE_KEY, flushAssetStorePersistence, useAssetStore } from "@/stores/use-asset-store";
 import { preserveLegacyCacheOnlyAssetDrafts, usesWorkspaceAssetLibraryApi } from "@/services/workspace-asset-read";
 import { CONFIG_STORE_KEY, defaultConfig, isSystemProxyBaseUrl, normalizeConfigSnapshot, useConfigStore, type AiConfig } from "@/stores/use-config-store";
@@ -34,8 +34,7 @@ async function hydrateLocalWorkspace(payload: WorkspaceBootstrapPayload, options
         await Promise.all([flushCanvasStorePersistence(), flushAssetStorePersistence()]);
         setWorkspaceStorageScope(payload.workspace.id, { persist: options?.persistScope });
 
-        const [persistedCanvas, persistedCanvasHistory, persistedAssets, persistedPlugins] = await Promise.all([
-            localForageStorage.getItem(CANVAS_STORE_KEY),
+        const [persistedCanvasHistory, persistedAssets, persistedPlugins] = await Promise.all([
             localForageStorage.getItem(CANVAS_HISTORY_STORE_KEY),
             localForageStorage.getItem(ASSET_STORE_KEY),
             localForageStorage.getItem(PLUGIN_STORE_KEY),
@@ -50,7 +49,8 @@ async function hydrateLocalWorkspace(payload: WorkspaceBootstrapPayload, options
         useUserStore.getState().setFeatures({ ...defaultFeatureAvailability, ...payload.features });
 
         await Promise.all([
-            useCanvasStore.persist.rehydrate(),
+            useCanvasStore.getState().storageScope === getActiveUserScope() && useCanvasStore.getState().hydrated
+                ? undefined : useCanvasStore.persist.rehydrate(),
             useCanvasHistoryStore.persist.rehydrate(),
             useAssetStore.persist.rehydrate(),
             useConfigStore.persist.rehydrate(),
@@ -59,12 +59,10 @@ async function hydrateLocalWorkspace(payload: WorkspaceBootstrapPayload, options
         ]);
 
         useConfigStore.getState().replaceConfig(localWorkspaceConfig(useConfigStore.getState().config));
-        useCanvasStore.setState((state) => ({ projects: state.projects.map(normalizeLocalCanvasProject) }));
         useAssetStore.setState((state) => ({ assets: state.assets.map(normalizeLocalAsset) }));
 
         // Zustand keeps the previous in-memory value when a scoped snapshot is
         // absent, so every empty local namespace must be reset explicitly.
-        if (!persistedCanvas) useCanvasStore.setState({ projects: [] });
         if (!persistedCanvasHistory) useCanvasHistoryStore.setState({ deletedProjects: [] });
         if (!persistedAssets) useAssetStore.setState({ assets: [] });
         if (usesWorkspaceAssetLibraryApi()) {

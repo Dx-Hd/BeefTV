@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../support/fixtures.rs"]
+mod samples;
 use axum::{
     Json,
     body::{Body, to_bytes},
@@ -49,7 +51,104 @@ fn artifact(ty: &'static str, data: Vec<u8>) -> Response {
     ([("content-type", ty)], data).into_response()
 }
 fn sound() -> Response {
-    artifact("audio/mpeg", b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec())
+    artifact("audio/mpeg", samples::mp3())
+}
+
+#[tokio::test]
+async fn cancelling_a_legacy_video_releases_the_worker_while_waiting_for_content_headers() {
+    use axum::routing::{get, post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let signal = waiting.clone();
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let counter = submissions.clone();
+    let mock = Router::new()
+        .route(
+            "/waiting",
+            get(move || async move { waiting.notified().await }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                (
+                    [("x-beefapi-media-protocol", "managed-media-v1")],
+                    Json(discovery(true)),
+                )
+            }),
+        )
+        .route(
+            "/v1/videos",
+            post(move || {
+                let index = counter.fetch_add(1, Ordering::SeqCst);
+                async move { Json(json!({"id":format!("delivery-{index}")})) }
+            }),
+        )
+        .route(
+            "/v1/videos/{id}",
+            get(
+                |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    Json(json!({"id":id,"status":"completed"}))
+                },
+            ),
+        )
+        .route(
+            "/v1/videos/{id}/content",
+            get(
+                move |axum::extract::Path(id): axum::extract::Path<String>,
+                      headers: axum::http::HeaderMap| {
+                    let waiting = signal.clone();
+                    async move {
+                        assert_eq!(headers["x-beeftv-video-delivery"], "direct");
+                        assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+                        if id == "delivery-0" {
+                            waiting.notify_one();
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                        artifact("video/mp4", samples::mp4())
+                    }
+                },
+            ),
+        );
+    let handle = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+    let dir = Temp(std::env::temp_dir().join(format!("official-media-{}", Uuid::new_v4())));
+    std::fs::create_dir(&dir.0).unwrap();
+    child(&dir, &base, "content-headers").await;
+    assert_eq!(submissions.load(Ordering::SeqCst), 2);
+    handle.abort();
+}
+
+pub(super) async fn cancel_legacy_video(f: &Fixture) {
+    let base = std::env::var("BEEFTV_ENTERPRISE_TEST_ORIGIN").unwrap();
+    assert!(base.starts_with("http://127.0.0.1:"));
+    let mut video = media("video", "waiting-delivery");
+    video["input"]["config"]["videoSeconds"] = json!("8");
+    let id = f.submit(video).await;
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(6))
+        .build()
+        .unwrap()
+        .get(format!("{base}/waiting"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    f.call(&format!("/api/tasks/{id}/cancel"), Some(json!({})), 200)
+        .await;
+    let mut next = media("video", "next-delivery");
+    next["input"]["config"]["videoSeconds"] = json!("8");
+    let second = f.submit(next).await;
+    tokio::time::timeout(Duration::from_secs(6), f.success(&second))
+        .await
+        .expect("cancelled response kept the only worker");
+    assert_eq!(f.wait(&id, "terminal").await["status"], "cancelled");
+    let rows = repo::list_resources(f.db.pool(), &f.workspace, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
 }
 
 async fn respond(State(server): State<Arc<Mutex<Gateway>>>, req: Request<Body>) -> Response {
@@ -248,10 +347,7 @@ async fn respond(State(server): State<Arc<Mutex<Gateway>>>, req: Request<Body>) 
                 artifact("image/png", image(8))
             }
         }
-        ("GET", "/artifact/video") => artifact(
-            "video/mp4",
-            b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00mp41".to_vec(),
-        ),
+        ("GET", "/artifact/video") => artifact("video/mp4", samples::mp4()),
         ("GET", "/artifact/audio") => sound(),
         ("POST", "/v1/videos") if legacy => {
             assert!(!header("idempotency-key").is_empty());
@@ -269,7 +365,7 @@ async fn respond(State(server): State<Arc<Mutex<Gateway>>>, req: Request<Body>) 
             if body["input"] == "legacy-stream" {
                 assert!(body.get("voice").is_none());
                 g.legacy.push("stream".into());
-                return artifact("text/event-stream",b"data: {\"type\":\"speech.audio.delta\",\"audio\":\"SUQzBAAAAAAAAA==\"}\r\n\r\ndata: {\"type\":\"speech.audio.done\"}\n\n".to_vec());
+                return artifact("text/event-stream",format!("data: {{\"type\":\"speech.audio.delta\",\"audio\":\"{}\"}}\r\n\r\ndata: {{\"type\":\"speech.audio.done\"}}\n\n",samples::AUDIO).into_bytes());
             }
             if body["input"] == "legacy-error" {
                 g.legacy.push("bad".into());
@@ -305,21 +401,7 @@ pub(super) async fn run() {
     let handle = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
     for phase in ["start", "collect", "legacy", "rejected"] {
         state.lock().unwrap().phase = phase.to_owned();
-        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "official_media", "--nocapture"])
-            .env(FLAG, phase)
-            .env("BEEFTV_ENTERPRISE_TEST_ORIGIN", &base)
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost")
-            .env("CANVAS_ALLOW_PRIVATE_UPSTREAMS", "true")
-            .env("TEMP", &dir.0)
-            .env("TMP", &dir.0)
-            .env("TMPDIR", &dir.0)
-            .kill_on_drop(true)
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success(), "{phase} 子进程失败");
+        child(&dir, &base, phase).await;
     }
     handle.abort();
     let g = state.lock().unwrap();
@@ -331,4 +413,23 @@ pub(super) async fn run() {
     assert_eq!(g.polls, ["image", "image", "video", "audio", "audio"]);
     assert_eq!((g.first_downloads, g.second_downloads), (1, 2));
     assert_eq!(g.legacy, ["video", "poll", "audio", "stream", "bad"]);
+}
+
+async fn child(dir: &Temp, base: &str, phase: &str) {
+    let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "official_media", "--nocapture"])
+        .env(FLAG, phase)
+        .env("BEEFTV_ENTERPRISE_TEST_ORIGIN", base)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env("CANVAS_ALLOW_PRIVATE_UPSTREAMS", "true")
+        .env("CANVAS_MEDIA_DOWNLOAD_CONCURRENCY", "1")
+        .env("TEMP", &dir.0)
+        .env("TMP", &dir.0)
+        .env("TMPDIR", &dir.0)
+        .kill_on_drop(true)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "{phase} 子进程失败");
 }

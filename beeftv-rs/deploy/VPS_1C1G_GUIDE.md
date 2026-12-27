@@ -52,7 +52,9 @@ sudo chmod 750 /opt/beeftv/data
    - `CANVAS_REQUIRE_AUTH=true`：所有业务接口与 `/api/ai/custom` 均要求登录后访问；
    - `CANVAS_REGISTRATION_ENABLED=false`：空库只放行第 1 个账号成为最高管理员，之后自动关闭公开注册；
    - `CANVAS_ALLOW_PRIVATE_UPSTREAMS=false`：禁止通过 SSRF 探测 VPS 内网；
-   - `CANVAS_TASK_CONCURRENCY=2` 与 `MemoryMax=512M`：专为 1核1G 调优。
+   - `MemoryMax=512M` 限制整个服务组，包含 FFmpeg 子进程。保留 `CANVAS_TASK_CONCURRENCY=2`，按实际账号、渠道和模型限制派发。每批选择的并发数还会限制该批次。
+   - `CANVAS_MEDIA_DOWNLOAD_CONCURRENCY=2` 限制同时下载的媒体数，可设 1 至 8。`CANVAS_TRANSCODE_CONCURRENCY=1` 限制视频转码、封面、时间线和工作流本地媒体步骤共用的重处理名额，可设 1 至 4。单核机器建议保持 1。内存吃紧时先把媒体下载降到 1，再用同一批文件复测。
+   - 大片交付需要临时文件和原件的可用空间。观察服务组内存、磁盘余量、任务的交付状态与队列等待时间。分片断线后按已收分片继续，已有上游回执的任务从原单取回。
 3. 启动服务：
    ```bash
    sudo systemctl daemon-reload
@@ -89,6 +91,8 @@ sudo chmod 750 /opt/beeftv/data
      - Access Key ID / Secret Access Key
      - Public Base URL（可选：绑定了自定义公开域名就填上；留空则自动用私有桶 3600 秒预签名链接）
    - 启用并保存配置后测试连接。仅需要外链的生成协议会使用 `beeftv/references/` 下的副本。普通上传、导入、转码和生成结果保留在工作区的本地数据盘，请给媒体和备份留足空间。
+   - 同一工作区内，系统按存储配置、归属和内容摘要复用参考副本。每次使用时重新生成读取链接。已验证的对象最多复用 30 秒后重新核验，模型报告引用读取失败时会提前失效。直接在桶中删除对象可能使这段时间内的一次访问失败，先核对原生成回执再处理。
+   - 副本可能被多个镜头引用。需要回收空间时，只对 `beeftv/references/` 设置桶端生命周期，保留期覆盖最长任务排队、取图和链接有效期。不要把同一清理策略套到原件前缀。
    - 旧版远端原件需要原端点、存储桶和授权。配置不匹配时停止读取和删除，不将原对象改指向新桶。更换设置前先备份旧桶，并确认能按原对象路径恢复。
 
 ---

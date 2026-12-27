@@ -2,6 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 
 import { acquireCanvasVideoPreview, CANVAS_VIDEO_PREVIEW_VERSION, canvasVideoPreviewNeedsHydration, getCachedCanvasVideoPreviewBlob, hasCachedCanvasVideoPreview } from "../src/services/canvas-video-preview";
 import { endTeamCanvasSession, getTeamCanvasSession, startTeamCanvasSession } from "../src/services/team-canvas-session";
+import * as thumbnails from "../src/services/resource-thumbnail";
 import * as canvasVideoSourceModule from "../src/services/canvas-video-source";
 import { capturePresentedVideoPoster } from "../src/lib/video-poster";
 import { CanvasNodeType, type CanvasNodeData } from "../src/types/canvas";
@@ -85,82 +86,36 @@ test("poster capture waits for a presented video frame before drawing", async ()
     expect(result.poster?.type).toBe("image/jpeg");
 });
 
-test("video preview retries with compatible playback when first poster capture resolves without a poster", async () => {
+test("remote posters retry only the authenticated thumbnail, with no video capture even after failure", async () => {
     const originalWindow = globalThis.window;
     const originalDocument = globalThis.document;
-    let videoCalls = 0;
-    const acquireCalls: boolean[] = [];
-    const acquireSpy = spyOn(canvasVideoSourceModule, "acquireCanvasVideoSource").mockImplementation(async (_storageKey, _fallback, _signal, needsCompatible = false) => {
-        acquireCalls.push(needsCompatible);
-        return {
-            url: needsCompatible ? "blob:compatible-video" : "blob:original-video",
-            release: () => {},
-        };
+    const originalBitmap = globalThis.createImageBitmap;
+    const acquireSpy = spyOn(canvasVideoSourceModule, "acquireCanvasVideoSource");
+    let reads = 0;
+    const thumbnailSpy = spyOn(thumbnails, "readResourceThumbnail").mockImplementation(async () => {
+        if (++reads === 1) throw new Error("thumbnail temporarily unavailable");
+        return new Blob(["poster"], { type: "image/jpeg" });
     });
     Object.assign(globalThis, {
         window: {
             location: { origin: "http://fixture.test", search: "" },
             requestIdleCallback: (cb: () => void) => { cb(); return 1; },
             cancelIdleCallback: () => {},
-            setTimeout: globalThis.setTimeout.bind(globalThis),
-            clearTimeout: globalThis.clearTimeout.bind(globalThis),
         },
-        document: {
-            createElement(tag: string) {
-                if (tag === "video") {
-                    const attempt = ++videoCalls;
-                    const el = Object.assign(new EventTarget(), {
-                        videoWidth: 1280,
-                        videoHeight: 720,
-                        duration: 10,
-                        currentTime: 0.001,
-                        readyState: 4,
-                        preload: "",
-                        muted: false,
-                        playsInline: false,
-                        src: "",
-                        onloadedmetadata: null as ((ev: Event) => void) | null,
-                        onloadeddata: null as ((ev: Event) => void) | null,
-                        onerror: null as ((ev: Event) => void) | null,
-                        requestVideoFrameCallback(cb: () => void) { cb(); return 1; },
-                        async play() {},
-                        pause() {},
-                        removeAttribute() {},
-                        load() {
-                            if (!this.src) return;
-                            queueMicrotask(() => {
-                                if (attempt === 1) {
-                                    this.onerror?.(new Event("error"));
-                                } else {
-                                    this.onloadeddata?.(new Event("loadeddata"));
-                                }
-                            });
-                        },
-                    });
-                    return el;
-                }
-                return {
-                    width: 0,
-                    height: 0,
-                    getContext: () => ({ fillStyle: "", fillRect() {}, drawImage() {} }),
-                    toBlob(cb: BlobCallback) { cb(new Blob(["compatible-poster"], { type: "image/jpeg" })); },
-                };
-            },
-        },
+        createImageBitmap: async () => ({ width: 400, height: 225, close() {} }),
     });
     try {
-        const lease = acquireCanvasVideoPreview({
-            metadata: {
-                storageKey: "resource:decode-fail-video",
-                content: "/api/resources/decode-fail-video/file",
-            },
-        });
+        const remote = { metadata: { storageKey: "resource:decode-fail-video", content: "/api/resources/decode-fail-video/file" } };
+        const failed = acquireCanvasVideoPreview(remote);
+        expect(await failed.promise).toBeNull();
+        failed.release();
+        const lease = acquireCanvasVideoPreview(remote);
         const preview = await lease.promise;
         lease.release();
-        expect(acquireCalls).toEqual([false, true]);
-        expect(preview).not.toBeNull();
-        expect(preview?.width).toBe(1280);
-        expect(preview?.height).toBe(720);
+        expect(reads).toBe(2);
+        expect(acquireSpy).not.toHaveBeenCalled();
+        expect(preview?.width).toBe(400);
+        expect(preview?.height).toBe(225);
 
         const auth = { session: "synthetic-session", member: { id: "member", teamId: "team", login: "fixture", displayName: "测试成员", active: true, role: "editor" as const } };
         const sharedNode = { metadata: { storageKey: "resource:session-video", content: "/api/resources/session-video/file" } };
@@ -173,27 +128,27 @@ test("video preview retries with compatible playback when first poster capture r
         const second = startTeamCanvasSession(auth, "canvas");
         expect(hasCachedCanvasVideoPreview(sharedNode)).toBe(false);
         expect(getCachedCanvasVideoPreviewBlob(sharedNode)).toBeNull();
-        const callsBeforeSecond = acquireCalls.length;
+        const callsBeforeSecond = reads;
         const secondLease = acquireCanvasVideoPreview(sharedNode);
         expect(await secondLease.promise).not.toBeNull();
-        expect(acquireCalls.length).toBe(callsBeforeSecond + 1);
+        expect(reads).toBe(callsBeforeSecond + 1);
         firstLease.release();
         secondLease.release();
 
         let sourceStarted!: () => void;
-        let finishSource!: (value: { url: string; release: () => void }) => void;
+        let finishSource!: (value: { width: number; height: number; close: () => void }) => void;
         let released = false;
         const started = new Promise<void>((resolve) => { sourceStarted = resolve; });
-        acquireSpy.mockImplementation(() => {
+        Object.assign(globalThis, { createImageBitmap() {
             sourceStarted();
-            return new Promise((resolve) => { finishSource = resolve; });
+            return new Promise<{ width: number; height: number; close: () => void }>((resolve) => { finishSource = resolve; }); }
         });
         const pendingNode = { metadata: { storageKey: "resource:pending-video" } };
         const pendingLease = acquireCanvasVideoPreview(pendingNode);
         await started;
         endTeamCanvasSession(second);
         const third = startTeamCanvasSession(auth, "canvas");
-        finishSource({ url: "blob:old-session", release: () => { released = true; } });
+        finishSource({ width: 10, height: 10, close: () => { released = true; } });
         expect(await pendingLease.promise).toBeNull();
         expect(released).toBe(true);
         expect(hasCachedCanvasVideoPreview(pendingNode)).toBe(false);
@@ -206,7 +161,10 @@ test("video preview retries with compatible playback when first poster capture r
     } finally {
         const active = getTeamCanvasSession();
         if (active) endTeamCanvasSession(active);
+        expect(acquireSpy).not.toHaveBeenCalled();
         acquireSpy.mockRestore();
+        thumbnailSpy.mockRestore();
+        globalThis.createImageBitmap = originalBitmap;
         globalThis.window = originalWindow;
         globalThis.document = originalDocument;
     }

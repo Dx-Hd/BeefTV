@@ -9,6 +9,9 @@ use beeftv_core::crypto;
 use beeftv_domain::pricing::Kind;
 use sha2::{Digest, Sha256};
 
+#[path = "media/edges.rs"]
+mod edges;
+
 pub(super) fn png() -> Vec<u8> {
     let mut data = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(4, 3)
@@ -42,11 +45,14 @@ async fn setup(f: &Fixture, base: &str) {
     for (kind, row) in [
         (
             Kind::Image,
-            json!({"modelKey":"beeftv::draw","size":"1024x1024","quality":"high","pointsPerImage":7,"apiCostMicros":12,"allowReferenceImage":true}),
+            json!({"modelKey":"beeftv::draw","size":"1024x1024","quality":"high","pointsPerImage":7,"apiCostMicros":12,"allowReferenceImage":true,
+                "referenceRates":[{"referenceImages":2,"pointsPerImage":9,"apiCostMicros":20}],
+                "advancedRates":[{"referenceImages":1,"hasMask":true,"transparentBackground":false,"pointsPerImage":11,"apiCostMicros":15}]}),
         ),
         (
             Kind::Video,
-            json!({"modelKey":"beeftv::motion","resolution":"720p","pointsPerSecond":3,"apiCostMicros":5,"allowImageReferences":true}),
+            json!({"modelKey":"beeftv::motion","resolution":"720p","pointsPerSecond":3,"apiCostMicros":5,
+                "allowImageReferences":true,"allowAudioReferences":true,"allowVideoReferences":true}),
         ),
         (
             Kind::Audio,
@@ -237,28 +243,26 @@ async fn verify_frames_and_cancellation(f: &Fixture) {
     assert_eq!(doc["nodes"][2]["metadata"]["taskStatus"], "cancelled");
 }
 
-async fn exercise_upscale(f: &Fixture) {
+async fn create_source(f: &Fixture) {
+    seed_media(f, &f.team, "source", "image/png", &png()).await;
+}
+
+async fn seed_media(f: &Fixture, team: &str, id: &str, mime: &str, bytes: &[u8]) {
     let store = LocalResourceStore::from_data_dir(f.db.data_dir());
     let stored = store
-        .put_bytes(
-            &f.team,
-            "source",
-            Some("ref.png"),
-            Some("image/png"),
-            &png(),
-        )
+        .put_bytes(team, id, None, Some(mime), bytes)
         .await
         .unwrap();
     repo::create_resource(
         f.db.pool(),
-        &f.team,
+        team,
         repo::CreateResourceInput {
-            id: Some("source".to_string()),
-            kind: "image".into(),
+            id: Some(id.to_string()),
+            kind: stored.kind,
             provider: "local".into(),
             object_key: stored.object_key,
             public_url: String::new(),
-            mime_type: "image/png".into(),
+            mime_type: stored.mime_type,
             size: stored.size,
             width: 999,
             height: 999,
@@ -268,6 +272,10 @@ async fn exercise_upscale(f: &Fixture) {
     )
     .await
     .unwrap();
+}
+
+async fn exercise_upscale(f: &Fixture) {
+    create_source(f).await;
     let mut doc = json!({"nodes":[{"id":"src","type":"image","metadata":{"storageKey":"resource:source"}}],"connections":[]});
     let mut req = json!({"canvasId":"restore","items":[]});
     for i in 0..3 {
@@ -336,33 +344,43 @@ async fn generation_and_upscale_use_real_receipts_and_one_reservation_per_output
         f.close().await;
         return;
     }
+    let sent = simulated(
+        FLAG,
+        "media::generation_and_upscale_use_real_receipts_and_one_reservation_per_output",
+    )
+    .await;
+    let mut kinds = sent
+        .iter()
+        .map(|v| v["media_type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    kinds.sort();
+    assert_eq!(
+        kinds,
+        [
+            "audio", "image", "image", "image", "upscale", "upscale", "upscale", "video"
+        ]
+    );
+}
+
+async fn simulated(flag: &str, test: &str) -> Vec<Value> {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", socket.local_addr().unwrap());
-    let log = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::new(Mutex::new(Vec::<Value>::new()));
     let submitted = log.clone();
-    let upload = base.clone();
-    let complete = base.clone();
     let endpoint = base.clone();
     let retry = base.clone();
     let upstream=Router::new()
         .route("/v1/models",get(||async{([("x-beefapi-media-protocol","managed-media-v1")],Json(json!({"media_protocol":{
             "version":"managed-media-v1","task_submit_url":"/v1/media/tasks","task_query_url_template":"/v1/media/tasks/{task_ref}",
             "uploads_url":"/v1/media/uploads","supported_media_types":["image","video","audio","upscale"]}})))}))
-        .route("/v1/media/uploads",post(move||async move{Json(json!({"upload_url":format!("{upload}/blob"),"ticket":"current"}))}))
-        .route("/blob",put(|h:HeaderMap,b:Bytes|async move{
-            assert!(!h.contains_key("authorization"));
-            assert_eq!(b.as_ref(),&png());
-            StatusCode::OK
-        }))
-        .route("/v1/media/uploads/complete",post(move||async move{Json(json!({"url":format!("{complete}/file/image"),
-            "sha256":hex::encode(Sha256::digest(png())),"kind":"image","bytes":png().len()}))}))
+        .merge(edges::uploads(&base))
         .route("/v1/media/tasks",post(move|h:HeaderMap,Json(v):Json<Value>|async move{
             assert_eq!(h["authorization"],"Bearer test-team-provider");
             assert_eq!(h["idempotency-key"],v["task_ref"].as_str().unwrap());
             let k=v["media_type"].as_str().unwrap();
             let mut logs=submitted.lock().unwrap();
-            let ups=logs.iter().filter(|s:&&String|s.as_str()=="upscale").count();
-            logs.push(k.to_owned());
+            let ups=logs.iter().filter(|s|s["media_type"]=="upscale").count();
+            logs.push(v.clone());
             let mut res=json!({"task_ref":v["task_ref"],"media_type":k,"status":"completed","outputs":[{"kind":k,"url":format!("{endpoint}/file/{k}")}]});
             if k=="upscale"{
                 assert_eq!(v["input"]["references"][0]["role"],"source");
@@ -375,20 +393,11 @@ async fn generation_and_upscale_use_real_receipts_and_one_reservation_per_output
         }))
         .route("/v1/media/tasks/{id}",get(move|Path(id):Path<String>|async move{
             Json(json!({"task_ref":id,"media_type":"upscale","status":"completed","outputs":[{"kind":"image","url":format!("{retry}/file/image")}]}))
-        }))
-        .route("/file/{kind}",get(|h:HeaderMap,Path(k):Path<String>|async move{
-            assert!(!h.contains_key("authorization"));
-            let mime=match k.as_str(){"video"=>"video/mp4","audio"=>"audio/mpeg",_=>"image/png"};
-            ([("content-type",mime)],png())
         }));
     let handle = tokio::spawn(async move { axum::serve(socket, upstream).await.unwrap() });
     let status = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "media::generation_and_upscale_use_real_receipts_and_one_reservation_per_output",
-            "--nocapture",
-        ])
-        .env(FLAG, &base)
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
+        .env(flag, &base)
         .env("BEEFTV_ENTERPRISE_TEST_ORIGIN", &base)
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
@@ -398,12 +407,5 @@ async fn generation_and_upscale_use_real_receipts_and_one_reservation_per_output
         .unwrap();
     handle.abort();
     assert!(status.success());
-    let mut sent = log.lock().unwrap().clone();
-    sent.sort();
-    assert_eq!(
-        sent,
-        [
-            "audio", "image", "image", "image", "upscale", "upscale", "upscale", "video"
-        ]
-    );
+    log.lock().unwrap().clone()
 }

@@ -1,11 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
-import { generationHistoryPreviewImageSrc, generationHistoryPreviewStorageKey } from "../src/components/canvas/canvas-generation-history-picker";
+import { HistoryTaskCard, generationHistoryPreviewImageSrc, generationHistoryPreviewStorageKey } from "../src/components/canvas/canvas-generation-history-picker";
 import type { GenerationTask } from "../src/services/api/task-center";
-
-const picker = readFileSync(resolve(import.meta.dir, "../src/components/canvas/canvas-generation-history-picker.tsx"), "utf8");
 
 function task(partial: Partial<GenerationTask> & Pick<GenerationTask, "id" | "type">): GenerationTask {
     return {
@@ -50,8 +48,12 @@ describe("generation history preview after desktop restart", () => {
         expect(generationHistoryPreviewStorageKey(restartedTask)).toBe("resource:de82573cf3d87261e67ac3ff8b98d53e");
         expect(generationHistoryPreviewImageSrc(restartedTask)).toBe("");
 
-        expect(picker).toContain("<CachedResourceImage storageKey={storageKey}");
-        expect(picker).not.toContain("resourceFileUrl");
+        for (const current of [imageTask, restartedTask]) {
+            const html = renderToStaticMarkup(createElement(HistoryTaskCard, { task: current, active: false, selecting: false, onSelect() {} }));
+            expect(html).not.toContain(staleBlob);
+            expect(html).not.toContain(resourceUrl);
+            expect(html).toContain("历史图片");
+        }
     });
 
     test("live blob-only local media remains an inline image source", () => {

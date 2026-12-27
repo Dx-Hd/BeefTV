@@ -15,6 +15,8 @@ Environment=CANVAS_BACKEND_DATA_DIR=/opt/beeftv/data
 Environment=CANVAS_WEB_DIST_DIR=/opt/beeftv/web/dist
 Environment=CANVAS_OFFICIAL_PLUGIN_DIR=/opt/beeftv/plugin-packages
 Environment=CANVAS_TASK_CONCURRENCY=2
+Environment=CANVAS_MEDIA_DOWNLOAD_CONCURRENCY=2
+Environment=CANVAS_TRANSCODE_CONCURRENCY=1
 Environment=CANVAS_REQUIRE_AUTH=true
 Environment=CANVAS_REGISTRATION_ENABLED=false
 Environment=CANVAS_ALLOW_PRIVATE_UPSTREAMS=false

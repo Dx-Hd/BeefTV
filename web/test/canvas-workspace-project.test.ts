@@ -1,6 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
 
+import { http } from "@/services/api/request";
+import { readCanvasGroup, canvasGroupIds, mergeCanvasDirectory } from "@/services/workspace-canvas-directory";
 import { useCanvasStore, withCanvasStorePersistenceSuppressed } from "@/stores/canvas/use-canvas-store";
 
 const workspaceProject = await import("@/lib/canvas/canvas-workspace-project").catch(() => ({}));
@@ -78,15 +80,27 @@ describe("canvas workspace project grouping", () => {
         }
     });
 
-    test("wires the editor menu and project library through the project boundary", () => {
-        const editor = readFileSync(new URL("../src/pages/canvas/project.tsx", import.meta.url), "utf8");
-        const lifecycle = readFileSync(new URL("../src/pages/canvas/use-canvas-project-lifecycle.ts", import.meta.url), "utf8");
-        const library = readFileSync(new URL("../src/pages/canvas/index.tsx", import.meta.url), "utf8");
-
-        expect(editor).toContain("listCanvasWorkspaceProjectCanvases(storedCanvasProjects, projectId)");
-        expect(lifecycle).toContain("canvasWorkspaceProjectId(currentProject)");
-        expect(library).toContain("listCanvasWorkspaceProjectRoots(localProjects)");
-        expect(library).toContain("canvasIdsForWorkspaceProjects(localProjects, selectedIds)");
+    test("editor, library and group operations use complete paged membership without loading documents", async () => {
+        const entry = (id: string, group: string) => ({ ...canvas(id, "2026-01-01", group), nodeCount: 1, previewNodes: [], revision: 1 });
+        const root = entry("root", "root"), child = entry("second", "root"), other = entry("another", "another");
+        const pages: number[] = [];
+        const get = spyOn(http, "get").mockImplementation(async (path, options) => {
+            expect(path).toBe("/canvas-projects");
+            expect(options?.params.workspaceProjectId).toBe("root");
+            const page = Number(options?.params.page);
+            pages.push(page);
+            return { projects: page === 1 ? [root] : [child], total: 2, page, pageSize: 1, hasMore: page === 1 };
+        });
+        try {
+            expect((await readCanvasGroup(child)).map(item => item.id)).toEqual(["root","second"]);
+            expect(await canvasGroupIds([root])).toEqual(["root","second"]);
+            const cached = new Map([child, other, root].map(item => [item.id, item]));
+            const library = mergeCanvasDirectory([], cached, { folderId: "root" }, true);
+            expect(library.map(item => item.id).sort()).toEqual(["another","root"]);
+            expect(pages).toEqual([1,2,1,2]);
+        } finally {
+            get.mockRestore();
+        }
     });
 
     test("keeps the renamed workspace title stable across child canvases", () => {

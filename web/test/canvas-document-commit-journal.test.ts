@@ -172,7 +172,7 @@ mock.module("@/services/api/request", () => ({
 mock.module("@/services/local-workspace-sync", () => ({ notifyCanvasRefresh: () => {} }));
 mock.module("@/services/canvas-sync-drafts", () => ({ preserveCanvasSyncDraft: async () => 1 }));
 mock.module("@/stores/use-asset-store", () => ({ useAssetStore: { getState: () => ({ assets: [] }) } }));
-mock.module("@/services/workspace-mode", () => ({ isLocalWorkspaceMode: () => true }));
+mock.module("@/services/workspace-mode", () => ({ isLocalWorkspaceMode: () => true, hasBackendResourceStore: () => false, supportsCanvasDelta: () => false }));
 mock.module("@/services/api/resources", () => ({ resourceIdFromStorageKey: () => "" }));
 
 const { persistCanvasDocument, refreshLocalCanvasProjectIfChanged, resetLocalCanvasBackendSaveState, syncLocalCanvasProjectToBackend, hasUnconfirmedCanvasEdits, selectPreferredCanvasProject, adoptServerConfirmedGenerationPatch, openLocalCanvasProjectFromBackend, setCanvasProjectionStoreFlushForTest, CanvasBackendSubmitPausedError, CanvasProjectionError } = await import("@/services/local-workspace-repository");
@@ -1241,6 +1241,45 @@ describe("画布文档提交日记", () => {
         expect((await loadCanvasOperationJournal("c1")).confirmedRevision).toBe(0);
         expect(canvasDocumentBase("c1")).toBeUndefined();
         expect(canvasBackendSubmitPaused("c1")).toBe(true);
+    });
+
+    test("四个结果连续绑定时暂停并立即保存，提交只用最后一个已采纳版本", async () => {
+        const { withCanvasGenerationBinding } = await import("@/services/local-workspace-repository");
+        const batch = node("table", "分镜任务", { metadata: { status: "running" } });
+        const outputs = Array.from({ length: 4 }, (_, i) => node("shot-" + i, "镜头", {
+            metadata: { taskId: "task-" + i, status: "loading" },
+        }));
+        await seedConfirmed(canvas("批量", 1, { nodes: [batch, ...outputs] }));
+        server.enforceRevision = true;
+        let release!: () => void;
+        const holdFirst = new Promise<void>((resolve) => { release = resolve; });
+        const entered: number[] = [];
+        const binds = outputs.map((_, i) => withCanvasGenerationBinding("c1", async (adopt) => {
+            entered.push(i);
+            server.revision += 1;
+            if (i === 0) await holdFirst;
+            const next = outputs.map((item, j) => j > i ? item : {
+                ...item, metadata: { taskId: "task-" + j, status: "success", storageKey: "resource:result-" + j, content: "/api/resources/result-" + j + "/file" },
+            });
+            server.document = canvas("批量", server.revision, { nodes: [batch, ...next] });
+            await adopt(server.document as never);
+        }));
+        await waitUntil(() => entered.length === 1);
+        const save = persistCanvasDocument("c1", { nodes: [
+            { ...batch, metadata: { status: "paused" } }, ...outputs,
+        ] } as never);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(server.postStarted).toBe(0);
+        expect(entered).toEqual([0]);
+        release();
+        await Promise.all([...binds, save]);
+        expect(entered).toEqual([0, 1, 2, 3]);
+        expect(server.commits.map((entry) => entry.expectedRevision)).toEqual([5]);
+        const nodes = useCanvasStore.getState().openProject("c1")!.nodes;
+        expect(nodes[0].metadata?.status).toBe("paused");
+        expect(nodes.slice(1).map((item) => item.metadata?.storageKey)).toEqual(outputs.map((_, i) => "resource:result-" + i));
+        expect((await loadCanvasOperationJournal("c1")).confirmedRevision).toBe(6);
+        expect(canvasBackendSubmitPaused("c1")).toBe(false);
     });
 
     test("日记写入等待期间的手工编辑在生成回写后仍在", async () => {

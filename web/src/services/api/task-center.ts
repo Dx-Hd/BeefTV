@@ -1,3 +1,5 @@
+import { createGenerationTaskSubscriptionService } from "./generation-task-subscriptions";
+export { createGenerationTaskSubscriptionService } from "./generation-task-subscriptions";
 import { generationErrorMessage } from "@/lib/generation-error";
 import { normalizeTaskOutcome } from "@/lib/task-outcome";
 import { GENERATION_RESULT_FETCH_STAGE } from "@/lib/generation-delivery-progress";
@@ -8,6 +10,7 @@ import { publishGenerationDeliveryProgress } from "@/stores/use-generation-deliv
 import { beginTaskReferenceObservation, publishTaskReferenceProgress } from "@/services/task-reference-progress";
 import { cancelTeamGeneration, isTeamOriginalMediaRecovery, recoverTeamDelivery, recoverTeamOriginalMedia, teamGenerationStatusByTask, type TeamGenerationStatus } from "@/services/api/team-member";
 import { cancelTeamUpscale, recoverTeamUpscale, teamUpscaleStatus } from "@/services/api/team-upscale";
+import { notifyTeamTaskChanges, readTeamTaskStatuses } from "@/services/api/team-task-status";
 import { getTeamCanvasSession, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { CanvasNodeType } from "@/types/canvas";
@@ -188,25 +191,18 @@ const defaultGenerationTaskListDependencies: GenerationTaskListDependencies = {
 };
 
 export async function listGenerationTasks(limit = 30, options?: { projectId?: string; activeOnly?: boolean }, dependencies: GenerationTaskListDependencies = defaultGenerationTaskListDependencies, signal?: AbortSignal) {
+    const boundedLimit = Number.isFinite(limit) ? Math.max(1, Math.min(10_000, Math.trunc(limit))) : 30;
     const team = getTeamCanvasSession();
     if (team) {
         if (options?.projectId && options.projectId !== team.canvasId) throw new Error("任务不属于当前团队画布");
         const project = useCanvasStore.getState().openProject(team.canvasId);
         if (!project) throw new Error("团队画布尚未加载");
-        const ids = [...new Set(project.nodes.map((node) => node.metadata?.taskId).filter((id): id is string => typeof id === "string" && id.length > 0))];
-        const tasks = await Promise.all(ids.map(async (id) => {
-            try { return await queryTeamTask(team, id, signal); }
-            catch (error) {
-                if (!signal?.aborted && project.nodes.some((node) => node.type === CanvasNodeType.Text && node.metadata?.taskId === id)) return undefined;
-                throw error;
-            }
-        }));
+        const tasks = await readTeamTaskStatuses(team, project.nodes, signal);
         requireCurrentTeamCanvasSession(team);
-        return tasks.filter((task): task is GenerationTask => Boolean(task)).filter((task) => !options?.activeOnly || task.status === "queued" || task.status === "running" || task.outcome?.phase === "fetching" || task.outcome?.phase === "retrievable").slice(0, Math.max(1, Math.min(10000, limit)));
+        return (options?.activeOnly ? tasks.active : tasks.history()).slice(0, boundedLimit);
     }
     const observationRequest = beginTaskReferenceObservation();
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    const boundedLimit = Number.isFinite(limit) ? Math.max(1, Math.min(10_000, Math.trunc(limit))) : 30;
     const baseRequest = {
         limit: Math.min(100, boundedLimit),
         ...(options?.projectId ? { projectId: options.projectId } : {}),
@@ -324,80 +320,8 @@ export function queryGenerationTask(id: string, options?: { signal?: AbortSignal
     });
 }
 
-type GenerationTaskSubscriptionDependencies = {
-    queryTask(id: string): Promise<GenerationTask>;
-    waitTask(id: string, options?: { initialTask?: GenerationTask; onTaskUpdate?: (task: GenerationTask) => void }): Promise<GenerationTask>;
-    notifyTaskChanged?: (task: GenerationTask) => void;
-};
-
-export function createGenerationTaskSubscriptionService(dependencies: GenerationTaskSubscriptionDependencies) {
-    type Entry = {
-        listeners: Set<(task: GenerationTask) => void>;
-        latest?: GenerationTask;
-        observation?: Promise<void>;
-    };
-    const entries = new Map<string, Entry>();
-    const publish = (entry: Entry, task: GenerationTask) => {
-        entry.latest = task;
-        for (const listener of entry.listeners) listener(task);
-        // Auxiliary broadcast failures must never prevent direct subscribers
-        // from receiving a durable task update.
-        try {
-            if (dependencies.notifyTaskChanged) dependencies.notifyTaskChanged(task);
-            else if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-                window.dispatchEvent(new CustomEvent("canvas:task-updated", { detail: { task } }));
-            }
-        } catch (error) {
-            console.warn("生成任务的辅助通知失败，本地订阅者已正常更新", { taskId: task.id, error });
-        }
-    };
-    const observe = (id: string, entry: Entry) => {
-        if (entry.observation) return entry.observation;
-        const observation = (async () => {
-            const initial = await dependencies.queryTask(id);
-            publish(entry, initial);
-            if (initial.status === "succeeded" || initial.status === "failed" || initial.status === "cancelled") return;
-            const terminal = await dependencies.waitTask(id, {
-                initialTask: initial,
-                onTaskUpdate: (task) => publish(entry, task),
-            });
-            publish(entry, terminal);
-        })().catch((error) => {
-            // 观察失败不能永久占住 entry，否则页面重新订阅时也不会再查询任务。
-            // Only clear this attempt: a newer subscriber may already have
-            // installed its replacement while this rejection was settling.
-            if (entry.observation === observation) entry.observation = undefined;
-            console.warn("生成任务观察中断，后续订阅将重新建立连接", { taskId: id, error });
-        });
-        entry.observation = observation;
-        return observation;
-    };
-    return {
-        subscribe(ids: readonly string[], listener: (task: GenerationTask) => void) {
-            const uniqueIds = [...new Set(ids)];
-            for (const id of uniqueIds) {
-                const entry = entries.get(id) ?? { listeners: new Set<(task: GenerationTask) => void>() };
-                entries.set(id, entry);
-                entry.listeners.add(listener);
-                if (entry.latest) listener(entry.latest);
-                const activeObservation = observe(id, entry);
-                // A subscriber can arrive after an observation has rejected but
-                // before its catch handler clears the shared promise. Hand off
-                // once that promise settles so this live subscriber cannot be
-                // stranded in that narrow cleanup window.
-                void activeObservation?.then(() => {
-                    if (entry.listeners.has(listener) && !entry.observation) observe(id, entry);
-                });
-            }
-            return () => {
-                for (const id of uniqueIds) entries.get(id)?.listeners.delete(listener);
-            };
-        },
-    };
-}
-
 const generationTaskSubscriptionService = createGenerationTaskSubscriptionService({
-    queryTask: (id) => queryGenerationTask(id),
+    queryTask: (id, options) => queryGenerationTask(id, options),
     waitTask: (id, options) => waitForGenerationTask(id, options),
 });
 
@@ -420,9 +344,12 @@ export function queryTaskTextReplay(id: string, after = 0) {
     return http.get<TaskTextReplay>(`/tasks/${encodeURIComponent(id)}/text-deltas`, { params: { after } });
 }
 
-export function retryGenerationTask(id: string, options?: { signal?: AbortSignal }) {
+export function retryGenerationTask(id: string, options?: { signal?: AbortSignal; expectedUpdatedAt?: string }) {
     if (getTeamCanvasSession()) return Promise.reject(new Error("团队任务需重新报价后才能生成"));
-    return http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/retry`, undefined, options);
+    return http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/retry`, undefined, {
+        signal: options?.signal,
+        params: options?.expectedUpdatedAt ? { expectedUpdatedAt: options.expectedUpdatedAt } : undefined,
+    });
 }
 
 export async function recoverTask(id: string, options?: { signal?: AbortSignal }) {
@@ -446,6 +373,7 @@ export async function recoverTask(id: string, options?: { signal?: AbortSignal }
         if (current.charge.kind === "upscale") {
             validateTeamUpscaleStatus(team, id, current, true);
             const result = await recoverTeamUpscale(team.auth.session, id, options?.signal);
+            notifyTeamTaskChanges(team, [id]);
             return projectTeamGenerationStatus(team, id, validateTeamUpscaleStatus(team, id, result, true));
         }
         if (isTeamOriginalMediaRecovery(current)) {
@@ -461,11 +389,13 @@ export async function recoverTask(id: string, options?: { signal?: AbortSignal }
             requireCurrentTeamCanvasSession(team);
             requireBinding();
             if (result.charge?.id !== charge.id || result.charge.teamId !== charge.teamId || result.charge.nodeId !== charge.nodeId || result.charge.memberId !== charge.memberId || result.charge.kind !== charge.kind) throw new Error("团队媒体回执已变化，请核对原操作");
+            notifyTeamTaskChanges(team, [id]);
             return projectTeamGenerationStatus(team, id, result);
         }
         if (current.taskStatus !== "succeeded" || !current.outcome || !(["ready", "fetching"].includes(current.outcome.phase) || (current.outcome.phase === "retrievable" && current.outcome.reason === "delivery_pending"))) throw new Error("原任务暂不能取回，请继续核对状态");
         const result = await recoverTeamDelivery(team.auth.session, id);
         requireCurrentTeamCanvasSession(team);
+        notifyTeamTaskChanges(team, [id]);
         return projectTeamGenerationStatus(team, id, result);
     }
     return http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/recover`, undefined, options);
@@ -494,7 +424,10 @@ export function cancelGenerationTask(id: string) {
         const result = await cancelTeamGeneration(team.auth.session, id);
         requireCurrentTeamCanvasSession(team);
         return projectTeamGenerationStatus(team, id, result);
-    })();
+    })().then(task => {
+        notifyTeamTaskChanges(team, [id]);
+        return task;
+    });
     return http.post<GenerationTask>(`/tasks/${encodeURIComponent(id)}/cancel`).then((task) => {
         window.dispatchEvent(new CustomEvent("canvas:task-cancelled", { detail: { task } }));
         return task;
@@ -571,6 +504,19 @@ export function shouldUseTaskTextEvents(options?: Pick<WaitForGenerationTaskOpti
     return Boolean(options?.onTextDelta || options?.useTextEvents);
 }
 
+export function generationTerminalError(task: GenerationTask) {
+    const message = task.error ? generationErrorMessage(task.errorCode ? { code: task.errorCode, message: task.error } : task.error) : `任务${task.status === "cancelled" ? "已取消" : "失败"}`;
+    const error = new Error(message) as Error & {
+        code?: string;
+        taskOutcome?: import("@/lib/task-outcome").TaskOutcome;
+        failureDiagnostics?: import("@/lib/generation-error").GenerationFailureDiagnostics;
+    };
+    if (task.errorCode) error.code = task.errorCode;
+    if (task.outcome) error.taskOutcome = task.outcome;
+    if (task.failureDiagnostics) error.failureDiagnostics = task.failureDiagnostics;
+    return error;
+}
+
 export async function waitForGenerationTask(id: string, options?: WaitForGenerationTaskOptions) {
     if (getTeamCanvasSession() && shouldUseTaskTextEvents(options)) throw new Error("团队文本生成暂不可用");
     if (shouldUseTaskTextEvents(options)) return waitForGenerationTaskTextEvents(id, options || {});
@@ -617,16 +563,7 @@ export async function waitForGenerationTask(id: string, options?: WaitForGenerat
                 return task;
             }
             if (task.status === "failed" || task.status === "cancelled") {
-                const message = task.error ? generationErrorMessage(task.errorCode ? { code: task.errorCode, message: task.error } : task.error) : `任务${task.status === "cancelled" ? "已取消" : "失败"}`;
-                const error = new Error(message) as Error & {
-                    code?: string;
-                    taskOutcome?: import("@/lib/task-outcome").TaskOutcome;
-                    failureDiagnostics?: import("@/lib/generation-error").GenerationFailureDiagnostics;
-                };
-                if (task.errorCode) error.code = task.errorCode;
-                if (task.outcome) error.taskOutcome = task.outcome;
-                if (task.failureDiagnostics) error.failureDiagnostics = task.failureDiagnostics;
-                throw error;
+                throw generationTerminalError(task);
             }
             const retrieving = Boolean(task.delivery) || task.stage === GENERATION_RESULT_FETCH_STAGE;
             await delay(retrieving ? Math.min(intervalMs, 500) : intervalMs, options?.signal);

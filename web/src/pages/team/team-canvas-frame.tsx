@@ -144,7 +144,7 @@ export function TeamCanvasFrame({ auth, id }: { auth: TeamSession; id: string })
             await applyUserSession({
                 contractVersion: 1,
                 profile: "local",
-                capabilities: { localAssets: true, providerCalls: false },
+                capabilities: { localAssets: true, providerCalls: false, canvasDelta: member.capabilities?.canvasDelta === true },
                 user: { id: member.id, username: member.login, displayName: member.displayName, role: "user", status: "active" },
                 workspace: { id: current.scope, name: "团队工作区", owner: "local", storage: "sqlite" },
                 storageMode: "local",
@@ -174,7 +174,7 @@ export function TeamCanvasFrame({ auth, id }: { auth: TeamSession; id: string })
     if (error) return <main className="team-member-page"><div className="team-member-card team-member-form"><Alert type="error" showIcon title="团队画布无法打开" description={error} /><Button onClick={() => window.parent.postMessage({ type: "dxtv-team-canvas-close", fromCanvasId: id }, window.location.origin)}>返回团队</Button></div></main>;
     if (legacyEditor) {
         const LegacyEditor = legacyEditor;
-        return <><Alert type="info" showIcon message="发现之前未处理的团队草稿或生成记录，请先核对并保存后重新打开画布。" /><LegacyEditor auth={auth} id={id} onClose={() => window.parent.postMessage({ type: "dxtv-team-canvas-close", fromCanvasId: id }, window.location.origin)} onExpired={() => window.parent.postMessage({ type: "dxtv-team-canvas-expired", fromCanvasId: id }, window.location.origin)} /></>;
+        return <><Alert type="info" showIcon title="发现之前未处理的团队草稿或生成记录，请先核对并保存后重新打开画布。" /><LegacyEditor auth={auth} id={id} onClose={() => window.parent.postMessage({ type: "dxtv-team-canvas-close", fromCanvasId: id }, window.location.origin)} onExpired={() => window.parent.postMessage({ type: "dxtv-team-canvas-expired", fromCanvasId: id }, window.location.origin)} /></>;
     }
     if (!page || !session) return <main className="team-member-page"><div className="team-member-card">正在打开团队画布…</div></main>;
     const Page = page;

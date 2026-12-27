@@ -1,9 +1,12 @@
 import { canvasNodeVideoPreviewUrl } from "@/lib/canvas/canvas-media-preview";
 import { buildLibTVImagePreviewUrl } from "@/lib/canvas/libtv-import";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { ownedResourceIdFromMediaRef, resourceStorageKey } from "@/services/api/resources";
+import { getActiveUserScope } from "@/lib/user-scope";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import { acquireCanvasVideoPreview, canvasVideoPreviewNeedsHydration, getCachedCanvasVideoPreviewBlob, hasCachedCanvasVideoPreview } from "@/services/canvas-video-preview";
 import { resolveImageUrl } from "@/services/image-storage";
-import { cacheResourceImagePreviewObjectUrl, cacheResourceObjectUrl } from "@/services/resource-blob-cache";
+import { mediaRevision } from "@/services/resource-thumbnail";
+import { cacheResourceImagePreviewObjectUrl } from "@/services/resource-blob-cache";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 /**
@@ -29,6 +32,8 @@ const FAILED_RETRY_DELAY_MS = 1000;
 const IMAGE_PREVIEW_TIER = 512;
 
 const entries = new Map<string, Entry>();
+const sessions = new WeakMap<object, number>();
+let generation = 0;
 const queue: Array<{ key: string; node: CanvasNodeData }> = [];
 const prewarmQueue: Array<{ key: string; node: CanvasNodeData }> = [];
 const prewarmQueuedKeys = new Set<string>();
@@ -42,18 +47,23 @@ export function setCanvasLodRedrawListener(listener: (() => void) | null) {
 
 export function canvasLodThumbnailKey(node: CanvasNodeData) {
     const metadata = node.metadata;
+    const team = getTeamCanvasSession();
+    if (team && !sessions.has(team)) sessions.set(team, ++generation);
+    const scope = team ? "team:" + sessions.get(team) : getActiveUserScope();
+    const prefix = scope + ":" + (mediaRevision(metadata?.content) || "") + ":";
     if (node.type === CanvasNodeType.Image) {
         const identity = metadata?.storageKey || metadata?.previewContent || metadata?.content || "";
-        return identity ? `image:${identity}` : "";
+        return identity ? prefix + `image:${identity}` : "";
     }
     if (node.type === CanvasNodeType.Video) {
-        const identity = metadata?.videoPreview?.storageKey || canvasNodeVideoPreviewUrl(node) || metadata?.storageKey || metadata?.content || "";
-        return identity ? `video:${identity}` : "";
+        const identity = metadata?.storageKey || metadata?.content || metadata?.videoPreview?.storageKey || canvasNodeVideoPreviewUrl(node) || "";
+        return identity ? prefix + `video:${identity}` : "";
     }
     return "";
 }
 
 function canLoadVideoThumbnail(node: CanvasNodeData) {
+    if (ownedResourceIdFromMediaRef(node.metadata?.storageKey, node.metadata?.content)) return true;
     if (node.metadata?.videoPreview?.storageKey) return true;
     const persisted = canvasNodeVideoPreviewUrl(node);
     if (persisted && !canvasVideoPreviewNeedsHydration(node)) return true;
@@ -122,6 +132,7 @@ function pumpQueue() {
         const job = queue.pop()!;
         const entry = entries.get(job.key);
         if (!entry || entry.state !== "pending") continue;
+        if (job.key !== canvasLodThumbnailKey(job.node)) { entries.delete(job.key); continue; }
         activeLoads += 1;
         void loadThumbnail(job.node)
             .then((thumbnail) => {
@@ -153,7 +164,7 @@ function pumpQueue() {
 export function prewarmCanvasLodThumbnails(nodes: readonly CanvasNodeData[]) {
     if (typeof window === "undefined") return;
     for (const node of nodes) {
-        if ((node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Video) || (!node.metadata?.content && !node.metadata?.previewContent)) continue;
+        if ((node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Video) || (!node.metadata?.storageKey && !node.metadata?.content && !node.metadata?.previewContent)) continue;
         if (node.type === CanvasNodeType.Video && !canLoadVideoThumbnail(node)) continue;
         const key = canvasLodThumbnailKey(node);
         if (!key || entries.has(key) || prewarmQueuedKeys.has(key)) continue;
@@ -206,13 +217,8 @@ async function resolveImageThumbnailUrl(node: CanvasNodeData) {
     const storageKey = metadata?.storageKey || "";
     const content = metadata?.content || "";
     const fallback = metadata?.previewContent || (metadata?.importSource?.provider === "libtv" ? buildLibTVImagePreviewUrl(content) : content);
-    if (resourceIdFromStorageKey(storageKey)) {
-        const large = Math.max(metadata?.naturalWidth || 0, metadata?.naturalHeight || 0) > IMAGE_PREVIEW_TIER;
-        if (large && /^image\/(jpeg|png)$/i.test(metadata?.mimeType || "")) {
-            return cacheResourceImagePreviewObjectUrl(storageKey, IMAGE_PREVIEW_TIER);
-        }
-        return cacheResourceObjectUrl(storageKey);
-    }
+    const id = ownedResourceIdFromMediaRef(storageKey, content) || ownedResourceIdFromMediaRef(undefined, fallback);
+    if (id) return cacheResourceImagePreviewObjectUrl(resourceStorageKey(id), IMAGE_PREVIEW_TIER, false, mediaRevision(content));
     if (storageKey) return resolveImageUrl(storageKey, fallback);
     return fallback;
 }
@@ -220,8 +226,9 @@ async function resolveImageThumbnailUrl(node: CanvasNodeData) {
 async function loadVideoThumbnail(node: CanvasNodeData) {
     const previewKey = node.metadata?.videoPreview?.storageKey || "";
     const persisted = canvasNodeVideoPreviewUrl(node);
-    if (previewKey) {
-        const url = resourceIdFromStorageKey(previewKey) ? await cacheResourceObjectUrl(previewKey) : await resolveImageUrl(previewKey, persisted);
+    const previewId = ownedResourceIdFromMediaRef(previewKey, persisted);
+    if (previewId || previewKey) {
+        const url = previewId ? await cacheResourceImagePreviewObjectUrl(resourceStorageKey(previewId), IMAGE_PREVIEW_TIER, false, mediaRevision(persisted)) : await resolveImageUrl(previewKey, persisted);
         if (url) return rasterize(url);
     }
     if (persisted && !canvasVideoPreviewNeedsHydration(node)) return rasterize(persisted);

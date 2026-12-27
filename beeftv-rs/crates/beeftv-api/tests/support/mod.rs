@@ -56,9 +56,13 @@ pub async fn workspace(require_auth: bool) -> Router {
         .await
         .unwrap();
     db.ensure_core_tables().await.unwrap();
+    router_for_db(require_auth, db).await
+}
+
+pub async fn router_for_db(require_auth: bool, db: Database) -> Router {
     let workspace_id = repo::ensure_default_workspace(db.pool()).await.unwrap().id;
     let text_replay = TextReplayHub::new();
-    let storage = LocalResourceStore::from_data_dir(&dir);
+    let storage = LocalResourceStore::from_data_dir(db.data_dir());
     let plugin_registry = PluginRegistry::with_builtins();
     let worker = spawn_task_worker(
         db.clone(),

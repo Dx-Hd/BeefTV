@@ -8,10 +8,13 @@ import { isEmbeddedRuntime } from "@/lib/embedded-runtime";
 import { getActiveUserScope, onStorageNamespaceChange } from "@/lib/user-scope";
 import { triggerAutoDownloadForCompletedTask } from "@/lib/auto-download-preference";
 import { canRecoverTaskOutcome, readTaskOutcome } from "@/lib/task-outcome";
-import { canvasNodeResourceId } from "@/lib/canvas/canvas-resource-id";
+import { createCanvasGenerationRecoveryCoordinator, createRecoveryObserver, groupedImage, imageGroupProgress, matchesRecoveryReceipt, recoveryTargetUnchanged, restoreImageGroups } from "./canvas-generation-recovery";
+export { createCanvasGenerationRecoveryCoordinator, subscribeCanvasGenerationRecoveryTasks, type CanvasGenerationRecoveryContext } from "./canvas-generation-recovery";
 import { bindBackendCanvasGenerationResult, CanvasGenerationDurableAckError, CanvasGenerationMaterializationError, CanvasGenerationOutputMissingError } from "@/services/canvas-generation-consumer";
 import { ensureCanvasNodeAsset, retryCanvasAssetSyncAfterRateLimit } from "@/services/project-asset-sync";
-import { findGenerationTaskByOperation, listGenerationTasks, queryGenerationTask, recoverTask, subscribeGenerationTasks, type GenerationTask } from "@/services/api/task-center";
+import { applyBatchState } from "./canvas-personal-batch";
+import { listGenerationTasks, recoverTask, type GenerationTask } from "@/services/api/task-center";
+import { teamActiveKey, watchTeamTaskStatuses } from "@/services/api/team-task-status";
 import { useTaskDetails } from "@/hooks/use-task-details";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
@@ -50,7 +53,7 @@ const NODE_STATUS_ERROR = "error" as const;
 const INTERRUPTED_GENERATION_DETAILS = "页面刷新后本地生成已中断，请重新生成。";
 
 function recoveryTaskIdentity(node: CanvasNodeData) {
-    return node.metadata?.taskId || node.metadata?.agentGenerationContinuation?.taskId || "";
+    return node.metadata?.taskId || node.metadata?.agentGenerationContinuation?.taskId || node.metadata?.taskClientOperationId || "";
 }
 
 export function projectTeamTextNodeStatus(nodes: CanvasNodeData[], task: GenerationTask) {
@@ -91,57 +94,8 @@ export async function applyTeamCanvasTextResult(input: {
 }
 
 // 恢复器对一个节点的认领：只有认领还在、节点仍是认领时的任务身份，恢复结果才写回这个节点。
-type GenerationRecoveryClaim = { node: CanvasNodeData; identity: string };
+type GenerationRecoveryClaim = { node: CanvasNodeData; identity: string; observedId?: string };
 
-export function subscribeCanvasGenerationRecoveryTasks(ids: readonly string[], listener: (task: GenerationTask) => void, subscribe: (ids: readonly string[], listener: (task: GenerationTask) => void) => () => void = subscribeGenerationTasks) {
-    return subscribe(Array.from(new Set(ids)), listener);
-}
-
-export type CanvasGenerationRecoveryContext = {
-    projectId: string;
-    controller: AbortController;
-    signal: AbortSignal;
-    isCurrentProject: () => boolean;
-};
-
-export function createCanvasGenerationRecoveryCoordinator() {
-    let active:
-        | {
-              token: symbol;
-              controller: AbortController;
-          }
-        | undefined;
-    let transitionTail = Promise.resolve();
-
-    return {
-        switchProject(projectId: string, operation: (context: CanvasGenerationRecoveryContext) => Promise<void>) {
-            active?.controller.abort();
-            const token = Symbol(projectId);
-            const controller = new AbortController();
-            const previousTail = transitionTail;
-            const settled = previousTail.then(async () => {
-                if (controller.signal.aborted) throw new DOMException("The operation was aborted", "AbortError");
-                await operation({
-                    projectId,
-                    controller,
-                    signal: controller.signal,
-                    isCurrentProject: () => active?.token === token && !controller.signal.aborted,
-                });
-            });
-            active = { token, controller };
-            transitionTail = settled.then(
-                () => undefined,
-                () => undefined,
-            );
-            return settled;
-        },
-        async abortAndDrain() {
-            active?.controller.abort();
-            active = undefined;
-            await transitionTail;
-        },
-    };
-}
 
 export async function recoverCanvasGenerationTaskNode(input: {
     projectId: string;
@@ -228,10 +182,10 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
     const { message, modal } = App.useApp();
     const queryClient = useQueryClient();
     const generationRequestsRef = useRef(new Map<string, CanvasGenerationRequest>());
-    const recoveringTaskIdsRef = useRef(new Set<string>());
     // 正在恢复的节点及其认领：同一节点同一任务同时只交给恢复器一次；新认领或新请求会顶掉旧认领。
     const recoveringNodesRef = useRef(new Map<string, GenerationRecoveryClaim>());
     const lateRecoveryRef = useRef<(() => void) | null>(null);
+    const resumeImagesRef = useRef<((targets: CanvasNodeData[]) => Promise<void>) | null>(null);
     const autoSavedTaskIdsRef = useRef(new Set<string>());
     const consumerControllerRef = useRef(new AbortController());
     const projectIdRef = useRef(projectId);
@@ -263,7 +217,6 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
             requireCurrentTeamCanvasSession(team);
             if (getActiveUserScope() !== scope) throw new DOMException("Aborted", "AbortError");
         };
-        let timer: ReturnType<typeof setTimeout> | undefined;
         let recoveryDialog: { destroy: () => void } | undefined;
         const syncRecovery = async (session: TeamCanvasSession, charges: TeamGenerationCharge[], check: () => void) => {
             const { syncTeamStoryboardFirstFrameRecovery } = await import("./team-canvas-first-frame-video");
@@ -288,50 +241,37 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                 if (!controller.signal.aborted && getTeamCanvasSession() === team) recoveryDialog = showTeamGenerationFeedback(modal, team, error, "原生成操作尚未确认，请稍后核对，暂勿重新生成。", "原生成操作待核对", syncRecovery);
             });
         }
-        const poll = async () => {
-            try {
-                assertCurrent();
-                const ids = [...new Set(nodesRef.current.map((node) => node.metadata?.taskId).filter((id): id is string => typeof id === "string" && id.length > 0))];
-                // The frame already checks remote revisions for canvases without tasks.
-                if (ids.length === 0) return;
-                const statuses = await Promise.allSettled(ids.map((id) => queryGenerationTask(id, { signal: controller.signal })));
-                assertCurrent();
-                if (statuses.some((result) => result.status === "fulfilled")) void queryClient.invalidateQueries({ queryKey: ["canvas-active-tasks", projectId] });
+        watchTeamTaskStatuses(team, () => nodesRef.current, controller.signal, async status => {
+            assertCurrent();
+            queryClient.setQueryData(teamActiveKey(team), status.active);
+            const revision = useCanvasStore.getState().openProject(projectId)?.revision;
+            if (status.canvasRevision > (revision ?? 0)) {
                 await refreshLocalCanvasProjectIfChanged(projectId, assertCurrent);
                 assertCurrent();
-                const canEdit = team.auth.member.active && team.auth.member.role !== "viewer";
-                for (const result of statuses) {
-                    // 媒体失败结论由服务端写入画布，轮询只读取最新文档。
-                    if (result.status !== "fulfilled" || result.value.type !== "canvas_team_text") continue;
-                    const apply = (current: CanvasNodeData[]) => canEdit
-                        ? projectTeamTextNodeStatus(current, result.value)
-                        : applyTeamUnsentRefundOutcome(current, result.value);
-                    const next = apply(nodesRef.current);
-                    if (next !== nodesRef.current) {
-                        nodesRef.current = next;
-                        setNodes(apply);
-                    }
-                }
-                if (canEdit) {
-                    for (const result of statuses) {
-                        if (result.status !== "fulfilled" || result.value.type !== "canvas_team_text" || result.value.status !== "succeeded" || result.value.outcome?.phase !== "retrievable" || result.value.outcome.reason !== "delivery_pending") continue;
-                        try {
-                            const recovered = await recoverTask(result.value.id, { signal: controller.signal });
-                            assertCurrent();
-                            await applyTeamCanvasTextResult({ session: team, task: recovered, nodesRef, setNodes, assertCurrent });
-                        } catch {
-                            // Keep the original task available for a later recovery.
-                        }
-                    }
-                }
-            } catch {
-                // Keep the last confirmed canvas until the next status check.
-            } finally {
-                if (!controller.signal.aborted) timer = setTimeout(() => void poll(), 4000);
             }
-        };
-        void poll();
-        return () => { controller.abort(); stopWatchingScope(); if (timer) clearTimeout(timer); recoveryDialog?.destroy(); };
+            const canEdit = team.auth.member.active && team.auth.member.role !== "viewer";
+            for (const task of status.textUpdates()) {
+                // 媒体失败结论由服务端写入画布，只单独处理本次更新的文本任务。
+                const apply = (current: CanvasNodeData[]) => canEdit
+                    ? projectTeamTextNodeStatus(current, task)
+                    : applyTeamUnsentRefundOutcome(current, task);
+                const next = apply(nodesRef.current);
+                if (next !== nodesRef.current) {
+                    nodesRef.current = next;
+                    setNodes(apply);
+                }
+                if (!canEdit || task.status !== "succeeded" || task.outcome?.phase !== "retrievable" || task.outcome.reason !== "delivery_pending") continue;
+                try {
+                    const recovered = await recoverTask(task.id, { signal: controller.signal });
+                    assertCurrent();
+                    await applyTeamCanvasTextResult({ session: team, task: recovered, nodesRef, setNodes, assertCurrent });
+                } catch {
+                    assertCurrent();
+                    // 保留原任务，后续仍能取回。
+                }
+            }
+        });
+        return () => { controller.abort(); stopWatchingScope(); recoveryDialog?.destroy(); };
     }, [modal, nodesRef, projectId, projectLoaded, queryClient, readLiveCanvasContent, setNodes, teamNamespaceVersion]);
 
     const startGenerationRequest = useCallback((targetNodeId: string, originNodeId: string, runningId = originNodeId, controller = new AbortController()) => {
@@ -368,12 +308,20 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
     );
 
     const bindGenerationTask = useCallback(
-        (targetNodeId: string, task: GenerationTask) => {
+        (targetNodeId: string, task: GenerationTask, owns?: (node: CanvasNodeData) => boolean) => {
             if (projectIdRef.current !== projectId) return;
             const current = task.type === "canvas_image" || nodesRef.current.some((node) => node.id === targetNodeId)
                 ? nodesRef.current
                 : useCanvasStore.getState().openProject(projectId)?.nodes ?? nodesRef.current;
-            const next = canvasGenerationTaskNodes(current, targetNodeId, task);
+            const update = (nodes: CanvasNodeData[]) => {
+                if (!owns) return canvasGenerationTaskNodes(nodes, targetNodeId, task);
+                // 共享原单的候选各自核对归属，即使收到失败回执也不能覆盖已手动替换的同组节点。
+                const target = nodes.find(n => n.id === targetNodeId);
+                if (!target || !owns(target)) return nodes;
+                const [updated] = canvasGenerationTaskNodes([target], targetNodeId, task);
+                return target === updated ? nodes : nodes.map(n => n === target ? updated : n);
+            };
+            const next = update(current);
             if (next === current) return;
             // 成功终态可能在同一轮到达；消费结果前就要让保存器看见 taskId。
             useCanvasStore.getState().updateProject(projectId, { nodes: next });
@@ -381,7 +329,7 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
             // A receipt can share a React batch with another node's recovery.
             // Apply it to the queued state too, so that update is not replaced
             // by the earlier nodesRef snapshot.
-            setNodes(current => projectIdRef.current === projectId ? canvasGenerationTaskNodes(current, targetNodeId, task) : current);
+            setNodes(current => projectIdRef.current === projectId ? update(current) : current);
         },
         [nodesRef, projectId, setNodes],
     );
@@ -462,16 +410,23 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
         [nodesRef, projectId, setNodes],
     );
 
+    // 本次会话的生成请求已经有自己的消费者，后台恢复不再接手。
+    const isLiveRequestNode = useCallback((nodeId: string) => Array.from(generationRequestsRef.current.values()).some((request) => request.targetNodeId === nodeId || request.originNodeId === nodeId || request.runningNodeId === nodeId), []);
+
     const retrieveTaskResult = useCallback(async (task: GenerationTask) => {
         if (retrievalRef.current) return;
         const retrieval = {};
         retrievalRef.current = retrieval;
         const signal = consumerControllerRef.current.signal;
         const team = getTeamCanvasSession();
+        const originalTargets = nodesRef.current.filter(n => n.metadata?.taskId === task.id && !groupedImage(n));
         setRetrievingTaskId(task.id);
         try {
             const recoveredTask = await recoverTask(task.id, { signal });
             if (signal.aborted) return;
+            if (!team && (recoveredTask.id !== task.id || (recoveredTask.projectId && recoveredTask.projectId !== projectId))) {
+                throw new Error("取回回执与原任务不符，请核对生成历史");
+            }
             await queryClient.cancelQueries({ queryKey: ["task-details", projectId, task.id] });
             if (signal.aborted) return;
             queryClient.setQueryData(["task-details", projectId, task.id], (current: { task: GenerationTask; logs: unknown[] } | undefined) => ({ task: recoveredTask, logs: current?.logs ?? [] }));
@@ -488,6 +443,17 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                     assertCurrent();
                     modal.info({ title: "原任务结果", content: recoveredTask.outcome?.phase === "ready" ? "已同步原任务结果，未重新生成。" : "原任务仍在处理中，请稍后查看结果。", okText: "知道了", centered: true });
                 }
+            } else if (recoveredTask.type === "canvas_image" && recoveredTask.id === task.id) {
+                const targets = originalTargets.filter(node => !node.metadata?.content && !node.metadata?.storageKey
+                    && matchesRecoveryReceipt(node, recoveredTask, projectId));
+                if (!targets.length || !resumeImagesRef.current) throw new Error("原目标已变化，请在生成历史中查看");
+                // /recover 只受理一次；即使回执仍是 queued，也由同一观察器等候并按序号分别交付。
+                await resumeImagesRef.current(targets);
+                if (signal.aborted) return;
+                const restored = targets.filter(target => nodesRef.current.some(node => node.id === target.id
+                    && node.metadata?.taskId === task.id && node.metadata.status === "success" && node.metadata.storageKey));
+                if (restored.length === targets.length) message.success("已取回原图片结果，未重新生成");
+                else message.info("部分候选尚未写入，请查看对应节点和生成历史");
             } else if (recoveredTask.status === "succeeded" || readTaskOutcome(recoveredTask)?.phase === "ready") {
                 const node = nodesRef.current.find((item) => item.metadata?.taskId === task.id);
                 if (!node) throw new Error("视频已取回，请在生成历史中查看");
@@ -512,46 +478,14 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
         }
     }, [applyGenerationTaskResult, message, modal, nodesRef, projectId, queryClient, setNodes]);
 
-    const observeSubscribedGenerationTask = useCallback(
-        (taskId: string, signal: AbortSignal, onUpdate?: (task: GenerationTask) => void) =>
-            new Promise<GenerationTask>((resolve, reject) => {
-                let unsubscribe: (() => void) | undefined;
-                let settled = false;
-                const cleanup = () => {
-                    signal.removeEventListener("abort", onAbort);
-                    unsubscribe?.();
-                };
-                const onAbort = () => {
-                    if (settled) return;
-                    settled = true;
-                    cleanup();
-                    reject(new DOMException("Aborted", "AbortError"));
-                };
-                const onTask = (task: GenerationTask) => {
-                    if (settled) return;
-                    onUpdate?.(task);
-                    if (task.status !== "succeeded" && task.status !== "failed" && task.status !== "cancelled") return;
-                    settled = true;
-                    cleanup();
-                    resolve(task);
-                };
-                if (signal.aborted) return onAbort();
-                signal.addEventListener("abort", onAbort, { once: true });
-                unsubscribe = subscribeCanvasGenerationRecoveryTasks([taskId], onTask);
-                if (settled) unsubscribe();
-            }),
-        [],
-    );
-
-    // 本次会话里正在执行的生成请求（目标、配置、运行节点）由它自己的消费者负责，恢复器不碰，避免误停、误标错或重复订阅。
-    const isLiveRequestNode = useCallback((nodeId: string) => Array.from(generationRequestsRef.current.values()).some((request) => request.targetNodeId === nodeId || request.originNodeId === nodeId || request.runningNodeId === nodeId), []);
-
     const selectRecoveryNodes = useCallback(
         (candidates: CanvasNodeData[]) =>
             candidates.filter((node) => {
                 if (!canvasNodeNeedsGenerationRecovery(node) || isLiveRequestNode(node.id)) return false;
                 const identity = recoveryTaskIdentity(node);
-                return recoveringNodesRef.current.get(node.id)?.identity !== identity && !(identity && recoveringTaskIdsRef.current.has(identity));
+                const existing = recoveringNodesRef.current.get(node.id);
+                return !existing || (existing.identity !== identity && existing.observedId !== identity)
+                    || !recoveryTargetUnchanged(existing.node, node);
             }),
         [isLiveRequestNode],
     );
@@ -567,7 +501,7 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
     );
 
     const recoverInterruptedGenerationTasks = useCallback(
-        async (startedProjectId: string, signal: AbortSignal, isCurrentProject: () => boolean, lateClaims?: GenerationRecoveryClaim[]) => {
+        async (startedProjectId: string, signal: AbortSignal, isCurrentProject: () => boolean, observe: ReturnType<typeof createRecoveryObserver>, lateClaims?: GenerationRecoveryClaim[]) => {
             if (!isCurrentProject()) return;
             let claims = lateClaims;
             if (!claims) {
@@ -577,7 +511,11 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
             }
             const recoveryNodes = claims.map((claim) => claim.node);
             const recoveredNodeIds = new Set(recoveryNodes.map((node) => node.id));
-            const needsDiscovery = recoveryNodes.some((node) => !node.metadata?.taskId && !node.metadata?.agentGenerationContinuation?.taskId);
+            const finishGroup = imageGroupProgress(recoveryNodes, id => {
+                if (isCurrentProject()) setNodes(current => isCurrentProject()
+                    ? restoreImageGroups(current, new Set([id]), isLiveRequestNode) : current);
+            });
+            const needsDiscovery = recoveryNodes.some((node) => !node.metadata?.taskBatchId && !node.metadata?.taskId && !node.metadata?.agentGenerationContinuation?.taskId);
             const projectTasks = needsDiscovery && !localMode
                 ? (
                       await listGenerationTasks(100, { projectId: startedProjectId }, undefined, signal).catch((error) => {
@@ -592,7 +530,8 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                     const { node } = claim;
                     // 节点只接受认领时的任务（或为它找到的任务）的结果；任务身份变了、用户又发起了请求或认领被顶掉，就不再写回。
                     const allowedIdentities = new Set([claim.identity]);
-                    const ownsNode = (item: CanvasNodeData) => isCurrentProject() && !isLiveRequestNode(item.id) && allowedIdentities.has(recoveryTaskIdentity(item));
+                    const ownsNode = (item: CanvasNodeData) => isCurrentProject() && !isLiveRequestNode(item.id)
+                        && allowedIdentities.has(recoveryTaskIdentity(item)) && recoveryTargetUnchanged(node, item);
                     const owns = () => {
                         if (!isCurrentProject() || recoveringNodesRef.current.get(node.id) !== claim) return false;
                         const current = nodesRef.current.find((item) => item.id === node.id);
@@ -601,16 +540,19 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                     try {
                         let discoveredTask = projectTasks.find((task) => generationTaskNodeId(task) === node.id);
                         let operationLookupFailed = false;
-                        if (!node.metadata?.taskId && node.metadata?.taskClientOperationId) {
+                        const batchId = node.metadata?.taskBatchId;
+                        if (!batchId && !node.metadata?.taskId && node.metadata?.taskClientOperationId) {
                             try {
-                                discoveredTask = await findGenerationTaskByOperation(node.metadata.taskClientOperationId, startedProjectId, signal);
-                                if (discoveredTask && generationTaskNodeId(discoveredTask) !== node.id) discoveredTask = undefined;
+                                discoveredTask = await observe.find(node.metadata.taskClientOperationId, signal);
+                                if (discoveredTask && !matchesRecoveryReceipt(node, discoveredTask, startedProjectId)) throw new Error("原任务与恢复目标不符");
                             } catch {
                                 // A failed lookup cannot prove that the paid submission was rejected.
+                                discoveredTask = undefined;
                                 operationLookupFailed = true;
                             }
                         }
-                        const taskId = node.metadata?.taskId || node.metadata?.agentGenerationContinuation?.taskId || discoveredTask?.id;
+                        const batchOperation = batchId && node.metadata?.taskClientOperationId;
+                        const taskId = node.metadata?.taskId || node.metadata?.agentGenerationContinuation?.taskId || discoveredTask?.id || batchOperation;
                         if (!taskId) {
                             if (!owns()) return;
                             setNodes((current) =>
@@ -645,19 +587,23 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                             return;
                         }
                         allowedIdentities.add(taskId);
-                        if (recoveringTaskIdsRef.current.has(taskId)) return;
-                        recoveringTaskIdsRef.current.add(taskId);
                         const continuationOnly = !node.metadata?.taskId && node.metadata?.agentGenerationContinuation?.taskId === taskId && !discoveredTask;
                         try {
-                            const completed = await observeSubscribedGenerationTask(taskId, signal, (task) => {
-                                if (owns() && !continuationOnly) bindGenerationTask(node.id, task);
+                            const completed = await observe.watch(node, taskId, signal, task => {
+                                if (!owns() || continuationOnly || !matchesRecoveryReceipt(node, task, startedProjectId)) return;
+                                allowedIdentities.add(task.id);
+                                claim.observedId = task.id;
+                                bindGenerationTask(node.id, task, ownsNode);
                             });
                             if (!owns()) return;
+                            if (!continuationOnly && !matchesRecoveryReceipt(node, completed, startedProjectId)) {
+                                throw new Error("原任务与候选节点或输出序号不符，请核对生成历史");
+                            }
                             await recoverCanvasGenerationTaskNode({
                                 projectId: startedProjectId,
                                 node,
                                 completed,
-                                continuationOnly,
+                                continuationOnly: continuationOnly || groupedImage(node),
                                 nodesRef,
                                 setNodes,
                                 applyGenerationTaskResult: (nodeId, task) => applyGenerationTaskResult(nodeId, task, owns),
@@ -691,63 +637,17 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                                         : item,
                                 ),
                             );
-                        } finally {
-                            recoveringTaskIdsRef.current.delete(taskId);
                         }
                     } finally {
                         if (recoveringNodesRef.current.get(node.id) === claim) recoveringNodesRef.current.delete(node.id);
+                        finishGroup(node);
                     }
                 }),
             );
             if (!isCurrentProject()) return;
-            setNodes((current) =>
-                isCurrentProject()
-                    ? current.map((node) => {
-                          if (!node.metadata?.isBatchRoot || !node.metadata.batchChildIds?.length || node.metadata.taskId) return node;
-                          // 本次会话正在生成的批次由它自己的请求维护；后到快照只重算含本轮恢复节点的批次。
-                          if (isLiveRequestNode(node.id) || (lateClaims && !node.metadata.batchChildIds.some((id) => recoveredNodeIds.has(id)))) return node;
-                          const children = node.metadata.batchChildIds.map((id) => current.find((item) => item.id === id)).filter(Boolean) as CanvasNodeData[];
-                          const primary = children.find((item) => item.id === node.metadata?.primaryImageId && item.metadata?.content) || children.find((item) => item.metadata?.content);
-                          const loading = children.some((item) => item.metadata?.status === NODE_STATUS_LOADING);
-                          const failed = children.find((item) => item.metadata?.status === NODE_STATUS_ERROR);
-                          const nextMetadata: NonNullable<CanvasNodeData["metadata"]> = {
-                              ...node.metadata,
-                              ...(primary
-                                  ? {
-                                        content: primary.metadata?.content,
-                                        storageKey: primary.metadata?.storageKey,
-                                        mimeType: primary.metadata?.mimeType,
-                                        bytes: primary.metadata?.bytes,
-                                        naturalWidth: primary.metadata?.naturalWidth,
-                                        naturalHeight: primary.metadata?.naturalHeight,
-                                        primaryImageId: primary.id,
-                                    }
-                                  : {
-                                        content: undefined,
-                                        storageKey: undefined,
-                                        mimeType: undefined,
-                                        bytes: undefined,
-                                        naturalWidth: undefined,
-                                        naturalHeight: undefined,
-                                        primaryImageId: undefined,
-                                    }),
-                              status: primary ? NODE_STATUS_SUCCESS : loading ? NODE_STATUS_LOADING : NODE_STATUS_ERROR,
-                              errorDetails: primary ? undefined : failed?.metadata?.errorDetails || "全部图片生成失败",
-                          };
-                          const nextNode: CanvasNodeData = { ...node, metadata: nextMetadata };
-                          const primaryResourceId = primary ? canvasNodeResourceId(primary) : "";
-                          const rootResourceId = canvasNodeResourceId(nextNode);
-                          if (primary?.metadata?.assetId && primaryResourceId && rootResourceId && primaryResourceId === rootResourceId) {
-                              nextMetadata.assetId = primary.metadata.assetId;
-                          } else {
-                              delete nextMetadata.assetId;
-                          }
-                          return nextNode;
-                      })
-                    : current,
-            );
+            setNodes(current => isCurrentProject() ? restoreImageGroups(current, lateClaims ? recoveredNodeIds : undefined, isLiveRequestNode) : current);
         },
-        [applyGenerationTaskResult, bindGenerationTask, claimRecoveryNodes, isLiveRequestNode, localMode, nodesRef, observeSubscribedGenerationTask, selectRecoveryNodes, setNodes],
+        [applyGenerationTaskResult, bindGenerationTask, claimRecoveryNodes, isLiveRequestNode, localMode, nodesRef, selectRecoveryNodes, setNodes],
     );
 
     useEffect(() => {
@@ -758,12 +658,14 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
         }
         void coordinator
             .switchProject(projectId, async (context) => {
-                recoveringTaskIdsRef.current.clear();
+                const observe = createRecoveryObserver(context.projectId, server => {
+                    if (context.isCurrentProject()) setNodes(current => applyBatchState(current, server));
+                });
                 recoveringNodesRef.current.clear();
                 consumerControllerRef.current = context.controller;
                 const scans = new Set<Promise<void>>();
                 const scan = (lateClaims?: GenerationRecoveryClaim[]) => {
-                    const run = runGenerationConsumer(context.signal, async (signal) => recoverInterruptedGenerationTasks(context.projectId, signal, () => !signal.aborted && context.isCurrentProject(), lateClaims));
+                    const run = runGenerationConsumer(context.signal, async (signal) => recoverInterruptedGenerationTasks(context.projectId, signal, () => !signal.aborted && context.isCurrentProject(), observe, lateClaims));
                     scans.add(run);
                     void run.then(
                         () => scans.delete(run),
@@ -786,6 +688,14 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                         if (!(error instanceof Error && error.name === "AbortError")) throw error;
                     });
                 };
+                const resumeImages = async (targets: CanvasNodeData[]) => {
+                    if (!context.isCurrentProject()) return;
+                    const current = nodesRef.current.filter(node => !isLiveRequestNode(node.id) && !recoveringNodesRef.current.has(node.id)
+                        && targets.some(target => target.id === node.id && target.metadata?.taskId === node.metadata?.taskId
+                            && recoveryTargetUnchanged(target, node)));
+                    if (current.length) await scan(claimRecoveryNodes(current));
+                };
+                resumeImagesRef.current = resumeImages;
                 lateRecoveryRef.current = recoverLateNodes;
                 try {
                     await scan();
@@ -794,6 +704,7 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
                         else context.signal.addEventListener("abort", () => resolve(), { once: true });
                     });
                 } finally {
+                    if (resumeImagesRef.current === resumeImages) resumeImagesRef.current = null;
                     if (lateRecoveryRef.current === recoverLateNodes) lateRecoveryRef.current = null;
                     await Promise.allSettled(scans);
                 }
@@ -804,7 +715,7 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
         return () => {
             void coordinator.abortAndDrain();
         };
-    }, [claimRecoveryNodes, nodesRef, projectId, projectLoaded, recoverInterruptedGenerationTasks, selectRecoveryNodes]);
+    }, [claimRecoveryNodes, isLiveRequestNode, nodesRef, projectId, projectLoaded, recoverInterruptedGenerationTasks, selectRecoveryNodes, setNodes]);
 
     useEffect(() => {
         if (projectLoaded) lateRecoveryRef.current?.();
@@ -818,7 +729,7 @@ export function useCanvasGeneration({ projectId, domainProjectId, projectLoaded,
             let changed = false;
             const next = current.map((node) => {
                 const metadata = node.metadata;
-                if (!metadata || metadata.status !== NODE_STATUS_LOADING || metadata.content || metadata.taskId || metadata.taskClientOperationId || metadata.agentGenerationContinuation?.status === "pending" || generationRequestsRef.current.has(node.id)) return node;
+                if (!metadata || groupedImage(node) || metadata.status !== NODE_STATUS_LOADING || metadata.content || metadata.taskId || metadata.taskClientOperationId || metadata.agentGenerationContinuation?.status === "pending" || generationRequestsRef.current.has(node.id)) return node;
                 changed = true;
                 return {
                     ...node,

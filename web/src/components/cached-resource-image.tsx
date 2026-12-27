@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ImgHTMLAttributes, type ReactNode } f
 
 import { ownedResourceIdFromMediaRef, resourceIdFromStorageKey, resourceStorageKey, safeResourcePreviewFallback } from "@/services/api/resources";
 import { cacheResourceObjectUrl } from "@/services/resource-blob-cache";
+import { mediaRevision, readResourceThumbnail } from "@/services/resource-thumbnail";
 import { resolveImageUrl } from "@/services/image-storage";
 import { resolveMediaUrl } from "@/services/file-storage";
 import { getTeamCanvasSession, isTeamCanvasContext, type TeamCanvasSession } from "@/services/team-canvas-session";
@@ -13,10 +14,13 @@ type CachedResourceImageProps = Omit<ImgHTMLAttributes<HTMLImageElement>, "src">
     loadingFallback?: ReactNode;
     eager?: boolean;
     flattenShell?: boolean;
+    thumbnail?: boolean;
+    version?: string;
+    onThumbnailError?: () => void;
 };
 
 export function CanvasResourceImage({ storageKey, src = "", fallback, loadingFallback, eager, ...props }: Omit<CachedResourceImageProps, "flattenShell">) {
-    if (!isTeamCanvasContext()) return <img {...props} src={src} />;
+    if (!props.thumbnail && !isTeamCanvasContext()) return <img {...props} src={src} />;
     return <CachedResourceImage {...props} src={src} storageKey={storageKey} fallback={fallback} loadingFallback={loadingFallback} eager={eager} flattenShell />;
 }
 
@@ -38,24 +42,43 @@ export function useTeamCanvasMediaUrl(storageKey?: string, fallback = "") {
     return session && resolved?.session === session && resolved.storageKey === storageKey && resolved.fallback === fallback ? resolved.url : "";
 }
 
+/** Keep the thumbnail visible while an explicitly opened zoom view loads the original. */
+export function useExpandedResourceImage(preview?: string, storageKey?: string) {
+    const session = getTeamCanvasSession();
+    const [original, setOriginal] = useState<{ session?: TeamCanvasSession; storageKey: string; url: string }>();
+    useEffect(() => {
+        if (!preview || !storageKey || !resourceIdFromStorageKey(storageKey)) return;
+        let active = true;
+        void cacheResourceObjectUrl(storageKey, false, true).then((url) => {
+            if (active && url) setOriginal({ session, storageKey, url });
+        }).catch(() => { /* A failed optional upgrade keeps the usable preview. */ });
+        return () => { active = false; };
+    }, [preview, session, storageKey]);
+    return preview && original && original.session === session && original.storageKey === storageKey ? original.url : preview;
+}
+
 /**
  * 资源图片优先读取按用户隔离的本地 Blob 缓存，避免刷新后再次从对象存储下载。
  * 任意本地图片 storageKey 都会自动从 LocalForage 恢复有效的 Object URL。
  */
-export function CachedResourceImage({ storageKey, src = "", fallback = null, loadingFallback = fallback, eager = false, flattenShell = false, onError, ...props }: CachedResourceImageProps) {
+export function CachedResourceImage({ storageKey, src = "", fallback = null, loadingFallback = fallback, eager = false, flattenShell = false, onError, thumbnail, version, onThumbnailError, ...props }: CachedResourceImageProps) {
     const teamContext = isTeamCanvasContext();
     const teamSession = getTeamCanvasSession();
-    const legacyId = teamContext && !storageKey ? ownedResourceIdFromMediaRef(undefined, src) : "";
+    const legacyId = (teamContext || thumbnail) && !storageKey ? ownedResourceIdFromMediaRef(undefined, src) : "";
     const effectiveKey = storageKey || (legacyId ? resourceStorageKey(legacyId) : undefined);
     const remoteResource = Boolean(resourceIdFromStorageKey(effectiveKey));
     const localImageResource = Boolean(effectiveKey && !remoteResource);
     const storageBackedImage = remoteResource || localImageResource;
+    version = mediaRevision(src) || version;
     const safeSrc = safeResourcePreviewFallback(src);
     const targetRef = useRef<HTMLSpanElement>(null);
     const [nearViewport, setNearViewport] = useState(eager || !remoteResource);
-    const [cached, setCached] = useState(() => ({ src: storageBackedImage ? "" : safeSrc, session: teamSession }));
-    const cachedSrc = teamContext && cached.session !== teamSession ? "" : cached.src;
-    const setCachedSrc = (url: string) => setCached({ src: url, session: teamSession });
+    const sourceKey = thumbnail && remoteResource ? JSON.stringify([effectiveKey, version]) : effectiveKey;
+    const [cached, setCached] = useState(() => ({ src: storageBackedImage ? "" : safeSrc, session: teamSession, sourceKey }));
+    const cachedSrc = cached.session === teamSession && cached.sourceKey === sourceKey ? cached.src : "";
+    const setCachedSrc = (url: string) => setCached({ src: url, session: teamSession, sourceKey });
+    const notifyFailure = useRef(onThumbnailError);
+    notifyFailure.current = onThumbnailError;
     const [cacheFailed, setCacheFailed] = useState(false);
 
     useEffect(() => {
@@ -112,6 +135,23 @@ export function CachedResourceImage({ storageKey, src = "", fallback = null, loa
                 };
             }
             setCachedSrc("");
+            if (thumbnail) {
+                const controller = new AbortController();
+                let objectUrl = "";
+                void readResourceThumbnail(resourceIdFromStorageKey(effectiveKey), version, controller.signal).then((blob) => {
+                    if (controller.signal.aborted) return;
+                    objectUrl = URL.createObjectURL(blob);
+                    setCachedSrc(objectUrl);
+                }).catch(() => {
+                    if (controller.signal.aborted) return;
+                    setCacheFailed(true);
+                    notifyFailure.current?.();
+                });
+                return () => {
+                    controller.abort();
+                    if (objectUrl) URL.revokeObjectURL(objectUrl);
+                };
+            }
             const resolve = cacheResourceObjectUrl(effectiveKey);
             void resolve
                 .then((url) => {
@@ -150,7 +190,7 @@ export function CachedResourceImage({ storageKey, src = "", fallback = null, loa
         return () => {
             cancelled = true;
         };
-    }, [effectiveKey, localImageResource, nearViewport, remoteResource, safeSrc, src, teamSession]);
+    }, [effectiveKey, localImageResource, nearViewport, remoteResource, safeSrc, src, teamSession, thumbnail, version]);
 
     const handleImgError = (e: React.SyntheticEvent<HTMLImageElement, Event>) => {
         if (localImageResource && effectiveKey && cachedSrc.startsWith("blob:")) {

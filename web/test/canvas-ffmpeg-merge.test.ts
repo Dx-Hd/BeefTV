@@ -57,13 +57,28 @@ class FakeFFmpeg {
     written: string[] = [];
     commands: string[][] = [];
     execCount = 0;
+    outputFrames = "20";
+    outputDuration = "0.8";
+    outputAudioDuration?: string;
+    dropAudio = false;
     readonly started = deferred();
     private blocked: { resolve: (code: number) => void; reject: (error: unknown) => void }[] = [];
     constructor() { instances.push(this); }
     async load() {}
     on() {}
     async writeFile(name: string) { this.written.push(name); }
-    async readFile() { return videoBytes; }
+    async ffprobe() { return -1; }
+    async readFile(name: string) {
+        if (name.endsWith(".json")) {
+            const output = name.includes("merged");
+            const streams: Record<string, unknown>[] = [{ codec_type: "video", width: 160, height: 90, nb_frames: output ? this.outputFrames : "10" }];
+            if (this.dropAudio && !output) streams.push({ codec_type: "audio", codec_name: "aac", sample_rate: "48000", channels: 2 });
+            if (this.outputAudioDuration) streams.push({ codec_type: "audio", codec_name: "aac", sample_rate: "48000", channels: 2,
+                duration: output ? this.outputAudioDuration : "0.4" });
+            return JSON.stringify({ streams, format: { duration: output ? this.outputDuration : "0.4" } });
+        }
+        return videoBytes;
+    }
     async deleteFile() {}
     async exec(args: string[] = []) {
         this.execCount += 1;
@@ -168,6 +183,38 @@ test("trim waits behind merge and aborting merge does not kill the queued trim o
     expect(trimWorker.terminated).toBe(false);
 });
 
+test("a successful encoder exit cannot hide dropped frames", async () => {
+    const merged = mergeVideos(inputs);
+    const active = await worker(0);
+    active.outputFrames = "19";
+    active.finish();
+    await expect(merged).rejects.toThrow("画面不完整");
+});
+
+test("a matching frame count cannot hide a frozen last frame or delayed cut", async () => {
+    const merged = mergeVideos(inputs);
+    const active = await worker(0);
+    active.outputDuration = "1.8";
+    active.finish();
+    await expect(merged).rejects.toThrow("时长异常");
+});
+
+test("a truncated audio track cannot be reported as a finished movie", async () => {
+    const active = await warmFFmpeg();
+    (active as unknown as FakeFFmpeg).outputAudioDuration = "0.4";
+    const merged = mergeVideos(inputs);
+    (await worker(0)).finish();
+    await expect(merged).rejects.toThrow("音轨时长异常");
+});
+
+test("a successful encoder exit cannot hide missing audio", async () => {
+    const active = await warmFFmpeg();
+    (active as unknown as FakeFFmpeg).dropAudio = true;
+    const merged = mergeVideos(inputs);
+    (await worker(0)).finish();
+    await expect(merged).rejects.toThrow("音轨丢失");
+});
+
 test("warmFFmpeg parks an idle worker that merge can steal", async () => {
     const warmed = await warmFFmpeg();
     expect(instances).toHaveLength(1);
@@ -180,7 +227,7 @@ test("warmFFmpeg parks an idle worker that merge can steal", async () => {
     expect(await loadFFmpeg()).toBe(instances[0]);
 });
 
-test("mergeVideos regenerates PTS on concat copy and bounds fallback re-encode with -shortest", async () => {
+test("mergeVideos regenerates PTS on concat copy and keeps all video frames when fallback sound ends first", async () => {
     const merging = mergeVideos(inputs);
     const activeWorker = await worker(0);
     expect(activeWorker.commands[0]).toEqual([
@@ -191,7 +238,7 @@ test("mergeVideos regenerates PTS on concat copy and bounds fallback re-encode w
     for (let attempt = 0; attempt < 10 && activeWorker.commands.length < 2; attempt += 1) await Promise.resolve();
     expect(activeWorker.commands[1]).toEqual([
         "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", "s1_concat.txt",
-        "-c:v", "libx264", "-c:a", "aac", "-shortest", "-movflags", "+faststart", "s1_merged.mp4",
+        "-c:v", "libx264", "-crf", "18", "-c:a", "aac", "-movflags", "+faststart", "s1_merged.mp4",
     ]);
     activeWorker.finish(0);
     const blob = await merging;

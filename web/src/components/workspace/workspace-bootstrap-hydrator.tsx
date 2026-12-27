@@ -35,7 +35,8 @@ export function WorkspaceBootstrapHydrator({ children }: { children: ReactNode }
             },
             applySession: async (payload) => {
                 await applyUserSession(payload);
-                if (isEmbeddedRuntime()) await hydrateLocalCanvasProjectsFromBackend();
+                const route = appPathname();
+                if (["/", "/canvas", "/canvas/"].includes(route)) await hydrateLocalCanvasProjectsFromBackend({ recent: route === "/" });
             },
             restoreModelConfig: hydrateLocalModelConfig,
         })

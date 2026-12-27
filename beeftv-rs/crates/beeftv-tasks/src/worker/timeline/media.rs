@@ -200,6 +200,7 @@ pub(super) async fn publish(
     } else {
         None
     };
+    let preview_id = file.as_ref().and_then(|render| render.row.id.clone());
     let result = timeline::finish(
         db.pool(),
         task,
@@ -213,6 +214,11 @@ pub(super) async fn publish(
     )
     .await;
     if matches!(result, Ok(true)) {
+        if let Some(id) = preview_id
+            && let Ok(Some(row)) = repo::get_resource(db.pool(), &task.user_id, &id).await
+        {
+            crate::delivery::preview::schedule(db, store, &row);
+        }
         return Ok(());
     }
     if let Some(key) = staged

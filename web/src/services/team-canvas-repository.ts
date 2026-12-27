@@ -1,6 +1,7 @@
 import { DEFAULT_CANVAS_BACKGROUND_MODE } from "@/lib/canvas/canvas-appearance";
 import { normalizeCanvasProjectGraph } from "@/lib/canvas/canvas-content";
-import { saveTeamCanvas, teamCanvas, type TeamCanvas } from "@/services/api/team-member";
+import type { CanvasDocumentDelta } from "@/services/canvas-document-delta";
+import { patchTeamCanvas, saveTeamCanvas, teamCanvas, type TeamCanvas } from "@/services/api/team-member";
 import { normalizeTeamCanvasProject } from "@/services/team-canvas-document";
 import { requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
@@ -33,9 +34,20 @@ export async function readTeamCanvasProject(session: TeamCanvasSession, id: stri
     }));
 }
 
-export async function commitTeamCanvasProject(session: TeamCanvasSession, project: CanvasProject, revision: number) {
+export async function commitTeamCanvasProject(session: TeamCanvasSession, project: CanvasProject, revision: number,
+    change?: { operationId: string; delta?: CanvasDocumentDelta }) {
     requireCurrentTeamCanvasSession(session);
     if (project.id !== session.canvasId || session.auth.member.role === "viewer") throw new Error("当前团队会话不能编辑此画布");
+    if (change?.delta) {
+        if (!change.operationId || !Number.isSafeInteger(revision) || revision < 1) throw new Error("团队画布提交标识或版本无效");
+        const saved = await patchTeamCanvas(session.auth.session, project.id, revision, change.operationId, change.delta);
+        requireCurrentTeamCanvasSession(session);
+        if (saved.opId !== change.operationId || saved.result?.canvasId !== project.id ||
+            saved.revision !== revision + 1 || saved.result.revision !== saved.revision) {
+            throw new Error("团队画布增量回执不匹配，已保留本地编辑");
+        }
+        return { ...project, revision: saved.revision, updatedAt: saved.result.updatedAt ?? project.updatedAt };
+    }
     const document: Record<string, unknown> = { ...normalizeTeamCanvasProject(project, true) };
     delete document.id;
     delete document.revision;

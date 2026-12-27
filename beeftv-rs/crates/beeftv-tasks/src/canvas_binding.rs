@@ -112,11 +112,15 @@ pub fn apply_generation_bind_metadata(
 
     for stale_key in [
         "taskStage",
+        "taskErrorCode",
+        "taskFailureDiagnostics",
         "taskOutcomeSource",
         "generationFailure",
         "generationPreflightError",
         "errorDetails",
         "generationErrorCode",
+        "generationErrorSummary",
+        "generationProviderCode",
         "resourceReloadAvailable",
         "failedPromptFingerprint",
         "failedInputFingerprint",

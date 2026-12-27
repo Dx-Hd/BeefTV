@@ -5,6 +5,8 @@ import { useEffect, useMemo, useState } from "react";
 import { Image as ImageIcon, Music2, Play, UserRound } from "lucide-react";
 
 import { CanvasResourceImage, useTeamCanvasMediaUrl } from "@/components/cached-resource-image";
+import { useResourceVideoPlayback } from "@/hooks/use-resource-video-playback";
+import { ownedResourceIdFromMediaRef } from "@/services/api/resources";
 import { isTeamCanvasContext } from "@/services/team-canvas-session";
 import { canvasNodeVideoPreviewUrl } from "@/lib/canvas/canvas-media-preview";
 import { isStoryboardPreviewAsset } from "@/lib/canvas/canvas-storyboard-materializer";
@@ -60,28 +62,34 @@ export function StoryboardAssetsCell({ bindings, nodes, limit = 4 }: { bindings:
 }
 
 function AssetThumbnail({ node }: { node: CanvasNodeData }) {
-    const videoPreview = canvasNodeVideoPreviewUrl(node);
-    const source = useNodeMediaSource(node.type === CanvasNodeType.Video ? null : node);
     if (node.type === CanvasNodeType.Audio) return <Music2 className="size-4" />;
-    if (node.metadata?.workflowKind === "character" && !source) return <UserRound className="size-4" />;
+    const source = nodeMediaSource(node);
+    const storageKey = node.type === CanvasNodeType.Drawing ? node.metadata?.drawingPreviewStorageKey : node.metadata?.storageKey;
+    if (node.metadata?.workflowKind === "character" && !source && !storageKey) return <UserRound className="size-4" />;
     if (node.type === CanvasNodeType.Video) {
-        return videoPreview ? (
+        const videoPreview = canvasNodeVideoPreviewUrl(node);
+        const usePoster = videoPreview && videoPreview !== source;
+        return usePoster || ownedResourceIdFromMediaRef(storageKey, source) ? (
             <>
-                <CanvasResourceImage src={videoPreview} storageKey={node.metadata?.videoPreview?.storageKey} alt="" loading="lazy" decoding="async" draggable={false} className="size-full object-cover" />
+                <CanvasResourceImage thumbnail src={usePoster ? videoPreview : source} storageKey={usePoster ? node.metadata?.videoPreview?.storageKey : storageKey} alt="" loading="lazy" decoding="async" draggable={false} className="size-full object-cover" />
                 <span className="absolute inset-0 grid place-items-center bg-black/15"><Play className="size-3.5 fill-white text-white" /></span>
             </>
         ) : <Play className="size-4" />;
     }
-    return source ? <img src={source} alt="" loading="lazy" decoding="async" draggable={false} className="size-full object-cover" /> : <ImageIcon className="size-4" />;
+    return source || storageKey ? <CanvasResourceImage thumbnail src={source} storageKey={storageKey} alt="" loading="lazy" decoding="async" draggable={false} className="size-full object-cover" /> : <ImageIcon className="size-4" />;
 }
 
 function AssetPreviewModal({ node, onClose }: { node: CanvasNodeData | null; onClose: () => void }) {
-    const source = useNodeMediaSource(node);
+    const activeVideo = node?.type === CanvasNodeType.Video;
+    const source = useNodeMediaSource(activeVideo ? null : node);
+    const player = useResourceVideoPlayback(node?.metadata?.storageKey || "", node?.metadata?.content || "", activeVideo);
     return (
         <Modal title={node?.title || "资产预览"} open={Boolean(node)} onCancel={onClose} footer={null} width={880} centered destroyOnHidden>
             {node ? (
                 <div className="grid min-h-56 place-items-center overflow-hidden rounded-lg bg-black/[0.035] p-3 dark:bg-white/[0.035]" data-canvas-no-zoom>
-                    {node.type === CanvasNodeType.Video && source ? <video src={source} controls autoPlay playsInline className="max-h-[68vh] max-w-full rounded-md" />
+                    {activeVideo ? player.error ? <span role="alert">{player.error}</span> : player.url
+                        ? <video src={player.url} onError={() => { if (!player.requestCompatible()) player.fail(); }} controls autoPlay playsInline className="max-h-[68vh] max-w-full rounded-md" />
+                        : <span role="status">正在准备播放</span>
                         : node.type === CanvasNodeType.Audio && source ? <audio src={source} controls autoPlay className="w-full max-w-xl" />
                             : source ? <img src={source} alt={node.title || "资产预览"} className="max-h-[68vh] max-w-full object-contain" />
                                 : <span className="text-sm text-foreground/45">当前资产没有可预览的媒体内容</span>}
@@ -91,12 +99,16 @@ function AssetPreviewModal({ node, onClose }: { node: CanvasNodeData | null; onC
     );
 }
 
-function useNodeMediaSource(node: CanvasNodeData | null) {
-    const fallback = node ? node.metadata?.workflowKind === "character"
+function nodeMediaSource(node: CanvasNodeData | null) {
+    return node ? node.metadata?.workflowKind === "character"
         ? node.metadata.characterCoverUrl || ""
         : node.type === CanvasNodeType.Drawing
             ? node.metadata?.drawingPreviewUrl || node.metadata?.content || ""
             : node.metadata?.content || "" : "";
+}
+
+function useNodeMediaSource(node: CanvasNodeData | null) {
+    const fallback = nodeMediaSource(node);
     const storageKey = node?.metadata?.storageKey;
     const teamStorageKey = node?.type === CanvasNodeType.Drawing ? node.metadata?.drawingPreviewStorageKey : storageKey;
     const teamContext = isTeamCanvasContext();

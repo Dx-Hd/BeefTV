@@ -227,8 +227,9 @@ async fn dispatch(
         .get_mut("params")
         .map(Value::take)
         .unwrap_or_else(|| json!({}));
+    let projection = body["projectionRevision"].as_i64().filter(|n| *n > 0 && actor.kind == "manual");
     Ok(ok(
-        execute(&s, &actor, &op, text(&body, "opId"), params).await?
+        execute(&s, &actor, &op, text(&body, "opId"), params, projection).await?
     ))
 }
 
@@ -259,11 +260,12 @@ pub(crate) async fn execute_assistant(
         op,
         &key,
         params,
+        None,
     )
     .await
 }
 
-async fn execute(s: &AppState, a: &Actor, op: &str, top_id: &str, mut p: Value) -> Result<Value> {
+async fn execute(s: &AppState, a: &Actor, op: &str, top_id: &str, mut p: Value, projection: Option<i64>) -> Result<Value> {
     if a.kind == "external" && !business::available_op(a, op) {
         return Err(issue(
             403,
@@ -380,8 +382,8 @@ async fn execute(s: &AppState, a: &Actor, op: &str, top_id: &str, mut p: Value) 
         hash: sha256_hex(&p.to_string()),
     };
     if op == "canvas.task.bind" {
-        let task = queries::check_binding(s, &p).await?;
-        return crate::routes_task_bind::op_canvas_task_bind(s, &key, &task, &p).await;
+        let (task, output) = queries::check_binding(s, &p).await?;
+        return crate::routes_task_bind::op_canvas_task_bind(s, &key, &task, output, &p, projection).await;
     }
     if !readonly && let Some(existing) = db::replay(s.db.pool(), &key).await.map_err(db_error)? {
         return Ok(existing);
@@ -459,14 +461,14 @@ async fn edit(s: &AppState, op: &Operation, mut p: Value) -> Result<Value> {
             &p["document"]
         };
         let title = text(src, "title");
+        let mut document = json!({"nodes":[],"connections":[],"viewport":{"x":0,"y":0,"k":1}});
+        if let Some(key) = src.get("workspaceProjectId") {
+            document["workspaceProjectId"] = key.clone();
+        }
         Some(CanvasProjectRow {
             id: canvas.clone(),
             user_id: s.workspace_id.clone(),
-            project_id: src["projectId"]
-                .as_str()
-                .or_else(|| src["workspaceProjectId"].as_str())
-                .unwrap_or("")
-                .to_owned(),
+            project_id: text(src, "projectId").to_owned(),
             library_folder_id: text(src, "folderId").into(),
             title: if title.is_empty() {
                 "未命名画布"
@@ -474,8 +476,7 @@ async fn edit(s: &AppState, op: &Operation, mut p: Value) -> Result<Value> {
                 title
             }
             .to_owned(),
-            payload_json: json!({"nodes":[],"connections":[],"viewport":{"x":0,"y":0,"k":1}})
-                .to_string(),
+            payload_json: document.to_string(),
             revision: 1,
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: String::new(),

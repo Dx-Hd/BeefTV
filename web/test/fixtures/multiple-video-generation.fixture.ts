@@ -1,3 +1,4 @@
+import "../helpers/localforage-bun-memory";
 import { mock } from "bun:test";
 import { strict as assert } from "node:assert";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";

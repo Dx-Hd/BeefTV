@@ -128,9 +128,9 @@ export function HistoryTaskCard({ task, active, selecting, onSelect }: { task: G
         <article className="generation-history-card group" title={task.prompt} aria-label={`添加${modeLabel(mode)}到画布：${task.prompt.slice(0, 40)}`} aria-busy={selecting} aria-disabled={selecting} role="button" tabIndex={0} onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)} onFocus={() => setFocused(true)} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocused(false); }} onClick={() => { if (!selecting) onSelect(); }} onKeyDown={event => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); if (!selecting) onSelect(); } }}>
             <div className="generation-history-thumb">
                 {mode === "video" && active && (hovered || focused) ? <HistoryMediaPreview key={task.id} task={task} /> : storageKey ? (
-                    <CachedResourceImage storageKey={storageKey} alt="生成结果预览" loading="lazy" className="size-full object-cover" fallback={iconFallback} loadingFallback={iconFallback} />
+                    <CachedResourceImage thumbnail storageKey={storageKey} alt="生成结果预览" loading="lazy" className="size-full object-cover" fallback={iconFallback} loadingFallback={iconFallback} />
                 ) : preview ? (
-                    <CanvasResourceImage src={preview} alt="生成结果预览" loading="lazy" className="size-full object-cover" fallback={iconFallback} />
+                    <CanvasResourceImage thumbnail src={preview} alt="生成结果预览" loading="lazy" className="size-full object-cover" fallback={iconFallback} />
                 ) : iconFallback}
                 <span className="generation-history-badge" style={{ position: "absolute", top: 6, left: 6, padding: "1px 5px", border: "1px solid rgba(255,255,255,.32)", borderRadius: 4, background: "rgba(30,30,30,.55)", color: "rgba(255,255,255,.78)", fontSize: 10, lineHeight: "16px" }}>AI生成</span>
                 {selecting ? <div className="absolute inset-0 grid place-items-center bg-black/30"><Spin size="small" /></div> : null}

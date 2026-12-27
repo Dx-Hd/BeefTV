@@ -362,7 +362,7 @@ test("已有文本只在原任务结算确认后生成独立目标，取消可�
     }
 });
 
-test("文本任务的状态、取消和取回只访问文本路由，结果不覆盖编辑", async () => {
+test("文本任务列表读取批量状态，单查、取消和取回使用文本路由，结果不覆盖编辑", async () => {
     const previousAdapter = apiClient.defaults.adapter;
     const previousProjects = useCanvasStore.getState().projects;
     const team = startTeamCanvasSession(auth, "canvas");
@@ -377,7 +377,10 @@ test("文本任务的状态、取消和取回只访问文本路由，结果不�
         const path = request.url || "";
         paths.push(path);
         const receipt = foreign ? { ...charge, teamId: "other" } : otherMember ? { ...charge, memberId: "another-editor" } : charge;
-        const data = path.endsWith("/recover") ? { charge: receipt, text: "合成结果" } : { charge: receipt, taskStatus: "succeeded", progress: 100, outcome: { phase: "ready", regenerate: "allowed", reason: "result_ready" } };
+        const data = path === "/team/generation/batch/status"
+            ? { canvasId: "canvas", canvasRevision: 1, items: [{ charge: receipt, taskStatus: "succeeded", progress: 100,
+                outcome: { phase: "retrievable", regenerate: "blocked", reason: "delivery_pending" }, active: true, pollAfterMs: 30_000 }] }
+            : path.endsWith("/recover") ? { charge: receipt, text: "合成结果" } : { charge: receipt, taskStatus: "succeeded", progress: 100, outcome: { phase: "ready", regenerate: "allowed", reason: "result_ready" } };
         return { config: request, data: { code: 0, data }, headers: {}, status: 200, statusText: "OK" };
     };
     try {
@@ -416,7 +419,7 @@ test("文本任务的状态、取消和取回只访问文本路由，结果不�
         expect(paths.filter((path) => /\/(cancel|recover)$/.test(path))).toHaveLength(actionsBefore);
         expect(paths.some((path) => path.endsWith("/cancel"))).toBe(true);
         expect(paths.some((path) => path.endsWith("/recover"))).toBe(true);
-        expect(paths.every((path) => path.startsWith("/team/text-generation/"))).toBe(true);
+        expect(paths.filter(path => !path.startsWith("/team/text-generation/"))).toEqual(["/team/generation/batch/status"]);
     } finally {
         useCanvasStore.setState({ projects: previousProjects });
         endTeamCanvasSession(team);

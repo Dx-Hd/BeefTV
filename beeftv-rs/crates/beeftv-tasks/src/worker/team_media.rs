@@ -4,7 +4,7 @@ pub(super) mod personal;
 mod upload;
 mod upscale;
 use super::*;
-pub(crate) use artifact::finish_upscale;
+pub(crate) use artifact::finish_video_upscale;
 pub use artifact::inspect_upscale;
 use beeftv_core::AppError;
 use beeftv_db::models::ResourceRow;
@@ -15,7 +15,7 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use sha2::{Digest, Sha256};
-pub(crate) use upscale::download_legacy;
+pub(crate) use upscale::legacy_source;
 pub use upscale::{
     UPSCALE, bind_upscale, estimate_upscale, is_personal_upscale, upscale_target_matches,
     validate_upscale_recovery,
@@ -483,6 +483,7 @@ pub(super) async fn run(
                     duration_ms: 0,
                 };
                 return Ok(TaskOutcome::Media(MediaGenerationResult {
+                    binary: None,
                     direct: false,
                     provider_request_id: task.id.clone(),
                     outputs: vec![output],

@@ -225,12 +225,12 @@ impl TaskRow {
     pub fn manual_replay(input_json: &str) -> bool {
         serde_json::from_str::<serde_json::Value>(input_json)
             .ok()
-            .is_some_and(|input| {
-                input["replay"] == true
-                    || input["replay"]
-                        .as_str()
-                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
-            })
+            .is_some_and(|input| Self::is_replay(&input))
+    }
+
+    pub(crate) fn is_replay(input: &serde_json::Value) -> bool {
+        input["replay"] == true
+            || input["replay"].as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
     }
 
     pub fn with_outcome(mut self) -> Self {

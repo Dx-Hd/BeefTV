@@ -9,14 +9,10 @@ use beeftv_media::probe::MediaMetadata;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
-use tokio::{
-    fs,
-    sync::{Semaphore, watch},
-};
+use tokio::{fs, sync::watch};
 use uuid::Uuid;
 
 type Check<T> = Result<T, TaskRunError>;
-static RENDER_SLOT: Semaphore = Semaphore::const_new(1);
 
 fn fail(message: &str) -> TaskRunError {
     TaskRunError::failed("TIMELINE_RENDER_FAILED", message)
@@ -192,15 +188,14 @@ pub(super) async fn run(
     input: &Value,
     storage: &LocalResourceStore,
     cancel: &mut watch::Receiver<bool>,
+    generation: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Check<()> {
     if *cancel.borrow() {
         return Err(TaskRunError::Cancelled);
     }
     let render = async {
-        let _permit = RENDER_SLOT
-            .acquire()
-            .await
-            .map_err(|_| fail("时间线渲染服务不可用"))?;
+        let _permit = beeftv_media::ffmpeg::transcode_permit().await;
+        drop(generation);
         prepare(db, task, input, storage).await
     };
     let job = tokio::select! {

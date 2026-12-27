@@ -72,6 +72,8 @@ const NODE_STATUS_ERROR = "error" as const;
 export type CanvasNodeGenerationOptions = {
     confirmedModelKey?: string;
     confirmedInputs?: ConfirmedGenerationInputs;
+    batch?: import("@/services/canvas-batch-admission").BatchDispatch;
+    batchSnapshot?: { current?: ConfirmedGenerationInputs };
     /** 一次确认的稳定身份。重复提交必须复用，服务端据此回读原任务。 */
     clientOperationId?: string;
     controller?: AbortController;
@@ -192,7 +194,8 @@ export function useCanvasGenerationExecutor({
                             else if (result.submitted) message.success("生成任务已提交");
                             return;
                         }
-                        const frozen = structuredClone(options?.confirmedInputs ?? { nodes: nodesRef.current, connections: connectionsRef.current, config: effectiveConfig, assets, skills: addedSkills });
+                        const frozen = options?.batchSnapshot?.current ?? structuredClone(options?.confirmedInputs ?? { nodes: nodesRef.current, connections: connectionsRef.current, config: effectiveConfig, assets, skills: addedSkills });
+                        if (options?.batchSnapshot) options.batchSnapshot.current = frozen;
                         const inputNodes = frozen.nodes;
                         const inputConnections = frozen.connections;
                         const inputConfig = frozen.config;
@@ -594,6 +597,7 @@ export function useCanvasGenerationExecutor({
                             retryContext: options?.retryContext,
                             // 助手确认及单任务重试只授权一个目标；画布普通生成使用独立视频份数。
                             videoOutputCount,
+                            batch: options?.batch,
                             onSubmissionPlan: options?.onSubmissionPlan,
                                 clientOperationId:
                                     options?.clientOperationId ||

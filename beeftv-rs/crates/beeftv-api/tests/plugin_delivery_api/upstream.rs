@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../support/fixtures.rs"]
+mod samples;
 use std::{
     io::Cursor,
     sync::{
@@ -161,7 +163,7 @@ impl Fixture {
     }
     async fn post(&self, stream: &mut TcpStream, path: &str, body: &Value) {
         if path == "/v1/audio/speech" {
-            reply(stream, 200, "audio/mpeg", b"ID3\x04\0\0\0\0\0\0", "").await;
+            reply(stream, 200, "audio/mpeg", &samples::mp3(), "").await;
             return;
         }
         let model = body["model"].as_str().unwrap();

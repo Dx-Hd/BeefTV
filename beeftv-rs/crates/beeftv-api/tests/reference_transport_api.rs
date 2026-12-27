@@ -103,6 +103,26 @@ async fn get(State(log): State<Log>, uri: Uri, headers: HeaderMap) -> Bytes {
     r.objects[uri.path()].clone()
 }
 
+async fn head(State(log): State<Log>, uri: Uri, headers: HeaderMap) -> axum::response::Response {
+    assert!(
+        headers["authorization"]
+            .to_str()
+            .unwrap()
+            .starts_with("AWS4-HMAC-SHA256 ")
+    );
+    let r = log.lock().unwrap();
+    let mut builder = axum::response::Response::builder();
+    if let Some(object) = r.objects.get(uri.path()) {
+        builder = builder.header("content-length", object.len()).header(
+            "x-amz-meta-beeftv-sha256",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(object)),
+        );
+    } else {
+        builder = builder.status(StatusCode::NOT_FOUND);
+    }
+    builder.body(axum::body::Body::empty()).unwrap()
+}
+
 const PROTOCOL: &str = "fixture-transport";
 fn install(registry: &PluginRegistry, doc: Value) {
     let (name, version, spec) = parse_v2_manifest_providers(&doc.to_string())
@@ -142,7 +162,7 @@ impl Site {
         let api = Router::new()
             .route("/v1/images/edits", post(edits))
             .route("/v1/check", post(inspection))
-            .route("/fixtures/beeftv/{*key}", put(save).get(get))
+            .route("/fixtures/beeftv/{*key}", put(save).get(get).head(head))
             .with_state(log.clone());
         let server = tokio::spawn(async move {
             axum::serve(addr, api).await.unwrap();

@@ -185,11 +185,33 @@ pub(crate) fn resolve_task_output(
     out
 }
 
+pub(crate) fn complete_output(resolved: &mut ResolvedBindOutput, res_row: beeftv_db::models::ResourceRow) {
+    if resolved.bytes <= 0 && res_row.size > 0 {
+        resolved.bytes = res_row.size;
+    }
+    if resolved.mime_type.is_empty() && !res_row.mime_type.trim().is_empty() {
+        resolved.mime_type = res_row.mime_type;
+    }
+    if resolved.width <= 0 && res_row.width > 0 {
+        resolved.width = res_row.width;
+    }
+    if resolved.height <= 0 && res_row.height > 0 {
+        resolved.height = res_row.height;
+    }
+    if resolved.duration_ms <= 0 && res_row.duration_ms > 0 {
+        resolved.duration_ms = res_row.duration_ms;
+    }
+    resolved.storage_key = format!("resource:{}", resolved.resource_id);
+    resolved.content = format!("/api/resources/{}/file", resolved.resource_id);
+}
+
 pub(crate) async fn op_canvas_task_bind(
     state: &AppState,
     op: &Operation,
     task: &TaskRow,
+    resolved: Option<ResolvedBindOutput>,
     params: &Value,
+    projection: Option<i64>,
 ) -> Result<Value, ApiError> {
     let canvas_id = require_non_empty_param(params, "canvasId")?;
     let task_id = require_non_empty_param(params, "taskId")?;
@@ -209,32 +231,7 @@ pub(crate) async fn op_canvas_task_bind(
         }
     }
 
-    let result_val: Value = serde_json::from_str(&task.result_json).unwrap_or_else(|_| json!({}));
-    let mut resolved = resolve_task_output(&result_val, task, output_index);
-
-    if !resolved.resource_id.is_empty() {
-        if let Some(res_row) =
-            repo::get_resource(state.db.pool(), &state.workspace_id, &resolved.resource_id).await?
-        {
-            if resolved.bytes <= 0 && res_row.size > 0 {
-                resolved.bytes = res_row.size;
-            }
-            if resolved.mime_type.is_empty() && !res_row.mime_type.trim().is_empty() {
-                resolved.mime_type = res_row.mime_type;
-            }
-            if resolved.width <= 0 && res_row.width > 0 {
-                resolved.width = res_row.width;
-            }
-            if resolved.height <= 0 && res_row.height > 0 {
-                resolved.height = res_row.height;
-            }
-            if resolved.duration_ms <= 0 && res_row.duration_ms > 0 {
-                resolved.duration_ms = res_row.duration_ms;
-            }
-        }
-        resolved.storage_key = format!("resource:{}", resolved.resource_id);
-        resolved.content = format!("/api/resources/{}/file", resolved.resource_id);
-    }
+    let resolved = resolved.ok_or_else(|| AppError::conflict("尚无可用的任务结果"))?;
 
     if resolved.media_type != "text" && resolved.storage_key.is_empty() && resolved.content.is_empty() {
         return Err(AppError::bad_request("任务缺少可绑定的产物").into());
@@ -292,6 +289,7 @@ pub(crate) async fn op_canvas_task_bind(
         }
         other => other.into(),
     })?;
+    let wrote = saved.is_some();
     let row = if let Some(saved) = saved {
         notify_canvas_updated(&saved);
         saved
@@ -343,7 +341,16 @@ pub(crate) async fn op_canvas_task_bind(
         }
     }
     result["historical"] = historical;
-    result["canvas"] = doc;
+    // 只有刚刚写入且请求方持有紧邻的上一版时，才能用单节点还原整张画布。
+    // 操作号重放、并发修改、删除和用户清空均返回当前整图。
+    if wrote && !replayed && result["bindingStatus"] == "bound"
+        && projection.is_some_and(|rev| rev.checked_add(1) == Some(row.revision))
+    {
+        result["projectionRevision"] = json!(projection);
+        result["updatedAt"] = json!(row.updated_at);
+    } else {
+        result["canvas"] = doc;
+    }
     Ok(out)
 }
 

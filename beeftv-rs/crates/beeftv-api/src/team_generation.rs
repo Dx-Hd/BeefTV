@@ -1,4 +1,5 @@
 //! 只有已验证的成员可提交团队模型任务。所有场景复用同一套去重、预留和交付回执。
+mod batch_status;
 mod media;
 mod upscale;
 use crate::{
@@ -421,7 +422,8 @@ async fn status(
         Lookup::Task(&id)
     };
     let snapshot = find(&s, &m, key).await?;
-    if !matches!(snapshot.job.scene.as_str(), "media" | "workflow" | "text") {
+    let upscale_status = snapshot.job.scene == "upscale" && action == "status" && !by_charge;
+    if !upscale_status && !matches!(snapshot.job.scene.as_str(), "media" | "workflow" | "text") {
         return Err(missing().into());
     }
     let mut out = act(&s, &m, snapshot, action).await?;
@@ -462,6 +464,7 @@ pub(crate) fn routes() -> crate::ApiRoutes {
         );
     }
     router
+        .route("/team/generation/batch/status", post(batch_status::read))
         .route(
             "/team/generation/{id}",
             get(|State(s), h, Path(id)| status(s, h, id, true, "status")),

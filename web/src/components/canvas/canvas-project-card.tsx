@@ -1,5 +1,5 @@
 import { Check, Clapperboard, CloudUpload, Download, FileText, Frame, HardDriveUpload, Image as ImageIcon, MoreHorizontal, Music2, Pencil, Plus, Settings2, Sparkles, Trash2, Video, Workflow, X } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { App, Dropdown, Input } from "antd";
 
@@ -8,11 +8,14 @@ import { useCanvasUiStore } from "@/stores/canvas/use-canvas-ui-store";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 import { reportOwnedMediaSave } from "@/services/desktop-media-save";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
-import { resourceFileUrl, resourceIdFromStorageKey } from "@/services/api/resources";
+import { ownedResourceIdFromMediaRef, resourceFileUrl, resourceIdFromStorageKey } from "@/services/api/resources";
 import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 import { resolveBackendApiUrl } from "@/stores/use-config-store";
 import { CachedResourceImage } from "@/components/cached-resource-image";
-import { resolveMediaUrl } from "@/services/file-storage";
+import { useCanvasCoverVisible } from "./use-canvas-cover-visible";
+import { loadCanvasProjectForEditing } from "@/services/local-workspace-sync";
+import { syncLocalCanvasProjectToBackend } from "@/services/local-workspace-repository";
+import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
 import { MediaPlaceholder } from "@/components/ui/product/media-placeholder";
 import { cn } from "@/lib/utils";
 import { canvasSyncProgressKey, useSyncProgressStore } from "@/stores/use-sync-progress-store";
@@ -48,10 +51,19 @@ export function CanvasProjectCard({ project, projectName, variant = "library", r
     const editing = editingId === project.id;
     const selected = selectedIds.includes(project.id);
     const open = () => navigate(`/canvas/${project.id}${searchParams.toString() ? `?${searchParams.toString()}` : ""}`);
-    const saveTitle = () => {
-        renameProject(project.id, editingTitle);
-        void flushCanvasStorePersistence();
+    const loadDocument = async () => {
+        const document = await loadCanvasProjectForEditing(project.id);
+        if (!document) throw new Error("未找到画布内容");
+        return document;
+    };
+    const saveTitle = async () => {
         stopEditing();
+        try {
+            await loadDocument();
+            renameProject(project.id, editingTitle);
+            await flushCanvasStorePersistence();
+            if (!usesBrowserLocalResourceStore()) await syncLocalCanvasProjectToBackend(project.id);
+        } catch (error) { message.error(error instanceof Error ? error.message : "重命名失败"); }
     };
 
     const compact = variant === "recent";
@@ -120,7 +132,7 @@ export function CanvasProjectCard({ project, projectName, variant = "library", r
                                 menu={{
                                     onClick: ({ domEvent }) => domEvent.stopPropagation(),
                                     items: [
-                                        { key: "export", icon: <Download className="size-3.5" />, label: "导出画布", onClick: () => void reportOwnedMediaSave(message, exportCanvasProjects([project], project.title || "画布")) },
+                                        { key: "export", icon: <Download className="size-3.5" />, label: "导出画布", onClick: () => void reportOwnedMediaSave(message, loadDocument().then((doc) => exportCanvasProjects([doc], project.title || "画布"))) },
                                         { type: "divider" },
                                         { key: "delete", danger: true, icon: <Trash2 className="size-3.5" />, label: "删除", onClick: () => setDeleteIds([project.id]) },
                                     ],
@@ -148,7 +160,8 @@ export function CanvasProjectCard({ project, projectName, variant = "library", r
     );
 }
 
-export function ProjectPreview({ project, preferLatestImage = false, emptyVariant = "default" }: { project: Pick<CanvasProject, "id" | "nodes">; preferLatestImage?: boolean; emptyVariant?: "default" | "libtv" }) {
+export function ProjectPreview({ project, preferLatestImage = false, emptyVariant = "default" }: { project: Pick<CanvasProject, "id" | "nodes"> & Partial<Pick<CanvasProject, "updatedAt">>; preferLatestImage?: boolean; emptyVariant?: "default" | "libtv" }) {
+    const cover = useCanvasCoverVisible();
     const syncProgress = useSyncProgressStore((state) => state.syncingProjects[canvasSyncProgressKey(project.id)]);
     const isSyncing = Boolean(syncProgress && (syncProgress.phase === "uploading" || syncProgress.phase === "saving"));
     // The progress message can be stale while a canvas is rehydrating. Use the
@@ -156,15 +169,16 @@ export function ProjectPreview({ project, preferLatestImage = false, emptyVarian
     // render cloud-upload copy or a cloud icon during a local write.
     const isLocalSave = isLocalWorkspaceMode() || syncProgress?.message?.includes("本地") === true;
     const [failedMedia, setFailedMedia] = useState<string[]>([]);
-    const media = projectPreviewMediaCandidates(project.nodes, preferLatestImage).find((candidate) => !failedMedia.includes(`${candidate.node.id}:${candidate.kind}:${candidate.url}`));
-    const failMedia = () => { if (media) setFailedMedia((current) => [...current, `${media.node.id}:${media.kind}:${media.url}`]); };
+    const key = (candidate: ProjectPreviewMedia) => JSON.stringify([project.updatedAt, candidate.node.id, candidate.kind, candidate.storageKey || candidate.url]);
+    const media = projectPreviewMediaCandidates(project.nodes, preferLatestImage).find((candidate) => !failedMedia.includes(key(candidate)));
+    const failMedia = () => { if (media) setFailedMedia((current) => [...current, key(media)]); };
 
     const content = media ? (
         <div className="canvas-project-media size-full">
-            {media.kind === "video" ? (
-                <ProjectPreviewVideo key={`${media.node.id}:${media.url}`} media={media} onError={failMedia} />
+            {media.kind === "video" && !ownedResourceIdFromMediaRef(media.storageKey, media.url) ? (
+                <MediaPlaceholder label="视频" />
             ) : (
-                <CachedResourceImage key={`${media.node.id}:${media.url}`} storageKey={media.storageKey} src={media.url} alt={media.node.title || "项目图片"} loading="lazy" decoding="async" className="size-full min-h-0 object-cover" fallback={emptyVariant === "libtv" ? <LibTvEmptyPreview /> : <MediaPlaceholder failed />} loadingFallback={<MediaPlaceholder label="正在读取封面" />} onError={failMedia} />
+                <CachedResourceImage thumbnail version={project.updatedAt} onThumbnailError={failMedia} key={`${media.node.id}:${media.url}`} storageKey={media.storageKey} src={media.url} alt={media.node.title || "项目图片"} loading="lazy" decoding="async" className="size-full min-h-0 object-cover" fallback={emptyVariant === "libtv" ? <LibTvEmptyPreview /> : <MediaPlaceholder failed />} loadingFallback={<MediaPlaceholder label="正在读取封面" />} onError={failMedia} />
             )}
         </div>
     ) : emptyVariant === "libtv" ? (
@@ -190,8 +204,8 @@ export function ProjectPreview({ project, preferLatestImage = false, emptyVarian
     );
 
     return (
-        <div className="relative size-full overflow-hidden">
-            {content}
+        <div className="relative size-full overflow-hidden" ref={cover.ref}>
+            {cover.visible ? content : null}
             {isSyncing && syncProgress ? (
                 <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-stone-950/75 p-3 text-center backdrop-blur-sm transition-all duration-300 pointer-events-none select-none" onClick={(e) => e.stopPropagation()}>
                     <div className="flex items-center gap-1.5 text-amber-400">
@@ -250,7 +264,7 @@ export function projectPreviewMediaCandidates(nodes: CanvasNodeData[], preferLat
             };
             if (node.type === CanvasNodeType.Video) {
                 const poster = metadata?.videoPreview;
-                if (poster?.content && poster.content !== metadata?.content) pushSource("image", resolveBackendApiUrl(poster.content), poster.storageKey);
+                if (poster?.storageKey || poster?.content && poster.content !== metadata?.content) pushSource("image", poster.content ? resolveBackendApiUrl(poster.content) : "", poster.storageKey);
             }
             const kind = node.type === CanvasNodeType.Video ? "video" : "image";
             const resourceId = resourceIdFromStorageKey(metadata?.storageKey);
@@ -263,21 +277,6 @@ export function projectPreviewMediaCandidates(nodes: CanvasNodeData[], preferLat
         projectPreviewMediaCache.set(nodes, cached);
     }
     return preferLatestImage ? cached.latest : cached.first;
-}
-
-function ProjectPreviewVideo({ media, onError }: { media: ProjectPreviewMedia; onError: () => void }) {
-    const [source, setSource] = useState("");
-    useEffect(() => {
-        let active = true;
-        setSource("");
-        void resolveMediaUrl(media.storageKey, media.url).then((url) => {
-            if (!active) return;
-            if (url) setSource(url);
-            else onError();
-        }).catch(() => { if (active) onError(); });
-        return () => { active = false; };
-    }, [media.storageKey, media.url]);
-    return source ? <video className="canvas-project-video size-full object-cover" src={source} muted playsInline preload="auto" aria-label={media.node.title || "项目视频"} onLoadedData={(event) => { event.currentTarget.currentTime = 0; }} onError={onError} /> : null;
 }
 
 function buildNodePreviewLayout(nodes: CanvasNodeData[]) {

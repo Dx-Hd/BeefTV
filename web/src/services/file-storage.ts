@@ -125,7 +125,7 @@ export async function uploadMediaFile(input: Blob, prefix = "file", onProgress?:
             };
         } catch (error) {
             // 与图片上传同一套判定：永久性失败必须当场暴露，不能混进“稍后自动同步”。
-            if (team || (error instanceof ResourceUploadError && error.permanent)) throw error;
+            if (team || (error instanceof DOMException && error.name === "AbortError") || (error instanceof ResourceUploadError && error.permanent)) throw error;
             remoteUploadError = error instanceof Error ? error.message : "媒体直传失败";
         }
 

@@ -21,6 +21,9 @@ use serde_json::{Value, json};
 struct Pagination {
     page: Option<i64>,
     page_size: Option<i64>,
+    q: String,
+    status: String,
+    sort: String,
 }
 impl Pagination {
     fn params(&self, all: bool) -> Result<(i64, i64)> {
@@ -81,6 +84,11 @@ async fn list(State(s): State<AppState>, Query(q): Query<Pagination>) -> ApiResu
         &s.workspace_id,
         page,
         size,
+        repo::ProjectListFilter {
+            search: &q.q,
+            status: &q.status,
+            sort: &q.sort,
+        },
     )
     .await?))
 }

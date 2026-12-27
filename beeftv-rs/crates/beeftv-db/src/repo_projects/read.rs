@@ -23,34 +23,65 @@ const COUNTS:&str="(SELECT count(*) FROM canvas_projects c WHERE c.user_id=p.use
     (SELECT count(*) FROM project_units u WHERE u.project_id=p.id) unit_count,
     (SELECT count(*) FROM project_units u WHERE u.project_id=p.id AND u.status='completed') completed_unit_count";
 
+#[derive(Default)]
+pub struct ProjectListFilter<'a> {
+    pub search: &'a str,
+    pub status: &'a str,
+    pub sort: &'a str,
+}
+
 pub async fn project_summaries(
     pool: &SqlitePool,
     user: &str,
     page: i64,
     size: i64,
+    filter: ProjectListFilter<'_>,
 ) -> Result<Value> {
     if page < 1 || size == 0 || size < -1 {
         return Err(DbError::Invalid("项目分页参数无效".into()));
     }
-    let mut tx = pool.begin().await?;
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE user_id=?")
-        .bind(user)
-        .fetch_one(&mut *tx)
-        .await?;
+    let status = match filter.status {
+        "all" | "" => "",
+        "active" | "archived" => filter.status,
+        _ => return Err(DbError::Invalid("项目状态无效".into())),
+    };
     let offset = (page - 1)
         .checked_mul(size.max(0))
         .ok_or_else(|| DbError::Invalid("项目分页参数过大".into()))?;
+    let search = filter.search.trim().to_lowercase();
+    let conditions="user_id=?1 AND (?2='' OR status=?2)
+        AND (?3='' OR instr(lower(name),?3)>0 OR instr(lower(description),?3)>0
+             OR instr(lower(style_preset_id),?3)>0 OR
+             instr(lower(CASE WHEN json_valid(style_profile_json) THEN json_extract(style_profile_json,'$.title') END),?3)>0)";
+    let order=match filter.sort {
+        "name"=>"name COLLATE NOCASE,id",
+        "progress"=>"(SELECT round(coalesce(sum(u.status='completed')*100.0/count(*),0))
+            FROM project_units u WHERE u.project_id=projects.id) DESC, julianday(updated_at) DESC,updated_at DESC,id",
+        _=>"julianday(updated_at) DESC,updated_at DESC,id",
+    };
+    let mut tx = pool.begin().await?;
+    let total: i64 =
+        sqlx::query_scalar(&format!("SELECT count(*) FROM projects WHERE {conditions}"))
+            .bind(user)
+            .bind(status)
+            .bind(&search)
+            .fetch_one(&mut *tx)
+            .await?;
     let rows = sqlx::query_as::<_, Summary>(&format!(
         "SELECT p.*, {COUNTS} FROM ({PROJECT_SELECT}
-        WHERE user_id=? ORDER BY julianday(updated_at) DESC,updated_at DESC,id LIMIT ? OFFSET ?) p
-        ORDER BY julianday(p.updated_at) DESC,p.updated_at DESC,p.id"
+         WHERE {conditions} ORDER BY {order} LIMIT ?4 OFFSET ?5) p"
     ))
     .bind(user)
+    .bind(status)
+    .bind(search)
     .bind(size)
     .bind(offset)
     .fetch_all(&mut *tx)
     .await?;
-    if rows.iter().any(|row| row.project.id.is_empty() || row.project.revision < 1) {
+    if rows
+        .iter()
+        .any(|row| row.project.id.is_empty() || row.project.revision < 1)
+    {
         return Err(DbError::Conflict("项目缺少有效的本地修订版本".into()));
     }
     tx.commit().await?;

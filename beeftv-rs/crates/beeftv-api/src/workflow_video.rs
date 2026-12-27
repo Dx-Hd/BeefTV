@@ -3,14 +3,14 @@
 use crate::{
     AppState,
     routes_canvas_workflows::definition::{MAX_DURATION_MS, crop, trim_range},
-    routes_resources::{persist_resource, serve_resource},
+    routes_resources::serve_resource,
 };
 use axum::http::HeaderMap;
 use beeftv_db::{models::CanvasWorkflowRunRow, repo};
 use beeftv_media::{
     ffmpeg::resolve_ffmpeg,
     probe::{MediaMetadata, VIDEO_CONTAINERS, probe_video},
-    storage::StoredObject,
+    storage::StreamingWriter,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -23,11 +23,8 @@ use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::Semaphore,
 };
 use uuid::Uuid;
-
-static VIDEO_SLOT: Semaphore = Semaphore::const_new(1);
 
 struct Scratch(PathBuf);
 
@@ -470,12 +467,72 @@ async fn process_video(
     Ok((out, info))
 }
 
-async fn store_result(
+// 执行器可能在取消时中断渲染作业。只交出待发布的临时文件，最终重命名
+// 由负责写回的调度器执行，不能因作业句柄被释放留下半份结果。
+pub(super) struct Staged {
+    id: String,
+    writer: StreamingWriter,
+    metadata: MediaMetadata,
+}
+
+impl Staged {
+    pub(super) async fn finish(self) -> Result<(Value, repo::CreateResourceInput), String> {
+        let stored = self
+            .writer
+            .finish()
+            .await
+            .map_err(|_| "保存工作流资源失败")?;
+        let value = json!({"mediaType":stored.kind,"resourceId":self.id});
+        let input = repo::CreateResourceInput {
+            id: Some(self.id),
+            kind: stored.kind,
+            provider: "local".into(),
+            object_key: stored.object_key,
+            public_url: String::new(),
+            mime_type: stored.mime_type,
+            size: stored.size,
+            width: self.metadata.width.into(),
+            height: self.metadata.height.into(),
+            duration_ms: self.metadata.duration_ms,
+            etag: stored.etag,
+        };
+        Ok((value, input))
+    }
+}
+
+pub(super) async fn discard(state: &AppState, input: &repo::CreateResourceInput) {
+    let Some(id) = input.id.as_deref() else {
+        return;
+    };
+    // 提交结果不明时不删原件。每个执行尝试的物理键独立，只回收本次未登记的文件。
+    match repo::get_resource(state.db.pool(), &state.workspace_id, id).await {
+        Ok(Some(row)) if row.object_key == input.object_key => return,
+        Err(_) => {
+            tracing::warn!("工作流资源提交状态待核对，已保留文件");
+            return;
+        }
+        _ => {}
+    }
+    if state
+        .storage
+        .check_owned_object(&state.workspace_id, &input.object_key)
+        .await
+        .is_err()
+        || state
+            .storage
+            .delete_object(&input.object_key)
+            .await
+            .is_err()
+    {
+        tracing::warn!("未能清理工作流未发布的文件");
+    }
+}
+
+async fn stage_result(
     state: &AppState,
-    id: &str,
     path: &Path,
     kind: &str,
-) -> Result<StoredObject, String> {
+) -> Result<StreamingWriter, String> {
     let (filename, mime) = match kind {
         "image" => ("workflow.png", "image/png"),
         "audio" => ("workflow.m4a", "audio/mp4"),
@@ -483,7 +540,12 @@ async fn store_result(
     };
     let mut writer = state
         .storage
-        .begin_stream_write(&state.workspace_id, id, Some(filename), Some(mime))
+        .begin_stream_write(
+            &state.workspace_id,
+            &format!("wf-{}", Uuid::new_v4()),
+            Some(filename),
+            Some(mime),
+        )
         .await
         .map_err(|_| "无法创建视频资源")?;
     let mut file = fs::File::open(path)
@@ -503,7 +565,7 @@ async fn store_result(
             .await
             .map_err(|_| "写入视频资源失败")?;
     }
-    writer.finish().await.map_err(|_| "保存视频资源失败".into())
+    Ok(writer)
 }
 
 pub(super) async fn execute(
@@ -511,17 +573,10 @@ pub(super) async fn execute(
     row: &CanvasWorkflowRunRow,
     node: &Value,
     sources: &[Value],
-) -> Result<Value, String> {
-    let _slot = VIDEO_SLOT
-        .acquire()
-        .await
-        .map_err(|_| "视频处理服务已关闭")?;
-    if !super::is_current(state, row).await? {
-        return Err("工作流已取消".into());
-    }
+) -> Result<super::StepProduct, String> {
+    let step = node["id"].as_str().ok_or("没有步骤编号")?;
     // 若在资源落库和步骤提交之间重启，复用该运行步骤的产物。
     let kind = node["mediaType"].as_str().ok_or("缺少输出类型")?;
-    let step = node["id"].as_str().ok_or("没有步骤编号")?;
     let id = format!(
         "wf-{}",
         beeftv_core::password::sha256_hex(&format!("{}:{}:{step}", state.workspace_id, row.id))
@@ -533,8 +588,26 @@ pub(super) async fn execute(
         if resource.kind != kind || resource.status != "ready" {
             return Err("原工作流产物已不可用".into());
         }
-        return Ok(json!({"mediaType":kind,"resourceId":id}));
+        return Ok(super::StepProduct::Ready(
+            json!({"mediaType":kind,"resourceId":id}),
+        ));
     }
+    // 与生成任务保持相同的获取顺序。等待名额期间若已暂停，不能启动新渲染或占用名额。
+    let (worker, slot) = loop {
+        let mut listener = super::Subscription::new(state);
+        let worker = state
+            .worker
+            .local_step_permit()
+            .await
+            .map_err(|_| "处理服务已关闭")?;
+        let slot = beeftv_media::ffmpeg::transcode_permit().await;
+        if !super::local_step_paused(state, row, step).await? {
+            break (worker, slot);
+        }
+        drop((worker, slot));
+        let paused = std::collections::HashMap::from([(row.id.clone(), 0)]);
+        let _ = tokio::time::timeout(super::POLL_INTERVAL, listener.wait(&paused)).await;
+    };
     let dir = state
         .db
         .data_dir()
@@ -568,29 +641,19 @@ pub(super) async fn execute(
         tokio::select! {
             result = &mut render => break result.map_err(|_| "工作流视频处理超时")??,
             _ = tokio::time::sleep(super::POLL_INTERVAL) => {
-                if !super::is_current(state, row).await? {
-                    return Err("工作流已取消".into());
-                }
+                super::local_step_paused(state, row, step).await?;
             }
         }
     };
-    let stored = store_result(state, &id, &path, kind).await?;
-    match super::is_current(state, row).await {
-        Ok(true) => {}
-        result => {
-            let _ = state.storage.delete_object(&stored.object_key).await;
-            return Err(result.err().unwrap_or_else(|| "工作流已取消".into()));
-        }
-    }
-    let resource = persist_resource(
-        state,
-        &id,
-        stored,
-        metadata.width.into(),
-        metadata.height.into(),
-        metadata.duration_ms,
-    )
-    .await
-    .map_err(|_| "保存视频处理结果失败，请检查存储服务")?;
-    Ok(json!({ "mediaType": kind, "resourceId": resource.id }))
+    drop(slot);
+    let writer = stage_result(state, &path, kind).await?;
+    super::local_step_paused(state, row, step).await?;
+    Ok(super::StepProduct::Rendered(
+        Box::new(Staged {
+            id,
+            writer,
+            metadata,
+        }),
+        worker,
+    ))
 }

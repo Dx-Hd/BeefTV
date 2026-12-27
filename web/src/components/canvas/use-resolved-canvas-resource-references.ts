@@ -3,6 +3,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { loadCanvasDrawingPreview } from "@/lib/canvas/canvas-drawing-storage";
 import { resolveImageUrl } from "@/services/image-storage";
+import { cacheResourceImagePreviewObjectUrl } from "@/services/resource-blob-cache";
+import { getActiveUserScope } from "@/lib/user-scope";
 import { ownedResourceIdFromMediaRef, resourceStorageKey, safeResourcePreviewFallback } from "@/services/api/resources";
 import { getTeamCanvasSession, isTeamCanvasContext, type TeamCanvasSession } from "@/services/team-canvas-session";
 import { acquireCanvasVideoPreview, canvasDerivedPreviewSourceKey } from "@/services/canvas-video-preview";
@@ -27,7 +29,7 @@ let nextTeamSessionId = 0;
 
 function previewSessionKey() {
     const session = getTeamCanvasSession();
-    if (!session) return isTeamCanvasContext() ? "team:waiting" : "personal";
+    if (!session) return isTeamCanvasContext() ? "team:waiting" : "personal:" + getActiveUserScope();
     let id = teamSessionIds.get(session);
     if (!id) { id = ++nextTeamSessionId; teamSessionIds.set(session, id); }
     return `team:${id}`;
@@ -39,20 +41,20 @@ function isActivelyLeasedReference(reference: CanvasResourceReference) {
 }
 
 function withLeasedOwner(reference: CanvasResourceReference, url: string, owner: PreviewRequest) {
-    const next = { ...reference, previewUrl: safeResourcePreviewFallback(url) || undefined };
+    const next = { ...safeReference(reference), previewUrl: safeResourcePreviewFallback(url) || undefined };
     leasedReferenceOwners.set(next, owner);
     return next;
 }
 
 function safeReference(reference: CanvasResourceReference) {
-    const previewUrl = safeResourcePreviewFallback(reference.previewUrl);
-    const mediaUrl = safeResourcePreviewFallback(reference.mediaUrl);
+    const previewUrl = ownedResourceIdFromMediaRef(undefined, reference.previewUrl) ? "" : safeResourcePreviewFallback(reference.previewUrl);
+    const mediaUrl = ownedResourceIdFromMediaRef(reference.storageKey, reference.mediaUrl) ? "" : safeResourcePreviewFallback(reference.mediaUrl);
     return previewUrl === (reference.previewUrl || "") && mediaUrl === (reference.mediaUrl || "") ? reference : { ...reference, previewUrl: previewUrl || undefined, mediaUrl: mediaUrl || undefined };
 }
 
 function previewStorageKey(reference: CanvasResourceReference) {
     const key = reference.kind === "video" ? reference.previewStorageKey : reference.storageKey;
-    if (key || !isTeamCanvasContext()) return key;
+    if (key) return key;
     const id = ownedResourceIdFromMediaRef(undefined, reference.previewUrl);
     return id ? resourceStorageKey(id) : undefined;
 }
@@ -163,6 +165,8 @@ function resolveReferencePreview(reference: CanvasResourceReference, identity: s
         if (!teamContext) previewPromiseCache.set(identity, pending);
         return pending;
     }
+    const resourceId = ownedResourceIdFromMediaRef(storageKey, reference.previewUrl);
+    if (resourceId) return cacheResourceImagePreviewObjectUrl(resourceStorageKey(resourceId), 512).catch(() => "");
     const pending = resolveImageUrl(storageKey, reference.previewUrl || "", { cacheMiss: true })
         .catch(() => safeResourcePreviewFallback(reference.previewUrl))
         .then((url) => {

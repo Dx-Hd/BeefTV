@@ -15,7 +15,7 @@ import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canva
 import { useTeamWorkflowState } from "@/services/team-canvas-workflow-state";
 import { WorkflowSlotHeader, WorkflowSlotSurface } from "./workflow-slot-surface";
 
-const labels: Record<string, string> = { pending: "等待上游", queued: "已排队", running: "进行中", waiting_selection: "请选择一张图片继续", succeeded: "已完成", failed: "失败", cancelled: "已停止" };
+const labels: Record<string, string> = { pending: "等待上游", queued: "已排队", running: "进行中", paused: "已暂停", blocked: "等待上游重试", waiting_selection: "请选择一张图片继续", succeeded: "已完成", failed: "失败", cancelled: "已停止" };
 const mediaLabels = { image: "图片", video: "视频", audio: "音频", text: "文本" };
 
 function WorkflowVideo({ storageKey }: { storageKey: string }) {
@@ -83,6 +83,7 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
         const teamRun = teamMode ? teamState.run : undefined;
         const run = teamMode ? teamRun : personalRun;
         const running = teamMode ? teamRun?.status === "running" : personalRun?.status === "queued" || personalRun?.status === "running";
+        const paused = !teamMode && personalRun?.status === "paused";
         const waitingSelection = !teamMode && personalRun?.status === "running" && personalRun.steps.some(step => step.status === "waiting_selection");
         const recoverOriginal = !teamMode && personalRun?.status === "failed" && !state.inputsChanged && personalRun.steps.some(step => step.status === "failed" && state.definition.nodes.find(item => item.id === step.nodeId)?.operationId?.endsWith(".ai-upscale"));
         const pending = teamMode && (teamState.phase === "loading" || teamState.phase === "working");
@@ -103,10 +104,10 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
         const error = teamMode ? teamState.error || teamRun?.error : state.error || personalRun?.error;
         const primaryLabel = teamMode
             ? canRetryTeam ? "重试失败步骤" : canConfirm ? "确认积分" : activeTeamRun ? running ? "运行中" : "等待确认" : teamRun ? "重新运行" : "运行工作流"
-            : state.intent ? "确认上次提交" : running ? "运行中" : recoverOriginal ? "继续原任务" : run ? "重新运行" : "运行工作流";
+            : state.intent ? "确认上次提交" : paused ? "继续运行" : running ? "运行中" : recoverOriginal ? "继续原任务" : run ? "重新运行" : "运行工作流";
         const primaryDisabled = teamMode
             ? !team || readOnly || busy || pending || Boolean(checkTeamRun) || (activeTeamRun && !canConfirm) || Boolean(!activeTeamRun && teamRun?.taskId && !canRetryTeam)
-            : readOnly || busy || running || ready < total && !state.intent;
+            : readOnly || busy || running || !paused && ready < total && !state.intent;
         const invoke = (kind: WorkflowInstanceAction) => { setBusy(true); void onAction(node.id, kind).finally(() => { if (active.current) setBusy(false); }); };
         return <div className="flex h-full w-full flex-col justify-between gap-3 rounded-[inherit] bg-[var(--surface-card)] p-5 text-foreground" data-canvas-no-drag data-canvas-no-zoom onMouseDown={stop} onPointerDown={stop} onDoubleClick={stop}>
             <div className="flex flex-wrap items-center gap-3 text-2xl"><span className="font-medium">{status}</span><span className="text-xl tabular-nums text-muted-foreground">{ready}/{total}</span></div>
@@ -114,13 +115,14 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
             {error ? <p role="alert" className="max-h-14 shrink-0 overflow-auto text-lg text-destructive" data-canvas-wheel-scroll>{error}</p> : null}
             <div className="flex items-center gap-3"><div role="progressbar" aria-label="工作流执行进度" aria-valuemin={0} aria-valuemax={operations.length} aria-valuenow={completed} className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-active)]"><div className="h-full rounded-full bg-[var(--workspace-accent)]" style={{ width: `${operations.length ? completed / operations.length * 100 : 0}%` }} /></div><span className="shrink-0 text-lg tabular-nums text-muted-foreground">步骤 {completed}/{operations.length}</span></div>
             {teamRun?.legacyReadOnly ? null : <div className="flex flex-wrap items-center justify-end gap-2" data-workflow-actions>
-                {onUpdate ? <Button type="text" className="mr-auto" disabled={readOnly || busy || (teamMode ? locked : running || Boolean(state.intent))} onClick={() => void onUpdate(node.id)}>版本 {state.templateRevision || 1} · 更新实例</Button> : null}
+                {onUpdate && (teamMode || !running) ? <Button type="text" className="mr-auto" disabled={readOnly || busy || locked} onClick={() => void onUpdate(node.id)}>版本 {state.templateRevision || 1} · 更新实例</Button> : null}
                 {checkTeamRun ? <Button disabled={busy || pending} onClick={() => invoke("check")}>核对原操作</Button> : null}
-                <Button size="large" style={{ fontSize: 20 }} type="primary" icon={running ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />} disabled={primaryDisabled} loading={busy} onClick={() => invoke(teamMode && canConfirm ? "confirm" : canRetryTeam || recoverOriginal ? "retry" : "start")}>{primaryLabel}</Button>
+                <Button size="large" style={{ fontSize: 20 }} type="primary" icon={running ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />} disabled={primaryDisabled} loading={busy} onClick={() => invoke(paused ? "resume" : teamMode && canConfirm ? "confirm" : canRetryTeam || recoverOriginal ? "retry" : "start")}>{primaryLabel}</Button>
+                {running && !teamMode ? <Button disabled={busy || readOnly} title="暂停后续步骤，已开始的步骤继续执行" onClick={() => invoke("pause")}>暂停</Button> : null}
                 {teamMode ? <>
                     {teamRun?.status === "running" && teamRun.error && canManage ? <Button disabled={busy || pending} onClick={() => invoke("recover")}>取回原结果</Button> : null}
                     {(activeTeamRun || teamState.review) && canManage ? <Button icon={<Square className="size-3" />} disabled={busy || pending} onClick={() => invoke("cancel")}>停止</Button> : null}
-                </> : running ? <Button icon={<Square className="size-3" />} disabled={readOnly || busy} onClick={() => void onAction(node.id, "cancel")}>停止</Button> : personalRun?.status === "failed" && !state.inputsChanged && !recoverOriginal ? <Button icon={<RefreshCw className="size-4" />} disabled={readOnly || busy || Boolean(state.intent)} onClick={() => void onAction(node.id, "retry")}>重试失败步骤</Button> : null}
+                </> : running || paused ? <Button icon={<Square className="size-3" />} disabled={readOnly || busy} onClick={() => invoke("cancel")}>停止</Button> : personalRun?.status === "failed" && !state.inputsChanged && !recoverOriginal ? <Button icon={<RefreshCw className="size-4" />} disabled={readOnly || busy || Boolean(state.intent)} onClick={() => invoke("retry")}>重试失败步骤</Button> : null}
             </div>}
         </div>;
     }

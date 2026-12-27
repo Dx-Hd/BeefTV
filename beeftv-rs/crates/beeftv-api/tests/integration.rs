@@ -1,3 +1,5 @@
+#[path = "support/fixtures.rs"]
+mod samples;
 use axum::{
     body::Body,
     http::{header, Method, Request, StatusCode},
@@ -1887,7 +1889,7 @@ async fn frontend_canvas_video_and_text_tasks_call_real_upstream_and_encrypt_key
                     let body = r#"{"id":"vid-e2e-1","status":"completed"}"#;
                     format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
                 } else if method == "GET" && path == "/v1/videos/vid-e2e-1/content" {
-                    let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+                    let mp4 = samples::mp4();
                     let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", mp4.len());
                     [hdr.as_bytes(), mp4.as_slice()].concat()
                 } else if method == "POST" && path == "/v1/chat/completions" {

@@ -319,7 +319,7 @@ async fn singleton_auto_selects_terminal_keeps_every_image_and_invalid_edges_fai
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        send_json(&app, Method::POST, &format!("{new_run}/retry"), Some(json!({})))
+        send_json(&app, Method::POST, &format!("{new_run}/retry"), Some(json!({"expectedVersion":cancelled.1["data"]["version"]})))
             .await
             .0,
         StatusCode::OK
@@ -363,7 +363,7 @@ async fn incomplete_delivery_retries_the_original_task_without_regenerating() {
     let partial: Value = serde_json::from_str(&task.result_json).unwrap();
     assert_eq!(partial["deliverySlots"], json!([1]));
     let retry_path = format!("{path}/retry");
-    let retry = || send_json(&app, Method::POST, &retry_path, Some(json!({})));
+    let retry = || send_json(&app, Method::POST, &retry_path, Some(json!({"expectedVersion":failed["version"]})));
     let ((a, _), (b, _)) = tokio::join!(retry(), retry());
     assert_ne!(a == StatusCode::OK, b == StatusCode::OK);
     let waiting = wait(&app, &path, "waiting_selection").await;

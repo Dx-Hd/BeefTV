@@ -1,6 +1,5 @@
 import { createClientId } from "@/lib/client-id";
 import { getActiveUserScope } from "@/lib/user-scope";
-import { localForageStorageForScope } from "@/lib/localforage-storage";
 import { confinedArchivePath } from "@/lib/zip";
 import { canonicalize } from "json-canonicalize";
 import { startOperation } from "@/stores/use-operation-progress";
@@ -15,7 +14,7 @@ import {
 import { createCanvasLibraryFolder, deleteCanvasLibraryFolder, persistCanvasFolderCover } from "@/lib/canvas/canvas-folder-storage";
 import { loadCanvasDrawing, saveCanvasDrawing, type CanvasDrawingRenderDraft, type CanvasDrawingSnapshot } from "@/lib/canvas/canvas-drawing-storage";
 import { canvasWorkspaceProjectId } from "@/lib/canvas/canvas-workspace-project";
-import { parseCanvasStorageDocument } from "@/lib/canvas/canvas-storage-revision";
+import { readCanvasCache } from "@/lib/canvas/canvas-cache-partitions";
 import { normalizeLocalCanvasProject } from "@/lib/local-workspace-migration";
 import { http } from "@/services/api/request";
 import { resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
@@ -26,7 +25,7 @@ import { readLocalCanvasProjectFromBackend, syncLocalCanvasProjectToBackend } fr
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import { deleteWorkspaceAsset } from "@/services/workspace-asset-repository";
 import { usesBrowserLocalResourceStore } from "@/services/workspace-resource-storage";
-import { CANVAS_STORE_KEY, flushCanvasStorePersistence, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { flushCanvasStorePersistence, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 import type { CanvasDrawingExport, CanvasExportAsset } from "@/types/canvas-export";
 import type { TimelineProject } from "@/types/timeline";
@@ -148,8 +147,7 @@ export function createCanvasArchiveRestoreHost(overrides: Partial<CanvasArchiveR
             if (!usesCanonicalBackend) {
                 const scope = getActiveUserScope();
                 await flushCanvasStorePersistence();
-                const value = await localForageStorageForScope(scope).getItem(CANVAS_STORE_KEY);
-                const cached = parseCanvasStorageDocument(value).state.projects.find((project) => project.id === id);
+                const cached = (await readCanvasCache(scope, [id])).state.projects.find((project) => project.id === id);
                 if (!cached) throw new Error("画布未保存到工作区");
                 assertRestoredCanvasMatches(live, cached);
                 return;

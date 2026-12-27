@@ -13,12 +13,13 @@ import { normalizeCanvasNodeTimestamps } from "@/lib/canvas/canvas-node-timestam
 import { normalizeCanvasMediaNodeSemanticsList } from "@/lib/canvas/canvas-node-semantics";
 import { normalizeWorkflowContainers } from "@/lib/canvas/reusable-workflow-instance";
 import { migrateDirectorCanvas } from "@/lib/canvas/director/director-node-migration";
-import { canvasWorkspaceProjectId, listCanvasWorkspaceProjectCanvases } from "@/lib/canvas/canvas-workspace-project";
+import { canvasWorkspaceProjectId } from "@/lib/canvas/canvas-workspace-project";
+import { readCanvasGroup } from "@/services/workspace-canvas-directory";
 import { carryGenerationRecoveryRestore, hydrateAssistantImages, resetInterruptedGeneration } from "@/lib/canvas/canvas-project-generation";
 import { listAddedSkills, type Skill } from "@/services/api/skills";
 import { forceOverwriteRemoteCanvasSync, hasRemoteUserDataSyncSession, loadCanvasProjectForEditing, saveRemoteUserDataNow, subscribeCanvasRefresh } from "@/services/local-workspace-sync";
 import { createWorkspaceCanvasProject, deleteWorkspaceCanvasProjects } from "@/services/workspace-project-repository";
-import { flushCanvasStorePersistence, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { flushCanvasStorePersistence, restoreCachedCanvas, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { hasUnconfirmedCanvasEdits, holdExternalCanvasRevisionForEditor, scheduleLocalCanvasBackendSync, syncLocalCanvasProjectToBackend } from "@/services/local-workspace-repository";
 import { isCanvasSubmitControlError } from "@/services/canvas-revision-conflict";
 import { useCanvasHistoryStore } from "@/stores/canvas/use-canvas-history-store";
@@ -491,7 +492,9 @@ export function useCanvasProjectLifecycle({
         };
 
         const load = async () => {
-            const cachedProject = useCanvasStore.getState().projects.find((p) => p.id === projectId);
+            const cachedProject = useCanvasStore.getState().openProject(projectId)
+                || (!latest && !historyRestore && !getTeamCanvasSession() ? await restoreCachedCanvas(projectId) : undefined);
+            if (cancelled) return;
             if (!latest && !historyRestore && cachedProject) {
                 traceCanvasGraph("editor.load.cache", { cached: cachedProject });
                 // 本地已有该画布的持久化缓存：先以本地数据秒开渲染，彻底消除白屏与等待
@@ -751,7 +754,8 @@ export function useCanvasProjectLifecycle({
             navigate("/canvas");
             return;
         }
-        const siblingCanvases = listCanvasWorkspaceProjectCanvases(useCanvasStore.getState().projects, projectId);
+        const current = useCanvasStore.getState().openProject(projectId);
+        const siblingCanvases = current ? await readCanvasGroup(current) : [];
         const nextCanvas = siblingCanvases.find((canvas) => canvas.id !== projectId);
         let drawingIds = nodesRef.current.flatMap((node) => node.type === "drawing" && node.metadata?.drawingId ? [node.metadata.drawingId] : []);
         const drafts = await readCanvasSyncDrafts(projectId);
@@ -768,10 +772,15 @@ export function useCanvasProjectLifecycle({
 
     const renameCurrentProject = useCallback((title: string) => {
         if (!currentProject) return;
-        const id = getTeamCanvasSession() ? projectId : canvasWorkspaceProjectId(currentProject);
-        renameProject(id, title);
-        if (localMode) scheduleLocalCanvasBackendSync(id);
-    }, [currentProject, localMode, projectId, renameProject]);
+        const rename = async () => {
+            const root = getTeamCanvasSession() || canvasWorkspaceProjectId(currentProject) === projectId
+                ? currentProject : (await readCanvasGroup(currentProject))[0];
+            if (!root || (!useCanvasStore.getState().openProject(root.id) && !await loadCanvasProjectForEditing(root.id))) throw new Error("未找到项目主画布");
+            renameProject(root.id, title);
+            if (localMode) scheduleLocalCanvasBackendSync(root.id);
+        };
+        void rename().catch((error) => message.error(error instanceof Error ? error.message : "项目重命名失败"));
+    }, [currentProject, localMode, message, projectId, renameProject]);
 
     const persistLocalEdits = useCallback(async () => {
         if (readOnly || !projectLoaded || editorProjectIdRef.current !== projectId) return;

@@ -16,6 +16,8 @@ import { AppModal } from "@/components/ui/product/app-modal";
 import { TeamSectionStatus, useTeamDashboardSection } from "./team-dashboard-section";
 import { TeamMemberAdmin } from "./member-admin";
 import { TeamCanvasHost } from "./team-canvas-host";
+import { TeamVideoPreview } from "./member-video";
+import { saveAs } from "file-saver";
 import { TeamCanvasesGallery, TeamProjectsGallery } from "./team-gallery-cards";
 import "./member-page.css";
 
@@ -304,7 +306,7 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
     const action = useRef(false);
     const editable = auth.member.role !== "viewer";
 
-    useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
+    useEffect(() => () => { if (preview?.url) URL.revokeObjectURL(preview.url); }, [preview]);
 
     const refreshProjectCanvases = () => { projectSection.retry(); canvasSection.retry(); };
     const run = async (operation: () => Promise<void>, success: string, refreshSection?: () => void) => {
@@ -501,6 +503,10 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
         }, "素材已更新。", assetSection.retry);
     };
     const showMedia = (item: TeamMedia) => {
+        if (item.kind === "video" || item.mimeType?.startsWith("video/")) {
+            setPreview({ url: "", type: "video/", id: item.id });
+            return;
+        }
         void run(async () => {
             const blob = await readTeamMedia(auth.session, item.id);
             setPreview({ url: URL.createObjectURL(blob), type: blob.type, id: item.id });
@@ -617,7 +623,15 @@ function TeamDashboard({ auth, pointManager, onLeave, onExpired }: { auth: TeamS
                             </div>
                         </li>;
                     })}</ul> : fileSection.data && <p className="team-member-muted">暂无团队文件</p>}
-                    {preview ? <div className="team-member-preview">{preview.type.startsWith("image/") ? <img src={preview.url} alt="团队文件预览" /> : preview.type.startsWith("video/") ? <video src={preview.url} controls /> : preview.type.startsWith("audio/") ? <audio src={preview.url} controls /> : null}<a href={preview.url} download={preview.id}>下载文件</a></div> : null}
+                    {preview ? <div className="team-member-preview">
+                        {preview.type.startsWith("image/") ? <img src={preview.url} alt="团队文件预览" />
+                            : preview.type.startsWith("video/") ? <TeamVideoPreview open session={auth.session} storageKey={"resource:" + preview.id} onExpired={onExpired} />
+                            : preview.type.startsWith("audio/") ? <audio src={preview.url} controls /> : null}
+                        {preview.url ? <a href={preview.url} download={preview.id}>下载文件</a>
+                            : <Button size="small" disabled={busy} onClick={() => void run(async () => {
+                                saveAs(await readTeamMedia(auth.session, preview.id), preview.id);
+                            }, "已请求下载原文件。")}>下载文件</Button>}
+                    </div> : null}
                 </section>
             </div>
         </div>

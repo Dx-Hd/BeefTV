@@ -12,6 +12,20 @@ use thiserror::Error;
 pub const FFMPEG_PATH_ENV: &str = "CANVAS_FFMPEG_PATH";
 pub const FFPROBE_PATH_ENV: &str = "CANVAS_FFPROBE_PATH";
 
+/// Share the expensive decoder budget across all workspaces, thumbnails,
+/// compatibility copies, timeline renders and workflow edits.
+pub async fn transcode_permit() -> tokio::sync::SemaphorePermit<'static> {
+    static SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+        let limit = env::var("CANVAS_TRANSCODE_CONCURRENCY")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|n| (1..=4).contains(n))
+            .unwrap_or(1);
+        tokio::sync::Semaphore::new(limit)
+    });
+    SLOTS.acquire().await.expect("transcode slots never close")
+}
+
 #[derive(Debug, Error)]
 pub enum MediaToolError {
     #[error("视频处理工具不可用，请重新安装应用")]

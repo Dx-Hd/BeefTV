@@ -179,6 +179,18 @@ pub async fn publish_upload(
     hosted: bool,
 ) -> Result<ResourceRow> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = publish_upload_in(&mut tx, user, input, receipt, hosted).await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub(crate) async fn publish_upload_in(
+    db: &mut SqliteConnection,
+    user: &str,
+    input: CreateResourceInput,
+    receipt: Option<UploadCommit<'_>>,
+    hosted: bool,
+) -> Result<ResourceRow> {
     let key = receipt.as_ref().map(|r| r.key);
     if let Some(UploadCommit {
         source: UploadSource::Session(id),
@@ -186,11 +198,9 @@ pub async fn publish_upload(
         ..
     }) = &receipt
     {
-        reserve(&mut tx, user, id, key, input.size, hosted).await?;
+        reserve(db, user, id, key, input.size, hosted).await?;
     } else {
-        charge(&mut tx, user, input.size, key, hosted).await?;
+        charge(db, user, input.size, key, hosted).await?;
     }
-    let row = create_resource_in(&mut tx, user, input, "", "", receipt).await?;
-    tx.commit().await?;
-    Ok(row)
+    create_resource_in(db, user, input, "", "", receipt).await
 }

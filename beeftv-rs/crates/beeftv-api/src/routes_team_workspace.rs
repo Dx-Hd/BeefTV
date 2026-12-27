@@ -342,7 +342,9 @@ async fn team_member_logout(State(state): State<AppState>, headers: HeaderMap) -
 
 async fn team_member_me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     let (_, member) = resolve_active_team_and_member(&state, &headers).await?;
-    Ok(ok(member_view(&member)))
+    let mut account = member_view(&member);
+    account["capabilities"] = json!({"canvasDelta":true});
+    Ok(ok(account))
 }
 
 async fn list_active_team_members(

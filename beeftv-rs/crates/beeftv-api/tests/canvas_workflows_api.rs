@@ -1,3 +1,5 @@
+#[path = "canvas_workflows_api/dag.rs"]
+mod dag;
 #[path = "canvas_workflows_api/pages.rs"]
 mod pages;
 #[path = "canvas_workflows_api/recipes.rs"]
@@ -38,6 +40,14 @@ async fn setup_app() -> (Router, Database, String) {
 }
 
 fn router(db: &Database, owner: &str) -> Router {
+    router_with_limit(db, owner, 1).0
+}
+
+fn router_with_limit(
+    db: &Database,
+    owner: &str,
+    limit: usize,
+) -> (Router, AppState) {
     let text_replay = TextReplayHub::new();
     let storage = LocalResourceStore::from_data_dir(db.data_dir());
     let plugin_registry = PluginRegistry::with_builtins();
@@ -46,12 +56,12 @@ fn router(db: &Database, owner: &str) -> Router {
         text_replay.clone(),
         storage.clone(),
         plugin_registry.clone(),
-        1,
+        limit,
     );
     let ops = WorkspaceOps::new(db.clone(), owner.to_owned(), Some(worker.clone()));
     let agent = AgentRuntime::new(ops);
 
-    build_router(AppState {
+    let state = AppState {
         db: db.clone(),
         workspace_id: owner.to_owned(),
         text_replay,
@@ -61,7 +71,8 @@ fn router(db: &Database, owner: &str) -> Router {
         agent,
         security: SecurityConfig::default(),
         rate_limiter: RateLimiter::new(),
-    })
+    };
+    (build_router(state.clone()), state)
 }
 
 async fn send_json(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -308,6 +319,10 @@ async fn canvas_workflow_runs_idempotency_and_transitions() {
     let wf_id = created["data"]["id"].as_str().unwrap().to_string();
 
     // 启动运行并验证 clientOperationId 幂等
+    for invalid in [json!({}),json!({"clientOperationId":"  "})] {
+        let (st, _) = send_json(&app, Method::POST, &format!("/api/canvas-workflows/{wf_id}/runs"), Some(invalid)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
     let (st, run1) = send_json(
         &app,
         Method::POST,
@@ -390,16 +405,35 @@ async fn canvas_workflow_runs_idempotency_and_transitions() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cancelled["data"]["status"], "cancelled");
     assert!(
-        !repo::transition_workflow_run(db.pool(), &mut stale, "succeeded", "{}".into())
+        !repo::transition_workflow_run(db.pool(), &mut stale, "succeeded", json!({}))
             .await
             .unwrap()
     );
 
+    // 旧运行已有在途生成但没有可核对的任务号。停止动作不能重置这种不确定性。
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/canvas-workflow-runs/{run_id}/retry"),
+        Some(json!({"expectedVersion":cancelled["data"]["version"]})),
+    ).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    // 从未开始的步骤则没有待核对的扣费，停止后可以明确重试。
+    let pending = repo::create_workflow_run_with_op(
+        db.pool(), &ws_id, None, &wf_id, 1, "取消未提交步骤".into(), def.to_string(),
+        json!({"steps":[{"nodeId":"gen1","status":"pending"}],"outputs":[]}).to_string(),
+        "running".into(),
+    ).await.unwrap();
+    let run_id = pending.id;
+    let (st,cancelled) = send_json(
+        &app, Method::POST, &format!("/api/canvas-workflow-runs/{run_id}/cancel"), Some(json!({})),
+    ).await;
+    assert_eq!(st, StatusCode::OK);
     let (st, retried) = send_json(
         &app,
         Method::POST,
         &format!("/api/canvas-workflow-runs/{run_id}/retry"),
-        Some(json!({})),
+        Some(json!({"expectedVersion":cancelled["data"]["version"]})),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -634,7 +668,7 @@ async fn workflow_video_trim_and_merge_preserve_audio_and_edge_order() {
         &app,
         Method::POST,
         &path,
-        Some(json!({"inputs":{"a":{"resourceId":"missing"}}})),
+        Some(json!({"clientOperationId":"trim-missing","inputs":{"a":{"resourceId":"missing"}}})),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -642,7 +676,7 @@ async fn workflow_video_trim_and_merge_preserve_audio_and_edge_order() {
         &app,
         Method::POST,
         &path,
-        Some(json!({"inputs":{"a":{"resourceId":red}}})),
+        Some(json!({"clientOperationId":"trim-original","inputs":{"a":{"resourceId":red}}})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{run}");

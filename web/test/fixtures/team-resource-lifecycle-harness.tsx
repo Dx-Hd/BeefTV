@@ -31,6 +31,7 @@ import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 import { useResolvedCanvasResourceReferences } from "@/components/canvas/use-resolved-canvas-resource-references";
 import { playbackVariantUrl, resourceFileUrl, resolveResourceUrl } from "@/services/api/resources";
 import { endTeamCanvasSession, getTeamCanvasSession, isTeamCanvasContext, startTeamCanvasSession } from "@/services/team-canvas-session";
+import { setWorkspaceStorageScope } from "@/lib/user-scope";
 import { resolveImageUrl } from "@/services/image-storage";
 import { resolveMediaUrl } from "@/services/file-storage";
 import "./team-resource-hot-probe";
@@ -97,7 +98,11 @@ Object.assign(window, {
     resourceFixture: {
         context: isTeamCanvasContext,
         urls: (id: string, fallback: string) => ({ generated: resourceFileUrl(id), fallback: resolveResourceUrl(undefined, fallback), keyed: resolveResourceUrl(`resource:${id}`), playback: playbackVariantUrl(id) }),
-        start: (token = auth.session) => startTeamCanvasSession({ ...auth, session: token }, "canvas"),
+        start: (token = auth.session) => {
+            const session = startTeamCanvasSession({ ...auth, session: token }, "canvas");
+            setWorkspaceStorageScope(session.scope, { persist: false });
+            return session;
+        },
         end: () => { const session = getTeamCanvasSession(); if (session) endTeamCanvasSession(session); },
         reference: (src: string, storageKey?: string) => root.render(<ReferenceImage src={src} storageKey={storageKey} />),
         folder: (src: string) => {

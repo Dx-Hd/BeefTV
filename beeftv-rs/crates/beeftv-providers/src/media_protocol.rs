@@ -55,7 +55,11 @@ async fn sleep_or_cancel(
 
 enum PluginHttpPayload {
     Json(Value),
-    Binary { bytes: Vec<u8>, mime_type: String },
+    Binary {
+        bytes: Vec<u8>,
+        mime_type: String,
+        transfer: Option<crate::client::BinaryTransfer>,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -95,6 +99,7 @@ pub struct MediaGenerateRequest {
 
 #[derive(Debug, Clone)]
 pub struct MediaGenerationResult {
+    pub binary: Option<crate::client::BinaryTransfer>,
     /// 同步响应的 ID 可能只是日志号，并不代表存在可轮询的生成任务。
     pub direct: bool,
     pub provider_request_id: String,
@@ -290,7 +295,11 @@ where
         }
     };
     let submit_resp_json = match submit_payload {
-        PluginHttpPayload::Binary { bytes, mime_type } => {
+        PluginHttpPayload::Binary {
+            bytes,
+            mime_type,
+            transfer,
+        } => {
             let output = MediaOutput {
                 kind: req.kind.clone(),
                 url: String::new(),
@@ -301,6 +310,7 @@ where
                 duration_ms: 0,
             };
             return Ok(MediaGenerationResult {
+                binary: transfer,
                 direct: true,
                 provider_request_id: String::new(),
                 outputs: vec![output],
@@ -317,6 +327,7 @@ where
     match submit_outcome.status.as_str() {
         "succeeded" => {
             let mut outputs = submit_outcome.outputs;
+            let mut binary = None;
             if outputs.is_empty() && !submit_outcome.provider_request_id.is_empty() {
                 outputs = maybe_fetch_result_endpoint(
                     client,
@@ -325,11 +336,13 @@ where
                     &submit_outcome.provider_request_id,
                     cancel_rx,
                     delay_unit,
+                    &mut binary,
                 )
                 .await?;
             }
             return Ok(MediaGenerationResult {
-                direct: true,
+                direct: binary.is_none(),
+                binary,
                 provider_request_id: submit_outcome.provider_request_id,
                 outputs,
             });
@@ -411,7 +424,11 @@ where
         };
         let poll_resp_json = match poll_payload {
             PluginHttpPayload::Json(val) => val,
-            PluginHttpPayload::Binary { bytes, mime_type } => {
+            PluginHttpPayload::Binary {
+                bytes,
+                mime_type,
+                transfer,
+            } => {
                 let output = MediaOutput {
                     kind: req.kind.clone(),
                     url: String::new(),
@@ -422,6 +439,7 @@ where
                     duration_ms: 0,
                 };
                 return Ok(MediaGenerationResult {
+                    binary: transfer,
                     direct: false,
                     provider_request_id,
                     outputs: vec![output],
@@ -433,6 +451,7 @@ where
         match poll_outcome.status.as_str() {
             "succeeded" => {
                 let mut outputs = poll_outcome.outputs;
+                let mut binary = None;
                 if outputs.is_empty() && !provider_request_id.is_empty() {
                     outputs = maybe_fetch_result_endpoint(
                         client,
@@ -441,10 +460,12 @@ where
                         &provider_request_id,
                         cancel_rx,
                         delay_unit,
+                        &mut binary,
                     )
                     .await?;
                 }
                 return Ok(MediaGenerationResult {
+                    binary,
                     direct: false,
                     provider_request_id,
                     outputs,
@@ -523,6 +544,7 @@ async fn maybe_fetch_result_endpoint(
     provider_request_id: &str,
     cancel_rx: &mut watch::Receiver<bool>,
     delay_unit: Duration,
+    binary: &mut Option<crate::client::BinaryTransfer>,
 ) -> Result<Vec<MediaOutput>, MediaProtocolError> {
     let result_ctx = json!({
         "kind": req.kind,
@@ -561,15 +583,22 @@ async fn maybe_fetch_result_endpoint(
     }
     let payload = payload_opt.ok_or(MediaProtocolError::PollTimeout)?;
     match payload {
-        PluginHttpPayload::Binary { bytes, mime_type } => Ok(vec![MediaOutput {
-            kind: req.kind.clone(),
-            url: String::new(),
-            b64_json: BASE64_STD.encode(&bytes),
+        PluginHttpPayload::Binary {
+            bytes,
             mime_type,
-            width: 0,
-            height: 0,
-            duration_ms: 0,
-        }]),
+            transfer,
+        } => {
+            *binary = transfer;
+            Ok(vec![MediaOutput {
+                kind: req.kind.clone(),
+                url: String::new(),
+                b64_json: BASE64_STD.encode(&bytes),
+                mime_type,
+                width: 0,
+                height: 0,
+                duration_ms: 0,
+            }])
+        }
         PluginHttpPayload::Json(val) => {
             let parsed = plugin.parse_poll_response(&val)?;
             if !parsed.outputs.is_empty() {

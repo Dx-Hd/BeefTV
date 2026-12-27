@@ -40,6 +40,7 @@ export type CanvasGenerationExecution = CanvasGenerationExecutorDependencies & {
     retryContext?: { retryOf: string; attemptGroupId: string; clientOperationId: string };
     clientOperationId?: string;
     videoOutputCount?: 1 | 2 | 4;
+    batch?: import("@/services/canvas-batch-admission").BatchDispatch;
     onSubmissionPlan?: (manifest: import("@/services/api/assistant-continuation").AssistantSubmissionManifest) => Promise<void>;
     registerPendingNodeIds: (nodeIds: string[]) => void;
 };

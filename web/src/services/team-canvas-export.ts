@@ -3,7 +3,7 @@ import { canonicalize } from "json-canonicalize";
 import { sameCanvasDocument } from "@/lib/canvas/canvas-content";
 import { summarizeCanvasDrawing } from "@/lib/canvas/canvas-drawing-storage";
 import { preflightCanvasArchive } from "@/lib/canvas/canvas-export";
-import { parseCanvasStorageDocument } from "@/lib/canvas/canvas-storage-revision";
+import { readCanvasCache } from "@/lib/canvas/canvas-cache-partitions";
 import { archiveFileExtension } from "@/lib/export-integrity";
 import { sanitizeDownloadFileName } from "@/lib/canvas/canvas-media-download";
 import { isEmbeddedRuntime } from "@/lib/embedded-runtime";
@@ -20,7 +20,7 @@ import { normalizeTeamCanvasProject } from "@/services/team-canvas-document";
 import { teamCanvasLiveMatchesSaved } from "@/services/team-canvas-management";
 import { requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 import { lookupTeamResource, readTeamResource } from "@/services/team-resource";
-import { CANVAS_STORE_KEY, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import type { CanvasDrawingExport, CanvasExportAsset, CanvasExportFile } from "@/types/canvas-export";
 
 export type TeamCanvasExportAccess = {
@@ -340,9 +340,8 @@ async function assertNoDrafts(session: TeamCanvasSession, projects: CanvasProjec
     const legacy = localForageInstance(APP_STATE_STORE_NAME);
     for (const scope of scopes) {
         const storage = localForageStorageForScope(scope);
-        const rawStore = await storage.getItem(CANVAS_STORE_KEY);
+        const localProjects = (await readCanvasCache(scope, singleCanvasOnly ? projects.map((project) => project.id) : undefined)).state.projects;
         guard.check();
-        const localProjects = rawStore ? parseCanvasStorageDocument(rawStore).state.projects : [];
         if (!singleCanvasOnly) {
             for (const local of localProjects) {
                 if (!savedById.has(local.id)) throw new Error("团队工作区存在尚未确认的本地画布，请先处理后重试");

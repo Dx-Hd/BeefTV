@@ -140,6 +140,9 @@ export type StoryboardRow = {
     assetBindings: StoryboardAssetBinding[];
     imageNodeId?: string;
     videoNodeId?: string;
+    /** 成片选择独立于生成目标。排除镜头时仍保留人工选版。 */
+    excludeFromFinal?: boolean;
+    finalVideoVersion?: { nodeId: string; source: string };
     status?: CanvasNodeStatus;
     errorDetails?: string;
 };
@@ -148,6 +151,28 @@ export type StoryboardData = {
     rows: StoryboardRow[];
     visibleColumns: StoryboardColumn[];
     referenceNodeIds: string[];
+};
+
+/** 合成使用的是已经剪过、已带声或已去声的素材。这里保留编辑来源，不重复应用。 */
+export type CanvasCompositionVersion = {
+    source: string;
+    taskId: string | null;
+    durationMs: number | null;
+    trim: { startMs: number | null; endMs: number | null } | null;
+    segment: { startMs: number | null; endMs: number | null } | null;
+    crop: { x: number; y: number; width: number; height: number } | null;
+    audio: { hasAudio: boolean | null; sourceNodeId: string | null };
+};
+
+export type CanvasCompositionShot =
+    | { rowId: string; state: "missing" | "excluded" }
+    | { rowId?: string; state: "included"; nodeId: string; media: CanvasCompositionVersion };
+
+export type CanvasVideoComposition = {
+    schemaVersion: 1;
+    storyboardNodeId?: string;
+    shots: CanvasCompositionShot[];
+    output: CanvasCompositionVersion;
 };
 
 export type CanvasGenerationBatchItem = {
@@ -169,6 +194,10 @@ export type CanvasGenerationBatch = {
     mode: CanvasGenerationBatchMode;
     status: CanvasGenerationBatchStatus;
     items: CanvasGenerationBatchItem[];
+    server?: {
+        state: "preparing" | "running" | "paused" | "stopped" | "interrupted";
+        revision: number;
+    };
     concurrency?: number;
     createdAt: string;
     updatedAt: string;
@@ -373,6 +402,7 @@ export type CanvasNodeMetadata = {
     taskOutcomeSource?: "local";
     generationFailure?: import("@/lib/canvas/canvas-node-failure-state").CanvasFailureRecord;
     taskClientOperationId?: string;
+    taskBatchId?: string;
     taskOutputIndex?: number;
     generationSubmissionState?: "submitting" | "unknown" | "accepted" | "rejected";
     taskClientOperationInput?: string;
@@ -412,6 +442,7 @@ export type CanvasNodeMetadata = {
     lastFrameUrl?: string;
     lastFrameStorageKey?: string;
     videoMergeSourceNodeIds?: string[];
+    videoComposition?: CanvasVideoComposition;
     depthSourceNodeId?: string;
     arkPrivateAssetUpload?: string;
     videoCameraMoveId?: string;

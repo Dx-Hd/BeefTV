@@ -34,6 +34,9 @@ fn retry_hash(task: &TaskRow) -> String {
 }
 
 pub(crate) fn view(mut task: TaskRow) -> TaskView {
+    if task.status == "held" && task.stage == "batch_waiting" {
+        task.status = "queued".into();
+    }
     let retry_input_hash = retry_hash(&task);
     let mut input = serde_json::from_str::<Value>(&task.input_json).unwrap_or(Value::Null);
     beeftv_core::model_config::hide(&mut input);
@@ -278,6 +281,9 @@ async fn validate_retry(
         .ok_or_else(|| AppError::bad_request("原任务编号无效"))?;
     let parent = owned_task(state, id).await?;
     let (decision, _) = parent.disposition();
+    if parent.client_operation_id.as_deref().is_some_and(workflow_operation) {
+        return Err(AppError::conflict("请从原工作流重试失败步骤").into());
+    }
     if parent.task_type != req.task_type
         || parent.project_id != req.project_id
         || decision.phase != "failed"
@@ -329,11 +335,23 @@ fn task_bindings(req: &mut CreateTaskRequest) -> Result<Vec<CreateTaskBindingInp
     Ok(bindings)
 }
 
-async fn create_task(
-    State(state): State<AppState>,
+fn workflow_operation(key: &str) -> bool {
+    key.starts_with("canvas-workflow:") || key.starts_with("wf:")
+}
+
+struct PreparedTask {
+    input: CreateTaskInput,
+    fingerprint: String,
+    bindings: Vec<CreateTaskBindingInput>,
+    retry_parent: Option<TaskRow>,
+}
+
+async fn prepare_task(
+    state: &AppState,
     external: Option<axum::Extension<crate::routes_operations::BusinessWrite>>,
-    Json(mut req): Json<CreateTaskRequest>,
-) -> ApiResult<TaskView> {
+    mut req: CreateTaskRequest,
+    batch: bool,
+) -> Result<PreparedTask, ApiError> {
     req.project_id = req.project_id.trim().to_owned();
     req.task_type = req.task_type.trim().to_owned();
     req.prompt = req.prompt.trim().to_owned();
@@ -357,6 +375,9 @@ async fn create_task(
         return Err(AppError::bad_request("两个 clientOperationId 不一致").into());
     }
     let key = top.or(nested);
+    if key.as_deref().is_some_and(|key| workflow_operation(key) || (!batch && key.starts_with("batch:"))) {
+        return Err(AppError::bad_request("该操作号仅用于原工作流或画布批次").into());
+    }
     if let Some(axum::Extension(write))=external && key.as_deref()!=Some(write.0.as_str()){
         return Err(AppError::bad_request("外部任务标识必须与请求操作号一致").into());
     }
@@ -390,7 +411,7 @@ async fn create_task(
     } else {
         String::new()
     };
-    let retry_parent = validate_retry(&state, &req, &input["metadata"]).await?;
+    let retry_parent = validate_retry(state, &req, &input["metadata"]).await?;
     if retry_parent.is_some() && key.is_none() {
         return Err(AppError::bad_request("重新生成需要唯一的提交标识").into());
     }
@@ -420,10 +441,8 @@ async fn create_task(
         )
         .await?;
     }
-    let task = repo::admit_task(
-        state.db.pool(),
-        &state.workspace_id,
-        CreateTaskInput {
+    Ok(PreparedTask {
+        input: CreateTaskInput {
             project_id: req.project_id,
             client_operation_id: key,
             task_type: req.task_type,
@@ -433,9 +452,25 @@ async fn create_task(
             model: req.model,
             input_json: input.to_string(),
         },
-        &fingerprint,
+        fingerprint,
         bindings,
-        retry_parent.as_ref(),
+        retry_parent,
+    })
+}
+
+async fn create_task(
+    State(state): State<AppState>,
+    external: Option<axum::Extension<crate::routes_operations::BusinessWrite>>,
+    Json(req): Json<CreateTaskRequest>,
+) -> ApiResult<TaskView> {
+    let prepared = prepare_task(&state, external, req, false).await?;
+    let task = repo::admit_task(
+        state.db.pool(),
+        &state.workspace_id,
+        prepared.input,
+        &prepared.fingerprint,
+        prepared.bindings,
+        prepared.retry_parent.as_ref(),
     )
     .await?;
     state.worker.notify();
@@ -453,20 +488,33 @@ async fn cancel_task(State(state): State<AppState>, Path(id): Path<String>) -> A
 }
 
 pub(crate) async fn resume(state: &AppState, row: &TaskRow, recover: bool) -> Result<TaskRow, ApiError> {
+    resume_confirmed(state, row, recover, None).await
+}
+
+async fn resume_confirmed(state: &AppState, row: &TaskRow, recover: bool, expected: Option<&str>) -> Result<TaskRow, ApiError> {
+    if !recover && row.client_operation_id.as_deref().is_some_and(workflow_operation) {
+        return Err(AppError::conflict("请从原工作流重试失败步骤").into());
+    }
     if beeftv_tasks::worker::team_media::is_personal_upscale(row) {
         beeftv_tasks::worker::team_media::validate_upscale_recovery(state.db.data_dir(), row, recover)?;
     }
     let input = serde_json::from_str(&row.input_json)
         .map_err(|_| AppError::conflict("原任务输入无法读取，未重新提交"))?;
     validate_generation(&row.task_type, &row.operation, &row.provider, &input)?;
-    let task = repo::requeue_task(state.db.pool(), &state.workspace_id, row, recover).await?;
+    let task = repo::requeue_confirmed(state.db.pool(), &state.workspace_id, row, recover, expected).await?;
     state.worker.notify();
     Ok(task)
 }
 
-async fn retry_task(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<TaskView> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetryReceipt {
+    expected_updated_at: Option<String>,
+}
+
+async fn retry_task(State(state): State<AppState>, Path(id): Path<String>, Query(receipt): Query<RetryReceipt>) -> ApiResult<TaskView> {
     let row = owned_task(&state, &id).await?;
-    Ok(ok(view(resume(&state, &row, false).await?)))
+    Ok(ok(view(resume_confirmed(&state, &row, false, receipt.expected_updated_at.as_deref()).await?)))
 }
 
 async fn recover_task(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<TaskView> {
@@ -503,6 +551,7 @@ async fn query_provider(State(state): State<AppState>, Path(id): Path<String>) -
     ))
 }
 
+mod batches;
 #[path = "task_history.rs"]
 mod history;
 
@@ -527,4 +576,5 @@ pub(crate) fn routes() -> crate::ApiRoutes {
         .route("/tasks/{id}/query-provider", post(query_provider))
         .route("/tasks/{id}/logs", get(logs))
         .merge(history::routes())
+        .merge(batches::routes())
 }

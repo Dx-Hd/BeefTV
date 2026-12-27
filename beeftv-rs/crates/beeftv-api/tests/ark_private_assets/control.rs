@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../support/fixtures.rs"]
+mod samples;
 use axum::{
     Json,
     extract::{Query, State},
@@ -67,7 +69,7 @@ pub(super) fn api(mock: Arc<Mock>) -> Router {
         )
         .route(
             "/video.mp4",
-            get(|| async { ([("content-type", "video/mp4")], MP4) }),
+            get(|| async { ([("content-type", "video/mp4")], samples::mp4()) }),
         )
         .with_state(mock)
 }

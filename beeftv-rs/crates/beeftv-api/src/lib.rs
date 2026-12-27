@@ -263,12 +263,10 @@ async fn update_canvas_project(
 async fn delete_canvas_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<routes_canvas_compat::DeleteCanvasQuery>,
 ) -> ApiResult<DeletedPayload> {
-    let deleted = repo::delete_canvas_project(state.db.pool(), &state.workspace_id, &id).await?;
-    if !deleted {
-        return Err(AppError::not_found("画布工程不存在").into());
-    }
-    Ok(ok(DeletedPayload { deleted }))
+    query.delete(&state, &id).await?;
+    Ok(ok(DeletedPayload { deleted: true }))
 }
 
 fn is_loopback_origin(origin: &str) -> bool {

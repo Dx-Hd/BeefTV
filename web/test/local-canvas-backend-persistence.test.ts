@@ -1,3 +1,4 @@
+import "./helpers/localforage-bun-memory";
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -64,6 +65,31 @@ test("canvas save summary never replaces the full node document", () => {
     expect(repository).toContain("revision: saved.revision");
 });
 
-test("local canvas deletion removes the canonical backend record", () => {
-    expect(repository).toContain("await http.delete(`/canvas-projects/${encodeURIComponent(id)}`)");
+test("删除只发送一次带版本的请求，收到确认前保留原件，回收站保留完整快照", async () => {
+    const { apiClient } = await import("@/services/api/request");
+    const { deleteLocalCanvasProjects } = await import("@/services/local-workspace-repository");
+    const { useCanvasStore } = await import("@/stores/canvas/use-canvas-store");
+    const { useCanvasHistoryStore } = await import("@/stores/canvas/use-canvas-history-store");
+    await useCanvasStore.persist.rehydrate();
+    const id = useCanvasStore.getState().createProject("删除回执");
+    useCanvasStore.setState(s => ({ projects: s.projects.map(p => p.id === id ? { ...p, revision: 4 } : p) }));
+    const snapshot = useCanvasStore.getState().openProject(id)!;
+    const adapter = apiClient.defaults.adapter;
+    const calls: unknown[] = [];
+    apiClient.defaults.adapter = async config => {
+        calls.push([config.method, config.url, config.params]);
+        expect(useCanvasStore.getState().openProject(id)).toEqual(snapshot);
+        expect(useCanvasHistoryStore.getState().deletedProjects.some(p => p.id === id)).toBe(false);
+        return { status: 200, statusText: "OK", headers: {}, config, data: { code: 0, data: { id, deleted: true } } };
+    };
+    try {
+        const removed = await deleteLocalCanvasProjects([id, id]);
+        expect(calls).toEqual([["delete", "/canvas-projects/" + id, { expectedRevision: 4 }]]);
+        expect(removed).toEqual([snapshot]);
+        expect(useCanvasStore.getState().openProject(id)).toBeFalsy();
+        expect(useCanvasHistoryStore.getState().deletedProjects.find(p => p.id === id)?.project).toEqual(snapshot);
+    } finally {
+        apiClient.defaults.adapter = adapter;
+        useCanvasHistoryStore.getState().removeDeletedHistoryItem(id);
+    }
 });

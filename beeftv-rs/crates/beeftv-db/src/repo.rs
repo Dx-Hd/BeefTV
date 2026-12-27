@@ -1,7 +1,7 @@
 //! 核心表 Repository 实现（Workspace / CanvasProject / Asset / Task / TaskTextDelta）。
 
-use crate::models::{AssetRow, CanvasProjectRow, TaskRow, TaskTextDeltaRow, WorkspaceRow};
 use crate::DbError;
+use crate::models::{AssetRow, CanvasProjectRow, TaskRow, TaskTextDeltaRow, WorkspaceRow};
 use chrono::{Duration, Utc};
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -30,15 +30,13 @@ pub async fn ensure_default_workspace(pool: &SqlitePool) -> Result<WorkspaceRow,
         updated_at: now,
     };
 
-    sqlx::query(
-        "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
-    )
-    .bind(&row.id)
-    .bind(&row.name)
-    .bind(&row.created_at)
-    .bind(&row.updated_at)
-    .execute(pool)
-    .await?;
+    sqlx::query("INSERT INTO workspaces (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)")
+        .bind(&row.id)
+        .bind(&row.name)
+        .bind(&row.created_at)
+        .bind(&row.updated_at)
+        .execute(pool)
+        .await?;
 
     Ok(row)
 }
@@ -133,9 +131,14 @@ pub async fn update_canvas_project(
     .await
 }
 
-pub async fn delete_canvas_project(pool: &SqlitePool, user_id: &str, id: &str) -> Result<bool, DbError> {
+pub async fn delete_canvas_project(
+    pool: &SqlitePool,
+    user_id: &str,
+    id: &str,
+    expected_revision: Option<i64>,
+) -> Result<bool, DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let removed = delete_canvas_in(&mut tx, user_id, id).await?;
+    let removed = delete_canvas_in(&mut tx, user_id, id, expected_revision).await?;
     tx.commit().await?;
     Ok(removed)
 }
@@ -144,9 +147,10 @@ pub(crate) async fn delete_canvas_in(
     tx: &mut sqlx::SqliteConnection,
     user_id: &str,
     id: &str,
+    expected_revision: Option<i64>,
 ) -> Result<bool, DbError> {
-    let Some(project) = sqlx::query_scalar::<_, String>(
-        "SELECT coalesce(project_id,'') FROM canvas_projects WHERE id=? AND user_id=?",
+    let Some((project, actual)) = sqlx::query_as::<_, (String, i64)>(
+        "SELECT coalesce(project_id,''), revision FROM canvas_projects WHERE id=? AND user_id=?",
     )
     .bind(id)
     .bind(user_id)
@@ -155,6 +159,11 @@ pub(crate) async fn delete_canvas_in(
     else {
         return Ok(false);
     };
+    if let Some(expected) = expected_revision
+        && expected != actual
+    {
+        return Err(DbError::RevisionConflict { expected, actual });
+    }
     if !project.is_empty() {
         crate::repo_project_context::touch(tx, user_id, &project).await?;
     }
@@ -306,18 +315,26 @@ pub async fn list_tasks(
     limit: i64,
 ) -> Result<Vec<TaskRow>, DbError> {
     let limit = limit.clamp(1, 500);
-    let mut sql = format!("{TASK_SELECT} WHERE user_id = ?");
+    let project_id = project_id.filter(|p| !p.trim().is_empty());
+    // 未运行 ANALYZE 的新库可能为了排序而扫描整份归档。活跃查询只走小型部分索引。
+    let index = match (active_only, project_id) {
+        (true, Some(_)) => " INDEXED BY idx_rs_tasks_project_active",
+        (true, None) => " INDEXED BY idx_rs_tasks_active",
+        _ => "",
+    };
+    let mut sql = format!("{TASK_SELECT}{index} WHERE user_id = ?");
 
-    if project_id.is_some_and(|p| !p.trim().is_empty()) {
+    if project_id.is_some() {
         sql.push_str(" AND project_id = ?");
     }
     if active_only {
         sql.push_str(" AND status IN ('queued', 'running', 'text_replay')");
     }
-    sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+    // 列别名是 CAST，按原始列排序才能直接走复合索引。rowid 打破同一时刻的并列。
+    sql.push_str(" ORDER BY tasks.created_at DESC, tasks.rowid DESC LIMIT ?");
 
     let mut q = sqlx::query_as::<_, TaskRow>(&sql).bind(user_id);
-    if let Some(pid) = project_id.filter(|p| !p.trim().is_empty()) {
+    if let Some(pid) = project_id {
         q = q.bind(pid);
     }
     let rows = q.bind(limit).fetch_all(pool).await?;
@@ -341,6 +358,8 @@ pub async fn get_task(
 #[path = "repo_task_admission.rs"]
 mod task_admission;
 pub use task_admission::*;
+#[path = "repo_task_batches.rs"]
+pub mod task_batches;
 #[path = "repo_task_history.rs"]
 mod task_history;
 pub use task_history::*;
@@ -350,6 +369,17 @@ pub async fn cancel_task(
     user_id: &str,
     id: &str,
 ) -> Result<Option<TaskRow>, DbError> {
+    let mut conn = pool.acquire().await?;
+    cancel_task_in(&mut conn, user_id, id).await?;
+    drop(conn);
+    get_task(pool, user_id, id).await
+}
+
+pub(crate) async fn cancel_task_in(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &str,
+    id: &str,
+) -> Result<(), DbError> {
     let now = now_rfc3339();
     // 在同一条写入中检查最新的受理号，避免读取和取消之间恰好收到上游回执。
     let allowed = crate::migration::NATIVE_TASK;
@@ -371,10 +401,10 @@ pub async fn cancel_task(
     .bind(now)
     .bind(id)
     .bind(user_id)
-    .execute(pool)
+    .execute(conn)
     .await?;
 
-    get_task(pool, user_id, id).await
+    Ok(())
 }
 
 /// 进程中断后只允许查询已受理的原单或补交已保存的结果。无回执时无法证明未扣费。
@@ -408,19 +438,33 @@ pub async fn requeue_interrupted_tasks(pool: &SqlitePool) -> Result<u64, DbError
 /// 原子认领队列中最早的一条 `queued` 任务并流转为 `running`。
 pub async fn claim_next_queued_task(pool: &SqlitePool) -> Result<Option<TaskRow>, DbError> {
     let allowed = crate::migration::NATIVE_TASK;
-    let sql = format!("{TASK_SELECT} WHERE status = 'queued' AND {allowed} ORDER BY created_at ASC LIMIT 1");
-    let Some(mut task) = sqlx::query_as::<_, TaskRow>(&sql)
+    let next = |gate: &str| {
+        format!(
+            "{TASK_SELECT} WHERE {gate} AND {allowed} ORDER BY tasks.created_at, tasks.rowid LIMIT 1"
+        )
+    };
+    let normal = "status='queued'";
+    let queued = sqlx::query_as::<_, TaskRow>(&next(normal))
         .fetch_optional(pool)
-        .await?
-    else {
-        return Ok(None);
+        .await?;
+    let (mut task, gate) = match queued {
+        Some(row) => (row, normal),
+        None => {
+            let Some(row) = sqlx::query_as::<_, TaskRow>(&next(task_batches::ELIGIBLE))
+                .fetch_optional(pool)
+                .await?
+            else {
+                return Ok(None);
+            };
+            (row, task_batches::ELIGIBLE)
+        }
     };
 
     let now = now_rfc3339();
     let res = sqlx::query(&format!(
         "UPDATE tasks SET status = 'running', stage = 'running', attempts = attempts + 1, \
          started_at = COALESCE(started_at, ?), updated_at = ? \
-         WHERE id = ? AND status = 'queued' AND {allowed}",
+         WHERE id = ? AND {gate} AND {allowed}",
     ))
     .bind(&now)
     .bind(&now)
@@ -485,15 +529,29 @@ pub async fn checkpoint_task_delivery(
     result_json: &str,
     error_code: &str,
 ) -> Result<bool, DbError> {
+    let mut conn = pool.acquire().await?;
+    checkpoint_delivery_in(&mut conn, id, None, result_json, error_code).await
+}
+
+pub(crate) async fn checkpoint_delivery_in(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    attempt: Option<(&str, i64)>,
+    result_json: &str,
+    error_code: &str,
+) -> Result<bool, DbError> {
     let res = sqlx::query(
-        "UPDATE tasks SET result_json = ?, stage = 'finalizing', progress = 95, \
-         error_code = ?, updated_at = ? WHERE id = ? AND status = 'running'",
+        "UPDATE tasks SET result_json = ?1, stage = 'finalizing', progress = 95, \
+         error_code = ?2, updated_at = ?3 WHERE id = ?4 AND status = 'running' \
+         AND (?5 IS NULL OR (user_id = ?5 AND attempts = ?6))",
     )
     .bind(result_json)
     .bind(error_code)
     .bind(now_rfc3339())
     .bind(id)
-    .execute(pool)
+    .bind(attempt.map(|a| a.0))
+    .bind(attempt.map(|a| a.1))
+    .execute(conn)
     .await?;
     Ok(res.rows_affected() == 1)
 }
@@ -682,6 +740,7 @@ pub async fn list_task_text_deltas_after(
 pub use crate::repo_agent::*;
 pub use crate::repo_bindings::*;
 pub use crate::repo_compat::*;
+pub use crate::repo_member_sessions::*;
 pub use crate::repo_phase3::*;
 pub use crate::repo_projects::*;
 pub use crate::repo_providers::*;
@@ -689,4 +748,3 @@ pub use crate::repo_refs::*;
 pub use crate::repo_resources::*;
 pub use crate::repo_settings::*;
 pub use crate::repo_team::*;
-pub use crate::repo_member_sessions::*;

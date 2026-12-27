@@ -146,7 +146,7 @@ export const ConnectionPath = React.memo(function ConnectionPath({
             /> : null}
             {/* 流光：一小段高亮沿路径跑。周期与虚线流动刻意不同（2.1s vs 1.25s），
                 两者错拍才像有光在走；同频会锁成一条整体平移的虚线。 */}
-            {showVisual && !denseReadonlyWire ? <path
+            {showVisual && !spotlight && !denseReadonlyWire ? <path
                 className="canvas-connection-comet"
                 d={pathD}
                 stroke={showEmphasis ? `url(#${gradientId}-comet)` : theme.accent.primary}

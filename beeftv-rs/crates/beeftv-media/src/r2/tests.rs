@@ -231,10 +231,34 @@ async fn mock_s3_upload_connectivity_and_delete() {
     )
     .await
     .unwrap();
-    let key = format!("/test-bucket/beeftv/references/{}", sha256_hex(&payload));
+    let key = Url::parse(&reference).unwrap().path().to_owned();
+    let suffix = key.strip_prefix("/test-bucket/beeftv/references/").unwrap();
+    let (scope, digest) = suffix.split_once('/').unwrap();
+    assert_eq!(scope.len(), 64);
+    assert_eq!(digest, sha256_hex(&payload));
     assert_eq!(store.lock().unwrap().get(&key), Some(&payload));
     assert!(reference.contains("X-Amz-Expires=3600"));
     assert!(reference.contains(&key));
+    // External deletion does not trigger a network request on a hot hit.
+    // Age the receipt to the TTL boundary and verify the object is restored.
+    let url = object_endpoint_url(&cfg, key.strip_prefix("/test-bucket/").unwrap()).unwrap();
+    let repeat = || {
+        upload_reference(
+            &client,
+            &cfg,
+            &storage,
+            &stored.object_key,
+            &stored.mime_type,
+            stored.size,
+            "video",
+        )
+    };
+    store.lock().unwrap().remove(&key).unwrap();
+    repeat().await.unwrap();
+    assert!(!store.lock().unwrap().contains_key(&key));
+    reuse::expire(&url);
+    repeat().await.unwrap();
+    assert_eq!(store.lock().unwrap().get(&key), Some(&payload));
     assert_eq!(
         storage.read_bytes(&stored.object_key).await.unwrap(),
         payload

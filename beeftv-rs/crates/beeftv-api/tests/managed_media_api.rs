@@ -303,6 +303,10 @@ async fn official_media() {
     let Ok(mode) = std::env::var(FLAG) else {
         return gateway::run().await;
     };
+    if mode == "content-headers" {
+        let f = Fixture::open("start").await;
+        return gateway::cancel_legacy_video(&f).await;
+    }
     let f = Fixture::open(&mode).await;
     match mode.as_str() {
         "start" => start(&f).await,

@@ -2,11 +2,13 @@ import { Button, Input, Select } from "antd";
 import { Clapperboard, FileText, Folder, Image as ImageIcon, Layers3, Music2, Search, Video, Workflow } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
-import { resourceIdFromStorageKey } from "@/services/api/resources";
-import { readTeamMedia, type TeamCanvas, type TeamProject } from "@/services/api/team-member";
+import { ownedResourceIdFromMediaRef } from "@/services/api/resources";
+import type { TeamCanvas, TeamProject } from "@/services/api/team-member";
+import { mediaRevision, readTeamLibraryThumbnail } from "@/services/resource-thumbnail";
+import { useCanvasCoverVisible } from "@/components/canvas/use-canvas-cover-visible";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
-type CoverSource = { key: string; resourceId?: string; directUrl?: string };
+type CoverSource = { key: string; resourceId?: string; directUrl?: string; version?: string };
 
 function isDirectImageUrl(value?: string) {
     return Boolean(value && /^(https?:|blob:|data:image\/|\/(?:api\/)?resources\/)/.test(value));
@@ -16,15 +18,19 @@ function findTeamCoverSource(nodes?: CanvasNodeData[]): CoverSource | undefined 
     if (!nodes?.length) return undefined;
     for (const node of [...nodes].reverse()) {
         if (node.type === CanvasNodeType.Image) {
-            const resourceId = resourceIdFromStorageKey(node.metadata?.storageKey);
-            if (resourceId) return { key: `res:${resourceId}`, resourceId };
+            const resourceId = ownedResourceIdFromMediaRef(node.metadata?.storageKey, node.metadata?.content)
+                || ownedResourceIdFromMediaRef(undefined, node.metadata?.previewContent);
+            const version = mediaRevision(node.metadata?.content);
+            if (resourceId) return { key: `res:${resourceId}:${version || ""}`, resourceId, version };
             const url = [node.metadata?.previewContent, node.metadata?.content].find((item) => isDirectImageUrl(item));
             if (url) return { key: `url:${url}`, directUrl: url };
         }
         if (node.type === CanvasNodeType.Video) {
             const preview = node.metadata?.videoPreview;
-            const resourceId = resourceIdFromStorageKey(preview?.storageKey);
-            if (resourceId) return { key: `res:${resourceId}`, resourceId };
+            const resourceId = ownedResourceIdFromMediaRef(node.metadata?.storageKey, node.metadata?.content)
+                || ownedResourceIdFromMediaRef(preview?.storageKey, preview?.content);
+            const version = mediaRevision(node.metadata?.content);
+            if (resourceId) return { key: `res:${resourceId}:${version || ""}`, resourceId, version };
             if (preview?.content && preview.content !== node.metadata?.content && isDirectImageUrl(preview.content)) {
                 return { key: `url:${preview.content}`, directUrl: preview.content };
             }
@@ -77,19 +83,21 @@ export function TeamCanvasCoverPreview({
     emptyKind: "project" | "canvas";
 }) {
     const source = useMemo(() => findTeamCoverSource(nodes), [nodes]);
-    const [resolved, setResolved] = useState<{ key: string; url: string }>({ key: "", url: "" });
+    const cover = useCanvasCoverVisible();
+    const [resolved, setResolved] = useState<{ session: string; key: string; url: string }>();
     const [failedKey, setFailedKey] = useState("");
 
     useEffect(() => {
-        if (!source?.resourceId) return;
+        if (!cover.visible || !source?.resourceId) return;
+        setFailedKey("");
         let active = true;
         let objectUrl = "";
         const controller = new AbortController();
-        void readTeamMedia(session, source.resourceId, controller.signal)
+        void readTeamLibraryThumbnail(session, source.resourceId, source.version, controller.signal)
             .then((blob) => {
                 if (!active) return;
                 objectUrl = URL.createObjectURL(blob);
-                setResolved({ key: source.key, url: objectUrl });
+                setResolved({ session, key: source.key, url: objectUrl });
             })
             .catch(() => {
                 if (active) setFailedKey(source.key);
@@ -99,11 +107,12 @@ export function TeamCanvasCoverPreview({
             controller.abort();
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [session, source]);
+    }, [session, cover.visible, source]);
 
+    if (!cover.visible) return <div className="size-full" aria-hidden="true" ref={cover.ref} />;
     const activeUrl =
         source && failedKey !== source.key
-            ? source.directUrl || (resolved.key === source.key ? resolved.url : "")
+            ? source.directUrl || (resolved?.session === session && resolved.key === source.key ? resolved.url : "")
             : "";
 
     if (activeUrl) {
@@ -421,6 +430,7 @@ export function TeamCanvasesGallery({
                 <ul className="team-member-card-grid" aria-label="团队画布列表">
                     {filtered.map((item) => {
                         const title = item.title || "未命名画布";
+                        const nodeCount = item.nodeCount ?? item.nodes?.length ?? 0;
                         const projectLabel = item.projectId ? projects.find((project) => project.id === item.projectId)?.name || "所属项目待读取" : "未归入项目";
                         return (
                             <li key={item.id} className="team-member-gallery-card">
@@ -437,12 +447,12 @@ export function TeamCanvasesGallery({
                                         emptyKind="canvas"
                                     />
                                     <span className="team-member-gallery-badge">v{item.revision ?? "—"}</span>
-                                    <span className="team-member-gallery-badge is-bottom-right">{item.nodes?.length ?? 0} 个节点</span>
+                                    <span className="team-member-gallery-badge is-bottom-right">{nodeCount} 个节点</span>
                                 </button>
                                 <div className="team-member-gallery-body">
                                     <strong className="team-member-gallery-title">{title}</strong>
                                     <span className="team-member-muted">
-                                        版本 {item.revision ?? "—"} · {item.nodes?.length ?? 0} 个节点
+                                        版本 {item.revision ?? "—"} · {nodeCount} 个节点
                                     </span>
                                     {editable ? (
                                         <Select

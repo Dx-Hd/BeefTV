@@ -223,6 +223,7 @@ pub(super) async fn poll_legacy(
             {
                 // 只允许从冻结的任务号读取内容，忽略回执给出的 URL。
                 return Ok(TaskOutcome::Media(MediaGenerationResult {
+                    binary: None,
                     provider_request_id: id.to_owned(),
                     direct: false,
                     outputs: vec![MediaOutput {
@@ -283,11 +284,7 @@ pub(super) async fn observe_legacy(
     }
 }
 
-pub(crate) async fn download_legacy(
-    db: &Database,
-    task: &TaskRow,
-) -> Option<(Vec<u8>, Option<String>)> {
-    use crate::delivery::MAX_REMOTE_MEDIA_BYTES;
+pub(crate) async fn legacy_source(db: &Database, task: &TaskRow) -> Option<(String, HeaderMap)> {
     let saved = repo::get_task(db.pool(), &task.user_id, &task.id)
         .await
         .ok()??;
@@ -309,30 +306,5 @@ pub(crate) async fn download_legacy(
         "authorization",
         HeaderValue::from_str(&format!("Bearer {}", provider.api_key)).ok()?,
     );
-    // 仅此 GET 遵循对象存储重定向。SafeHttpClient 在跨源前剥离鉴权头。
-    let mut response = SafeHttpClient::from_env()
-        .ok()?
-        .send_json(Method::GET, &url, headers, None)
-        .await
-        .ok()?;
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|n| n > MAX_REMOTE_MEDIA_BYTES as u64)
-    {
-        return None;
-    }
-    let mime = response
-        .headers()
-        .get("content-type")
-        .and_then(|m| m.to_str().ok())
-        .map(str::to_owned);
-    let mut bytes = vec![];
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_MEDIA_BYTES {
-            return None;
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Some((bytes, mime))
+    Some((url, headers))
 }

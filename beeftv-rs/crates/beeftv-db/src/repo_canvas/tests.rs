@@ -302,6 +302,10 @@ async fn references_are_owned_atomic_and_removed_with_expired_history() {
             .unwrap()
             .is_none()
     );
-    assert!(repo::delete_canvas_project(pool, user, &row.id).await.unwrap());
+    assert!(
+        repo::delete_canvas_project(pool, user, &row.id, None)
+            .await
+            .unwrap()
+    );
     assert_eq!(references().await.unwrap(), 0);
 }

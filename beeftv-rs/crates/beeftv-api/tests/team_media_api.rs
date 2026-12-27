@@ -38,6 +38,49 @@ async fn upload(app: &Router, token: &str, key: &str, bytes: &str) -> (StatusCod
 }
 
 #[tokio::test]
+async fn team_card_keeps_exact_count_and_late_cover_without_private_metadata() {
+    let (app, token) = team_app().await;
+    let (status, media) = upload(&app, &token, "large-card", "frame").await;
+    assert_eq!(status, StatusCode::OK);
+    let key = format!("resource:{}", media["data"]["id"].as_str().unwrap());
+    let mut nodes = (0..999)
+        .map(|i| json!({"id": format!("n{i}"), "type": "text", "metadata":{"content":"private-dialogue"}}))
+        .collect::<Vec<_>>();
+    nodes.push(json!({"id":"cover","type":"image","metadata":{
+        "storageKey":key,"prompt":"private-prompt","content":"https://example.invalid/private-frame"
+    }}));
+    let (status, body) = request(
+        &app,
+        Method::POST,
+        "/api/team/canvases",
+        &token,
+        Some(json!({"document":{"id":"large-team-card","title":"百镜","revision":0,"nodes":nodes,"connections":[]}})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = request(&app, Method::GET, "/api/team/canvases", &token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let card = &body["data"][0];
+    assert_eq!(card["nodeCount"], 1000);
+    let nodes = card["nodes"].as_array().unwrap();
+    assert!(nodes.len() <= 16);
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["id"] == "cover" && n["metadata"]["storageKey"] == key)
+    );
+    assert!(!card.to_string().contains("private-"));
+    let (_, full) = request(
+        &app,
+        Method::GET,
+        "/api/team/canvases/large-team-card",
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(full["data"]["nodes"].as_array().unwrap().len(), 1000);
+}
+
+#[tokio::test]
 async fn storyboard_reopens_with_media_in_the_selected_team_and_viewers_cannot_write() {
     let (app, account) = support::account_app().await;
     let first = support::create_team(&app, &account, "第一组").await;

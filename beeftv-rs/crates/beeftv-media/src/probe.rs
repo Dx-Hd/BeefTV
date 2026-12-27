@@ -62,6 +62,14 @@ pub async fn probe_video(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaT
     probe_file(path.as_ref(), Some(VIDEO_CONTAINERS)).await
 }
 
+pub async fn probe_audio(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaToolError> {
+    probe_file(
+        path.as_ref(),
+        Some("wav,mp3,flac,ogg,aac,aiff,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,asf,amr"),
+    )
+    .await
+}
+
 pub async fn probe_local(path: impl AsRef<Path>) -> Result<MediaMetadata, MediaToolError> {
     probe_file(path.as_ref(), None).await
 }

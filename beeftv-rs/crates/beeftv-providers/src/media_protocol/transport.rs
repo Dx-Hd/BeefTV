@@ -320,6 +320,19 @@ async fn exchange(
     plugin: &ProtocolPlugin,
     stage: Stage,
 ) -> Result<PluginHttpPayload, Error> {
+    let stream = if client.stream_results
+        && stage == Stage::Result
+        && request.method == Method::GET
+        && matches!(request.payload, Payload::Json(None))
+    {
+        Some((
+            request.endpoint.clone(),
+            request.headers.clone(),
+            crate::client::download_permit().await,
+        ))
+    } else {
+        None
+    };
     let response = request.send(client, stage).await?;
     let status = response.status();
     if !status.is_success() {
@@ -356,13 +369,28 @@ async fn exchange(
         .to_ascii_lowercase();
     let binary =
         stage == Stage::Result || (stage == Stage::Create && plugin.expects_binary_payload());
-    let bytes = read(response, MAX_BINARY_MEDIA_BYTES).await?;
     if binary && mime != "application/json" && !mime.ends_with("+json") {
+        if let Some((source, headers, slot)) = stream {
+            let transfer = crate::client::Transfer {
+                client: client.clone(),
+                source,
+                headers,
+                response,
+                slot,
+            };
+            return Ok(PluginHttpPayload::Binary {
+                bytes: Vec::new(),
+                mime_type: mime,
+                transfer: Some(crate::client::BinaryTransfer::new(transfer)),
+            });
+        }
         return Ok(PluginHttpPayload::Binary {
-            bytes,
+            bytes: read(response, MAX_BINARY_MEDIA_BYTES).await?,
             mime_type: mime,
+            transfer: None,
         });
     }
+    let bytes = read(response, MAX_BINARY_MEDIA_BYTES).await?;
     let doc: Value = serde_json::from_slice(&bytes)
         .map_err(|_| ProviderClientError::Parse("上游响应无法按 JSON 读取".into()))?;
     evidence::metadata(&doc);

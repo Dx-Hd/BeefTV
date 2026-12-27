@@ -4,6 +4,7 @@ import { InfiniteCanvas } from "@/components/canvas/infinite-canvas";
 import { parseCanvasWheelBehavior } from "@/lib/canvas/canvas-wheel";
 import { scopedLocalStorage } from "@/lib/user-scope";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type Position, type ViewportTransform } from "@/types/canvas";
+import { mediaRevision } from "@/services/resource-thumbnail";
 import { TeamAudioPreview, TeamImagePreview, TeamVideoPreview } from "./member-video";
 
 type Props = {
@@ -112,7 +113,7 @@ export function TeamCanvasBoard({ session, onExpired, nodes, connections, editab
                         event.currentTarget.setPointerCapture(event.pointerId); setLinkFrom(node.id);
                         linkDrag.current = { from: node.id, x: event.clientX, y: event.clientY, moved: false };
                     }} onPointerMove={event => { const current = linkDrag.current; if (current && (Math.abs(event.clientX - current.x) > 3 || Math.abs(event.clientY - current.y) > 3)) { current.moved = true; setLinkPoint(point(event)); } }} onPointerUp={finishLink} onPointerCancel={finishLink} onClick={() => { if (suppressPortClick.current) { suppressPortClick.current = false; return; } setLinkFrom(node.id); }}>◦</button></> : null}
-                    {previewable(node) ? <div className="team-canvas-board-media" data-canvas-no-zoom onPointerDown={event => event.stopPropagation()}>{node.type === CanvasNodeType.Video ? <TeamVideoPreview session={session} storageKey={node.metadata?.storageKey} onExpired={onExpired} /> : node.type === CanvasNodeType.Audio ? <TeamAudioPreview session={session} storageKey={node.metadata?.storageKey} onExpired={onExpired} /> : <TeamImagePreview session={session} storageKey={node.metadata?.storageKey} onExpired={onExpired} />}</div> : null}
+                    {previewable(node) ? <div className="team-canvas-board-media" data-canvas-no-zoom onPointerDown={event => event.stopPropagation()}>{node.type === CanvasNodeType.Video ? <TeamVideoPreview version={mediaRevision(node.metadata?.content)} session={session} storageKey={node.metadata?.storageKey} onExpired={onExpired} /> : node.type === CanvasNodeType.Audio ? <TeamAudioPreview session={session} storageKey={node.metadata?.storageKey} onExpired={onExpired} /> : <TeamImagePreview thumbnail version={mediaRevision(node.metadata?.content)} session={session} storageKey={node.metadata?.storageKey} onExpired={onExpired} />}</div> : null}
                 </article>;
             })}
             {box ? <div className="team-canvas-selection" style={{ left: box.x, top: box.y, width: box.width, height: box.height }} /> : null}

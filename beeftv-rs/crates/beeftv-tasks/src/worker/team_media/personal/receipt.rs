@@ -231,6 +231,7 @@ pub(super) fn deliver(c: &Client<'_>, reference: &str, kind: &str, v: &Value) ->
     }
     Ok(TaskOutcome::Managed(
         MediaGenerationResult {
+            binary: None,
             direct: false,
             provider_request_id: reference.into(),
             outputs,

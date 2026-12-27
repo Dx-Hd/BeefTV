@@ -52,6 +52,7 @@ export async function executeImageGeneration({
     taskContext,
     retryContext,
     clientOperationId,
+    batch,
     onSubmissionPlan,
     showError,
     registerPendingNodeIds,
@@ -246,6 +247,7 @@ export async function executeImageGeneration({
                                 metadata: { sourceNodeId: nodeId, ...taskContext, outputNodeIds: batchTargets, resolvedCharacterVersions: generationContext.resolvedCharacterVersions, promptTemplateOperation: sourceNode?.metadata?.promptTemplateOperation, promptTemplateVariables: sourceNode?.metadata?.promptTemplateVariables, ...styleMetadata, ...skillMetadata },
                             },
                             {
+                                batch,
                                 bindTask: (task) => [...(batchIndex === 0 ? [rootId] : []), ...batchTargets].forEach((id) => bindGenerationTask(id, task)),
                                 consumeTask: async (task) => { completed = task; },
                                 isCurrent,
@@ -288,6 +290,7 @@ export async function executeImageGeneration({
                             },
                         },
                         {
+                            batch,
                             onSubmission: (metadata) => projectCanvasGenerationSubmission(nodesRef, setNodes, [targetId], metadata),
                             bindTask: (task) => bindGenerationTask(targetId, task),
                             consumeTask: (task) => applyGenerationTaskResult(targetId, task),

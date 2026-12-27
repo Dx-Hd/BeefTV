@@ -17,6 +17,9 @@ pub use runtime::{TaskWorkerHandle, spawn_hosted_task_worker, spawn_task_worker}
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
+#[path = "../../beeftv-api/tests/support/fixtures.rs"]
+mod samples;
+#[cfg(test)]
 mod tests;
 
 use crate::text_replay::TextReplayHub;
@@ -116,9 +119,20 @@ async fn execute_task(
     task: TaskRow,
     mut cancel_rx: watch::Receiver<bool>,
     ark: Option<ark::Host>,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let input: Value = serde_json::from_str(&task.input_json).unwrap_or(Value::Null);
     let kind = normalize_task_mode(&task.task_type, &input);
+    let delivery = recovery::Context {
+        db: &db,
+        storage: &storage,
+        client: &http_client,
+        plugins: &plugin_registry,
+        task: &task,
+        kind: &kind,
+        slot: Some(permit),
+        cancel: cancel_rx.clone(),
+    };
     let production = !task.task_type.starts_with("team_")
         && [
             input.get("workflowStepId"),
@@ -128,14 +142,14 @@ async fn execute_task(
         .flatten()
         .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()));
     let result = if task.task_type == "timeline_render" {
-        timeline::run(&db, &task, &input, &storage, &mut cancel_rx).await
+        timeline::run(&db, &task, &input, &storage, &mut cancel_rx, delivery.slot).await
     } else if matches!(
         task.task_type.as_str(),
         "team_transcription" | "team_local_transcription" | "timeline_transcription"
     ) {
         transcribe(&db, &task, &input, &storage, &mut cancel_rx).await
     } else if recovery::can_resume_locally(&task) {
-        recovery::resume(&db, &storage, &http_client, &plugin_registry, &task, &kind).await
+        recovery::resume(delivery).await
     } else {
         match dispatch(
             &db,
@@ -151,18 +165,7 @@ async fn execute_task(
         )
         .await
         {
-            Ok(output) => {
-                recovery::finish(
-                    &db,
-                    &storage,
-                    &http_client,
-                    &plugin_registry,
-                    &task,
-                    &kind,
-                    output,
-                )
-                .await
-            }
+            Ok(output) => recovery::finish(delivery, output).await,
             Err(error) => Err(error),
         }
     };
@@ -300,6 +303,7 @@ async fn dispatch(
     let mut client = provider.client(http_client)?;
     let mut pinned = None;
     let mut plan = None;
+    let mut reference_leases = Vec::new();
     if !accepted && references::has_references(&input) {
         references::normalize(&mut input)
             .map_err(|e| TaskRunError::failed("REQUEST_NOT_SENT", e.public_message()))?;
@@ -321,12 +325,12 @@ async fn dispatch(
         let checked = references::Plan::inspect(db, &task.user_id, rules, kind, &provider, &input)
             .await
             .map_err(|e| TaskRunError::failed("REQUEST_NOT_SENT", e.public_message()))?;
-        tokio::select! {
+        reference_leases = tokio::select! {
             biased;
             _=cancel_rx.changed()=>return Err(TaskRunError::Cancelled),
             result=checked.prepare(&mut input,storage,http_client)=>result
                 .map_err(|e|TaskRunError::failed("REQUEST_NOT_SENT",e.public_message()))?,
-        }
+        };
         plan = Some(checked);
     }
     if !accepted && kind == "video" {
@@ -390,7 +394,7 @@ async fn dispatch(
             ));
         }
     }
-    if media {
+    let result = if media {
         run_provider_media_task(
             db,
             plugin_registry,
@@ -414,7 +418,15 @@ async fn dispatch(
         )
         .await
         .map(TaskOutcome::Text)
+    };
+    // Providers may report an unreadable reference without a distinct error
+    // code. Recheck its copy on the next request, never resubmit this one.
+    if result.is_err() {
+        for lease in reference_leases {
+            lease.invalidate();
+        }
     }
+    result
 }
 
 async fn media_request(
@@ -481,7 +493,7 @@ async fn run_provider_media_task(
     let task_id_prog = task.id.clone();
 
     let gen_result = execute_media_generation(
-        http_client,
+        &http_client.streaming_media(),
         &pinned,
         &req,
         move |provider_req_id| {

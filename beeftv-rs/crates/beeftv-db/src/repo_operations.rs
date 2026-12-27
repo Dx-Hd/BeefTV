@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 pub mod clients;
 mod history;
+mod canvas_delta;
+pub use canvas_delta::{CanvasMember, patch_canvas};
 pub use history::{undo, writes};
 mod orders;
 pub use orders::*;
@@ -298,22 +300,11 @@ where
         return Ok((op.response(result, false), None));
     }
     let title = next["title"].as_str().unwrap_or(&row.title).to_owned();
-    let saved = if current.is_some() {
-        repo_canvas::save_in(
-            &mut tx,
-            &op.user,
-            canvas,
-            Some(title),
-            Some(next.to_string()),
-            Some(row.revision),
-            if op.op == "canvas.task.bind" {
-                "task.bind"
-            } else {
-                "commit"
-            },
-        )
-        .await?
-        .ok_or_else(|| DbError::NotFound("画布不存在".into()))?
+    let existed = current.is_some();
+    let saved = if let Some(existing) = current {
+        let prepared = repo_canvas::prepare_document(next, &existing)?;
+        let reason = if op.op == "canvas.task.bind" { "task.bind" } else { "commit" };
+        repo_canvas::save_prepared(&mut tx, existing, Some(title), prepared, reason).await?
     } else {
         let mut new = create.ok_or_else(|| DbError::NotFound("画布不存在".into()))?;
         new.payload_json = next.to_string();
@@ -324,7 +315,7 @@ where
     result["revision"] = json!(saved.revision);
     result["updatedAt"] = json!(saved.updated_at);
     if matches!(op.actor.as_str(), "assistant" | "external") {
-        history::track(&mut tx, op, &saved, current.as_ref().map(|_| before)).await?;
+        history::track(&mut tx, op, &saved, existed.then_some(before)).await?;
     }
     record(&mut tx, op, Some(&result)).await?;
     tx.commit().await?;

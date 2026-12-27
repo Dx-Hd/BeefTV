@@ -57,6 +57,7 @@ async function executeSingleVideoGeneration({
     taskContext,
     retryContext,
     clientOperationId,
+    batch,
     onSubmissionPlan,
 }: CanvasGenerationExecution) {
     const spec = videoStageSizeFromRatio(generationConfig.size) || NODE_DEFAULT_SIZE[CanvasNodeType.Video];
@@ -175,6 +176,7 @@ async function executeSingleVideoGeneration({
                 },
             },
             {
+                batch,
                 onSubmission: (metadata) => projectCanvasGenerationSubmission(nodesRef, setNodes, [videoId], metadata),
                 bindTask: (task) => bindGenerationTask(videoId, task),
                 consumeTask: (task) => applyGenerationTaskResult(videoId, task),

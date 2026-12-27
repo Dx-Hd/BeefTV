@@ -245,6 +245,57 @@ async fn hosted_rate_schemas_match_reads_and_writes_via_both_routes() {
 }
 
 #[tokio::test]
+async fn canvas_batch_delta_and_thumbnail_contracts_follow_mounted_routes() {
+    let app = workspace(true).await;
+    let doc = document(&app).await;
+    let paths = &doc["paths"];
+    let schema = |path: &str, method: &str| {
+        paths[path][method]["requestBody"]["content"]["application/json"]["schema"].clone()
+    };
+    for path in ["/canvas-projects/{id}", "/team/canvases/{id}"] {
+        let input = schema(path, "patch");
+        assert_eq!(
+            input["required"],
+            json!(["opId", "expectedRevision", "delta"])
+        );
+        assert_eq!(
+            input["properties"]["delta"]["properties"]["connections"]["properties"]["order"]["items"]
+                ["type"],
+            "string"
+        );
+    }
+    assert_eq!(
+        schema("/team/generation/batch/status", "post")["properties"]["taskIds"]["maxItems"],
+        500
+    );
+    assert_eq!(
+        schema("/task-batches/{id}", "post")["properties"]["items"]["maxItems"],
+        256
+    );
+    assert_eq!(
+        schema("/canvas-workflow-runs/{id}/retry", "post")["required"],
+        json!(["expectedVersion"])
+    );
+    for path in [
+        "/resources/{id}/thumbnail",
+        "/team/resources/{id}/thumbnail",
+    ] {
+        assert_eq!(
+            paths[path]["get"]["responses"]["200"]["content"]["image/jpeg"]["schema"]["format"],
+            "binary"
+        );
+    }
+    assert_eq!(
+        paths["/team/resources/{id}/file"]["get"]["security"],
+        json!([{"bearer":[]},{"mediaCookie":[]}])
+    );
+    assert_eq!(
+        paths["/team/resources/{id}/thumbnail"]["get"]["security"],
+        json!([{"bearer":[]}])
+    );
+}
+
+#[tokio::test]
 async fn local_workspace_lists_only_unprefixed_rates_and_accepts_documented_bodies() {
     let app = workspace(false).await;
     let doc = document(&app).await;

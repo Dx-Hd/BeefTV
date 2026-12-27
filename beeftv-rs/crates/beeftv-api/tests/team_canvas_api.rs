@@ -29,6 +29,58 @@ async fn get(app: &Router, token: &str, path: &str) -> Value {
 }
 
 #[tokio::test]
+async fn team_deltas_bind_receipts_to_the_member_preserve_unedited_content_and_reject_missing_resources()
+ {
+    let (app, account) = support::account_app().await;
+    let first = support::create_team(&app, &account, "editors").await;
+    let second = support::create_team(&app, &account, "elsewhere").await;
+    create(&app, &first).await;
+    let change = json!({"opId":"team-patch-1","expectedRevision":1,"delta":{
+        "nodes":{"upsert":[{"id":"n2","type":"text","metadata":{"content":"第二镜"}}]},
+        "connections":{"upsert":[{"id":"link","fromNodeId":"n1","toNodeId":"n2"}]},
+        "set":{"title":"两个镜头"}
+    }});
+    let apply = |doc: Value| request(&app, Method::PATCH, CANVAS, &first, Some(doc));
+    assert_eq!(
+        request(&app, Method::PATCH, CANVAS, &second, Some(change.clone()))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (a, b) = tokio::join!(apply(change.clone()), apply(change.clone()));
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK), "{a:?} {b:?}");
+    assert_ne!(a.1["data"]["replayed"], b.1["data"]["replayed"]);
+    assert_eq!(a.1["data"]["revision"], 2);
+    assert_eq!(a.1["data"]["result"], b.1["data"]["result"]);
+    let saved = get(&app, &first, CANVAS).await;
+    assert_eq!(saved["title"], "两个镜头");
+    assert_eq!(saved["timeline"]["tracks"][0]["id"], "t1");
+    assert_eq!(saved["nodes"][0]["metadata"]["content"], "第一镜");
+    assert_eq!(saved["nodes"][1]["metadata"]["content"], "第二镜");
+    assert_eq!(saved["connections"][0]["toNodeId"], "n2");
+    assert_eq!(saved["unknownField"]["keep"], true);
+    let mut different = change.clone();
+    different["delta"]["set"]["title"] = json!("collision");
+    assert_eq!(apply(different).await.0, StatusCode::CONFLICT);
+    let mut stale = change;
+    stale["opId"] = json!("old-different");
+    assert_eq!(apply(stale).await.1["reason"], "stale_revision");
+    let denied =
+        |delta: Value| apply(json!({"opId":"bad-commit","expectedRevision":2,"delta":delta}));
+    assert_eq!(
+        denied(json!({"set":{"projectId":"x"}})).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(denied(json!({"nodes":{"upsert":[{"id":"n1","type":"image","metadata":{"storageKey":"resource:wrong-team"}}]}})).await.0,StatusCode::CONFLICT);
+    assert_eq!(saved, get(&app, &first, CANVAS).await);
+    let list = get(&app, &first, "/api/team/canvases").await;
+    assert_eq!(list[0]["nodeCount"], 2);
+    assert!(!list.to_string().contains("第二镜"));
+    let history = get(&app, &first, &format!("{CANVAS}/history")).await;
+    assert_eq!(history["snapshots"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn competing_saves_keep_partial_fields_and_restore_is_reversible() {
     let (app, token) = team_app().await;
     create(&app, &token).await;

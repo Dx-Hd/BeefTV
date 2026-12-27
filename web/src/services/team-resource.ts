@@ -13,6 +13,9 @@ type TeamResource = {
     height: number;
     durationMs: number;
     createdAt: string;
+    updatedAt?: string;
+    etag?: string;
+    playbackStatus?: string;
 };
 
 const uploadIdentities = new WeakMap<TeamCanvasSession, WeakMap<Blob, Map<string, string>>>();
@@ -44,7 +47,8 @@ function toRemoteResource(session: TeamCanvasSession, item: TeamResource): Remot
         provider: "team", endpoint: "", bucket: "", objectKey: "", publicUrl: "",
         mimeType: item.mimeType || "application/octet-stream", size: item.size,
         width: item.width, height: item.height, durationMs: item.durationMs,
-        createdAt: item.createdAt || "", updatedAt: item.createdAt || "",
+        createdAt: item.createdAt || "", updatedAt: item.updatedAt || item.createdAt || "",
+        playbackStatus: item.playbackStatus, etag: item.etag,
     };
 }
 
@@ -61,7 +65,7 @@ export async function uploadTeamResource(session: TeamCanvasSession, file: Blob,
     if (meta?.durationMs) form.append("durationMs", String(Math.round(meta.durationMs)));
     const item = await http.post<TeamResource>("/team/resources", form, {
         headers: { Authorization: `Bearer ${session.auth.session}`, "X-Idempotency-Key": identity },
-        timeout: 180_000,
+        timeout: 180_000, signal: meta?.signal,
         onUploadProgress: onProgress ? ({ loaded, total }) => {
             if (total && total > 0) onProgress(Math.min(file.size, file.size * loaded / total), file.size);
         } : undefined,
@@ -80,6 +84,16 @@ export async function readTeamResource(session: TeamCanvasSession, id: string, c
     });
     requireCurrentTeamCanvasSession(session);
     return response.data instanceof Blob ? response.data : new Blob([response.data]);
+}
+
+export async function prepareTeamPlayback(session: TeamCanvasSession, id: string, config?: HttpRequestConfig): Promise<RemoteResource> {
+    requireCurrentTeamCanvasSession(session);
+    const { resource } = await http.post<{ resource: TeamResource }>(`/team/resources/${encodeURIComponent(id)}/playback`, {}, {
+        ...config, headers: { ...config?.headers, Authorization: `Bearer ${session.auth.session}` },
+    });
+    requireCurrentTeamCanvasSession(session);
+    if (resource?.id !== id) throw new Error("团队播放回执与素材不匹配");
+    return toRemoteResource(session, resource);
 }
 
 export async function lookupTeamResource(session: TeamCanvasSession, id: string, config?: HttpRequestConfig): Promise<RemoteResource> {

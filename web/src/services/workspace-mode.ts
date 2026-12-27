@@ -7,6 +7,8 @@ export type WorkspaceCapabilityContract = {
         localAssets: boolean;
         providerCalls: boolean;
         backendResources?: boolean;
+        canvasDelta?: boolean;
+        canvasBatches?: boolean;
     };
 };
 
@@ -32,6 +34,14 @@ export function workspaceCapabilities(): WorkspaceCapabilities {
 
 export function setWorkspaceCapabilitySnapshot(snapshot: WorkspaceCapabilityContract | null) {
     capabilitySnapshot = snapshot;
+}
+
+export function supportsCanvasBatches() {
+    return capabilitySnapshot?.capabilities.canvasBatches === true;
+}
+
+export function supportsCanvasDelta() {
+    return capabilitySnapshot?.capabilities.canvasDelta === true;
 }
 
 export function hasBackendResourceStore() {

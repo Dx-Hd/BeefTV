@@ -1,6 +1,7 @@
 import { APP_STATE_STORE_NAME, localForageInstance } from "@/lib/localforage-storage";
 import { createClientId } from "@/lib/client-id";
 import { ApiError, http } from "@/services/api/request";
+import { notifyTeamTaskChanges } from "@/services/api/team-task-status";
 import {
     quoteTeamGeneration, quoteTeamGenerationBatch, submitTeamGeneration, submitTeamGenerationBatch, teamCanvas,
     type TeamCanvas, type TeamGenerationBatchQuote, type TeamGenerationBatchRequest, type TeamGenerationCharge, type TeamGenerationQuote, type TeamGenerationRequest,
@@ -213,6 +214,7 @@ export function createTeamCanvasGenerationCoordinator(deps: TeamCanvasGeneration
         guard(session);
         if (!validTeamCanvasIntent(current, session.canvasId) || JSON.stringify(current) !== JSON.stringify(intent)) throw new Error("生成操作记录已变化，请重新核对");
         await deps.remove(key);
+        notifyTeamTaskChanges(session, charges.map(charge => charge.taskId));
         return charges;
     };
     const readPending = async (session: TeamCanvasSession) => {
@@ -268,6 +270,7 @@ export function createTeamCanvasGenerationCoordinator(deps: TeamCanvasGeneration
         guard(session);
         if (!validTeamTextCanvasIntent(current, session.canvasId) || JSON.stringify(current) !== JSON.stringify(intent)) throw new Error("文本生成操作记录已变化，请重新核对");
         await deps.remove(key);
+        notifyTeamTaskChanges(session, [charge.taskId]);
         return [charge];
     };
     const reconcilePending = async (session: TeamCanvasSession, intent: TeamCanvasGenerationIntent, sync: (document: TeamCanvas, charges: TeamGenerationCharge[]) => Promise<void>) => {

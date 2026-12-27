@@ -1,7 +1,7 @@
 //! 任务队列、并发名额、运行状态与关闭通知。业务执行和恢复策略分别在上层和 recovery 中。
 use super::*;
 use std::{collections::HashMap, sync::atomic::AtomicUsize};
-use tokio::sync::{Notify, RwLock, Semaphore};
+use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, RwLock, Semaphore, broadcast};
 
 #[derive(Clone)]
 pub struct TaskWorkerHandle {
@@ -11,6 +11,7 @@ pub struct TaskWorkerHandle {
     ark: Option<ark::Host>,
     notify: Arc<Notify>,
     cancellation_notify: Arc<Notify>,
+    completions: broadcast::Sender<String>,
     cancellations: Arc<RwLock<HashMap<String, watch::Sender<bool>>>>,
     shutdown_tx: watch::Sender<bool>,
     pub(super) permits: Arc<Semaphore>,
@@ -42,6 +43,15 @@ impl TaskWorkerHandle {
     /// 供画布安排批次。当前剩余许可会随其他账号变化，不能作为页面的固定上限。
     pub fn active_task_limit(&self) -> usize {
         self.active_limit
+    }
+
+    /// Notifications only wake consumers; always read the durable task state.
+    pub fn subscribe_completions(&self) -> broadcast::Receiver<String> {
+        self.completions.subscribe()
+    }
+
+    pub async fn local_step_permit(&self) -> Result<OwnedSemaphorePermit, AcquireError> {
+        self.permits.clone().acquire_owned().await
     }
 
     pub fn ark_host(&self) -> Option<&ark::Host> {
@@ -99,6 +109,7 @@ impl TaskWorkerHandle {
             let _ = tx.send(true);
         }
         self.cancellation_notify.notify_one();
+        let _ = self.completions.send(task_id.to_owned());
     }
 
     pub fn shutdown(&self) {
@@ -175,6 +186,8 @@ fn spawn_worker(
         ark.clone(),
         active.clone(),
     );
+    let (completions, _) = broadcast::channel(256);
+    let finished = completions.clone();
     let dispatch = tokio::spawn(async move {
         let mut cleanup_deadline = tokio::time::Instant::now();
         if ark.is_some()
@@ -221,6 +234,7 @@ fn spawn_worker(
 
             match repo::claim_next_queued_task(db.pool()).await {
                 Ok(Some(task)) => {
+                    let completed = finished.clone();
                     let db_clone = db.clone();
                     let replay_clone = text_replay.clone();
                     let storage_clone = storage.clone();
@@ -228,13 +242,13 @@ fn spawn_worker(
                     let ark_clone = ark.clone();
                     let client_clone = Arc::clone(&http_client);
                     let cancel_map = Arc::clone(&cancellations);
+                    let wake_queue = notify.clone();
                     let mut stopped = shutdown_rx.clone();
                     active.fetch_add(1, Ordering::Relaxed);
                     let claimed = ClaimedTask(active.clone());
 
                     tokio::spawn(async move {
                         let _claimed = claimed;
-                        let _permit = permit;
                         let (cancel_tx, cancel_rx) = watch::channel(false);
                         {
                             let mut guard = cancel_map.write().await;
@@ -246,10 +260,12 @@ fn spawn_worker(
                             _ = stopped.changed() => {}
                             _ = crate::diagnostics::task(&db_clone, &task, Box::pin(execute_task(
                                 db_clone.clone(), replay_clone, storage_clone, registry_clone,
-                                client_clone, task.clone(), cancel_rx, ark_clone,
+                                client_clone, task.clone(), cancel_rx, ark_clone,permit,
                             ))) => {}
                         }
 
+                        let _ = completed.send(task.id.clone());
+                        wake_queue.notify_one();
                         let mut guard = cancel_map.write().await;
                         if guard
                             .get(&task.id)
@@ -285,6 +301,7 @@ fn spawn_worker(
         cancellation_loop: cancellation_loop.abort_handle(),
         ark: site,
         notify: queue,
+        completions,
         cancellation_notify,
         cancellations: signals,
         shutdown_tx,

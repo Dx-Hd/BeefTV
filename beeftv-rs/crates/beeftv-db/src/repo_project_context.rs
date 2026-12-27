@@ -14,7 +14,8 @@ pub(crate) async fn align_payload(
     doc: String,
     project: &str,
 ) -> Result<String> {
-    if project.is_empty() && !doc.contains("projectId") && !doc.contains("workspaceProjectId") {
+    // workspaceProjectId 是工作区的多画布分组。只有 project_id 列能建立业务项目关系。
+    if project.is_empty() && !doc.contains("projectId") {
         return Ok(doc);
     }
     let payload = payload_sql("?1", "?2");
@@ -39,6 +40,8 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<()> {
             caller_kind TEXT NOT NULL DEFAULT '',client_id TEXT NOT NULL DEFAULT '',client_label TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,updated_at TEXT NOT NULL, PRIMARY KEY(user_id,op_id))",
         "CREATE INDEX IF NOT EXISTS idx_project_canvas_owner ON canvas_projects(user_id,project_id,updated_at)",
+        "CREATE INDEX IF NOT EXISTS idx_projects_list_recent ON projects(user_id,julianday(updated_at) DESC,updated_at DESC,id)",
+        "CREATE INDEX IF NOT EXISTS idx_project_unit_progress ON project_units(project_id,status)",
         "CREATE INDEX IF NOT EXISTS idx_project_units_canvas ON canvas_unit_links(project_id,unit_id,canvas_id)",
         "CREATE INDEX IF NOT EXISTS idx_project_task_scope ON tasks(user_id,project_id,status)"
     ]{
@@ -101,7 +104,8 @@ pub async fn require_unit(db: &mut SqliteConnection, project: &str, unit: &str) 
 // 项目归属以表列为准。历史快照和旧草稿不得重新挂上已解除的关联。
 pub(crate) fn payload_sql(doc: &'static str, project: &'static str) -> String {
     format!("CASE WHEN coalesce({project},'')='' THEN
-        CASE WHEN instr({doc},'projectId') OR instr({doc},'workspaceProjectId') THEN json_remove({doc},'$.projectId','$.workspaceProjectId') ELSE {doc} END
+        CASE WHEN coalesce(json_extract({doc},'$.projectId'),'')<>'' THEN json_remove({doc},'$.projectId','$.workspaceProjectId')
+             WHEN instr({doc},'projectId') THEN json_remove({doc},'$.projectId') ELSE {doc} END
         ELSE json_set(json_remove({doc},'$.workspaceProjectId'),'$.projectId',{project}) END")
 }
 

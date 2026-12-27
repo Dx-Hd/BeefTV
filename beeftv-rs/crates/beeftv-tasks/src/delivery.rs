@@ -8,19 +8,16 @@
 use crate::canvas_binding::{
     ResolvedBindOutput, apply_generation_bind_metadata, node_has_effect_key,
 };
-use base64::Engine as _;
 use beeftv_db::{
     Database,
     models::TaskRow,
     repo::{self, CreateResourceInput},
 };
-use beeftv_media::{probe, storage::LocalResourceStore};
-use beeftv_providers::client::SafeHttpClient;
-use beeftv_providers::plugin_runtime::MediaOutput;
+use beeftv_media::storage::LocalResourceStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use uuid::Uuid;
 mod picture;
+pub mod preview;
 
 pub(crate) const MAX_REMOTE_MEDIA_BYTES: usize = 256 * 1024 * 1024;
 
@@ -36,125 +33,62 @@ pub struct DeliveredItem {
     pub duration_ms: i64,
 }
 
-/// 每次只物化一个产物，调用方按上游顺序保存已交付的位置。
+mod stage;
+pub(crate) use stage::Stage;
+
+pub use beeftv_providers::client::download_permit;
+
+/// Read-only paths share the same check for the original, poster and playback
+/// source. Only historical unscoped keys need a second database lookup.
+pub async fn check_local_source(
+    db: &Database,
+    storage: &LocalResourceStore,
+    row: &beeftv_db::models::ResourceRow,
+) -> Result<(), beeftv_core::AppError> {
+    use beeftv_core::AppError;
+    let invalid = || AppError::not_found("资源文件不可用");
+    if row.user_id.trim().is_empty() || !matches!(row.provider.as_str(), "" | "local") {
+        return Err(invalid());
+    }
+    let key = &row.object_key;
+    if key.split_once('/').is_some_and(|(prefix, _)| {
+        prefix.eq_ignore_ascii_case("users") || prefix.eq_ignore_ascii_case(&row.user_id)
+    }) {
+        storage.check_owned_object(&row.user_id, key).await
+    } else {
+        if !repo::owns_legacy_local_path(db.pool(), row)
+            .await
+            .map_err(AppError::internal)?
+        {
+            return Err(invalid());
+        }
+        storage.check_local_path(key).await
+    }
+    .map_err(|_| invalid())
+}
+
+/// Final publication is deliberately outside the cancellation select. No
+/// incomplete or rejected file has a resource ID visible through the API.
 pub(crate) async fn materialize_output(
     db: &Database,
     storage: &LocalResourceStore,
-    http_client: &SafeHttpClient,
     task: &TaskRow,
-    out: &MediaOutput,
-    fetched_image: Option<(Vec<u8>, Option<String>)>,
-) -> Option<DeliveredItem> {
-    let user_id = &task.user_id;
-    let (raw_bytes, mime_hint) = if let Some(image) = fetched_image {
-        image
-    } else if !out.b64_json.trim().is_empty() {
-        let Ok(bytes) = decode_base64_payload(&out.b64_json) else {
-            tracing::warn!("failed to decode b64_json media output");
-            return None;
-        };
-        (
-            bytes,
-            Some(out.mime_type.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(ToString::to_string),
-        )
-    } else if crate::worker::team_media::is_personal_upscale(task) && out.url.is_empty() {
-        crate::worker::team_media::download_legacy(db, task).await?
-    } else if !out.url.trim().is_empty() {
-        match http_client
-            .download_bytes_limited(out.url.trim(), MAX_REMOTE_MEDIA_BYTES)
-            .await
-        {
-            Ok((bytes, detected_mime)) => {
-                let mime = detected_mime
-                    .filter(|s| !s.is_empty() && s != "application/octet-stream")
-                    .or_else(|| {
-                        Some(out.mime_type.as_str())
-                            .filter(|s| !s.trim().is_empty())
-                            .map(ToString::to_string)
-                    });
-                (bytes, mime)
-            }
-            Err(_) => {
-                tracing::warn!("failed to download remote media output for local persistence");
-                return None;
-            }
-        }
-    } else {
-        return None;
-    };
+    prepared: stage::Verified,
+    progress: impl FnOnce(DeliveredItem) -> Option<String>,
+) -> Option<()> {
+    let stage::Verified {
+        id: resource_id,
+        file,
+        width,
+        height,
+        duration_ms,
+    } = prepared;
+    let stored = file.finish().await.ok()?;
+    let kind = stored.kind.clone();
 
-    if raw_bytes.is_empty()
-        || raw_bytes.len() > MAX_REMOTE_MEDIA_BYTES
-        || mime_hint
-            .as_deref()
-            .is_some_and(|m| m.starts_with("text/") || m.starts_with("application/json"))
-    {
-        return None;
-    }
-    let (raw_bytes, mime_hint, verified) = if crate::worker::team_media::is_personal_upscale(task) {
-        let (bytes, mime, info) =
-            crate::worker::team_media::finish_upscale(db, storage, task, &out.kind, raw_bytes)
-                .await?;
-        (
-            bytes,
-            Some(mime),
-            Some((
-                i64::from(info.width),
-                i64::from(info.height),
-                info.duration_ms,
-            )),
-        )
-    } else if out.kind == "image" {
-        let (bytes, mime, width, height) = picture::decode(raw_bytes).await?;
-        (
-            bytes,
-            Some(mime),
-            Some((i64::from(width), i64::from(height), 0)),
-        )
-    } else {
-        (raw_bytes, mime_hint, None)
-    };
-    let resource_id = Uuid::new_v4().to_string();
-    let default_mime = if out.kind == "video" {
-        "video/mp4"
-    } else if out.kind == "audio" {
-        "audio/mpeg"
-    } else {
-        "image/png"
-    };
-    let mime = mime_hint.as_deref().unwrap_or(default_mime);
-
-    let Ok(stored) = storage
-        .put_bytes(user_id, &resource_id, None, Some(mime), &raw_bytes)
-        .await
-    else {
-        tracing::warn!("failed to store materialized media bytes");
-        return None;
-    };
-
-    drop(raw_bytes);
-    let (width, height, duration_ms) = if let Some(info) = verified {
-        info
-    } else if out.width > 0 && out.height > 0 {
-        (out.width, out.height, out.duration_ms)
-    } else {
-        match probe::probe_local(&stored.absolute_path).await {
-            Ok(meta) => (meta.width as i64, meta.height as i64, meta.duration_ms),
-            Err(_) => (out.width, out.height, out.duration_ms),
-        }
-    };
-
-    let kind = if out.kind.trim().is_empty() {
-        stored.kind.clone()
-    } else {
-        out.kind.clone()
-    };
-
-    let row = repo::create_resource(
+    let row = repo::publish_task_resource(
         db.pool(),
-        user_id,
+        task,
         CreateResourceInput {
             id: Some(resource_id),
             kind,
@@ -168,21 +102,25 @@ pub(crate) async fn materialize_output(
             duration_ms,
             etag: stored.etag,
         },
+        |row| {
+            progress(DeliveredItem {
+                resource_id: row.id.clone(),
+                kind: row.kind.clone(),
+                url: row.public_url.clone(),
+                mime_type: row.mime_type.clone(),
+                width: row.width,
+                height: row.height,
+                duration_ms: row.duration_ms,
+            })
+        },
     )
     .await;
-    let Ok(row) = row else {
+    let Ok(Some(row)) = row else {
         let _ = storage.delete_object(&stored.object_key).await;
         return None;
     };
-    Some(DeliveredItem {
-        resource_id: row.id,
-        kind: row.kind,
-        url: row.public_url,
-        mime_type: row.mime_type,
-        width: row.width,
-        height: row.height,
-        duration_ms: row.duration_ms,
-    })
+    preview::schedule(db, storage, &row);
+    Some(())
 }
 
 pub(crate) async fn deliver_task_bindings(
@@ -421,16 +359,6 @@ pub fn apply_delivery_to_canvas_json(
     }
 
     serde_json::to_string(&root).map_err(|e| format!("序列化画布 JSON 失败: {e}"))
-}
-
-fn decode_base64_payload(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
-    let stripped = match raw.trim().split_once(",") {
-        Some((prefix, data)) if prefix.starts_with("data:") => data.trim(),
-        _ => raw.trim(),
-    };
-    base64::engine::general_purpose::STANDARD
-        .decode(stripped)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(stripped))
 }
 
 #[cfg(test)]

@@ -104,10 +104,79 @@ export function localForageInstance(storeName: string): LocalForageKeyStore {
     };
 }
 
-export function localForageStorageForScope(scope?: string): StateStorage {
+export type ScopedStateStorage = StateStorage & {
+    readMany?: (names: string[]) => Promise<Array<string | null>>;
+    compareAndWrite?: (name: string, expected: string | null, writes: Map<string, string | null>, extraExpected?: ReadonlyMap<string, string | null>) => Promise<boolean | undefined>;
+};
+
+// Use the same already-initialized app_state object store as localForage.
+// One transaction protects a batch even without navigator.locks.
+async function appStateTransaction<T>(mode: IDBTransactionMode, start: (store: IDBObjectStore, result: (value: T) => void) => void): Promise<T | undefined> {
+    if (typeof indexedDB === "undefined") return;
+    await ensureInfiniteCanvasDatabase();
+    const driver = forageForStore(APP_STATE_STORE_NAME).driver?.();
+    if (!driver || driver !== localforage.INDEXEDDB) return;
+    return new Promise((resolve, reject) => {
+        const request = indexedDB.open(INFINITE_CANVAS_DB_NAME);
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => {
+            const database = request.result;
+            try {
+                const transaction = database.transaction(APP_STATE_STORE_NAME, mode);
+                let value: T | undefined;
+                transaction.oncomplete = () => resolve(value);
+                transaction.onabort = () => reject(transaction.error || new Error("本地缓存事务未提交"));
+                start(transaction.objectStore(APP_STATE_STORE_NAME), (result) => { value = result; });
+            } catch (error) { reject(error); }
+            finally { database.close(); }
+        };
+    });
+}
+
+export function localForageStorageForScope(scope?: string): ScopedStateStorage {
     const keyFor = (name: string) => scopedStorageKey(name, scope);
     const store = localForageInstance(APP_STATE_STORE_NAME);
     return {
+        readMany: async (names) => {
+            if (!names.length) return [];
+            const values = await appStateTransaction<Array<string | null>>("readonly", (table, done) => {
+                const slots = new Array<string | null>(names.length);
+                names.forEach((name, i) => {
+                    const read = table.get(keyFor(name));
+                    read.onsuccess = () => { slots[i] = read.result ?? null; };
+                });
+                done(slots);
+            });
+            return values ?? Promise.all(names.map((name) => store.getItem<string>(keyFor(name))));
+        },
+        compareAndWrite: (name, expected, writes, extraExpected) => appStateTransaction<boolean>("readwrite", (table, done) => {
+            // A canvas save may also append to draft lists written independently
+            // of the canvas marker. Check every observed value before the first put.
+            let remaining = 1 + (extraExpected?.size ?? 0);
+            let matched = true;
+            const check = (key: string, value: string | null) => {
+                const read = table.get(keyFor(key));
+                read.onsuccess = () => {
+                    if ((read.result ?? null) !== value) matched = false;
+                    if (--remaining) return;
+                    if (!matched) return done(false);
+                    try {
+                        for (const [item, next] of writes) {
+                            if (next === null) table.delete(keyFor(item));
+                            else table.put(next, keyFor(item));
+                        }
+                    } catch {
+                        // Synchronous errors also abort the entire batch. The
+                        // abort event rejects the caller even if already aborting.
+                        try { table.transaction.abort(); } catch { /* already aborted */ }
+                        return;
+                    }
+                    done(true);
+                };
+            };
+            check(name, expected);
+            extraExpected?.forEach((value, key) => check(key, value));
+        }),
         getItem: async (name) => {
             if (typeof window === "undefined") return null;
             return (await store.getItem<string>(keyFor(name))) || null;

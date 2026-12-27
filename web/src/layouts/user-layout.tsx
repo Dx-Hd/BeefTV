@@ -10,6 +10,7 @@ import { addWorkspaceNotice } from "@/lib/workspace-notices";
 import { hydrateLocalModelConfig } from "@/components/workspace/workspace-bootstrap-hydrator";
 import { cn } from "@/lib/utils";
 import { appPathname } from "@/lib/app-routing";
+import { invalidateCanvasDirectory } from "@/services/workspace-canvas-directory";
 import { isEmbeddedRuntime, publishEmbeddedContext } from "@/lib/embedded-runtime";
 import { createEmbeddedCanvasNoticeGate, createEmbeddedWorkspaceSyncHandler } from "@/lib/embedded-workspace-sync";
 import { useEmbeddedAskResult } from "@/hooks/use-embedded-ask-result";
@@ -55,13 +56,20 @@ export default function UserLayout({ children }: { children: ReactNode }) {
 
     useEffect(() => {
         if (!isLocalWorkspaceMode()) return;
+        let scheduled: ReturnType<typeof setTimeout> | undefined;
         const refreshProjects = () => {
-            if (document.hidden) return;
-            void hydrateLocalCanvasProjectsFromBackend();
+            const route = appPathname();
+            if (document.hidden || !["/", "/canvas", "/canvas/"].includes(route)) return;
+            clearTimeout(scheduled);
+            scheduled = setTimeout(() => {
+                invalidateCanvasDirectory();
+                void hydrateLocalCanvasProjectsFromBackend({ recent: route === "/" });
+            }, 100);
         };
         window.addEventListener("focus", refreshProjects);
         document.addEventListener("visibilitychange", refreshProjects);
         return () => {
+            clearTimeout(scheduled);
             window.removeEventListener("focus", refreshProjects);
             document.removeEventListener("visibilitychange", refreshProjects);
         };
@@ -71,7 +79,10 @@ export default function UserLayout({ children }: { children: ReactNode }) {
         if (!isEmbeddedRuntime()) return;
         const onMessage = createEmbeddedWorkspaceSyncHandler({
             getPathname: () => appPathname(),
-            hydrateProjects: () => { void hydrateLocalCanvasProjectsFromBackend(); },
+            hydrateProjects: () => {
+                invalidateCanvasDirectory();
+                void hydrateLocalCanvasProjectsFromBackend({ recent: appPathname() === "/" });
+            },
             syncExtensions: () => {
                 void syncPluginsFromBackend().catch(() => undefined);
                 void hydrateLocalModelConfig().catch(() => undefined);

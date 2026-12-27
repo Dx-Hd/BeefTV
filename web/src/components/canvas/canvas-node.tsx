@@ -866,8 +866,9 @@ function ConnectionSideRail({ side, scale, theme, visible = false, onPointerDown
     // Keep the quick-add circle visually crisp (~24px on screen) across zoom levels.
     const handleSize = Math.min(72, Math.max(22, Math.round(24 * inverseScale)));
     const railSize = Math.min(200, Math.max(80, Math.round(72 * inverseScale)));
-    const restingRailWidth = Math.max(36, Math.ceil(16 * inverseScale + handleSize / 2 + 4));
-    const sideOffset = (side === "left" ? 1 : -1) * Math.round(14 * inverseScale);
+    // 宫格拆图的相邻手柄共用一条间隙。静止时只占圆点及其边距，悬停后再展开。
+    const restingRailWidth = Math.min(railSize, Math.max(28, handleSize + 4));
+    const sideOffset = (side === "left" ? 1 : -1) * (railSize - handleSize) / 2;
 
     const resetHandle = useCallback(() => {
         if (!handleRef.current) return;
@@ -885,9 +886,7 @@ function ConnectionSideRail({ side, scale, theme, visible = false, onPointerDown
         const offsetScreenX = Math.max(-followLimit, Math.min(followLimit, deltaX));
         const offsetScreenY = Math.max(-followLimit, Math.min(followLimit, deltaY));
         const focus = 1 + Math.max(0, 1 - Math.hypot(offsetScreenX, offsetScreenY) / followLimit) * 0.1;
-        // While the pointer is inside the rail LibTV uses the rail center as
-        // the origin. The side-specific +/-25px offset is only the resting
-        // position used after leaving the rail.
+        // 悬停时以展开后的轨道中心计算跟随位置。
         const offsetX = offsetScreenX * inverseScale;
         const offsetY = offsetScreenY * inverseScale;
         if (handleRef.current) handleRef.current.style.transform = `translate(${offsetX}px, ${offsetY}px) scale(${focus})`;

@@ -1,6 +1,6 @@
 import { withTeamAvailablePoints } from "@/components/team/team-available-points";
 import { Alert, App, Button, Checkbox, Input, InputNumber, Select } from "antd";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createCanvasNode } from "@/lib/canvas/canvas-project-domain";
 import { APP_STATE_STORE_NAME, localForageInstance } from "@/lib/localforage-storage";
 import { isVideoResolutionMatch, parseVideoBoolean } from "@/lib/video-generation-options";
@@ -8,7 +8,8 @@ import { PromptTemplateOperation } from "@/lib/prompts/operations";
 import { ApiError } from "@/services/api/request";
 import { fetchTeamCanvasModels, teamFixedVideoAudio, teamVideoAudioSetting, type TeamCanvasModel } from "@/services/team-canvas-models";
 import { validTeamCanvasIntent, type TeamCanvasGenerationIntent } from "@/services/team-canvas-generation";
-import { cancelTeamGeneration, isTeamOriginalMediaRecovery, quoteTeamGeneration, quoteTeamGenerationBatch, recoverTeamDelivery, recoverTeamOriginalMedia, saveTeamCanvas, submitTeamGeneration, submitTeamGenerationBatch, teamAssets, teamAudioPointRates, teamCanvas, teamCanvasRevision, teamGenerationCapabilities, teamGenerationStatusByTask, teamImagePointRates, teamPointRates, type TeamAsset, type TeamAudioPointRate, type TeamCanvas, type TeamGenerationStatus, type TeamImagePointRate, type TeamPointRate, type TeamSession } from "@/services/api/team-member";
+import { cancelTeamGeneration, isTeamOriginalMediaRecovery, quoteTeamGeneration, quoteTeamGenerationBatch, recoverTeamDelivery, recoverTeamOriginalMedia, saveTeamCanvas, submitTeamGeneration, submitTeamGenerationBatch, teamAssets, teamAudioPointRates, teamCanvas, teamCanvasRevision, teamGenerationCapabilities, teamImagePointRates, teamPointRates, type TeamAsset, type TeamAudioPointRate, type TeamCanvas, type TeamGenerationStatus, type TeamImagePointRate, type TeamPointRate, type TeamSession } from "@/services/api/team-member";
+import { createDraftTaskReader, teamStatusForNode } from "@/services/api/team-task-status";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 import { TeamImagePreview } from "./member-video";
@@ -24,6 +25,18 @@ const drafts = localForageInstance(APP_STATE_STORE_NAME);
 function canvasDraft(canvas: TeamCanvas): CanvasDraft {
     if (!Number.isSafeInteger(canvas.revision) || !canvas.revision || !Array.isArray(canvas.nodes)) throw new Error("画布数据不完整，未加载编辑器。");
     return { revision: canvas.revision, title: canvas.title || "", nodes: canvas.nodes, connections: Array.isArray(canvas.connections) ? canvas.connections : [] };
+}
+
+function cancellationPending(status: TeamGenerationStatus) {
+    return status.taskStatus === "cancelled" && (status.outcome?.phase !== "failed" || status.outcome.reason === "cancellation_pending");
+}
+
+function cancellationNotice(status: TeamGenerationStatus) {
+    const points = status.charge.status === "refunded" ? "积分已退还" : status.charge.status === "settled" ? "积分已结算" : "积分结算结果仍在核对";
+    if (status.taskStatus === "succeeded") return { text: `生成已完成，本次未取消，${points}。` };
+    if (status.taskStatus === "failed") return { text: `任务已失败，本次未取消，${points}。` };
+    if (status.taskStatus === "cancelled" && !cancellationPending(status)) return `任务已取消，${points}。`;
+    return { text: `取消结果仍在核对，${points}。` };
 }
 
 function validDraft(value: CanvasDraft): boolean {
@@ -70,7 +83,7 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
     const [latest, setLatest] = useState<CanvasDraft>();
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
-    const [notice, setNotice] = useState("");
+    const [notice, setNotice] = useState<string | { text: string }>("");
     const writes = useRef<Promise<void>>(Promise.resolve());
     const action = useRef(false);
     const mounted = useRef(false);
@@ -189,61 +202,52 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
         return () => { controller.abort(); clearTimeout(timer); };
     }, [auth.session, id, onExpired, pending]);
 
-    const generationTasks = JSON.stringify([...new Set((draft?.nodes || []).filter(node => (node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Audio) && node.metadata?.taskId).map(node => node.metadata?.taskId || ""))].sort());
+    const taskReader = useMemo(() => createDraftTaskReader(auth, id), [auth, id]);
+    const [taskRefresh, setTaskRefresh] = useState(0);
+    const refreshTask = (taskId: string) => {
+        taskReader.changed(taskId);
+        setTaskRefresh(current => current + 1);
+    };
+    const generationTasks = JSON.stringify((draft?.nodes || []).flatMap(node => {
+        const taskId = node.metadata?.taskId;
+        return taskId && ["video", "image", "audio"].includes(node.type)
+            ? [[taskId, node.id, node.type, node.metadata?.taskStatus, node.metadata?.storageKey]] : [];
+    }));
     useEffect(() => {
         if (generationTasks === "[]") return;
         const controller = new AbortController();
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const finalized = new Map<string, TeamGenerationStatus>();
-        const syncedTerminals = new Set<string>();
-        const isFinalizedStatus = (status: TeamGenerationStatus) =>
-            (status.taskStatus === "succeeded" || status.taskStatus === "failed" || status.taskStatus === "cancelled")
-            && (status.charge.status === "settled" || status.charge.status === "refunded")
-            && !isTeamOriginalMediaRecovery(status);
         const poll = async () => {
-            const ids = JSON.parse(generationTasks) as string[];
-            const pendingIds = ids.filter(taskId => !finalized.has(taskId));
-            const next: Record<string, TeamGenerationStatus> = {};
-            const unavailable: string[] = [];
-            for (const [taskId, status] of finalized.entries()) {
-                if (ids.includes(taskId)) next[taskId] = status;
-            }
-            if (pendingIds.length) {
-                const results = await Promise.allSettled(pendingIds.map(taskId => teamGenerationStatusByTask(auth.session, taskId, controller.signal)));
-                if (controller.signal.aborted) return;
-                if (results.some(result => result.status === "rejected" && result.reason instanceof ApiError && result.reason.status === 401)) { onExpired(); return; }
-                results.forEach((result, index) => {
-                    const taskId = pendingIds[index];
-                    if (result.status === "fulfilled") {
-                        next[taskId] = result.value;
-                        if (isFinalizedStatus(result.value)) finalized.set(taskId, result.value);
-                    } else {
-                        unavailable.push(taskId);
-                    }
-                });
-            }
-            setTaskStatuses(next);
-            setUnavailableTasks(unavailable);
-            const newlyTerminal = Object.entries(next)
-                .filter(([taskId, result]) => (result.taskStatus === "succeeded" || result.taskStatus === "failed" || result.taskStatus === "cancelled") && !syncedTerminals.has(taskId))
-                .map(([taskId]) => taskId);
-            if (newlyTerminal.length && !dirtyRef.current && !action.current && !pending) {
-                newlyTerminal.forEach(taskId => syncedTerminals.add(taskId));
+            let delay = 30_000;
+            try {
                 const before = draftRef.current;
-                try {
+                if (!before) return;
+                const batch = await taskReader.update(before.nodes, controller.signal);
+                if (controller.signal.aborted) return;
+                setTaskStatuses(batch.items);
+                setUnavailableTasks(batch.unavailable);
+                delay = batch.delay;
+                if (batch.revision > before.revision && !dirtyRef.current && !action.current && !pending) {
                     const remote = canvasDraft(await teamCanvas(auth.session, id, controller.signal));
-                    if (!controller.signal.aborted && before === draftRef.current && !dirtyRef.current && !action.current && remote.revision > (before?.revision || 0)) {
+                    if (!controller.signal.aborted && before === draftRef.current && !dirtyRef.current && !action.current && remote.revision > before.revision) {
                         adoptRemote(remote);
                     }
-                } catch { /* The existing canvas remains visible until the next refresh. */ }
-            }
-            if (!controller.signal.aborted && ids.some(taskId => !finalized.has(taskId))) {
-                timer = setTimeout(() => void poll(), 4000);
+                }
+            } catch (cause) {
+                if (controller.signal.aborted) return;
+                if (cause instanceof ApiError && cause.status === 401) {
+                    delay = 0;
+                    onExpired();
+                } else {
+                    setUnavailableTasks((JSON.parse(generationTasks) as string[][]).map(task => task[0]));
+                }
+            } finally {
+                if (delay && !controller.signal.aborted) timer = setTimeout(() => void poll(), delay);
             }
         };
         void poll();
         return () => { controller.abort(); if (timer) clearTimeout(timer); };
-    }, [auth.session, id, onExpired, pending, generationTasks]);
+    }, [auth.session, id, onExpired, pending, generationTasks, taskReader, taskRefresh]);
 
     const update = (transform: (current: CanvasDraft) => CanvasDraft, record = true) => {
         if (!draftRef.current || action.current || !editable || pending || intentInvalid) return;
@@ -521,6 +525,19 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
         action.current = true; setBusy(true); setError(""); setNotice(""); setBatchNodes(nodes);
     };
     const closeBatch = () => { setBatchNodes(undefined); action.current = false; setBusy(false); };
+    const statusFor = (node: CanvasNodeData) => {
+        const taskId = node.metadata?.taskId;
+        if (!taskId || unavailableTasks.includes(taskId)) return;
+        return teamStatusForNode({ auth, canvasId: id }, node, taskStatuses[taskId]);
+    };
+    const acceptTaskAction = (taskId: string, result: TeamGenerationStatus) => {
+        const expected = taskStatuses[taskId]?.charge;
+        const node = draftRef.current?.nodes.find((candidate) => candidate.id === expected?.nodeId);
+        const confirmed = teamStatusForNode({ auth, canvasId: id }, node, result);
+        if (!expected || !confirmed || confirmed.charge.id !== expected.id || confirmed.charge.memberId !== expected.memberId
+            || confirmed.charge.kind !== expected.kind || confirmed.charge.taskId !== taskId) throw new Error("团队任务回执不匹配");
+        setTaskStatuses(current => ({ ...current, [taskId]: confirmed }));
+    };
     const cancelGeneration = (taskId: string) => {
         if (action.current) return;
         modal.confirm({
@@ -529,15 +546,15 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
             okText: "取消生成", cancelText: "继续生成",
             onOk: async () => {
                 if (action.current) return;
-                action.current = true; setBusy(true); setError("");
+                action.current = true; setBusy(true); setError(""); setNotice("");
                 try {
                     const result = await cancelTeamGeneration(auth.session, taskId);
-                    setTaskStatuses(current => ({ ...current, [taskId]: result }));
-                    setNotice(result.charge.status === "refunded" ? "任务已取消，积分已退还。" : result.charge.status === "settled" ? "任务已取消，积分已结算。" : "任务已取消，积分结算结果仍在核对。");
+                    acceptTaskAction(taskId, result);
+                    setNotice(cancellationNotice(result));
                 } catch (cause) {
                     if (cause instanceof ApiError && cause.status === 401) onExpired();
                     else setError("取消结果暂未确认，请刷新任务状态后再操作。");
-                } finally { action.current = false; setBusy(false); }
+                } finally { action.current = false; setBusy(false); refreshTask(taskId); }
             },
         });
     };
@@ -554,7 +571,8 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
                 action.current = true; setBusy(true); setError(""); setNotice("");
                 try {
                     const result = originalMedia ? await recoverTeamOriginalMedia(auth.session, taskId) : await recoverTeamDelivery(auth.session, taskId);
-                    setTaskStatuses(current => ({ ...current, [taskId]: result }));
+                    refreshTask(taskId);
+                    acceptTaskAction(taskId, result);
                     setNotice(result.outcome?.phase === "ready" ? "原结果已保存，正在同步画布。" : "已尝试取回原结果，请稍后核对状态。");
                 } catch (cause) {
                     if (cause instanceof ApiError && cause.status === 401) onExpired();
@@ -606,7 +624,7 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
     });
     const canManage = (node: CanvasNodeData) => {
         if (!node.metadata?.taskId) return !node.metadata?.reusableWorkflow?.intent && !["queued", "running"].includes(node.metadata?.reusableWorkflow?.run?.status || "");
-        const status = taskStatuses[node.metadata.taskId];
+        const status = statusFor(node);
         return Boolean(status && status.charge.status !== "reserved" && (status.outcome?.phase === "ready" || (status.outcome?.phase === "failed" && (status.outcome.regenerate === "allowed" || status.outcome.regenerate === "confirm"))));
     };
     const checkManageable = (ids: string[]) => {
@@ -653,7 +671,7 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
             <Alert type="info" showIcon title={editable ? "可使用团队素材并生成图片、视频和配音；团队成员保存后自动同步。" : "当前为只读模式，团队成员保存后自动同步。"} />
             {pending ? <Alert type="warning" showIcon title={`上次生成结果待确认（${pending.points} 积分），请核对原操作。`} action={<Button disabled={busy} onClick={() => void retryGeneration()}>核对生成</Button>} /> : null}
             {error ? <Alert type="error" showIcon title={error} /> : null}
-            {notice ? <Alert type="success" showIcon title={notice} /> : null}
+            {notice ? <Alert type={typeof notice === "string" ? "success" : "info"} showIcon title={typeof notice === "string" ? notice : notice.text} /> : null}
             {!draft && !error ? <p className="team-member-muted">正在读取画布；如果同一账号已在其他标签页打开，请先关闭那个页面。</p> : null}
             {conflict ? <Alert type="warning" showIcon title="有其他成员保存了新版本，本地草稿未被覆盖。" description={<div className="team-member-form">{latest ? <><span>最新画布：{latest.title || "未命名"}，版本 {latest.revision}；本地草稿基于版本 {draft?.revision}。</span><details><summary>查看最新文字内容</summary>{latest.nodes.filter(node => node.type === CanvasNodeType.Text).map(node => <div key={node.id}><strong>{node.title}</strong><p className="team-member-text">{node.metadata?.content || ""}</p></div>)}</details></> : <span>最新版本暂时无法读取。</span>}<Button disabled={busy || localStatus === "saving"} onClick={useLatest}>放弃草稿并加载最新</Button></div>} /> : null}
             {draft ? <section className="team-member-card team-member-form">
@@ -687,8 +705,9 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
                     const referenceUnpriced = hasReferences && !referenceRate && ((references.length > 0 && !rate?.allowImageReferences) || (videoReferences.length > 0 && !rate?.allowVideoReferences) || (audioReferences.length > 0 && !rate?.allowAudioReferences));
                     const soundAvailable = rate?.allowGenerateAudio || rate?.referenceRates?.some(item => !item.frameRoles && !item.operation && item.generateAudio);
                     const taskId = node.metadata?.taskId;
-                    const status = taskId ? taskStatuses[taskId] : undefined;
-                    const canManageTask = Boolean(editable && status && status.charge.teamId === auth.member.teamId && status.charge.canvasId === id && status.charge.nodeId === node.id && status.charge.taskId === taskId && (auth.member.role === "admin" || status.charge.memberId === auth.member.id));
+                    const status = statusFor(node);
+                    const canManageTask = Boolean(editable && status && status.charge.memberId === auth.member.id);
+                    const unavailable = Boolean(taskId && !status && (unavailableTasks.includes(taskId) || taskStatuses[taskId]));
                     const canRecover = Boolean(canManageTask && status?.outcome?.phase === "retrievable" && ((status.taskStatus === "succeeded" && status.outcome.reason === "delivery_pending") || (isVideo && status.charge.kind === "video" && ["reserved", "settled"].includes(status.charge.status) && status.taskStatus === "failed" && status.outcome.reason === "provider_result_pending")));
                     const canCopy = Boolean(status && status.charge.status !== "reserved" && (status.outcome?.phase === "ready" || (status.outcome?.phase === "failed" && (status.outcome.regenerate === "allowed" || status.outcome.regenerate === "confirm"))));
                     const canManageNode = (isText || isImage || isVideo || isAudio || node.type === CanvasNodeType.Script || node.type === CanvasNodeType.Workflow || node.type === CanvasNodeType.WorkflowControl) && canManage(node);
@@ -716,7 +735,7 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
                             {canEditImage && images.length ? <label>参考图片<Select mode="multiple" allowClear aria-label={`图片参考图 ${node.id}`} value={references} options={images.map(image => ({ value: image.id, label: image.title || "未命名图片" }))} onChange={value => changeReferences(node.id, value, CanvasNodeType.Image)} /></label> : null}
                             {canEditImage && advancedImageAvailable ? <><label>局部重绘蒙版<Select allowClear aria-label={`图片蒙版 ${node.id}`} value={maskNodeId || undefined} placeholder="选择已保存的 PNG 蒙版" options={images.map(image => ({ value: image.id, label: image.title || "未命名图片" }))} onChange={value => changeNode(node.id, current => ({ ...current, metadata: { ...current.metadata, imageMaskNodeId: value } }))} /></label><Checkbox aria-label={`透明背景 ${node.id}`} checked={transparentBackground} onChange={event => changeNode(node.id, current => ({ ...current, metadata: { ...current.metadata, transparentBackground: String(event.target.checked) } }))}>透明背景</Checkbox>{maskNodeId ? <p className="team-member-muted">请在参考图片中选择源图片；PNG 蒙版的透明区域参与局部重绘。</p> : null}</> : null}
                             {canEditImage ? imagePrice === undefined ? <p className="team-member-muted">{maskNodeId || transparentBackground ? "该模型尚未配置当前参考图、蒙版和透明背景组合的积分，请联系管理员。" : "该模型尚未配置当前参考图数量的生图积分，请联系管理员。"}</p> : <p className="team-member-muted">{references.length ? `${references.length} 张参考图` : "无参考图"}{maskNodeId ? " · 局部重绘" : ""}{transparentBackground ? " · 透明背景" : ""} · {imagePrice} 积分/张输出</p> : null}
-                            <TeamGenerationDetails taskId={taskId} status={status} hasMedia={Boolean(node.metadata?.storageKey)} canRecover={canRecover} unavailable={Boolean(taskId && unavailableTasks.includes(taskId))} />
+                            <TeamGenerationDetails taskId={taskId} status={status} hasMedia={Boolean(node.metadata?.storageKey)} canRecover={canRecover} unavailable={unavailable} />
                             {taskId && canRecover ? <Button disabled={controlsDisabled} onClick={() => recoverDelivery(taskId)}>继续取回</Button> : null}
                             {taskId && status && canManageTask && (status.taskStatus === "queued" || status.taskStatus === "running") ? <Button disabled={controlsDisabled} onClick={() => cancelGeneration(taskId)}>取消生成</Button> : null}
                             {editable && canCopy && node.metadata?.model && (node.metadata?.prompt || node.metadata?.composerContent) ? <Button disabled={controlsDisabled} onClick={() => copyImage(node.id)}>复制图片配置</Button> : null}
@@ -727,7 +746,7 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
                             {canEditAudio ? <label>模型和音色<Select aria-label={`配音模型和定价 ${node.id}`} value={audioRateOptions.some(option => option.value === audioRateValue) ? audioRateValue : undefined} options={audioRateOptions} onChange={value => { const rate = audioRates.find(item => JSON.stringify([item.modelKey, item.voice, item.format]) === value); if (rate) changeNode(node.id, current => ({ ...current, metadata: { ...current.metadata, model: rate.modelKey, audioVoice: rate.voice, audioFormat: rate.format, audioSpeed: "1", audioPitch: "0", audioVolume: "1" } })); }} /></label> : null}
                             {canEditAudio && advancedAudioAvailable ? <TeamAudioSettings node={node} rate={audioRate} audios={audios.filter(audio => audio.id !== node.id)} references={audioReferences} onParameters={patch => changeNode(node.id, current => ({ ...current, metadata: { ...current.metadata, ...patch } }))} onReferences={ids => changeReferences(node.id, ids, CanvasNodeType.Audio)} /> : null}
                             {canEditAudio ? audioPrice === undefined ? <p className="team-member-muted">该配音参数与参考音频组合尚未配置积分，请联系管理员。</p> : <p className="team-member-muted">{audioReferences.length} 个参考音频 · {audioPrice} 积分/千字符</p> : null}
-                            <TeamGenerationDetails taskId={taskId} status={status} hasMedia={Boolean(node.metadata?.storageKey)} canRecover={canRecover} unavailable={Boolean(taskId && unavailableTasks.includes(taskId))} />
+                            <TeamGenerationDetails taskId={taskId} status={status} hasMedia={Boolean(node.metadata?.storageKey)} canRecover={canRecover} unavailable={unavailable} />
                             {taskId && canRecover ? <Button disabled={controlsDisabled} onClick={() => recoverDelivery(taskId)}>继续取回</Button> : null}
                             {taskId && status && canManageTask && (status.taskStatus === "queued" || status.taskStatus === "running") ? <Button disabled={controlsDisabled} onClick={() => cancelGeneration(taskId)}>取消生成</Button> : null}
                             {editable && canCopy && node.metadata?.model && (node.metadata?.prompt || node.metadata?.composerContent) ? <Button disabled={controlsDisabled} onClick={() => copyAudio(node.id)}>复制配音配置</Button> : null}
@@ -746,7 +765,7 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
                             {canEditVideo && images.length ? <><label>参考图片<Select mode="multiple" aria-label={`参考图片 ${node.id}`} value={references} options={images.map(image => ({ value: image.id, label: image.title || "未命名图片" }))} onChange={value => changeReferences(node.id, value, CanvasNodeType.Image)} /></label>{references.length && !referenceRate && !rate?.allowImageReferences ? <p className="team-member-muted">该模型尚未配置参考图视频积分，请联系管理员。</p> : null}</> : null}
                             {canEditVideo && videos.length ? <><label>参考视频<Select mode="multiple" aria-label={`参考视频 ${node.id}`} value={videoReferences} options={videos.map(video => ({ value: video.id, label: video.title || "未命名视频" }))} onChange={value => changeReferences(node.id, value, CanvasNodeType.Video)} /></label>{videoReferences.length && !referenceRate && !rate?.allowVideoReferences ? <p className="team-member-muted">该模型尚未配置参考视频积分，请联系管理员。</p> : null}</> : null}
                             {canEditVideo && audios.length ? <><label>参考音频<Select mode="multiple" aria-label={`参考音频 ${node.id}`} value={audioReferences} options={audios.map(audio => ({ value: audio.id, label: audio.title || "未命名音频" }))} onChange={value => changeReferences(node.id, value, CanvasNodeType.Audio)} /></label>{audioReferences.length && !referenceRate && !rate?.allowAudioReferences ? <p className="team-member-muted">该模型尚未配置参考音频积分，请联系管理员。</p> : null}</> : null}
-                            <TeamGenerationDetails taskId={taskId} status={status} hasMedia={Boolean(node.metadata?.storageKey)} canRecover={canRecover} unavailable={Boolean(taskId && unavailableTasks.includes(taskId))} />
+                            <TeamGenerationDetails taskId={taskId} status={status} hasMedia={Boolean(node.metadata?.storageKey)} canRecover={canRecover} unavailable={unavailable} />
                             {taskId && canRecover ? <Button disabled={controlsDisabled} onClick={() => recoverDelivery(taskId)}>继续取回</Button> : null}
                             {taskId && status && canManageTask && (status.taskStatus === "queued" || status.taskStatus === "running") ? <Button disabled={controlsDisabled} onClick={() => cancelGeneration(taskId)}>取消生成</Button> : null}
                             {editable && canCopy && node.metadata?.model && (node.metadata?.prompt || node.metadata?.composerContent) ? <Button disabled={controlsDisabled} onClick={() => copyVideo(node.id)}>复制视频配置</Button> : null}
@@ -789,9 +808,10 @@ export function TeamCanvasEditor({ auth, id, onClose, onExpired }: { auth: TeamS
 
 function TeamGenerationDetails({ taskId, status, hasMedia, canRecover, unavailable }: { taskId?: string; status?: TeamGenerationStatus; hasMedia: boolean; canRecover: boolean; unavailable: boolean }) {
     if (!taskId) return null;
-    if (!status) return <p>{unavailable ? "生成状态暂时无法确认，系统会继续查询。" : "正在查询生成状态"}</p>;
+    if (!status) return <p>{unavailable ? "生成状态暂时无法确认，请核对原任务。" : "正在查询生成状态"}</p>;
     const phase = status.outcome?.phase;
-    const message = phase === "running" ? `生成中 · ${status.progress}%`
+    const message = cancellationPending(status) ? "取消结果仍在核对"
+        : phase === "running" ? `生成中 · ${status.progress}%`
         : phase === "fetching" ? "生成完成，正在取回结果"
         : phase === "ready" ? hasMedia ? "生成完成" : "结果已生成，正在同步画布"
         : phase === "retrievable" ? canRecover ? "生成结果尚未取回，可继续取回原结果，避免重复生成" : "生成结果尚未确认，请联系管理员核对原任务，避免重复生成"

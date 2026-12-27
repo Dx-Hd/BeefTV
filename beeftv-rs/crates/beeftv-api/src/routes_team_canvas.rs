@@ -126,7 +126,34 @@ async fn list_canvases(State(state): State<AppState>, headers: HeaderMap) -> Api
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let mut item = json!(row);
-        item["nodes"] = serde_json::from_str(&row.preview_nodes).map_err(AppError::internal)?;
+        let mut layout: Vec<Value> =
+            serde_json::from_str(&row.preview_nodes).map_err(AppError::internal)?;
+        // 大画布的首张素材可能在布局摘要之外。只传团队素材键，不能把个人预览链接带到成员目录。
+        let has_media = |n: &Value| {
+            matches!(n["type"].as_str(), Some("image" | "video"))
+                && [
+                    &n["metadata"]["storageKey"],
+                    &n["metadata"]["videoPreview"]["storageKey"],
+                ]
+                .iter()
+                .any(|key| key.as_str().is_some_and(|key| key.starts_with("resource:")))
+        };
+        if let Some(media) = row.media
+            && !layout.iter().any(has_media)
+            && let Some(mut candidate) = serde_json::from_str::<Vec<Value>>(&media)
+                .map_err(AppError::internal)?
+                .into_iter()
+                .find(has_media)
+            && !layout.iter().any(|n| n["id"] == candidate["id"])
+        {
+            candidate["metadata"] = json!({"storageKey":candidate["metadata"]["storageKey"],
+                "videoPreview":{"storageKey":candidate["metadata"]["videoPreview"]["storageKey"]}});
+            if !layout.is_empty() {
+                layout.pop();
+            }
+            layout.push(candidate);
+        }
+        item["nodes"] = Value::Array(layout);
         items.push(item);
     }
     Ok(ok(Value::Array(items)))
@@ -230,7 +257,12 @@ async fn encode_fields(
     }
     let value = Value::Object(fields);
     beeftv_db::repo_team_projects::drawings::check_resources(
-        &mut *state.db.pool().acquire().await.map_err(AppError::internal)?,
+        &mut *state
+            .db
+            .pool()
+            .acquire()
+            .await
+            .map_err(AppError::internal)?,
         &state.workspace_id,
         &value,
     )
@@ -439,7 +471,10 @@ pub(crate) fn routes() -> crate::ApiRoutes {
         .route("/team/canvases", get(list_canvases).post(create_canvas))
         .route(
             "/team/canvases/{id}",
-            get(get_canvas).put(save_canvas).delete(delete_canvas),
+            get(get_canvas)
+                .put(save_canvas)
+                .patch(crate::routes_canvas_compat::delta::team)
+                .delete(delete_canvas),
         )
         .route("/team/canvases/{id}/project", put(assign_project))
         .route("/team/canvases/{id}/revision", get(get_revision))

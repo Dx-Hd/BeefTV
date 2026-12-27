@@ -37,6 +37,7 @@ export function WorkspaceOperationProgress() {
             <div className="workspace-operation-title">
                 {item.phase === "error" ? <TriangleAlert size={15} /> : item.phase === "done" ? <Check size={15} /> : <LoaderCircle size={15} className="file-operation-spin" />}
                 <strong title={item.title}>{item.title}</strong>
+                {item.cancel ? <button type="button" aria-label={"取消上传 " + item.title} title="取消上传" onClick={item.cancel}>取消</button> : null}
                 {item.phase === "done" || item.phase === "error" ? <button type="button" aria-label={"关闭" + item.title + "进度"} onClick={() => remove(item.id)}><X size={14} /></button> : null}
             </div>
             <FileOperationProgress progress={item} now={Math.max(now, Date.now())} />

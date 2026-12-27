@@ -120,6 +120,7 @@ export async function runCanvasGenerationTaskToConsumer(
         consumeTask(task: GenerationTask): Promise<void>;
         runTask?: (options: Parameters<typeof runBackendCanvasGenerationTask>[0]) => ReturnType<typeof runBackendCanvasGenerationTask>;
         prepareTarget?: typeof persistCanvasGenerationTarget;
+        batch?: import("@/services/canvas-batch-admission").BatchDispatch;
         isCurrent?: () => boolean;
         onSubmission?: (metadata: Pick<CanvasNodeMetadata, "taskClientOperationId" | "generationSubmissionState" | "taskStage">) => void;
     },
@@ -129,7 +130,7 @@ export async function runCanvasGenerationTaskToConsumer(
         const isCurrent = () => !input.signal?.aborted && (dependencies.isCurrent ? dependencies.isCurrent() : true);
         const submission = (state: NonNullable<CanvasNodeMetadata["generationSubmissionState"]>) => {
             if (!isCurrent()) return;
-            const metadata = { taskClientOperationId: input.clientOperationId, generationSubmissionState: state, taskStage: state === "submitting" ? "正在提交生成任务" : state === "unknown" ? "提交结果待确认，请查询原任务" : undefined };
+            const metadata = { taskClientOperationId: input.clientOperationId, ...(dependencies.batch ? { taskBatchId: dependencies.batch.batchId } : {}), generationSubmissionState: state, taskStage: state === "submitting" ? "正在提交生成任务" : state === "unknown" ? "提交结果待确认，请查询原任务" : undefined };
             // Editor and store are one writer here. Advance the editor's live
             // refs before publishing the store change can trigger persistence.
             dependencies.onSubmission?.(metadata);
@@ -138,13 +139,17 @@ export async function runCanvasGenerationTaskToConsumer(
         };
         submission("submitting");
         try {
-            const prepare = dependencies.prepareTarget ?? (await import("@/services/canvas-generation-target")).persistCanvasGenerationTarget;
+            const prepare = dependencies.batch?.prepareTarget ?? dependencies.prepareTarget ?? (await import("@/services/canvas-generation-target")).persistCanvasGenerationTarget;
             await prepare({ ...input, isCurrent });
         } catch (error) {
+            dependencies.batch?.failed(input.clientOperationId);
             submission("rejected");
             throw error;
         }
-        if (input.signal?.aborted) throw new DOMException("The operation was aborted", "AbortError");
+        if (input.signal?.aborted) {
+            dependencies.batch?.failed(input.clientOperationId);
+            throw new DOMException("The operation was aborted", "AbortError");
+        }
         let completedTask: GenerationTask | undefined;
         let result: Awaited<ReturnType<typeof runBackendCanvasGenerationTask>>;
         let accepted = false;
@@ -158,7 +163,8 @@ export async function runCanvasGenerationTaskToConsumer(
                 dependencies.bindTask(task);
                 if (task.status === "succeeded") completedTask = task;
             },
-        }); } catch (error) {
+        }, dependencies.batch?.dependencies); } catch (error) {
+            dependencies.batch?.failed(input.clientOperationId);
             if (!accepted) submission(error instanceof GenerationSubmissionUnknownError ? "unknown" : "rejected");
             throw error;
         }
@@ -255,6 +261,7 @@ export function resetGenerationTaskMetadata(metadata: CanvasNodeMetadata | undef
     delete next.taskOutputIndex;
     delete next.generationOutputNodeIds;
     delete next.taskClientOperationId;
+    delete next.taskBatchId;
     delete next.generationSubmissionState;
     delete next.retryOf;
     delete (next as Record<string, unknown>).retryOutcome;

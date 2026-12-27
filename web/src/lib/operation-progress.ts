@@ -15,6 +15,7 @@ export type OperationProgress = {
     startedAt: number;
     updatedAt: number;
     target?: CanvasOperationTarget;
+    cancel?: () => void;
 };
 
 export function canvasNodeOperation(entries: Record<string, OperationProgress>, projectId: string | undefined, nodeId: string, taskId?: string) {

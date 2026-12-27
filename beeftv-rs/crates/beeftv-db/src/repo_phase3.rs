@@ -14,6 +14,7 @@ use uuid::Uuid;
 pub mod workflow_pages;
 pub mod workflow_recipes;
 pub mod workflow_runs;
+pub use workflow_runs::transition_workflow_run;
 
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
@@ -475,7 +476,7 @@ pub async fn update_workflow_with_revision(
 }
 
 pub async fn delete_workflow(pool: &SqlitePool, user_id: &str, id: &str) -> Result<bool, DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let exists = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(1) FROM canvas_workflows WHERE id = ? AND user_id = ?",
     )
@@ -485,6 +486,22 @@ pub async fn delete_workflow(pool: &SqlitePool, user_id: &str, id: &str) -> Resu
     .await?;
     if exists == 0 {
         return Ok(false);
+    }
+
+    let active: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM canvas_workflow_runs WHERE user_id=? AND template_id=?
+         AND status IN ('queued','running','paused') AND {} AND CASE WHEN json_valid(state_json)
+         THEN json_type(state_json,'$.steps')='array' END)",
+        crate::migration::NATIVE_WORKFLOW
+    ))
+    .bind(user_id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active {
+        return Err(DbError::Conflict(
+            "工作流仍有未结束的运行，请先停止或完成运行".into(),
+        ));
     }
 
     sqlx::query("DELETE FROM canvas_workflow_resources WHERE user_id=?1 AND (owner_id=?2 OR owner_id IN (SELECT id FROM canvas_workflow_runs WHERE user_id=?1 AND template_id=?2))").bind(user_id).bind(id).execute(&mut *tx).await?;
@@ -617,48 +634,6 @@ pub async fn create_workflow_run_with_op(
     workflow_recipes::protect(&mut tx, user_id, &row.id, &references).await?;
     tx.commit().await?;
     Ok(row)
-}
-
-/// 状态、版本及原始快照必须仍与本次执行一致，避免取消或重试后旧执行器回写。
-pub async fn transition_workflow_run(
-    pool: &SqlitePool,
-    row: &mut CanvasWorkflowRunRow,
-    status: &str,
-    state_json: String,
-) -> Result<bool, DbError> {
-    let mut db = pool.acquire().await?;
-    transition_in(&mut db, row, status, state_json).await
-}
-
-async fn transition_in(
-    db: &mut sqlx::SqliteConnection,
-    row: &mut CanvasWorkflowRunRow,
-    status: &str,
-    state_json: String,
-) -> Result<bool, DbError> {
-    let now = now_rfc3339();
-    let allowed = crate::migration::NATIVE_WORKFLOW;
-    let changed = sqlx::query(&format!(
-        "UPDATE canvas_workflow_runs SET status = ?, state_json = ?, updated_at = ? \
-         WHERE id = ? AND user_id = ? AND status = ? AND updated_at = ? AND state_json = ? AND {allowed}",
-    ))
-    .bind(status)
-    .bind(&state_json)
-    .bind(&now)
-    .bind(&row.id)
-    .bind(&row.user_id)
-    .bind(&row.status)
-    .bind(&row.updated_at)
-    .bind(&row.state_json)
-    .execute(db)
-    .await?;
-    if changed.rows_affected() == 0 {
-        return Ok(false);
-    }
-    row.status = status.to_string();
-    row.state_json = state_json;
-    row.updated_at = now;
-    Ok(true)
 }
 
 pub async fn update_workflow_run_state(

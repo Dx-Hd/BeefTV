@@ -135,6 +135,16 @@ pub async fn ensure_task_history_schema(pool: &SqlitePool) -> Result<(), DbError
         }
     }
     for sql in [
+        // 旧任务与原生任务分支互斥。保留重复操作号供受理时拒绝歧义，不改写历史输入。
+        "CREATE INDEX IF NOT EXISTS idx_rs_tasks_legacy_op ON tasks(
+            user_id, CASE WHEN json_valid(input_json) THEN json_extract(input_json,'$.metadata.clientOperationId') END
+        ) WHERE COALESCE(client_operation_id,'')=''",
+        "CREATE INDEX IF NOT EXISTS idx_rs_tasks_project_created ON tasks(user_id,project_id,created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_rs_tasks_active ON tasks(user_id,created_at)
+            WHERE status IN ('queued','running','text_replay')",
+        "CREATE INDEX IF NOT EXISTS idx_rs_tasks_project_active ON tasks(user_id,project_id,created_at)
+            WHERE status IN ('queued','running','text_replay')",
+        "CREATE INDEX IF NOT EXISTS idx_rs_tasks_queue ON tasks(status,created_at) WHERE status='queued'",
         "CREATE INDEX IF NOT EXISTS idx_tasks_provider_cancel ON tasks(status, provider_cancel_status, provider_cancel_next_check_at)",
         "CREATE TABLE IF NOT EXISTS task_logs (id TEXT PRIMARY KEY, user_id TEXT, task_id TEXT,
             trace_id TEXT, request_id TEXT, level TEXT, message TEXT, payload TEXT, created_at TEXT)",

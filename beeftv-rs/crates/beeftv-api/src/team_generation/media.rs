@@ -114,11 +114,11 @@ fn input_for(t: &Target, refs: &[Value], instructions: &str) -> Value {
     input
 }
 
-fn references(doc: &Value, id: &str, req: &Value, mask: &str) -> Result<Vec<String>> {
+fn references<'a>(doc: &'a Value, id: &str, req: &Value, mask: &str) -> Result<Vec<&'a Value>> {
     let mut ids = vec![];
     if let Some(list) = req.get("referenceNodeIds") {
         for v in list.as_array().ok_or_else(invalid)? {
-            ids.push(v.as_str().ok_or_else(invalid)?.to_owned());
+            ids.push(v.as_str().ok_or_else(invalid)?);
         }
     } else {
         for edge in doc["connections"]
@@ -128,21 +128,61 @@ fn references(doc: &Value, id: &str, req: &Value, mask: &str) -> Result<Vec<Stri
             .filter(|e| e["toNodeId"] == id)
         {
             let from = key(edge, "fromNodeId")?;
+            // 表格输出线只说明结果属于哪一行。必须核对来源节点，不能让伪造的
+            // relation 跳过真实素材的归属、计价或角色版本校验。
+            let table = match edge["relation"].as_str() {
+                Some("storyboard-output") => Some("script"),
+                Some("batch-output") => Some("batch-table"),
+                // 手动接出的镜头线和动作板只有行端口，整理分镜时保留原线。
+                None if edge["relation"].is_null()
+                    && value(edge, "fromHandleId")
+                        .strip_prefix("row:")
+                        .is_some_and(|row| !row.is_empty()) =>
+                {
+                    Some("script")
+                }
+                _ => None,
+            };
+            if let Some(expected) = table {
+                let source = node(doc, from)?;
+                let data = &source["metadata"];
+                if source["type"] != expected
+                    || from == mask
+                    || data["workflowKind"] == "character"
+                    || data.get("teamGenerationAssetId").is_some()
+                    || (!data["storageKey"].is_null() && data["storageKey"] != "")
+                {
+                    return Err(invalid());
+                }
+                continue;
+            }
             if from != mask {
-                ids.push(from.to_owned())
+                ids.push(from)
             }
         }
     }
     if !mask.is_empty() {
-        ids.push(mask.to_owned())
+        ids.push(mask)
     }
     if ids.len() > 50
-        || ids.iter().any(|k| k == id || k.is_empty())
+        || ids.iter().any(|k| *k == id || k.is_empty())
         || ids.iter().collect::<HashSet<_>>().len() != ids.len()
     {
         return Err(invalid());
     }
-    Ok(ids)
+    let mut sources = ids
+        .into_iter()
+        .map(|key| node(doc, key))
+        .collect::<Result<Vec<_>>>()?;
+    // 与团队编辑器的引用槽位一致，同类按入线顺序，角色图排在普通图后。
+    // 蒙版独立传递，视频显式指定的帧位与顺序由 video_plan 应用。
+    sources.sort_by_key(|n| {
+        (
+            n["id"] == mask,
+            n["metadata"]["workflowKind"] == "character",
+        )
+    });
+    Ok(sources)
 }
 
 async fn validate_asset(ctx: &Context<'_>, data: &Value, kind: &str) -> Result<()> {
@@ -312,7 +352,11 @@ async fn prepare(ctx: &Context<'_>, item: &Value) -> Result<(Order, Value)> {
     }
     let mut target = parameters(kind, meta)?;
     let selected = model(&ctx.models, &target.model_key, kind)?;
-    let mask = value(meta, "imageMaskNodeId");
+    let mask = match &meta["imageMaskNodeId"] {
+        Value::Null => "",
+        Value::String(id) if id.is_empty() => "",
+        _ => key(meta, "imageMaskNodeId")?,
+    };
     if !mask.is_empty() && kind != "image" {
         return Err(invalid());
     }
@@ -329,14 +373,17 @@ async fn prepare(ctx: &Context<'_>, item: &Value) -> Result<(Order, Value)> {
     let mut evidence = vec![];
     let mut ids = vec![];
     let mut characters = false;
-    for from in references(&ctx.doc, id, item, mask)? {
-        let source = node(&ctx.doc, &from)?;
+    for source in references(&ctx.doc, id, item, mask)? {
+        let from = key(source, "id")?;
         let data = &source["metadata"];
         if matches!(value(data, "taskStatus"), "running" | "queued") {
             return Err(stale());
         }
         let mut ty = value(source, "type");
         let mut storage = value(data, "storageKey").to_owned();
+        if from == mask && (ty != "image" || data["workflowKind"] == "character") {
+            return Err(invalid());
+        }
         validate_asset(ctx, data, ty).await?;
         if data["workflowKind"] == "character" {
             characters = true;
@@ -376,7 +423,7 @@ async fn prepare(ctx: &Context<'_>, item: &Value) -> Result<(Order, Value)> {
                 instructions = value(&card["voice"], "instructions").to_owned();
                 q["audioCharacter"] = json!({"nodeId":from,"usesSample":!sample.is_empty()});
                 if sample.is_empty() {
-                    ids.push(from.clone());
+                    ids.push(from.to_owned());
                     continue;
                 }
                 storage = format!("resource:{sample}");
@@ -400,7 +447,7 @@ async fn prepare(ctx: &Context<'_>, item: &Value) -> Result<(Order, Value)> {
                         .find(|r| r["role"] == "primary")
                         .or_else(|| reps.first())
                 };
-                let Some(rep) = rep else { continue };
+                let rep = rep.ok_or_else(stale)?;
                 storage = format!("resource:{}", key(rep, "resourceId")?);
                 ty = "image";
             }
@@ -435,13 +482,13 @@ async fn prepare(ctx: &Context<'_>, item: &Value) -> Result<(Order, Value)> {
         let res = resource(ctx.s, ctx.c, &storage, ty).await?;
         let mut role = "reference".to_owned();
         if from == mask {
-            if ty != "image" {
+            if !res.mime_type.eq_ignore_ascii_case("image/png") {
                 return Err(invalid());
             }
             role = "mask".into();
             q["maskNodeId"] = json!(mask);
         } else {
-            ids.push(from.clone());
+            ids.push(from.to_owned());
             match ty {
                 "image" => target.reference_images += 1,
                 "video" => target.reference_videos += 1,

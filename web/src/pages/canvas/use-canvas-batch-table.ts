@@ -10,7 +10,7 @@ import { batchTableCostTargets, estimateBatchCostSummaryText } from "@/lib/gener
 import { referencedAssetIdsInPrompt } from "@/lib/canvas/canvas-resource-references";
 import { isCanvasNodeGenerating } from "@/lib/canvas/canvas-node-task-state";
 import { navigateToSettings } from "@/lib/settings-navigation";
-import { teamGenerationStatusByTask, type TeamGenerationStatus } from "@/services/api/team-member";
+import { readTeamBatchOutputStatuses } from "@/services/api/team-task-status";
 import { getTeamCanvasSession, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 import { confirmCanvasGeneration, showTeamGenerationFeedback } from "./canvas-generation-preflight";
 import { teamBatchGenerationConfirmation } from "./team-canvas-generation-confirmation";
@@ -69,10 +69,10 @@ export async function prepareTeamBatchTableTargets(input: {
     nodesRef: { current: CanvasNodeData[] };
     connectionsRef: { current: CanvasConnection[] };
     signal: AbortSignal;
-    queryStatus?: (session: string, taskId: string, signal?: AbortSignal) => Promise<TeamGenerationStatus>;
 }) {
     const { session, nodeId, imageModel, nodesRef, connectionsRef, signal } = input;
     requireCurrentTeamCanvasSession(session);
+    if (!session.auth.member.active || !["editor", "admin", "owner"].includes(session.auth.member.role)) throw new Error("没有团队创作权限");
     signal.throwIfAborted();
     const before = JSON.stringify([nodesRef.current, connectionsRef.current]);
     const source = nodesRef.current.find((node) => node.id === nodeId && node.type === CanvasNodeType.BatchTable);
@@ -87,27 +87,28 @@ export async function prepareTeamBatchTableTargets(input: {
     if (source.metadata?.generationBatches?.some((batch) => batch.mode === "batch_image" && batch.items.some((item) => ["waiting", "submitting", "queued", "running"].includes(item.status)))) throw new Error("表格中已有任务未完成，请先核对");
     const outputIds = table.rows.map((row) => row.outputNodeId).filter((id): id is string => Boolean(id));
     if (new Set(outputIds).size !== outputIds.length) throw new Error("多行共用了结果节点，请先核对");
-    const checked = new Set<string>();
-    const checkOutput = async (output: CanvasNodeData) => {
-        if (checked.has(output.id)) return;
-        checked.add(output.id);
+    const priorOutputs = new Map<string, CanvasNodeData>();
+    const nodesById = new Map(nodesRef.current.map((node) => [node.id, node]));
+    if (nodesById.size !== nodesRef.current.length) throw new Error("画布节点编号重复，请先核对");
+    for (const id of outputIds) {
+        const output = nodesById.get(id);
+        if (!output || output.type !== CanvasNodeType.Image) throw new Error("原结果节点无法确认，请先核对");
         const meta = output.metadata;
         if (!meta?.taskId && (meta?.taskClientOperationId || meta?.generationSubmissionState || meta?.taskStatus || meta?.status === "loading")) throw new Error("表格中有任务状态尚未确认，请先核对");
-        if (!meta?.taskId) return;
-        const status = await (input.queryStatus || teamGenerationStatusByTask)(session.auth.session, meta.taskId, signal);
-        signal.throwIfAborted();
-        requireCurrentTeamCanvasSession(session);
-        const charge = status?.charge as (TeamGenerationStatus["charge"] & { teamId?: string; kind?: string }) | undefined;
-        if (!charge?.id || charge.teamId !== session.auth.member.teamId || !charge.memberId || charge.canvasId !== session.canvasId || charge.nodeId !== output.id || charge.taskId !== meta.taskId || charge.kind !== "image" || !["allowed", "confirm"].includes(status.outcome?.regenerate || "")) throw new Error("原任务或积分仍在核对，请勿重新生成");
-        const ready = status.taskStatus === "succeeded" && charge.status === "settled" && status.outcome?.phase === "ready" && Boolean(meta.content || meta.storageKey);
+        if (!meta?.taskId) continue;
+        if (priorOutputs.has(meta.taskId)) throw new Error("多行共用了同一生成任务，请先核对");
+        priorOutputs.set(meta.taskId, output);
+    }
+    const statuses = await readTeamBatchOutputStatuses(session, [...priorOutputs.values()], signal);
+    signal.throwIfAborted();
+    requireCurrentTeamCanvasSession(session);
+    for (const [taskId, output] of priorOutputs) {
+        const status = statuses.get(taskId);
+        const charge = status?.charge;
+        if (!status || !charge || charge.nodeId !== output.id || charge.taskId !== taskId || charge.kind !== "image" || !["allowed", "confirm"].includes(status.outcome?.regenerate || "")) throw new Error("原任务或积分仍在核对，请勿重新生成");
+        const ready = status.taskStatus === "succeeded" && charge.status === "settled" && status.outcome?.phase === "ready" && Boolean(output.metadata?.content || output.metadata?.storageKey);
         const refunded = ["failed", "cancelled"].includes(status.taskStatus) && charge.status === "refunded" && status.outcome?.phase === "failed";
         if (!ready && !refunded) throw new Error("原任务或积分仍在核对，请勿重新生成");
-    };
-    for (const row of table.rows) {
-        if (!row.outputNodeId) continue;
-        const output = nodesRef.current.find((node) => node.id === row.outputNodeId && node.type === CanvasNodeType.Image);
-        if (!output) throw new Error("原结果节点无法确认，请先核对");
-        await checkOutput(output);
     }
     for (const row of rows) {
         const ids = row.inputNodeIds.filter(Boolean);

@@ -1,5 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent } from "react";
-import { getCanvasHydrationHealth,subscribeCanvasHydrationHealth } from "@/services/canvas-hydration-health";
+import { getCanvasHydrationHealth, subscribeCanvasHydrationHealth } from "@/services/canvas-hydration-health";
+import { canvasCacheSummaries, subscribeCanvasCache } from "@/lib/canvas/canvas-cache-partitions";
+import { getActiveUserScope } from "@/lib/user-scope";
+import {
+    canvasDirectoryVersion, canvasGroupIds, invalidateCanvasDirectory, localCanvasIndex,
+    mergeCanvasDirectory, readCanvasDirectoryPage, readCanvasFolder, readCanvasGroup, subscribeCanvasDirectory,
+} from "@/services/workspace-canvas-directory";
 import { useNavigate, useSearchParams } from "react-router";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { App, Button, Dropdown, Input, Modal } from "antd";
@@ -11,6 +17,7 @@ import { ExpandableSearch } from "@/components/layout/expandable-search";
 import { WorkspaceLoadingState, WorkspaceState } from "@/components/layout/workspace-state";
 
 import { CanvasFolderCard } from "@/components/canvas/canvas-folder-card";
+import { useCanvasCoverVisible } from "@/components/canvas/use-canvas-cover-visible";
 import { CachedResourceImage } from "@/components/cached-resource-image";
 import { projectPreviewMediaCandidates } from "@/components/canvas/canvas-project-card";
 import { CanvasDeleteConfirmation } from "@/components/canvas/canvas-delete-confirmation";
@@ -35,7 +42,6 @@ import { useSyncProgressStore } from "@/stores/use-sync-progress-store";
 import { useAppearanceStore } from "@/stores/use-appearance-store";
 import { cn } from "@/lib/utils";
 import { recordDiagnosticEvent } from "@/services/diagnostics/client-diagnostics";
-import { canvasIdsForWorkspaceProjects, canvasWorkspaceProjectId, listCanvasWorkspaceProjectCanvases, listCanvasWorkspaceProjectRoots, previewNodesForWorkspaceProject, resolveWorkspaceExportCanvasIds } from "@/lib/canvas/canvas-workspace-project";
 
 const CanvasDeleteProjectsDialog = lazy(() => import("@/components/canvas/canvas-delete-projects-dialog").then((module) => ({ default: module.CanvasDeleteProjectsDialog })));
 
@@ -54,16 +60,20 @@ export default function CanvasPage() {
     const [folderDialogOpen, setFolderDialogOpen] = useState(false);
     const [folderName, setFolderName] = useState("");
     const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
-    const [deletingFolder, setDeletingFolder] = useState<{ id: string; name: string } | null>(null);
+    const [deletingFolder, setDeletingFolder] = useState<{ id: string; name: string; ids: string[] } | null>(null);
     const loadMoreRef = useRef<HTMLDivElement>(null);
     const [loadedProjectCount, setLoadedProjectCount] = useState(50);
     const [creationError, setCreationError] = useState(false);
     const exportController = useRef<AbortController | null>(null);
     const [exportProgress, setExportProgress] = useState<CanvasExportProgress | null>(null);
-    const [exportError, setExportError] = useState("");
+    const [actionError, setActionError] = useState("");
     useEffect(() => () => exportController.current?.abort(), []);
     const hydrated = useCanvasStore((state) => state.hydrated);
     const localProjects = useCanvasStore((state) => state.projects);
+    const scope = getActiveUserScope();
+    const cached = useSyncExternalStore(subscribeCanvasCache, () => canvasCacheSummaries(scope));
+    const directoryVersion = useSyncExternalStore(subscribeCanvasDirectory, canvasDirectoryVersion);
+    const localIndex = useMemo(() => localCanvasIndex(localProjects, scope), [cached, localProjects, scope]);
     const folders = useCanvasStore((state) => state.folders);
     const moveProjectsToFolder = useCanvasStore((state) => state.moveProjectsToFolder);
     const userId = useUserStore((state) => state.user?.id);
@@ -87,22 +97,34 @@ export default function CanvasPage() {
         const timer = window.setTimeout(() => setDebouncedKeyword(keyword.trim()), 250);
         return () => window.clearTimeout(timer);
     }, [keyword]);
+    const filters = useMemo(() => ({
+        projectId: projectFilter === "all" ? undefined : projectFilter,
+        folderId: folderFilter === "all" ? "root" : folderFilter,
+        sort, query: debouncedKeyword,
+    }), [projectFilter, folderFilter, sort, debouncedKeyword]);
     const libraryQuery = useInfiniteQuery({
-        queryKey: ["canvas-library", userId, projectFilter, sort, debouncedKeyword],
-        queryFn: ({ pageParam, signal }) => listWorkspaceCanvasProjectsPage({ page: pageParam, pageSize: 40, projectId: projectFilter, sort, query: debouncedKeyword, signal }),
+        queryKey: ["canvas-library", scope, userId, filters, directoryVersion],
+        queryFn: ({ pageParam, signal }) => remoteMode
+            ? listWorkspaceCanvasProjectsPage({ page: pageParam, pageSize: 40, projectId: projectFilter, sort, query: debouncedKeyword, signal })
+            : readCanvasDirectoryPage(pageParam, filters, signal),
         initialPageParam: 1,
         getNextPageParam: (last) => last.hasMore ? last.page + 1 : undefined,
-        enabled: remoteMode && sessionHydrated,
+        enabled: remoteMode ? sessionHydrated : hydrated,
+        staleTime: 30_000, retry: false,
     });
-    const projects = useMemo<CanvasLibrarySummary[]>(() => remoteMode
-        ? libraryQuery.data?.pages.flatMap((page) => page.projects) || []
-        : listCanvasWorkspaceProjectRoots(localProjects).map((project) => ({ ...project, nodeCount: project.nodes.length, previewNodes: previewNodesForWorkspaceProject(localProjects, canvasWorkspaceProjectId(project)) })), [libraryQuery.data, localProjects, remoteMode]);
-    const totalProjects = remoteMode ? libraryQuery.data?.pages[0]?.total || 0 : projects.length;
+    const projects = useMemo(() => {
+        const remote = libraryQuery.data?.pages.flatMap((page) => page.projects) || [];
+        return remoteMode ? remote : mergeCanvasDirectory(remote, localIndex, filters, libraryQuery.isError || libraryQuery.isPending);
+    }, [libraryQuery.data, libraryQuery.isError, libraryQuery.isPending, localIndex, remoteMode, filters]);
+    const totalProjects = Math.max(libraryQuery.data?.pages[0]?.total || 0, projects.length);
     const selectedIds = useCanvasUiStore((state) => state.selectedProjectIds);
     const deleteDialogOpen = useCanvasUiStore((state) => state.deleteProjectIds.length > 0);
     const setDeleteIds = useCanvasUiStore((state) => state.setDeleteProjectIds);
-    const deleteSelectedProjects = () => {
-        setDeleteIds(selectedCanvasIds);
+    const requestDeletion = async (roots: CanvasLibrarySummary[]) => {
+        try {
+            const ids = remoteMode ? roots.map((root) => root.id) : await canvasGroupIds(roots);
+            if (scope === getActiveUserScope()) setDeleteIds(ids);
+        } catch (error) { setActionError(error instanceof Error ? error.message : "项目画布清单读取失败"); }
     };
     const updateProject = useCanvasStore((state) => state.updateProject);
     const [historyOpen, setHistoryOpen] = useState(() => searchParams.get("history") === "all" || searchParams.get("history") === "deleted");
@@ -136,51 +158,48 @@ export default function CanvasPage() {
             message.error(error instanceof Error ? error.message : "创建项目失败，请重试");
         });
     };
+    const copying = useRef(new Set<string>());
     const duplicateCanvasProject = useCallback(async (project: CanvasLibrarySummary) => {
-        if (!remoteMode) {
-            const sourceCanvases = listCanvasWorkspaceProjectCanvases(localProjects, project.id);
+        if (copying.current.has(project.id)) return;
+        copying.current.add(project.id);
+        setActionError("");
+        let count = 0;
+        try {
+            const sourceCanvases = remoteMode ? [project] : await readCanvasGroup(project);
             let copiedWorkspaceProjectId: string | undefined;
-            for (const [index, source] of sourceCanvases.entries()) {
-                const copy = await createWorkspaceCanvasProject(index === 0 ? `${project.title || "未命名项目"} 副本` : source.title, source.projectId, {
+            for (const member of sourceCanvases) {
+                const source = await loadCanvasProjectForEditing(member.id);
+                if (!source) throw new Error("项目画布未能完整读取");
+                // 业务项目归属会直接决定目录分组，复制时必须为副本建立自己的分组。
+                const title = count === 0 ? `${project.title || source.title || "未命名项目"} 副本` : source.title;
+                const copy = await createWorkspaceCanvasProject(title, undefined, {
                     nodes: source.nodes,
                     connections: source.connections,
                     chatSessions: source.chatSessions,
                     activeChatId: source.activeChatId,
                 }, copiedWorkspaceProjectId);
                 copiedWorkspaceProjectId ||= copy.id;
+                count++;
             }
             if (!copiedWorkspaceProjectId) throw new Error("项目不存在");
-            message.success(`项目副本已创建，共 ${sourceCanvases.length} 张画布`);
+            message.success(remoteMode ? "项目副本已创建" : `项目副本已创建，共 ${count} 张画布`);
             enterProject(copiedWorkspaceProjectId);
-            return;
+        } catch (error) {
+            const reason = error instanceof Error ? error.message : "请重试";
+            setActionError(count ? `项目复制未完成，已保留 ${count} 张画布。${reason}` : `项目复制失败。${reason}`);
+        } finally {
+            copying.current.delete(project.id);
         }
-        const source = await loadCanvasProjectForEditing(project.id);
-        if (!source) throw new Error("画布不存在");
-        const copy = await createWorkspaceCanvasProject(`${source.title || project.title || "未命名项目"} 副本`, undefined, {
-            nodes: source.nodes,
-            connections: source.connections,
-            chatSessions: source.chatSessions,
-            activeChatId: source.activeChatId,
-        });
-        message.success("项目副本已创建");
-        enterProject(copy.id);
-    }, [enterProject, localProjects, message, remoteMode]);
-    const filteredProjects = useMemo(() => {
-        if (remoteMode) return projects;
-        const query = keyword.trim().toLowerCase();
-        // The root library represents uncategorized work alongside folder tiles.
-        // Categorized projects must disappear from the root after being moved and
-        // only reappear when their folder is opened.
-        const scoped = projects.filter((project) => (projectFilter === "all" || (projectFilter === "independent" ? !project.projectId : project.projectId === projectFilter)) && (folderFilter === "all" ? !project.folderId : project.folderId === folderFilter));
-        const values = query ? scoped.filter((project) => project.title.toLowerCase().includes(query)) : [...scoped];
-        values.sort((a, b) => (sort === "name" ? a.title.localeCompare(b.title, "zh-CN") : sort === "nodes" ? b.nodeCount - a.nodeCount : new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()));
-        return values;
-    }, [folderFilter, keyword, projectFilter, projects, remoteMode, sort]);
+    }, [enterProject, message, remoteMode]);
     const projectNames = useMemo(() => new Map((projectQuery.data?.projects || []).map(({ project }) => [project.id, project.name])), [projectQuery.data]);
-    const visibleProjects = remoteMode ? filteredProjects : filteredProjects.slice(0, loadedProjectCount);
-    const hasMore = remoteMode ? libraryQuery.hasNextPage : visibleProjects.length < filteredProjects.length;
+    const visibleProjects = projects.slice(0, loadedProjectCount);
+    const hasMore = libraryQuery.hasNextPage || visibleProjects.length < projects.length;
     const selectedProjects = projects.filter((project) => selectedIds.includes(project.id));
-    const selectedCanvasIds = remoteMode ? selectedIds : canvasIdsForWorkspaceProjects(localProjects, selectedIds);
+    const selectionIncomplete = selectedIds.length !== selectedProjects.length;
+    const deleteSelectedProjects = () => {
+        if (selectionIncomplete) { setActionError("所选项目已变化，请重新选择"); return; }
+        void requestDeletion(selectedProjects);
+    };
     // Folder tiles belong to the root library only. Once a folder is opened,
     // the grid represents that folder's contents; rendering the active folder
     // tile again makes an empty folder look like it contains itself.
@@ -189,14 +208,13 @@ export default function CanvasPage() {
     // 文件夹没设手动封面时，用夹内画布的第一张图（含视频海报）自动推导封面，复用画布卡片同一套预览推导。
     const folderAutoCovers = useMemo(() => {
         const covers = new Map<string, { url: string; storageKey?: string }>();
-        for (const folder of folders) {
-            if (folder.coverDataUrl) continue;
-            const nodes = projects.filter((project) => project.folderId === folder.id).flatMap((project) => project.previewNodes || []);
-            const media = projectPreviewMediaCandidates(nodes).find((candidate) => candidate.kind === "image");
-            if (media) covers.set(folder.id, { url: media.url, storageKey: media.storageKey });
+        for (const item of localIndex.values()) {
+            if (!item.folderId || covers.has(item.folderId)) continue;
+            const media = projectPreviewMediaCandidates(item.previewNodes).find((candidate) => candidate.kind === "image");
+            if (media) covers.set(item.folderId, { url: media.url, storageKey: media.storageKey });
         }
         return covers;
-    }, [folders, projects]);
+    }, [localIndex]);
     const projectFilterItems = useMemo(() => [{ key: "all", label: "全部画布" }, { key: "independent", label: "自由画布" }, ...(projectQuery.data?.projects || []).map(({ project }) => ({ key: project.id, label: project.name }))], [projectQuery.data]);
     const saveFolderRename = () => {
         const nextName = folderName.trim() || "未命名文件夹";
@@ -218,18 +236,19 @@ export default function CanvasPage() {
         const observer = new IntersectionObserver(
             ([entry]) => {
                 if (!entry?.isIntersecting) return;
-                if (remoteMode) {
+                if (visibleProjects.length >= projects.length && libraryQuery.hasNextPage) {
                     if (!libraryQuery.isFetchingNextPage && !libraryQuery.isFetchNextPageError) void libraryQuery.fetchNextPage();
-                } else setLoadedProjectCount((count) => Math.min(count + 50, filteredProjects.length));
+                } else setLoadedProjectCount((count) => Math.min(count + 50, projects.length));
             },
             { rootMargin: "600px" },
         );
         observer.observe(node);
         return () => observer.disconnect();
-    }, [filteredProjects.length, visibleProjects.length, hasMore, remoteMode, libraryQuery.fetchNextPage, libraryQuery.isFetchingNextPage, libraryQuery.isFetchNextPageError]);
+    }, [projects.length, visibleProjects.length, hasMore, libraryQuery.hasNextPage, libraryQuery.fetchNextPage, libraryQuery.isFetchingNextPage, libraryQuery.isFetchNextPageError]);
     const associateSelected = async (nextProjectId = associationProjectId) => {
         const projectId = nextProjectId || undefined;
         try {
+            if (selectionIncomplete) throw new Error("所选项目已变化，请重新选择");
             for (const id of selectedIds) await loadCanvasProjectForEditing(id);
             selectedIds.forEach((id) => updateProject(id, { projectId }));
             if (remoteMode) await saveRemoteUserDataNow();
@@ -239,19 +258,22 @@ export default function CanvasPage() {
             message.error(error instanceof Error ? `画布关系保存失败：${error.message}` : "画布关系保存失败");
         }
     };
-    const exportCanvasByIds = async (canvasIds: readonly string[], archiveTitle?: string) => {
-        if (exportController.current || !canvasIds.length) return;
+    const exportCanvasByIds = async (resolveIds: (signal: AbortSignal) => Promise<string[]>, title = brandName + "画布") => {
+        if (exportController.current) return;
         const controller = new AbortController();
         exportController.current = controller;
-        setExportError("");
+        setActionError("");
         setExportProgress({ phase: "loading" });
         try {
+            const canvasIds = await resolveIds(controller.signal);
+            controller.signal.throwIfAborted();
+            if (!canvasIds.length) throw new Error("当前没有可导出的画布");
             let skippedCount = 0;
             const saved = await exportCanvasProjectsByIds(
                 canvasIds,
                 (id) => loadCanvasProjectForEditing(id),
                 {
-                    archiveTitle: archiveTitle || `${brandName}画布-${canvasIds.length}个画布`,
+                    archiveTitle: `${title}-${canvasIds.length}个画布`,
                     folders,
                     allowMissingMedia: true,
                     signal: controller.signal,
@@ -267,7 +289,7 @@ export default function CanvasPage() {
             if (controller.signal.aborted) {
                 recordDiagnosticEvent({ category: "action", level: "info", code: "canvas_export_cancelled", message: "已取消画布导出" });
             } else {
-                setExportError(error instanceof Error ? error.message : "导出失败，请重试");
+                setActionError(error instanceof Error ? error.message : "导出失败，请重试");
                 recordDiagnosticEvent({ category: "action", level: "error", code: "canvas_export_failed", message: "画布导出失败" });
             }
         } finally {
@@ -275,19 +297,19 @@ export default function CanvasPage() {
             setExportProgress(null);
         }
     };
-    const exportSelected = () => exportCanvasByIds(remoteMode ? selectedIds : resolveWorkspaceExportCanvasIds(localProjects, selectedIds));
-    const exportWorkspaceProject = (project: CanvasLibrarySummary) => {
-        const ids = remoteMode ? [project.id] : resolveWorkspaceExportCanvasIds(localProjects, [project.id]);
-        return exportCanvasByIds(ids, `${project.title || brandName}-${ids.length}个画布`);
-    };
-    const exportFolderProjects = (folder: { id: string; name: string }) => {
-        const folderProjectIds = projects.filter((project) => project.folderId === folder.id).map((project) => project.id);
-        const ids = remoteMode ? folderProjectIds : resolveWorkspaceExportCanvasIds(localProjects, folderProjectIds);
-        if (!ids.length) {
-            message.info("当前文件夹暂无可导出的项目");
-            return Promise.resolve();
-        }
-        return exportCanvasByIds(ids, `${folder.name}-${ids.length}个画布`);
+    const exportSelected = () => exportCanvasByIds(async (signal) => {
+        if (selectionIncomplete) throw new Error("所选项目已变化，请重新选择");
+        return remoteMode ? selectedIds : canvasGroupIds(selectedProjects, signal, true);
+    });
+    const exportWorkspaceProject = (project: CanvasLibrarySummary) =>
+        exportCanvasByIds(async (signal) => remoteMode ? [project.id] : canvasGroupIds([project], signal, true), project.title || brandName);
+    const exportFolderProjects = (folder: { id: string; name: string }) =>
+        exportCanvasByIds(async (signal) => (await readCanvasFolder(folder.id, signal)).map((c) => c.id), folder.name);
+    const confirmFolderDeletion = async (folder: { id: string; name: string }) => {
+        try {
+            const ids = (await readCanvasFolder(folder.id)).map((item) => item.id);
+            if (scope === getActiveUserScope()) setDeletingFolder({ id: folder.id, name: folder.name, ids });
+        } catch (error) { setActionError(error instanceof Error ? error.message : "无法核对文件夹内画布"); }
     };
     const importCanvas = async (file?: File) => {
         if (!file) return;
@@ -320,7 +342,7 @@ export default function CanvasPage() {
         // A new local canvas can be created while older projects are still
         // hydrating. Waiting for every historical canvas leaves this route on
         // the loading screen when one large project or cache write is slow.
-        if (!remoteMode && mode !== "new" && (canvasHealth.loading || canvasHealth.error)) return;
+        if (!remoteMode && mode !== "new" && (canvasHealth.loading || canvasHealth.error || !libraryQuery.isSuccess)) return;
         autoOpenRef.current = true;
         if (mode === "recent" && projects[0]?.id) {
             enterProject(projects[0].id);
@@ -358,6 +380,10 @@ export default function CanvasPage() {
                 {selectedIds.length || exportProgress ? (
                     <div className="collection-selection-bar">
                         <strong className="mr-auto font-medium">{exportProgress ? "正在导出画布" : `已选 ${selectedIds.length} 个项目`}</strong>
+                        {selectionIncomplete && !exportProgress ? <Button size="small" onClick={() => {
+                            useCanvasUiStore.getState().removeSelectedProjectIds(selectedIds);
+                            setActionError("");
+                        }}>取消选择</Button> : null}
                         {remoteMode ? <>
                             <Button
                                 size="small"
@@ -395,12 +421,12 @@ export default function CanvasPage() {
                     </div>
                 ) : null}
 
-                {exportError ? <p role="alert" className="mb-4 whitespace-pre-wrap break-words text-sm text-destructive">{exportError}</p> : null}
+                {actionError ? <p role="alert" className="mb-4 whitespace-pre-wrap break-words text-sm text-destructive">{actionError}</p> : null}
 
-                {!remoteMode && canvasHealth.error ? <div role="alert" className="mb-4 flex flex-wrap items-center gap-3 text-sm"><span>{canvasHealth.error}</span><Button loading={canvasHealth.loading} onClick={()=>void hydrateLocalCanvasProjectsFromBackend()}>重试加载</Button></div> : null}
+                {!remoteMode && (canvasHealth.error || libraryQuery.isError) ? <div role="alert" className="mb-4 flex flex-wrap items-center gap-3 text-sm"><span>{canvasHealth.error || "画布列表读取失败，已保留本机缓存。"}</span><Button loading={canvasHealth.loading} onClick={() => { invalidateCanvasDirectory(); void hydrateLocalCanvasProjectsFromBackend(); }}>重试加载</Button></div> : null}
                 {remoteMode && libraryQuery.isError ? (
                     <div role="alert">画布列表读取失败<Button onClick={() => void libraryQuery.refetch()}>重试</Button></div>
-                ) : !hydrated || (remoteMode && libraryQuery.isPending) ? (
+                ) : !hydrated || (libraryQuery.isPending && !visibleProjects.length) ? (
                     <WorkspaceLoadingState label="正在恢复画布" detail="读取本地缓存与账号同步状态" />
                 ) : visibleProjects.length || (!keyword && projectFilter === "all") ? (
                     <CollectionGrid className="canvas-collection-grid">
@@ -411,7 +437,7 @@ export default function CanvasPage() {
                             </article>
                             <p className="libtv-create-project-subtitle">创建新的视频项目</p>
                         </div>
-                        {visibleFolders.map((folder) => <CanvasLibraryFolderTile key={folder.id} folder={folder} autoCover={folderAutoCovers.get(folder.id)} onOpen={() => setFolderFilter(folder.id)} onRename={() => { setFolderName(folder.name); setEditingFolderId(folder.id); setFolderDialogOpen(true); } } onExport={() => void exportFolderProjects(folder)} onDelete={() => setDeletingFolder({ id: folder.id, name: folder.name })} onCoverChange={(dataUrl) => {
+                        {visibleFolders.map((folder) => <CanvasLibraryFolderTile key={folder.id} folder={folder} autoCover={folderAutoCovers.get(folder.id)} onOpen={() => setFolderFilter(folder.id)} onRename={() => { setFolderName(folder.name); setEditingFolderId(folder.id); setFolderDialogOpen(true); } } onExport={() => void exportFolderProjects(folder)} onDelete={() => void confirmFolderDeletion(folder)} onCoverChange={(dataUrl) => {
                             void persistCanvasFolderCover(folder.id, dataUrl).then(() => {
                                 message.success("文件夹封面已更新");
                             }).catch((error) => {
@@ -433,7 +459,10 @@ export default function CanvasPage() {
                                         if (folderId && !folders.some((folder) => folder.id === folderId)) {
                                             throw new Error("目标文件夹不存在");
                                         }
-                                        const projectCanvasIds = canvasIdsForWorkspaceProjects(localProjects, [project.id]);
+                                        const projectCanvasIds = await canvasGroupIds([project]);
+                                        for (const id of projectCanvasIds) {
+                                            if (!await loadCanvasProjectForEditing(id)) throw new Error("项目画布未能完整读取，未执行移动");
+                                        }
                                         moveProjectsToFolder(projectCanvasIds, folderId);
                                         await flushCanvasStorePersistence();
                                         const movedProject = useCanvasStore.getState().projects.find((item) => item.id === project.id);
@@ -443,6 +472,7 @@ export default function CanvasPage() {
                                         if (!usesBrowserLocalResourceStore()) {
                                             await Promise.all(projectCanvasIds.map((id) => syncLocalCanvasProjectToBackend(id)));
                                         }
+                                        invalidateCanvasDirectory();
                                         message.success(folderId ? "已移动到文件夹" : "已移出文件夹");
                                     } catch (error) {
                                         message.error(error instanceof Error ? error.message : "移动项目失败");
@@ -451,7 +481,7 @@ export default function CanvasPage() {
                                 onDuplicate={() => duplicateCanvasProject(project)}
                                 onExport={() => exportWorkspaceProject(project)}
                                 onDelete={() => {
-                                    setDeleteIds([project.id]);
+                                    void requestDeletion([project]);
                                 }}
                                 onClick={() => enterProject(project.id)}
                                 onPrefetch={preloadProject}
@@ -463,7 +493,7 @@ export default function CanvasPage() {
                 )}
                 {hydrated && visibleProjects.length && (hasMore || libraryQuery.isFetchNextPageError) ? (
                     <div ref={loadMoreRef} className="library-load-more" aria-live="polite">
-                        {libraryQuery.isFetchNextPageError ? <Button onClick={() => void libraryQuery.fetchNextPage()}>加载失败，重试</Button> : hasMore ? "继续下滑加载更多" : `已加载全部 ${filteredProjects.length} 个画布`}
+                        {libraryQuery.isFetchNextPageError ? <Button onClick={() => void libraryQuery.fetchNextPage()}>加载失败，重试</Button> : hasMore ? `继续下滑加载更多（${visibleProjects.length}/${totalProjects}）` : `已加载全部 ${projects.length} 个项目`}
                     </div>
                 ) : null}
             </div>
@@ -502,10 +532,11 @@ export default function CanvasPage() {
             </Modal>
             <RecycleBinDialog open={historyOpen} onClose={() => setHistoryOpen(false)} />
             {deletingFolder ? <CanvasDeleteConfirmation title={`删除文件夹「${deletingFolder.name}」？`}
-                description={`将删除此文件夹及其中 ${localProjects.filter((project) => project.folderId === deletingFolder.id).length} 个画布，画布里的节点和连线也会一起移除。`}
+                description={`将删除此文件夹及其中 ${deletingFolder.ids.length} 个画布，画布里的节点和连线也会一起移除。`}
                 onCancel={() => setDeletingFolder(null)} onConfirm={async () => {
                     const folderId = deletingFolder.id;
-                    const ids = useCanvasStore.getState().projects.filter((project) => project.folderId === folderId).map((project) => project.id);
+                    const ids = (await readCanvasFolder(folderId)).map((item) => item.id);
+                    if (ids.length !== deletingFolder.ids.length || ids.some((id) => !deletingFolder.ids.includes(id))) throw new Error("文件夹内容已变化，请重新确认删除");
                     if (ids.length) await deleteLocalCanvasProjects(ids);
                     await deleteCanvasLibraryFolder(folderId);
                     message.success(ids.length ? `已删除文件夹及其中 ${ids.length} 个画布` : "文件夹已删除");
@@ -518,6 +549,7 @@ export default function CanvasPage() {
 function CanvasLibraryFolderTile({ folder, autoCover, onOpen, onRename, onExport, onDelete, onCoverChange }: { folder: { id: string; name: string; updatedAt: string; coverDataUrl?: string; unsaved?: boolean; saveError?: string }; autoCover?: { url: string; storageKey?: string }; onOpen: () => void; onRename: () => void; onExport: () => void; onDelete: () => void; onCoverChange: (dataUrl: string) => void }) {
     const { message } = App.useApp();
     const coverInputRef = useRef<HTMLInputElement>(null);
+    const cover = useCanvasCoverVisible();
     const chooseCover = (event: ChangeEvent<HTMLInputElement>) => {
         const file = event.target.files?.[0];
         if (!file) return;
@@ -548,8 +580,8 @@ function CanvasLibraryFolderTile({ folder, autoCover, onOpen, onRename, onExport
             updatedAt={folder.updatedAt}
             onOpen={onOpen}
             title={folder.saveError ? `${folder.name} · 保存失败` : folder.unsaved ? `${folder.name} · 未保存` : folder.name}
-            cover={<div className={cn("libtv-folder-cover-art", (folder.coverDataUrl || autoCover) && "has-custom-cover")} style={folder.coverDataUrl ? { backgroundImage: `url(${folder.coverDataUrl})`, backgroundSize: "cover", backgroundPosition: "center" } : undefined}>
-                {!folder.coverDataUrl && autoCover ? <CachedResourceImage className="libtv-folder-cover-image" src={autoCover.url} storageKey={autoCover.storageKey} alt="" eager /> : null}
+            cover={<div ref={cover.ref} className={cn("libtv-folder-cover-art", (folder.coverDataUrl || autoCover) && "has-custom-cover")}>
+                {cover.visible && folder.coverDataUrl ? <CachedResourceImage thumbnail version={folder.updatedAt} className="libtv-folder-cover-image" src={folder.coverDataUrl} alt="" eager /> : cover.visible && autoCover ? <CachedResourceImage thumbnail version={folder.updatedAt} className="libtv-folder-cover-image" src={autoCover.url} storageKey={autoCover.storageKey} alt="" eager /> : null}
             </div>}
             actions={<>
                 <Dropdown

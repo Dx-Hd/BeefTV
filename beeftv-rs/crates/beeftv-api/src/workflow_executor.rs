@@ -1,9 +1,10 @@
-//! 画布工作流后台 DAG 拓扑执行器：将 `queued` 的运行记录按拓扑顺序分发至文本模型或 `TaskWorker`。
-
+//! 普通画布工作流：将已满足依赖的步骤交给现有 TaskWorker 或本地处理器。
+mod events;
+mod outputs;
+mod schedule;
 #[path = "workflow_video.rs"]
 mod workflow_video;
 
-mod outputs;
 use crate::{AppState, routes_canvas_workflows::parse_run_state};
 use beeftv_db::{
     DbError,
@@ -11,12 +12,21 @@ use beeftv_db::{
     repo,
     repo::{CreateTaskInput, workflow_runs},
 };
+pub(crate) use events::Subscription;
 pub(crate) use outputs::project_outputs;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(400);
+const POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+enum StepProduct {
+    Ready(Value),
+    Rendered(
+        Box<workflow_video::Staged>,
+        tokio::sync::OwnedSemaphorePermit,
+    ),
+}
 
 pub(crate) fn resume(state: AppState) {
     tokio::spawn(async move {
@@ -25,24 +35,14 @@ pub(crate) fn resume(state: AppState) {
             return;
         };
         for id in ids {
-            match repo::get_workflow_run(state.db.pool(), &state.workspace_id, &id).await {
-                Ok(Some(row)) if matches!(row.status.as_str(), "queued" | "running") => {
-                    spawn_workflow_run(state.clone(), row)
-                }
-                Err(_) => tracing::warn!(run_id=%id,"工作流恢复读取失败"),
-                _ => {}
-            }
+            schedule::start(state.clone(), id);
         }
     });
 }
 
 pub(crate) fn spawn_workflow_run(state: AppState, row: CanvasWorkflowRunRow) {
-    beeftv_tasks::diagnostics::child(async move {
-        let run_id = row.id.clone();
-        if let Err(err) = execute_workflow_run(state, row).await {
-            tracing::warn!(run_id = %run_id, error = %err, "workflow run executor terminated with error");
-        }
-    });
+    events::announce(&state, &row.id);
+    schedule::start(state, row.id);
 }
 
 pub(crate) fn topo_order(definition: &Value) -> Result<Vec<Value>, String> {
@@ -129,21 +129,43 @@ async fn save_state(
     state: &AppState,
     row: &mut CanvasWorkflowRunRow,
     status: &str,
-    state_map: &Map<String, Value>,
+    state_map: Map<String, Value>,
 ) -> Result<bool, String> {
-    let snapshot = serde_json::to_string(state_map).map_err(|_| "无法序列化工作流状态")?;
-    repo::transition_workflow_run(state.db.pool(), row, status, snapshot)
-        .await
-        .map_err(|_| "无法保存工作流状态".into())
+    let saved =
+        repo::transition_workflow_run(state.db.pool(), row, status, Value::Object(state_map))
+            .await
+            .map_err(|_| "无法保存工作流状态")?;
+    if saved {
+        events::announce(state, &row.id);
+    }
+    Ok(saved)
 }
 
-async fn is_current(state: &AppState, row: &CanvasWorkflowRunRow) -> Result<bool, String> {
+// 兄弟步骤可以同时提交结果。只核对本步骤的凭据，不能按整份状态是否相同来取消。
+async fn local_step_paused(
+    state: &AppState,
+    row: &CanvasWorkflowRunRow,
+    step: &str,
+) -> Result<bool, String> {
     let current = repo::get_workflow_run(state.db.pool(), &state.workspace_id, &row.id)
         .await
         .map_err(|_| "无法核对工作流状态")?;
-    Ok(current.is_some_and(|r| {
-        r.status == row.status && r.updated_at == row.updated_at && r.state_json == row.state_json
-    }))
+    let token = |row: &CanvasWorkflowRunRow| {
+        let doc = parse_run_state(&row.state_json);
+        doc["steps"]
+            .as_array()?
+            .iter()
+            .find(|s| s["nodeId"] == step && s["status"] == "running")?["attemptId"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let key = token(row).ok_or("工作流步骤缺少有效回执")?;
+    let active = current
+        .filter(|r| {
+            matches!(r.status.as_str(), "running" | "paused") && token(r).as_ref() == Some(&key)
+        })
+        .ok_or("工作流已取消")?;
+    Ok(active.status == "paused")
 }
 
 struct StepInputs {
@@ -157,7 +179,7 @@ struct StepInputs {
 fn collect_step_inputs(
     node: &Value,
     edges: &[Value],
-    outputs: &HashMap<String, Value>,
+    outputs: &HashMap<&str, &Value>,
 ) -> StepInputs {
     let node_id = node.get("id").and_then(Value::as_str).unwrap_or("");
     let cfg = node.get("config").or_else(|| node.get("params"));
@@ -172,7 +194,7 @@ fn collect_step_inputs(
             continue;
         }
         let from_id = edge.get("fromNodeId").and_then(Value::as_str).unwrap_or("");
-        let Some(upstream) = outputs.get(from_id) else {
+        let Some(upstream) = outputs.get(from_id).copied() else {
             continue;
         };
         values.insert(from_id.to_owned(), upstream.clone());
@@ -413,45 +435,14 @@ async fn request(
     })
 }
 
-async fn poll(
-    state: &AppState,
-    row: &CanvasWorkflowRunRow,
-    kind: &str,
-    mut task: TaskRow,
-) -> Result<Value, String> {
-    loop {
-        match task.status.as_str() {
-            "succeeded" => return outputs::task_output(state, kind, &task).await,
-            "failed" | "cancelled" => {
-                return Err(if task.error.trim().is_empty() {
-                    "任务已失败或取消".into()
-                } else {
-                    task.error
-                });
-            }
-            "running" | "queued" => {}
-            _ => return Err("原任务状态不可用，请核对任务记录".into()),
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-        if !is_current(state, row).await? {
-            // Selecting an independent branch supersedes this executor but keeps the task.
-            return Err("工作流状态已更新".into());
-        }
-        task = repo::get_task(state.db.pool(), &state.workspace_id, &task.id)
-            .await
-            .map_err(|_| "无法读取原任务")?
-            .ok_or("原任务记录缺失，已停止重新提交")?;
-    }
-}
-
-async fn generate(
+async fn admit(
     state: &AppState,
     row: &mut CanvasWorkflowRunRow,
-    run: &mut Map<String, Value>,
+    run: &Map<String, Value>,
     node: &Value,
     kind: &str,
     inputs: StepInputs,
-) -> Result<Value, String> {
+) -> Result<workflow_runs::AdmittedStep, String> {
     let id = node["id"].as_str().unwrap_or_default();
     let operation = workflow_runs::step_operation(&row.id, id);
     let resuming = run["steps"].as_array().is_some_and(|a| {
@@ -491,157 +482,15 @@ async fn generate(
         }
         request(state, &row.id, node, kind, inputs).await
     };
-    let task = workflow_runs::admit(state.db.pool(), row, id, kind, input)
+    let admitted = workflow_runs::admit(state.db.pool(), row, id, kind, input)
         .await
         .map_err(|err| match err {
             DbError::Invalid(msg) | DbError::Conflict(msg) => msg,
             _ => "无法保存工作流步骤的原任务回执".to_string(),
         })?;
-    *run = parse_run_state(&row.state_json);
-    if task.status == "queued" {
+    events::announce(state, &row.id);
+    if admitted.task.status == "queued" {
         state.worker.notify();
     }
-    poll(state, row, kind, task).await
-}
-
-async fn execute_workflow_run(
-    state: AppState,
-    mut row: CanvasWorkflowRunRow,
-) -> Result<(), String> {
-    if row.user_id != state.workspace_id || !matches!(row.status.as_str(), "queued" | "running") {
-        return Ok(());
-    }
-    let definition: Value =
-        serde_json::from_str(&row.definition_json).map_err(|_| "无法读取工作流定义")?;
-    let mut edges = definition["edges"].as_array().cloned().unwrap_or_default();
-    edges.sort_by_key(|e| e["order"].as_u64().unwrap_or(0));
-    let mut run = parse_run_state(&row.state_json);
-    let ordered = match topo_order(&definition) {
-        Ok(nodes) => nodes,
-        Err(e) => {
-            run.insert("error".into(), json!(e));
-            save_state(&state, &mut row, "failed", &run).await?;
-            return Ok(());
-        }
-    };
-    if !save_state(&state, &mut row, "running", &run).await? {
-        return Ok(());
-    }
-    let mut values = outputs::completed(&run);
-    for node in &ordered {
-        let id = node["id"].as_str().ok_or("缺少步骤标识")?;
-        let step = run["steps"]
-            .as_array()
-            .and_then(|s| s.iter().find(|step| step["nodeId"] == id));
-        let Some(step) = step else {
-            run.insert("error".into(), json!("工作流步骤记录缺失，已停止执行"));
-            save_state(&state, &mut row, "failed", &run).await?;
-            return Ok(());
-        };
-        if matches!(
-            step["status"].as_str(),
-            Some("succeeded" | "waiting_selection")
-        ) {
-            continue;
-        }
-        if edges.iter().any(|e| {
-            e["toNodeId"] == id
-                && !values.contains_key(e["fromNodeId"].as_str().unwrap_or_default())
-        }) {
-            continue;
-        }
-        let operation = node["operationId"].as_str().unwrap_or_default();
-        let inputs = collect_step_inputs(node, &edges, &values);
-        let result = match operation {
-            "image.select" => outputs::choices(&state, id, &edges, &values).await,
-            "generate.image" | "generate.video" | "generate.audio" | "generate.text"
-            | "image.describe" | "image.ai-upscale" | "video.ai-upscale" => {
-                let kind = node["mediaType"].as_str().ok_or("缺少操作输出类型")?;
-                generate(&state, &mut row, &mut run, node, kind, inputs).await
-            }
-            "video.trim" | "video.merge" | "image.crop" | "image.resize" | "video.crop"
-            | "video.frame" | "video.audio" => {
-                update_step_field(
-                    &mut run,
-                    id,
-                    Map::from_iter([("status".into(), json!("running"))]),
-                );
-                if !save_state(&state, &mut row, "running", &run).await? {
-                    return Ok(());
-                }
-                let sources = if operation.starts_with("image.") {
-                    &inputs.ref_images
-                } else {
-                    &inputs.ref_videos
-                };
-                workflow_video::execute(&state, &row, node, sources).await
-            }
-            _ => Err(format!("不支持的工作流操作: {operation}")),
-        };
-        let mut patch = Map::new();
-        let mut failed = false;
-        match result {
-            Ok(out) => {
-                let multiple = out["candidates"]
-                    .as_array()
-                    .is_some_and(|arr| arr.len() > 1);
-                for key in ["resourceId", "text", "taskId", "candidates", "outputIndex"] {
-                    if let Some(v) = out.get(key) {
-                        patch.insert(key.into(), v.clone());
-                    }
-                }
-                if operation == "image.select" && multiple {
-                    patch.insert("status".into(), json!("waiting_selection"));
-                } else if multiple
-                    && edges
-                        .iter()
-                        .filter(|edge| edge["fromNodeId"] == id)
-                        .any(|edge| {
-                            !ordered.iter().any(|target| {
-                                target["id"] == edge["toNodeId"]
-                                    && target["operationId"] == "image.select"
-                            })
-                        })
-                {
-                    patch.insert(
-                        "error".into(),
-                        json!("多张生成图片请先连接「选择图片结果」"),
-                    );
-                    failed = true;
-                } else {
-                    patch.insert("status".into(), json!("succeeded"));
-                    patch.insert("output".into(), out.clone());
-                    values.insert(id.to_owned(), out);
-                }
-            }
-            Err(error) => {
-                patch.insert("error".into(), json!(error));
-                failed = true;
-            }
-        }
-        if failed {
-            run.insert("error".into(), patch["error"].clone());
-            patch.insert("status".into(), json!("failed"));
-        }
-        update_step_field(&mut run, id, patch);
-        project_outputs(&definition, &mut run);
-        let status = if failed { "failed" } else { "running" };
-        if !save_state(&state, &mut row, status, &run).await? || failed {
-            return Ok(());
-        }
-    }
-    run.remove("error");
-    let status = if project_outputs(&definition, &mut run) {
-        "succeeded"
-    } else if run["steps"]
-        .as_array()
-        .is_some_and(|steps| steps.iter().any(|s| s["status"] == "waiting_selection"))
-    {
-        "running"
-    } else {
-        run.insert("error".into(), json!("缺少上游工作流输入，已停止执行"));
-        "failed"
-    };
-    save_state(&state, &mut row, status, &run).await?;
-    Ok(())
+    Ok(admitted)
 }

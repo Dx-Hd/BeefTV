@@ -2,8 +2,12 @@
 mod legacy;
 #[path = "team_workflow_api/media.rs"]
 mod media;
+#[path = "support/fixtures.rs"]
+mod samples;
 #[path = "team_workflow_api/speech.rs"]
 mod speech;
+#[path = "team_workflow_api/status.rs"]
+mod status;
 #[allow(dead_code)]
 mod support;
 use axum::{

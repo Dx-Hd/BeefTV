@@ -89,7 +89,16 @@ async fn finish(s: &AppState, plan: Deletion) -> Result<()> {
         plan.rollback().await?;
         return Err(err);
     }
+    let derived = plan
+        .files
+        .iter()
+        .filter(|f| matches!(f.resource.kind.as_str(), "image" | "video"))
+        .map(|f| f.resource.clone())
+        .collect::<Vec<_>>();
     plan.commit().await?;
+    for row in derived {
+        beeftv_tasks::delivery::preview::discard(&s.db, &row).await;
+    }
     Ok(())
 }
 

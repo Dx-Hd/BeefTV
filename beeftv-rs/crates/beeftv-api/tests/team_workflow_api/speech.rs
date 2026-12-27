@@ -16,16 +16,18 @@ async fn bundled_audio_protocol_returns_binary_speech_from_custom_channel() {
         axum::routing::post(|Json(body): Json<Value>| async move {
             assert_eq!(body["model"], "speech-model");
             assert_eq!(body["input"], "试音");
-            (
-                [("content-type", "audio/mpeg")],
-                b"ID3\x04\0\0\x01\x02\x03".to_vec(),
-            )
+            ([("content-type", "audio/mpeg")], samples::mp3())
         }),
     );
     let listener = tokio::spawn(async move { axum::serve(socket, server).await.unwrap() });
     let registry = PluginRegistry::with_builtins();
     assert!(registry.load_from_dir("../../../plugin-packages") > 0);
-    assert!(registry.get("openai-audio").unwrap().expects_binary_payload());
+    assert!(
+        registry
+            .get("openai-audio")
+            .unwrap()
+            .expects_binary_payload()
+    );
     let request = MediaGenerateRequest {
         resume_provider_request_id: None,
         kind: "audio".into(),
@@ -53,7 +55,7 @@ async fn bundled_audio_protocol_returns_binary_speech_from_custom_channel() {
     assert_eq!(output.outputs[0].mime_type, "audio/mpeg");
     assert_eq!(
         STANDARD.decode(&output.outputs[0].b64_json).unwrap(),
-        b"ID3\x04\0\0\x01\x02\x03"
+        samples::mp3()
     );
     listener.abort();
 }
@@ -73,8 +75,10 @@ async fn setup(f: &Fixture, base: &str) -> (Value, Value) {
         ..connection::Snapshot::empty("connected")
     };
     let (fp, target) = snapshot.credential(&dir).unwrap().fingerprints();
-    snapshot.catalog = Some(json!({"connectionFingerprint":fp,"targetFingerprint":target,
-        "models":[{"id":"audio-caption","supportedEndpointTypes":["audio.transcriptions"]}]}));
+    snapshot.catalog = Some(
+        json!({"connectionFingerprint":fp,"targetFingerprint":target,
+        "models":[{"id":"audio-caption","supportedEndpointTypes":["audio.transcriptions"]}]}),
+    );
     snapshot.store(&dir, 0).unwrap();
     repo::put_system_setting(
         f.db.pool(),
@@ -181,10 +185,16 @@ async fn exercise(base: &str) {
         local_view["result"]["srt"],
         "1\n00:00:00,125 --> 00:00:00,875\n第一句\n\n"
     );
-    assert_eq!(f.post(path, local.clone()).await["taskId"], local_task["taskId"]);
+    assert_eq!(
+        f.post(path, local.clone()).await["taskId"],
+        local_task["taskId"]
+    );
     let mut edited = local.clone();
     edited["language"] = json!("en");
-    assert_eq!(f.call(Method::POST, path, edited).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        f.call(Method::POST, path, edited).await.0,
+        StatusCode::CONFLICT
+    );
     assert_eq!(f.balance().await, 100);
     let models = f.get("/transcription-models").await;
     assert_eq!(models[0]["id"], "audio-caption");
@@ -241,7 +251,10 @@ async fn exercise(base: &str) {
     let received = f.post(cloud_path, original.clone()).await;
     let uncertain = f.poll(&format!("{cloud_path}/voice-operation-3")).await;
     assert_eq!(uncertain["uncertain"], true, "{uncertain}");
-    assert_eq!(f.post(cloud_path, original).await["taskId"], received["taskId"]);
+    assert_eq!(
+        f.post(cloud_path, original).await["taskId"],
+        received["taskId"]
+    );
     unanswered["operationId"] = json!("voice-operation-4");
     let (status, error) = f.call(Method::POST, quotes, unanswered).await;
     assert_eq!(status, StatusCode::CONFLICT);

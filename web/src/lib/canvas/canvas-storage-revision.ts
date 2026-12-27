@@ -1,7 +1,7 @@
 import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
 import type { CanvasAssistantSession, CanvasConnection, CanvasNodeData } from "@/types/canvas";
 import { normalizeAssetCategory } from "@/lib/asset-category";
-import { normalizeCanvasProjectGraph, sameCanvasContent } from "@/lib/canvas/canvas-content";
+import { normalizeCanvasProjectGraph, sameCanvasDocument } from "@/lib/canvas/canvas-content";
 
 export type CanvasStorageTombstones = {
     projects: Record<string, number>;
@@ -209,6 +209,7 @@ function mergeEntities<T extends { id: string }>(input: {
     merge: (base: T | undefined, local: T, durable: T) => T;
     conflict: (id: string) => CanvasStorageConflict;
     conflicts: CanvasStorageConflict[];
+    sameBeforeDelete?: (base: T, durable: T) => boolean;
 }) {
     // 外部写入（内置助手、CLI/MCP）产生的画布文档可能完全没有这些数组字段。
     // 缺失等价于空集合，不能让它把整次本地持久化打挂。
@@ -244,6 +245,14 @@ function mergeEntities<T extends { id: string }>(input: {
         const durableItem = durableById.get(id);
 
         if (baseItem && !localItem) {
+            // A canvas removal must still leave its tombstone. Its competing
+            // edit is backed up before commit. Inside a graph, keep the
+            // committed graph intact instead of splicing in a partial removal.
+            if (durableItem && !(input.sameBeforeDelete ?? deepEqual)(baseItem, durableItem)) {
+                const conflict = input.conflict(id);
+                input.conflicts.push({ ...conflict, reason: "concurrent-update" });
+                if (conflict.kind !== "project") continue;
+            }
             remove(id);
             input.tombstones[id] = input.nextRevision;
             continue;
@@ -329,12 +338,17 @@ function mergeSessions(input: {
 }
 
 function mergeProject(base: CanvasProject | undefined, local: CanvasProject, durable: CanvasProject, document: CanvasStorageDocument, baseRevision: number, nextRevision: number, conflicts: CanvasStorageConflict[]) {
-    if (local.revision !== durable.revision) {
-        // Never attach another tab's newer server revision to this tab's stale edits.
-        // Preserve the whole edited branch; the server will reject its stale revision.
-        if (local.revision === base?.revision && sameCanvasContent(base, local)) return { ...durable, viewport: local.viewport };
-        return local;
+    if ((local.revision ?? 0) !== (durable.revision ?? 0)) {
+        // A different server revision is not a common ancestor. In particular,
+        // never re-label a stale tab's edits as confirmed by the newer revision.
+        const newer = (local.revision ?? 0) > (durable.revision ?? 0);
+        if (sameCanvasDocument(local, durable)) return newer ? local : { ...durable, viewport: local.viewport };
+        if (newer && base && sameCanvasDocument(base, durable)) return local;
+        if (!newer && base && sameCanvasDocument(base, local)) return { ...durable, viewport: local.viewport };
+        conflicts.push({ kind: "project", id: local.id, reason: "concurrent-update" });
+        return newer ? local : durable;
     }
+    const before = conflicts.length;
     const common = {
         projectId: local.id,
         tombstones: document.tombstones,
@@ -346,9 +360,10 @@ function mergeProject(base: CanvasProject | undefined, local: CanvasProject, dur
         (base || {}) as unknown as Record<string, unknown>,
         local as unknown as Record<string, unknown>,
         durable as unknown as Record<string, unknown>,
-        new Set(["nodes", "connections", "chatSessions"]),
+        new Set(["nodes", "connections", "chatSessions", "viewport"]),
         concurrentConflictRecorder(conflicts, { kind: "project", id: local.id }),
     ) as unknown as CanvasProject;
+    merged.viewport = deepEqual(base?.viewport, local.viewport) ? durable.viewport : local.viewport;
     merged.nodes = mergeEntities<CanvasNodeData>({
         ...common,
         base: base?.nodes || [],
@@ -387,10 +402,13 @@ function mergeProject(base: CanvasProject | undefined, local: CanvasProject, dur
         local: local.chatSessions || [],
         durable: durable.chatSessions || [],
     });
-    return merged;
+    if (conflicts.length === before) return merged;
+    // Save both whole branches as drafts instead of a third, partly merged
+    // graph whose links, sessions or generated assets may no longer agree.
+    return durable;
 }
 
-export function rebaseCanvasProjects(input: { document: CanvasStorageDocument; baseProjects: CanvasProject[]; localProjects: CanvasProject[]; baseRevision: number }) {
+export function rebaseCanvasProjects(input: { document: CanvasStorageDocument; baseProjects: CanvasProject[]; localProjects: CanvasProject[]; baseRevision: number; held?: ReadonlySet<string> }) {
     const document: CanvasStorageDocument = {
         ...input.document,
         state: { projects: input.document.state.projects },
@@ -406,10 +424,25 @@ export function rebaseCanvasProjects(input: { document: CanvasStorageDocument; b
         tombstones: document.tombstones.projects,
         baseRevision: input.baseRevision,
         nextRevision,
-        merge: (base, local, durable) => mergeProject(base, local, durable, document, input.baseRevision, nextRevision, conflicts),
+        sameBeforeDelete: sameCanvasDocument,
+        merge: (base, local, durable) => {
+            if (input.held?.has(local.id) && !sameCanvasDocument(local, durable)) {
+                conflicts.push({ kind: "project", id: local.id, reason: "concurrent-update" });
+                return durable;
+            }
+            return mergeProject(base, local, durable, document, input.baseRevision, nextRevision, conflicts);
+        },
         conflict: (id) => ({ kind: "project", id }),
         conflicts,
     }).map(normalizeProjectGraphArrays);
+    for (const id of new Set(conflicts.map((conflict) => conflict.projectId || conflict.id))) {
+        for (const key of ["nodes", "connections", "sessions", "messages"] as const) {
+            const previous = input.document.tombstones[key];
+            const target = document.tombstones[key];
+            if (Object.hasOwn(previous, id)) Object.defineProperty(target, id, { value: previous[id], enumerable: true, configurable: true, writable: true });
+            else delete target[id];
+        }
+    }
     document.storageRevision = nextRevision;
     return { document, conflicts };
 }

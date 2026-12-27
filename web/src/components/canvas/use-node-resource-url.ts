@@ -4,6 +4,7 @@ import { ownedResourceIdFromMediaRef, resourceIdFromStorageKey, resourceStorageK
 import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
 import { cacheResourceImagePreviewObjectUrl, cacheResourceObjectUrl, getCachedResourceObjectUrl, peekCachedResourceObjectUrl } from "@/services/resource-blob-cache";
 import { resolveImageUrl } from "@/services/image-storage";
+import { mediaRevision } from "@/services/resource-thumbnail";
 import { recordDiagnosticEvent } from "@/services/diagnostics/client-diagnostics";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
@@ -22,23 +23,24 @@ export function useNodeResourceUrl(node: CanvasNodeData, eager: boolean, preview
         ? content
         : node.metadata?.previewContent
             || (node.type === CanvasNodeType.Image && node.metadata?.importSource?.provider === "libtv" ? buildLibTVImagePreviewUrl(content) : content);
-    const legacyId = teamContext && !originalStorageKey ? ownedResourceIdFromMediaRef(undefined, fallback) : "";
+    const legacyId = (teamContext || previewSize) && !originalStorageKey ? ownedResourceIdFromMediaRef(undefined, rawContent) || ownedResourceIdFromMediaRef(undefined, fallback) : "";
     const storageKey = originalStorageKey || (legacyId ? resourceStorageKey(legacyId) : "");
     const resourceId = resourceIdFromStorageKey(storageKey);
     const isRemoteResource = Boolean(resourceId);
     // 远程资源接口受登录/桌面令牌保护，原生 `<img>` 无法附带该令牌。
     // 重登后只能先通过 cacheResourceObjectUrl() 走鉴权下载，再挂载 Blob URL。
-    const synchronousUrl = eager && isRemoteResource && node.type === CanvasNodeType.Image ? peekCachedResourceObjectUrl(storageKey, previewSize) : "";
+    const revision = previewSize && previewSize <= 512 ? mediaRevision(rawContent) : undefined;
+    const synchronousUrl = eager && isRemoteResource && node.type === CanvasNodeType.Image ? peekCachedResourceObjectUrl(storageKey, previewSize, revision) : "";
     // Inline data URLs are already local, but decoding thousands of them is
     // still expensive. Images must wait for the same viewport gate as remote
     // resources; otherwise DOM virtualization does not reduce image work.
     const isLazyVisual = node.type === CanvasNodeType.Image;
     const initialUrl = synchronousUrl || (isRemoteResource || isLazyVisual ? "" : safeResourcePreviewFallback(fallback));
-    const [resolved, setResolved] = useState(() => ({ url: initialUrl, session: teamSession, teamContext, storageKey, fallback }));
-    const setUrl = (url: string) => setResolved({ url, session: teamSession, teamContext, storageKey, fallback });
-    const url = teamContext
-        ? teamSession && resolved.teamContext && resolved.session === teamSession && resolved.storageKey === storageKey && resolved.fallback === fallback ? safeResourcePreviewFallback(resolved.url) : ""
-        : resolved.url;
+    const [resolved, setResolved] = useState(() => ({ url: initialUrl, session: teamSession, teamContext, storageKey, fallback, revision }));
+    const setUrl = (url: string) => setResolved({ url, session: teamSession, teamContext, storageKey, fallback, revision });
+    const sameTarget = resolved.session === teamSession && resolved.teamContext === teamContext && resolved.storageKey === storageKey
+        && resolved.fallback === fallback && (!resolved.revision || !revision || resolved.revision === revision);
+    const url = sameTarget ? safeResourcePreviewFallback(resolved.url) : "";
     const [loading, setLoading] = useState(() => !initialUrl && isRemoteResource && eager);
     const [error, setError] = useState(false);
     const [attempt, setAttempt] = useState(0);
@@ -91,7 +93,7 @@ export function useNodeResourceUrl(node: CanvasNodeData, eager: boolean, preview
         }
         const reload = reloadRequested.current;
         reloadRequested.current = false;
-        const cachedSync = reload || !eager ? "" : peekCachedResourceObjectUrl(storageKey, previewSize);
+        const cachedSync = reload || !eager ? "" : peekCachedResourceObjectUrl(storageKey, previewSize, revision);
         if (cachedSync) {
             setUrl(cachedSync);
             setLoading(false);
@@ -102,7 +104,7 @@ export function useNodeResourceUrl(node: CanvasNodeData, eager: boolean, preview
         setLoading(eager);
         // 只有进入视口或被激活的节点才下载远程媒体；缓存层会复用已有 Blob URL 和 in-flight 请求。
         const resolve = previewSize
-            ? eager ? cacheResourceImagePreviewObjectUrl(storageKey, previewSize, reload) : Promise.resolve("")
+            ? eager ? cacheResourceImagePreviewObjectUrl(storageKey, previewSize, reload, revision) : Promise.resolve("")
             : eager ? cacheResourceObjectUrl(storageKey, reload) : getCachedResourceObjectUrl(storageKey);
         void resolve.then((cached) => {
             if (!cancelled && cached) { setUrl(cached); setError(false); }
@@ -116,7 +118,7 @@ export function useNodeResourceUrl(node: CanvasNodeData, eager: boolean, preview
             if (!cancelled) setLoading(false);
         });
         return () => { cancelled = true; };
-    }, [eager, fallback, isLazyVisual, isRemoteResource, storageKey, attempt, reportImageEvent, previewSize, teamContext, teamSession]);
+    }, [eager, fallback, isLazyVisual, isRemoteResource, storageKey, attempt, reportImageEvent, previewSize, teamContext, teamSession, revision]);
 
     return { url, loading, error, retry, fail };
 }

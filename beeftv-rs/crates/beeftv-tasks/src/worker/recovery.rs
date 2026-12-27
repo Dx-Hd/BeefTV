@@ -193,74 +193,45 @@ pub(super) fn can_resume_locally(task: &TaskRow) -> bool {
                 || serde_json::from_str::<Progress>(&task.result_json).is_ok_and(|p| p.direct)))
 }
 
-pub(super) async fn resume(
-    db: &Database,
-    storage: &LocalResourceStore,
-    client: &SafeHttpClient,
-    plugins: &PluginRegistry,
-    task: &TaskRow,
-    kind: &str,
-) -> Result<(), TaskRunError> {
-    if task.error_code == "BINDING_PENDING" {
-        let result = serde_json::from_str(&task.result_json).map_err(|_| binding_failed())?;
-        return bind_and_commit(db, task, result).await;
-    }
-    process_media(db, storage, client, plugins, task, kind, None).await
+pub(super) struct Context<'a> {
+    pub db: &'a Database,
+    pub storage: &'a LocalResourceStore,
+    pub client: &'a SafeHttpClient,
+    pub plugins: &'a PluginRegistry,
+    pub task: &'a TaskRow,
+    pub kind: &'a str,
+    pub slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub cancel: tokio::sync::watch::Receiver<bool>,
 }
 
-pub(super) async fn finish(
-    db: &Database,
-    storage: &LocalResourceStore,
-    client: &SafeHttpClient,
-    plugins: &PluginRegistry,
-    task: &TaskRow,
-    kind: &str,
-    output: TaskOutcome,
-) -> Result<(), TaskRunError> {
+pub(super) async fn resume(ctx: Context<'_>) -> Result<(), TaskRunError> {
+    if ctx.task.error_code == "BINDING_PENDING" {
+        let result = serde_json::from_str(&ctx.task.result_json).map_err(|_| binding_failed())?;
+        return bind_and_commit(ctx.db, ctx.task, result).await;
+    }
+    process_media(ctx, None).await
+}
+
+pub(super) async fn finish(ctx: Context<'_>, output: TaskOutcome) -> Result<(), TaskRunError> {
     match output {
         TaskOutcome::Text(output) => {
-            let mut result = json!({ "mode": "text", "text": output.text, "provider": task.provider, "model": task.model });
+            let task = ctx.task;
+            let mut result = json!({"mode":"text","text":output.text,"provider":task.provider,"model":task.model});
             if !output.tool_calls.is_empty() {
                 result["toolCalls"] = Value::Array(output.tool_calls);
             }
-            bind_and_commit(db, task, result).await
+            bind_and_commit(ctx.db, task, result).await
         }
-        TaskOutcome::Media(response) => {
-            process_media(
-                db,
-                storage,
-                client,
-                plugins,
-                task,
-                kind,
-                Some((response, Value::Null)),
-            )
-            .await
-        }
-        TaskOutcome::Managed(response, info) => {
-            process_media(
-                db,
-                storage,
-                client,
-                plugins,
-                task,
-                kind,
-                Some((response, info)),
-            )
-            .await
-        }
+        TaskOutcome::Media(response) => process_media(ctx, Some((response, Value::Null))).await,
+        TaskOutcome::Managed(response, info) => process_media(ctx, Some((response, info))).await,
     }
 }
 
 async fn process_media(
-    db: &Database,
-    storage: &LocalResourceStore,
-    client: &SafeHttpClient,
-    plugins: &PluginRegistry,
-    task: &TaskRow,
-    kind: &str,
+    mut ctx: Context<'_>,
     response: Option<(MediaGenerationResult, Value)>,
 ) -> Result<(), TaskRunError> {
+    let (db, storage, task, kind) = (ctx.db, ctx.storage, ctx.task, ctx.kind);
     let (response, extra) = match response {
         Some((media, info)) => (Some(media), info),
         None => (None, Value::Null),
@@ -292,6 +263,23 @@ async fn process_media(
         }
     }
     progress.save(db, task).await?;
+    // Checkpoint before releasing the generation slot. Acquire the transfer
+    // slot first so an unavailable CDN cannot grow an unbounded output queue.
+    let mut cancel = ctx.cancel.clone();
+    if *cancel.borrow() {
+        return Err(TaskRunError::Cancelled);
+    }
+    let mut binary = response.as_ref().and_then(|v| v.binary.as_ref()?.take());
+    let transfer = if binary.is_some() {
+        None
+    } else {
+        Some(tokio::select! {
+            biased;
+            _=cancel.changed()=>return Err(TaskRunError::Cancelled),
+            slot=crate::delivery::download_permit()=>slot,
+        })
+    };
+    drop(ctx.slot.take());
     for index in 0..progress.expected_outputs {
         let Err(position) = progress.delivery_slots.binary_search(&index) else {
             continue;
@@ -307,30 +295,38 @@ async fn process_media(
         if kind == "image" && out.kind != "image" {
             continue;
         }
-        let image = if out.kind == "image"
-            && out.b64_json.trim().is_empty()
-            && !out.url.trim().is_empty()
-            && !task.task_type.starts_with("team_")
-            && !super::team_media::is_personal_upscale(task)
-        {
-            let Some(image) =
-                download::image(db, client, plugins, task, index, out.url.trim()).await
-            else {
-                continue;
+        let prepare = async {
+            let mut staged = crate::delivery::Stage::new(storage, task, out).await?;
+            let mime = if out.b64_json.trim().is_empty() {
+                download::into_file(&ctx, index, out, &mut staged.file, binary.take()).await?
+            } else {
+                staged.inline(&out.b64_json).await?;
+                out.mime_type.clone()
             };
-            Some(image)
-        } else {
-            None
+            staged.validate(db, storage, task, out, &mime).await
         };
-        if let Some(item) = materialize_output(db, storage, client, task, out, image).await {
-            progress.delivery_slots.insert(position, index);
-            progress.outputs.insert(position, item);
-            progress.save(db, task).await?;
+        let prepared = tokio::select! {
+            biased;
+            _=cancel.changed()=>return Err(TaskRunError::Cancelled),
+            item=prepare=>item,
+        };
+        if *cancel.borrow() {
+            return Err(TaskRunError::Cancelled);
+        }
+        if let Some(prepared) = prepared {
+            materialize_output(db, storage, task, prepared, |item| {
+                progress.delivery_slots.insert(position, index);
+                progress.outputs.insert(position, item);
+                serde_json::to_string(&progress).ok()
+            })
+            .await
+            .ok_or_else(pending)?;
             if progress.direct {
                 let _ = fs::remove_file(source_path(db, task, index)).await;
             }
         }
     }
+    drop(transfer);
     if progress.outputs.len() != progress.expected_outputs {
         return Err(pending());
     }

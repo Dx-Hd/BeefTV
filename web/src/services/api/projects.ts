@@ -1,4 +1,4 @@
-import { http } from "@/services/api/request";
+import { compactApiParams, http } from "@/services/api/request";
 import { normalizeAssetCategory, type AssetCategory } from "@/lib/asset-category";
 import type { GenerationTask } from "@/services/api/task-center";
 import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
@@ -333,10 +333,21 @@ export type ProjectAssetCandidatePage = {
     hasMore: boolean;
 };
 
+type ProjectPageOptions = {
+    page: number;
+    pageSize: number;
+    query?: string;
+    status?: "all" | "active" | "archived";
+    sort?: "updated" | "name" | "progress";
+    signal?: AbortSignal;
+};
 export function listProjects(): Promise<{ projects: ProjectSummary[] }>;
-export function listProjects(params: { page: number; pageSize: number }): Promise<ProjectListPage>;
-export function listProjects(params?: { page: number; pageSize: number }) {
-    return http.get<{ projects: ProjectSummary[] } | ProjectListPage>("/projects", params ? { params: { page: params.page, pageSize: params.pageSize } } : undefined);
+export function listProjects(params: ProjectPageOptions): Promise<ProjectListPage>;
+export function listProjects(params?: ProjectPageOptions) {
+    return http.get<{ projects: ProjectSummary[] } | ProjectListPage>("/projects", params ? {
+        params: compactApiParams({ page: params.page, pageSize: params.pageSize, q: params.query, status: params.status, sort: params.sort }),
+        signal: params.signal,
+    } : undefined);
 }
 
 export function listProjectFolders() { return http.get<{ folders: ProjectFolder[] }>("/project-folders"); }

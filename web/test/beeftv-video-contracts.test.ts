@@ -8,7 +8,7 @@ import { buildGenerationConfig } from "../src/lib/canvas/canvas-generation-confi
 import { CanvasNodeType, type CanvasNodeData } from "../src/types/canvas";
 import { backendProviderConfig } from "../src/services/api/generation-task";
 
-test("Kling server capability preserves profile defaults and explicit canvas audio choices through task config", () => {
+test("Kling keeps the server capability intact and defaults selectable canvas audio to on", () => {
     const model = "kling-video-v3";
     for (const audioDefault of [false, true]) {
         const capabilityConfig = { version: 1, video: structuredClone(managedVideoCatalogItem(model).videoCapabilities!) };
@@ -19,7 +19,7 @@ test("Kling server capability preserves profile defaults and explicit canvas aud
         for (const selected of [undefined, "false", "true"] as const) {
             const node: CanvasNodeData = { id: "video", type: CanvasNodeType.Video, title: "fixture", position: { x: 0, y: 0 }, width: 320, height: 180, metadata: { model: `beeftv::${model}`, generateAudio: selected } };
             const config = resolveModelRequestConfig(buildGenerationConfig(snapshot, node, "video"), `beeftv::${model}`);
-            const expected = selected === undefined ? audioDefault : selected === "true";
+            const expected = selected === undefined || selected === "true";
             expect(config.videoGenerateAudio).toBe(String(expected));
             expect(backendProviderConfig(config)).toMatchObject({ videoGenerateAudio: String(expected), videoSeconds: "5", model });
         }

@@ -425,12 +425,14 @@ async function runCopiedVideoSave() {
         const previousNodes = [source, copy];
         useCanvasStore.getState().updateProject(project.id, { nodes: previousNodes });
         await flushCanvasStorePersistence();
-        const saved = parseCanvasStorageDocument(await storage.getItem(CANVAS_STORE_KEY));
+        const { readCanvasCache } = await import("../../src/lib/canvas/canvas-cache-partitions");
+        const saved = await readCanvasCache(scope, [project.id]);
         const copiedIds = saved.state.projects[0].nodes.map((node) => node.id);
         const effectKey = "attach-node:new-task:copy:0";
         const completed = { ...copy, metadata: { ...copy.metadata, content: "video-720p", taskId: "new-task", generationEffectKeys: [effectKey] } };
         // Only the backend transport is stubbed; storage and the ordinary canvas commit are real.
         await persistCanvasDocument(project.id, { nodes: [source, completed] });
+        await flushCanvasStorePersistence();
         const persisted = useCanvasStore.getState().openProject(project.id)!;
         return { copiedIds, completedIds: persisted.nodes.map((node) => node.id), content: persisted.nodes.find((node) => node.id === "copy")?.metadata?.content, sourceKeys: persisted.nodes[0].metadata?.generationEffectKeys, copyKeys: persisted.nodes.find((node) => node.id === "copy")?.metadata?.generationEffectKeys };
     } finally {

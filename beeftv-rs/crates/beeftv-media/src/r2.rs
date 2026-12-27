@@ -1,7 +1,9 @@
 //! S3 兼容参考副本与历史远端原件。工作区原件默认保存在本地。
 
 mod reference;
+mod reuse;
 pub use reference::{bound_read_url, test_connectivity, upload_reference, validate_binding};
+pub use reuse::{ReferenceLease, ReferenceSource, prepare_reference};
 
 use beeftv_core::crypto;
 use beeftv_providers::{
@@ -257,6 +259,7 @@ pub fn save_config(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(R2Error::Io(err));
     }
+    reuse::config_changed(data_dir);
     Ok(cfg.to_public())
 }
 
@@ -431,24 +434,40 @@ async fn upload_bytes(
 ) -> Result<(String, String), R2Error> {
     let size = bytes.len() as u64;
     let digest = sha256_hex(&bytes);
-    put_object(client, cfg, key, bytes.into(), size, digest, content_type).await
+    let content = ObjectBody {
+        body: bytes.into(),
+        size,
+        digest,
+        content_type,
+    };
+    put_object(client, cfg, key, content, HeaderMap::new()).await
+}
+
+struct ObjectBody<'a> {
+    body: reqwest::Body,
+    size: u64,
+    digest: String,
+    content_type: &'a str,
 }
 
 async fn put_object(
     client: &SafeHttpClient,
     cfg: &ReferenceStorageConfig,
     key: &str,
-    body: reqwest::Body,
-    size: u64,
-    digest: String,
-    content_type: &str,
+    content: ObjectBody<'_>,
+    mut headers: HeaderMap,
 ) -> Result<(String, String), R2Error> {
     if !cfg.enabled {
         return Err(R2Error::Disabled);
     }
     cfg.validate()?;
     let url = object_endpoint_url(cfg, key)?;
-    let mut headers = HeaderMap::new();
+    let ObjectBody {
+        body,
+        size,
+        digest,
+        content_type,
+    } = content;
     let mime = if content_type.trim().is_empty() {
         "application/octet-stream"
     } else {
@@ -502,6 +521,14 @@ pub async fn delete_object(
     }
     cfg.validate()?;
     let url = object_endpoint_url(cfg, key)?;
+    let _deleting = if key
+        .trim_start_matches('/')
+        .starts_with("beeftv/references/")
+    {
+        Some(reuse::before_delete(&url).await)
+    } else {
+        None
+    };
     let mut headers = HeaderMap::new();
     sign_s3_request_headers("DELETE", &url, &mut headers, &[], cfg, Utc::now())?;
 

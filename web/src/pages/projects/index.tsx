@@ -32,6 +32,11 @@ export default function ProjectsPage() {
     const [createForm] = Form.useForm<ProjectForm>();
     const [searchParams, setSearchParams] = useSearchParams();
     const [keyword, setKeyword] = useState("");
+    const [search, setSearch] = useState("");
+    useEffect(() => {
+        const timer = window.setTimeout(() => setSearch(keyword.trim()), 250);
+        return () => window.clearTimeout(timer);
+    }, [keyword]);
     const [status, setStatus] = useState<"all" | "active" | "archived">("all");
     const [sort, setSort] = useState<"updated" | "progress" | "name">("updated");
     const [storyDraft, setStoryDraft] = useState("");
@@ -136,8 +141,8 @@ export default function ProjectsPage() {
     const loadMoreRef = useRef<HTMLDivElement>(null);
     const query = useInfiniteQuery({
         // 分页查询和画布页的全量项目查询不能共用缓存形状，否则两个页面会互相覆盖缓存数据。
-        queryKey: ["projects", "paged"],
-        queryFn: ({ pageParam }) => listProjects({ page: pageParam, pageSize: 50 }),
+        queryKey: ["projects", "paged", search, status, sort],
+        queryFn: ({ pageParam, signal }) => listProjects({ page: pageParam, pageSize: 50, query: search, status, sort, signal }),
         initialPageParam: 1,
         getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.page + 1 : undefined),
     });
@@ -175,19 +180,8 @@ export default function ProjectsPage() {
         },
         onError: (error) => message.error(error instanceof Error ? error.message : "项目重命名失败"),
     });
-    const allProjects = useMemo(() => query.data?.pages.flatMap((page) => page.projects) || [], [query.data]);
-    const rows = useMemo(() => {
-        const normalizedKeyword = keyword.trim().toLowerCase();
-        return [...allProjects]
-            .filter(({ project }) => status === "all" || project.status === status)
-            .filter(({ project }) => !normalizedKeyword || `${project.name} ${project.description} ${project.stylePresetId} ${parseStyleProfile(project.styleProfileJson)?.title || resolveCanvasStylePreset(project.stylePresetId)?.title || ""}`.toLowerCase().includes(normalizedKeyword))
-            .sort((left, right) => {
-                if (sort === "name") return left.project.name.localeCompare(right.project.name, "zh-CN");
-                if (sort === "progress") return projectSummaryCompletion(right) - projectSummaryCompletion(left);
-                return right.project.updatedAt.localeCompare(left.project.updatedAt);
-            });
-    }, [allProjects, keyword, sort, status]);
-    const totalProjectCount = query.data?.pages[0]?.total ?? allProjects.length;
+    const rows = useMemo(() => query.data?.pages.flatMap((page) => page.projects) || [], [query.data]);
+    const totalProjectCount = query.data?.pages[0]?.total ?? rows.length;
     useEffect(() => {
         const node = loadMoreRef.current;
         if (!node || !query.hasNextPage || query.isError) return;
@@ -274,7 +268,7 @@ export default function ProjectsPage() {
                 </CollectionGrid>
             ) : null}
             {!query.isLoading && !hasInitialError ? <div ref={loadMoreRef} className="library-load-more" aria-live="polite">
-                {query.isFetchingNextPage ? "正在加载更多项目…" : query.isError ? <button type="button" onClick={() => void query.fetchNextPage()}>加载更多失败，点击重试</button> : query.hasNextPage ? "继续下滑加载更多（每页 50 条）" : allProjects.length ? `已加载全部 ${totalProjectCount} 个项目` : null}
+                {query.isFetchingNextPage ? "正在加载更多项目…" : query.isError ? <button type="button" onClick={() => void query.fetchNextPage()}>加载更多失败，点击重试</button> : query.hasNextPage ? "继续下滑加载更多（每页 50 条）" : rows.length ? `已加载全部 ${totalProjectCount} 个项目` : null}
             </div> : null}
             {!query.isLoading && !rows.length && !hasInitialError && (keyword || status !== "all") ? (
                 <WorkspaceState
@@ -391,7 +385,7 @@ function ProjectRow({ row, folders, onDelete, onRename, onArchive, onDuplicate, 
     return (
         <Link to={`/projects/${row.project.id}/overview`} className="product-collection-card library-card project-library-card group">
             <span className="project-library-cover">
-                {coverUrl ? <CachedResourceImage className="project-library-cover-art" src={coverUrl} alt="" fallback={<MediaPlaceholder failed />} /> : <MediaPlaceholder label="故事由此开始" />}
+                {coverUrl ? <CachedResourceImage thumbnail version={row.project.updatedAt} className="project-library-cover-art" src={coverUrl} alt="" fallback={<MediaPlaceholder failed />} /> : <MediaPlaceholder label="故事由此开始" />}
                 <span className="project-library-cover-scrim" />
                 <span className="project-library-cover-ratio">{row.project.aspectRatio}</span>
                 <span className="project-library-cover-stage">{stage.label}</span>

@@ -17,6 +17,9 @@ import { captureVideoFrames, resolveVideoFramePresetTimeMs } from "@/lib/canvas/
 import { resolveCanvasVideoDurationMs } from "@/lib/canvas/canvas-video-duration";
 import { buildVideoFrameNodes } from "@/lib/canvas/canvas-video-frame-nodes";
 import { mergeVideos, warmFFmpeg, type MergeVideoProgress } from "@/lib/canvas/canvas-video-merge";
+import {
+    compositionInputs, compositionVersion, requiredShotCount, resolveComposition, selectionComposition, type VideoCompositionPlan,
+} from "@/lib/canvas/canvas-storyboard-composition";
 import { cropVideo, extractVideoAudio, removeAudioFromVideo, trimVideoSegment } from "@/lib/canvas/canvas-video-segment";
 import { applyInlineVideoTrimMetadata, normalizeInlineVideoTrimRange, type InlineVideoTrimRange } from "@/lib/canvas/canvas-video-inline-trim";
 import { generationErrorMessage } from "@/lib/generation-error";
@@ -90,7 +93,8 @@ export function useCanvasVideoTools({
     setNodes, setConnections, startUploadStatus, beginMediaOperation, persistMediaNodes, message, modal,
 }: UseCanvasVideoToolsOptions) {
     const extractingVideoFramesNodeIdRef = useRef<string | null>(null);
-    const mergeVideoRunningRef = useRef(false);
+    const mergeVideoRunningRef = useRef<AbortController | null>(null);
+    const [mergingStoryboardNodeId, setMergingStoryboardNodeId] = useState<string>();
     const [videoCropNodeId, setVideoCropNodeId] = useState<string | null>(null);
     const [frameDialogNodeId, setFrameDialogNodeId] = useState<string | null>(null);
     const [extractingVideoFramesNodeId, setExtractingVideoFramesNodeId] = useState<string | null>(null);
@@ -110,7 +114,8 @@ export function useCanvasVideoTools({
 
     useEffect(() => {
         extractingVideoFramesNodeIdRef.current = null;
-        mergeVideoRunningRef.current = false;
+        mergeVideoRunningRef.current = null;
+        setMergingStoryboardNodeId(undefined);
         segmentRunningRef.current = false;
         inlineTrimRunningRef.current = false;
         setExtractingVideoFramesNodeId(null);
@@ -120,6 +125,7 @@ export function useCanvasVideoTools({
         setVideoCropNodeId(null);
         setFrameDialogNodeId(null);
         setInlineTrimNodeId(null);
+        return () => mergeVideoRunningRef.current?.abort();
     }, [projectId]);
 
     const cropVideoNode = useCallback(async (node: CanvasNodeData, crop: CanvasVideoCropRect, sourceDimensions: { width: number; height: number }) => {
@@ -628,66 +634,88 @@ export function useCanvasVideoTools({
         });
     }, [beginMediaOperation, pageUi, projectId, message, runExtractVideoAudio, setSegmentRunningMode]);
 
-    const mergeVideosByIds = useCallback(async (videoNodeIds: string[]) => {
+    const mergeVideosByIds = useCallback(async (videoNodeIds: string[], confirmed?: VideoCompositionPlan) => {
         const operation = beginMediaOperation();
-        if (!operation.isCurrent()) return;
-        if (mergeVideoRunningRef.current) return;
-        const requestedIds = new Set(videoNodeIds);
-        const videos = nodesRef.current
-            .filter((node) => requestedIds.has(node.id) && node.type === CanvasNodeType.Video && Boolean(node.metadata?.content))
-            .sort((left, right) => {
-                const leftShot = left.metadata?.shotIndex ?? Number.MAX_SAFE_INTEGER;
-                const rightShot = right.metadata?.shotIndex ?? Number.MAX_SAFE_INTEGER;
-                return leftShot - rightShot || left.position.y - right.position.y || left.position.x - right.position.x;
-            });
-        if (videos.length < 2) {
-            message.warning("请至少选择两个已有视频");
-            return;
-        }
-        mergeVideoRunningRef.current = true;
-        setMergeVideoProgress({ phase: "reading", progress: 0 });
+        if (!operation.isCurrent() || projectIdRef.current !== projectId || mergeVideoRunningRef.current) return;
+        const controller = new AbortController();
+        mergeVideoRunningRef.current = controller;
+        const { signal } = controller;
+        const plan = confirmed || selectionComposition(videoNodeIds, nodesRef.current);
+        const originalSelection = new Set(selectedNodeIdsRef.current);
+        const currentVideos = () => {
+            signal.throwIfAborted();
+            return resolveComposition(plan, nodesRef.current);
+        };
+        let done = false;
         try {
-            const blob = await operation.wait(mergeVideos(videos.map((node) => ({ id: node.id, url: node.metadata?.content, storageKey: node.metadata?.storageKey })), (value) => operation.run(() => setMergeVideoProgress(value))));
+            const videos = currentVideos();
+            if (videos.length < (plan.storyboardNodeId ? 1 : 2)) {
+                message.warning(plan.storyboardNodeId ? "暂无可合成的镜头" : "请至少选择两个已有视频");
+                return;
+            }
+            const required = requiredShotCount(plan);
+            const preview = videos.length < required;
+            const title = preview ? "部分预览" : "合并成片";
+            setMergingStoryboardNodeId(plan.storyboardNodeId);
+            setMergeVideoProgress({ phase: "reading", progress: 0 });
+            const blob = await operation.wait(mergeVideos(compositionInputs(videos), (progress) => operation.run(() => setMergeVideoProgress(progress)), signal));
+            currentVideos();
             setMergeVideoProgress({ phase: "saving", progress: 98 });
             const uploaded = await operation.wait(storeGeneratedVideo({ blob }));
+            const live = currentVideos();
             const size = fitNodeSize(uploaded.width || 1280, uploaded.height || 720, VIDEO_NODE_MAX_SIZE.width, VIDEO_NODE_MAX_SIZE.height);
-            const left = Math.max(...videos.map((node) => node.position.x + node.width)) + 120;
-            const top = Math.min(...videos.map((node) => node.position.y));
+            const left = Math.max(...live.map((node) => node.position.x + node.width)) + 120;
+            const top = Math.min(...live.map((node) => node.position.y));
+            const media = videoMetadata(uploaded);
+            const sourceIds = videos.map((node) => node.id);
             const mergedNode = createCanvasNode(CanvasNodeType.Video, { x: left + size.width / 2, y: top + size.height / 2 }, mediaResultMetadata("derived", {
-                ...videoMetadata(uploaded), prompt: `按选中顺序合并 ${videos.length} 段视频`,
-                workflowKind: "final", workflowTitle: "合并成片", videoEditOperation: "concat",
-                videoMergeSourceNodeIds: videos.map((node) => node.id), status: NODE_STATUS_SUCCESS,
+                ...media, prompt: `按${plan.storyboardNodeId ? "分镜" : "选中"}顺序合并 ${videos.length} 段视频`,
+                workflowKind: "final", workflowTitle: title, videoEditOperation: "concat", videoMergeSourceNodeIds: sourceIds,
+                videoComposition: { schemaVersion: 1, ...plan, output: compositionVersion(media) }, status: NODE_STATUS_SUCCESS,
             }));
-            mergedNode.title = `合并成片 · ${videos.length} 段`;
+            mergedNode.title = preview ? `部分预览 · ${videos.length}/${required} 镜` : `合并成片 · ${videos.length} 段`;
             mergedNode.width = size.width;
             mergedNode.height = size.height;
             mergedNode.position = { x: left, y: top };
-            const links = videos.map((node) => ({ id: nanoid(), fromNodeId: node.id, toNodeId: mergedNode.id }));
-            const nextNodes = [...nodesRef.current, mergedNode];
-            const nextConnections = [...connectionsRef.current, ...links];
-            nodesRef.current = nextNodes;
-            connectionsRef.current = nextConnections;
-            setNodes(nextNodes);
-            setConnections(nextConnections);
-            const selection = new Set([mergedNode.id]);
-            selectedNodeIdsRef.current = selection;
-            pageUi.getState().setSelectedNodeIds(selection);
-            pageUi.getState().setSelectedConnectionId(null);
-            pageUi.getState().setDialogNodeId(null);
+            // Multiple storyboard rows may deliberately use the same take.
+            // Keep the duplicates in the edit list, not as duplicate graph edges.
+            const links = [...new Set(sourceIds)].map((fromNodeId) => ({ id: nanoid(), fromNodeId, toNodeId: mergedNode.id }));
             setMergeVideoProgress({ phase: "binding", progress: 98 });
-            await operation.wait(persistMediaNodes([mergedNode], [], {}));
+            const assets = await operation.wait(persistMediaNodes([mergedNode], links, { signal }));
+            currentVideos();
+            const assetId = assets.get(mergedNode.id);
+            const bound = assetId ? { ...mergedNode, metadata: { ...mergedNode.metadata, assetId } } : mergedNode;
+            setNodes((current) => current.some((node) => node.id === bound.id) ? current : [...current, bound]);
+            setConnections((current) => {
+                const existing = new Set(current.map((c) => c.id));
+                const next = [...current, ...links.filter((c) => !existing.has(c.id))];
+                connectionsRef.current = next;
+                return next;
+            });
+            if (originalSelection.size === selectedNodeIdsRef.current.size && [...originalSelection].every((id) => selectedNodeIdsRef.current.has(id))) {
+                const selection = new Set([mergedNode.id]);
+                selectedNodeIdsRef.current = selection;
+                pageUi.getState().setSelectedNodeIds(selection);
+                pageUi.getState().setSelectedConnectionId(null);
+                pageUi.getState().setDialogNodeId(null);
+            }
+            done = true;
             setMergeVideoProgress({ phase: "done", progress: 100 });
-            message.success(`已合并 ${videos.length} 段视频，成片节点已添加`);
+            message.success(preview ? `已生成部分预览（${videos.length}/${required} 镜），补齐后请重新合成` : `已合并 ${videos.length} 段视频，成片节点已添加`);
         } catch (error) {
-            if (!operation.isCurrent()) return;
-            message.error(error instanceof Error ? error.message : "视频合并失败");
+            if (!operation.isCurrent() || signal.aborted) return;
+            modal.error({ title: "视频合成未完成", content: error instanceof Error ? error.message : "视频合并失败", okText: "知道了" });
         } finally {
-            if (operation.isCurrent()) {
-                mergeVideoRunningRef.current = false;
-                window.setTimeout(() => operation.run(() => setMergeVideoProgress(null)), 700);
+            if (mergeVideoRunningRef.current === controller) {
+                mergeVideoRunningRef.current = null;
+                if (operation.isCurrent()) {
+                    setMergingStoryboardNodeId(undefined);
+                    if (done) window.setTimeout(() => operation.run(() => setMergeVideoProgress((value) => value?.phase === "done" ? null : value)), 700);
+                    else setMergeVideoProgress(null);
+                }
             }
         }
-    }, [beginMediaOperation, pageUi, projectId, connectionsRef, message, nodesRef, persistMediaNodes, selectedNodeIdsRef, setConnections, setNodes]);
+    }, [beginMediaOperation, pageUi, projectId, projectIdRef, connectionsRef, message, modal, nodesRef, persistMediaNodes, selectedNodeIdsRef, setConnections, setNodes]);
 
     const mergeSelectedVideos = useCallback(() => mergeVideosByIds(Array.from(selectedNodeIdsRef.current)), [mergeVideosByIds, selectedNodeIdsRef]);
 
@@ -695,7 +723,7 @@ export function useCanvasVideoTools({
         clearDeletedVideoNodes, videoCropNodeId, setVideoCropNodeId, cropVideoNode, depthCaptureNode, retryDepthCaptureNode,
         recoverDepthCaptureNodes, closeFrameDialog, extractAudioFromVideo, extractVideoFrameAt, extractVideoFrames,
         extractingVideoFramesNodeId, frameDialogNodeId, setFrameDialogNodeId, mergeSelectedVideos, mergeVideosByIds,
-        mergeVideoProgress, segmentRunningMode, inlineTrimNodeId, inlineTrimRunning, setInlineTrimNodeId,
+        mergeVideoProgress, mergingStoryboardNodeId, segmentRunningMode, inlineTrimNodeId, inlineTrimRunning, setInlineTrimNodeId,
         openInlineVideoTrim, openVideoCrop, closeInlineVideoTrim, confirmInlineVideoTrim,
     };
 }

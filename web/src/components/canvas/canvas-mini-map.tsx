@@ -184,6 +184,7 @@ export function Minimap({ nodes, viewport, viewportSize, canvasContainerRef, onV
                             <div className="absolute inset-0 overflow-hidden rounded-[1px]">
                                 {imagePreviewSource || (showImagePreviews && node.type === CanvasNodeType.Image && node.metadata?.storageKey) ? (
                                     <CachedResourceImage
+                                        thumbnail
                                         storageKey={node.metadata?.storageKey}
                                         src={imagePreviewSource}
                                         alt=""

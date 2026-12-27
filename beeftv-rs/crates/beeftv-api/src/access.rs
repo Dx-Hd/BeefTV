@@ -316,15 +316,7 @@ impl WorkspaceGateway {
             routes,
             personal: Mutex::new(HashMap::new()),
         }));
-        if gateway.0.root.security.require_auth
-            && gateway
-                .0
-                .root
-                .db
-                .data_dir()
-                .join("personal-workspaces")
-                .is_dir()
-        {
+        if gateway.0.root.security.require_auth {
             let copy = gateway.clone();
             tokio::spawn(async move {
                 if let Err(e) = copy.resume_workspaces().await {
@@ -338,12 +330,31 @@ impl WorkspaceGateway {
     // 服务重启后，已有个人任务不依赖用户重新打开网页才能恢复。
     async fn resume_workspaces(&self) -> Result<(), AppError> {
         let root = &self.0.root;
+        // 首账号的个人任务保存在站点原库。管理员可转让，原库归属不随之变化。
+        let Some(owner) = repo::first_team_user_id(root.db.pool())
+            .await
+            .map_err(AppError::internal)?
+            .filter(|id| !id.trim().is_empty())
+        else {
+            return Ok(());
+        };
+        if repo::get_team_user(root.db.pool(), &owner)
+            .await
+            .map_err(AppError::internal)?
+            .is_some_and(|user| user.active)
+        {
+            crate::workflow_executor::resume(root.clone());
+        }
+        if !root.db.data_dir().join("personal-workspaces").is_dir() {
+            return Ok(());
+        }
         for user in repo::list_all_team_users(root.db.pool())
             .await
             .map_err(AppError::internal)?
         {
             if user.active
-                && !user.id.is_empty()
+                && user.id != owner
+                && !user.id.trim().is_empty()
                 && DbConfig::from_data_dir(personal_dir(&root.db, &user.id))
                     .db_path()
                     .is_file()
@@ -433,6 +444,17 @@ impl WorkspaceGateway {
             } else {
                 self.personal_router(&account.id).await
             };
+        }
+        if let Some(access) = crate::routes_team_media::playback_access::authorize(
+            root,
+            req.method(),
+            path,
+            req.headers(),
+        )
+        .await?
+        {
+            req.extensions_mut().insert(access);
+            return Ok(self.0.primary.clone());
         }
         if !root.security.require_auth || security::is_public_api_path(req.method(), path) {
             let team_management = at(path, "/teams");

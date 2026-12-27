@@ -139,35 +139,101 @@ pub async fn inspect_upscale(
     Ok((data, info))
 }
 
-async fn restore_audio(
+async fn original_video(
+    db: &Database,
+    storage: &LocalResourceStore,
+    row: &ResourceRow,
+    dir: &TempDir,
+    expected: &str,
+) -> Option<PathBuf> {
+    use tokio::io::AsyncReadExt;
+    if row.kind != "video" || row.status != "ready" || !(1..=200 << 20).contains(&row.size) {
+        return None;
+    }
+    let path = dir.0.join("source.mp4");
+    let mut dest = fs::File::create_new(&path).await.ok()?;
+    let mut hash = Sha256::new();
+    let mut len = 0;
+    if row.provider == "s3" {
+        let cfg = r2::load_config(db.data_dir()).ok()?;
+        let url = r2::bound_read_url(
+            &cfg,
+            &row.endpoint,
+            &row.bucket,
+            &row.object_key,
+            &row.public_url,
+        )
+        .ok()?;
+        let mut response = SafeHttpClient::from_env()
+            .ok()?
+            .for_origin(&url)
+            .ok()?
+            .send_json(Method::GET, &url, HeaderMap::new(), None)
+            .await
+            .ok()?;
+        if response.status() != reqwest::StatusCode::OK {
+            return None;
+        }
+        while let Some(chunk) = response.chunk().await.ok()? {
+            len += chunk.len() as i64;
+            if len > row.size {
+                return None;
+            }
+            hash.update(&chunk);
+            dest.write_all(&chunk).await.ok()?;
+        }
+    } else {
+        storage
+            .check_owned_object(&row.user_id, &row.object_key)
+            .await
+            .ok()?;
+        let mut src = storage
+            .open_verified(&row.object_key, row.size)
+            .await
+            .ok()?;
+        let mut buf = vec![0; 64 << 10];
+        loop {
+            let n = src.read(&mut buf).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            len += n as i64;
+            if len > row.size {
+                return None;
+            }
+            hash.update(&buf[..n]);
+            dest.write_all(&buf[..n]).await.ok()?;
+        }
+    }
+    dest.flush().await.ok()?;
+    (len == row.size && format!("{:x}", hash.finalize()) == expected).then_some(path)
+}
+
+pub(crate) async fn finish_video_upscale(
     db: &Database,
     storage: &LocalResourceStore,
     task: &TaskRow,
-    options: &Value,
-    data: Vec<u8>,
-) -> Option<(Vec<u8>, MediaMetadata)> {
-    let dir = TempDir::new(db.data_dir()).await.ok()?;
-    let output = dir.write("output.mp4", &data).await.ok()?;
-    let facts = video_info(&output).await.ok()?;
+    file: &mut beeftv_media::storage::StreamingWriter,
+) -> Option<MediaMetadata> {
+    use tokio::io::AsyncReadExt;
+    let input: Value = serde_json::from_str(&task.input_json).ok()?;
+    if input["mode"] != "video" {
+        return None;
+    }
+    let options = &input["upscale"];
+    let output = file.staged_path();
+    let facts = video_info(output).await.ok()?;
     if facts.has_audio {
-        return Some((data, facts));
+        return Some(facts);
     }
     let resource = repo::get_resource(db.pool(), &task.user_id, field(options, "resourceId"))
         .await
         .ok()??;
-    if resource.kind != "video" {
-        return None;
-    }
-    let raw = source(db, storage, &resource).await.ok()?;
-    if format!("{:x}", Sha256::digest(&raw)) != field(options, "sha256") {
-        return None;
-    }
-    let original = dir.write("source.mp4", &raw).await.ok()?;
-    drop(raw);
+    let dir = TempDir::new(db.data_dir()).await.ok()?;
+    let original = original_video(db, storage, &resource, &dir, field(options, "sha256")).await?;
     if !video_info(&original).await.ok()?.has_audio {
-        return Some((data, facts));
+        return Some(facts);
     }
-    drop(data);
     let merged = dir.0.join("merged.mp4");
     let mut command = Command::new(ffmpeg::resolve_ffmpeg().ok()?);
     command
@@ -176,7 +242,7 @@ async fn restore_audio(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .args(["-nostdin", "-v", "error", "-n"]);
-    for path in [&output, &original] {
+    for path in [output, original.as_path()] {
         command
             .args([
                 "-protocol_whitelist",
@@ -221,27 +287,15 @@ async fn restore_audio(
     if !info.has_audio {
         return None;
     }
-    Some((fs::read(&merged).await.ok()?, info))
-}
-
-pub(crate) async fn finish_upscale(
-    db: &Database,
-    storage: &LocalResourceStore,
-    task: &TaskRow,
-    kind: &str,
-    data: Vec<u8>,
-) -> Option<(Vec<u8>, String, MediaMetadata)> {
-    let input: Value = serde_json::from_str(&task.input_json).ok()?;
-    let options = &input["upscale"];
-    if input["mode"] != kind {
-        return None;
+    let mut src = fs::File::open(merged).await.ok()?;
+    file.restart().await.ok()?;
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        let n = src.read(&mut buf).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        file.write_chunk(&buf[..n]).await.ok()?;
     }
-    if kind == "video" {
-        let (data, meta) = restore_audio(db, storage, task, options, data).await?;
-        Some((data, "video/mp4".into(), meta))
-    } else {
-        let mime = format!("image/{}", field(options, "format"));
-        let (data, meta) = image_info(data, mime.clone(), true).await.ok()?;
-        Some((data, mime, meta))
-    }
+    Some(info)
 }

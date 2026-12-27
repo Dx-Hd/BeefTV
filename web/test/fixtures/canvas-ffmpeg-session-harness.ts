@@ -11,6 +11,11 @@ let controller: AbortController | undefined;
 Object.assign(window, {
     canvasFfmpeg: {
         receipt,
+        mergeClips: async (names: string[]) => {
+            const files = names.map((name, index) => ({ id: String(index), url: "/fixtures/" + name + ".mp4" }));
+            const blob = await mergeVideos(files);
+            return Array.from(new Uint8Array(await blob.arrayBuffer()));
+        },
         cancel: () => controller?.abort(),
         run: async () => {
             controller = new AbortController();

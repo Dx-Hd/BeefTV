@@ -4,6 +4,7 @@ pub mod cleanup;
 mod playback;
 mod quota;
 pub use quota::publish_upload;
+pub(crate) use quota::publish_upload_in;
 mod upload;
 pub use playback::*;
 pub use upload::*;
@@ -109,12 +110,58 @@ pub async fn get_resource(
     Ok(row)
 }
 
+/// 旧库可能只有文件名或原来的素材子目录。保留已登记的原件，拒绝借其他工作区的目录或文件读取。
+pub async fn owns_legacy_local_path(pool: &SqlitePool, row: &ResourceRow) -> Result<bool, DbError> {
+    let folder = row.object_key.split_once('/').map(|(folder, _)| folder);
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM resources WHERE id=?1 AND user_id=?2 AND object_key=?3
+            AND coalesce(status,'ready')='ready' AND coalesce(provider,'local') IN ('','local'))
+        AND NOT EXISTS(SELECT 1 FROM resources WHERE user_id<>?2
+            AND (user_id=?4 COLLATE NOCASE OR (object_key=?3 COLLATE NOCASE
+                AND coalesce(provider,'local') IN ('','local'))))
+        AND NOT EXISTS(SELECT 1 FROM workspaces WHERE id=?4 COLLATE NOCASE AND id<>?2)
+        AND NOT EXISTS(SELECT 1 FROM dxtv_teams WHERE id=?4 COLLATE NOCASE AND id<>?2)",
+    )
+    .bind(&row.id)
+    .bind(&row.user_id)
+    .bind(&row.object_key)
+    .bind(folder)
+    .fetch_one(pool)
+    .await?)
+}
+
 pub async fn create_resource(
     pool: &SqlitePool,
     user_id: &str,
     input: CreateResourceInput,
 ) -> Result<ResourceRow, DbError> {
     create_stored_resource(pool, user_id, input, "", "").await
+}
+
+/// 产物和原单的交付进度必须同时可见。取消或另一轮领取先提交时，回滚本次资源行。
+pub async fn publish_task_resource(
+    pool: &SqlitePool,
+    task: &crate::models::TaskRow,
+    input: CreateResourceInput,
+    progress: impl FnOnce(&ResourceRow) -> Option<String>,
+) -> Result<Option<ResourceRow>, DbError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = create_resource_in(&mut tx, &task.user_id, input, "", "", None).await?;
+    let receipt = progress(&row).ok_or_else(|| DbError::Invalid("任务交付回执无效".into()))?;
+    if !crate::repo::checkpoint_delivery_in(
+        &mut tx,
+        &task.id,
+        Some((&task.user_id, task.attempts)),
+        &receipt,
+        "DELIVERY_PENDING",
+    )
+    .await?
+    {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(Some(row))
 }
 
 /// 存储位置和 ready 状态一次提交，避免对象已经可见但存储配置仍为空。

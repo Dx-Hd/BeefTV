@@ -154,6 +154,7 @@ async fn response(res: reqwest::Response) -> Run<Value> {
 
 fn binary(kind: &str, id: &str, bytes: &[u8], mime: &str) -> TaskOutcome {
     TaskOutcome::Media(MediaGenerationResult {
+        binary: None,
         provider_request_id: id.into(),
         direct: id.is_empty(),
         outputs: vec![MediaOutput {
@@ -359,7 +360,11 @@ pub(super) async fn video(
         if *cancel.borrow() {
             return Err(TaskRunError::Cancelled);
         }
-        let mut v = query(c, db, t, &id).await?;
+        let mut v = tokio::select! {
+            biased;
+            _ = cancel.changed() => return Err(TaskRunError::Cancelled),
+            result = query(c, db, t, &id) => result?,
+        };
         match receipt::classify(&v) {
             receipt::Status::Ready => {
                 let url = field(&v, "url");
@@ -369,14 +374,42 @@ pub(super) async fn video(
                     url == format!("/v1{p}") || url == format!("{}{p}", c.provider.base_url)
                 });
                 if url.is_empty() || owned.is_some() {
-                    let res = send(c, owned.unwrap_or(&path), None, "").await?;
-                    let (bytes, mime) = read(res, 200 << 20).await?;
-                    if bytes.is_empty()
-                        || !(mime.starts_with("video/") || mime == "application/octet-stream")
-                    {
+                    use beeftv_providers::client::{BinaryTransfer, Transfer, download_permit};
+                    let route = owned.unwrap_or(&path);
+                    let slot = tokio::select! {
+                        _=cancel.changed()=>return Err(TaskRunError::Cancelled),
+                        slot=download_permit()=>slot,
+                    };
+                    let res = tokio::select! {
+                        biased;
+                        _ = cancel.changed() => return Err(TaskRunError::Cancelled),
+                        result = send(c, route, None, "") => result?,
+                    };
+                    if res.content_length().is_some_and(|n| n > 200 << 20) {
                         return Err(pending());
                     }
-                    return Ok(binary("video", &id, &bytes, "video/mp4"));
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        "authorization",
+                        HeaderValue::from_str(&format!("Bearer {}", c.provider.api_key))
+                            .map_err(|_| pending())?,
+                    );
+                    headers.insert(
+                        "x-beeftv-video-delivery",
+                        HeaderValue::from_static("direct"),
+                    );
+                    let transfer = Transfer {
+                        client: c.api.clone(),
+                        source: format!("{}{route}", c.provider.base_url),
+                        headers,
+                        response: res,
+                        slot,
+                    };
+                    let mut result = binary("video", &id, &[], "video/mp4");
+                    if let TaskOutcome::Media(media) = &mut result {
+                        media.binary = Some(BinaryTransfer::new(transfer));
+                    }
+                    return Ok(result);
                 }
                 v["outputs"] = json!([{"kind":"video","url":url}]);
                 return receipt::deliver(c, &id, "video", &v);

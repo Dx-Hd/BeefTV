@@ -1,12 +1,24 @@
 import { nanoid } from "nanoid";
 import { CanvasNodeType, type CanvasNodeData, type CanvasConnection, type Position } from "@/types/canvas";
-import type { CanvasWorkflow, WorkflowDefinition, WorkflowNode, WorkflowValue } from "@/services/api/canvas-workflows";
+import type { CanvasWorkflow, WorkflowDefinition, WorkflowNode, WorkflowRun, WorkflowValue } from "@/services/api/canvas-workflows";
 import { fitNodeSize } from "./canvas-node-size";
 import { isWorkflowOperation, workflowOperationId } from "./workflow-editor";
 import { canvasNodeResourceId } from "./canvas-resource-id";
 import { teamWorkflowLocked } from "@/services/team-canvas-workflow-state";
 
-export type WorkflowInstanceAction = "start" | "retry" | "cancel" | "confirm" | "check" | "recover";
+export type WorkflowInstanceAction = "start" | "pause" | "resume" | "retry" | "cancel" | "confirm" | "check" | "recover";
+
+export function workflowRunActive(run?: WorkflowRun) {
+    return run?.status === "queued" || run?.status === "running" || run?.status === "paused";
+}
+
+export function workflowRunCanApply(previous: WorkflowRun | undefined, next: WorkflowRun) {
+    if (!previous || previous.id !== next.id) return false;
+    if (previous.version != null) return next.version != null && next.version >= previous.version;
+    if (next.version != null) return true;
+    if (!workflowRunActive(previous) && workflowRunActive(next)) return false;
+    return !(Date.parse(previous.updatedAt) > Date.parse(next.updatedAt));
+}
 
 export function workflowSlotTitle(node: WorkflowNode, definition: WorkflowDefinition): string {
     const title = node.title.trim();
@@ -131,7 +143,7 @@ export function workflowInstanceInputs(control: CanvasNodeData, nodes: CanvasNod
 
 export function workflowInstanceLocked(control?: CanvasNodeData) {
     const state = control?.metadata?.reusableWorkflow;
-    return Boolean(state?.intent || state?.run?.status === "queued" || state?.run?.status === "running" || teamWorkflowLocked(control?.id));
+    return Boolean(state?.intent || workflowRunActive(state?.run) || teamWorkflowLocked(control?.id));
 }
 
 export function isWorkflowMaterialSource(source: CanvasNodeData) {

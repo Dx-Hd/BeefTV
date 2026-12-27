@@ -1,6 +1,6 @@
 import { App, Button, Dropdown, Input, InputNumber, Modal, Segmented, Select, Table } from "antd";
 import { Tooltip } from "@/components/ui/base/tooltip";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 
 import { CheckboxGroup } from "@/components/ui/base/checkbox";
 import type { MenuProps } from "antd";
@@ -15,7 +15,8 @@ import { extractScriptDocumentText, SCRIPT_DOCUMENT_ACCEPT } from "@/lib/canvas/
 import { resolveStoryboardVisibleColumns, storyboardContentColumn, STORYBOARD_CONTENT_COLUMNS, type StoryboardContentColumn } from "@/lib/canvas/canvas-storyboard-columns";
 import { downloadStoryboardMarkdown } from "@/lib/canvas/canvas-storyboard-export";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
-import { pipelineStatusLabel, type CanvasStoryboardPipelineProgress, type StoryboardPipelineStage } from "@/lib/canvas/canvas-storyboard-progress";
+import { storyboardMergeAction, type CanvasStoryboardPipelineProgress } from "@/lib/canvas/canvas-storyboard-progress";
+import { compositionRowLabel, compositionRowMenu, StoryboardMiniPipeline } from "./canvas-storyboard-composition";
 import { generationErrorMessage, isContentModerationError } from "@/lib/generation-error";
 import { generationTaskShowsProgress, generationTaskStageLabel } from "@/lib/generation-task-display";
 import { navigateToSettings } from "@/lib/settings-navigation";
@@ -82,10 +83,13 @@ export function CanvasScriptNodeContent({
     onGenerateVideos,
     onVideoInputModeChange,
     onMergeVideos,
+    merging = false,
+    mergeBusy = false,
     onCreateActionBoards,
     onRetryBatch,
     onRetryBatchItem,
     onStopBatch,
+    onToggleBatchPause,
     onAddRow,
     onRemoveRow,
     onUpdateRow,
@@ -114,10 +118,13 @@ export function CanvasScriptNodeContent({
     onGenerateVideos: (rowIds: string[]) => void;
     onVideoInputModeChange: (mode: StoryboardVideoInputMode) => void;
     onMergeVideos: () => void;
+    merging?: boolean;
+    mergeBusy?: boolean;
     onCreateActionBoards: () => void;
     onRetryBatch: (batchId: string) => void;
     onRetryBatchItem: (batchId: string, itemId: string) => void;
     onStopBatch: (batchId: string) => void;
+    onToggleBatchPause?: (batchId: string) => void;
     onAddRow: () => void;
     onRemoveRow: (rowId: string) => void;
     onUpdateRow: (rowId: string, patch: Partial<StoryboardRow>) => void;
@@ -157,7 +164,9 @@ export function CanvasScriptNodeContent({
     const batchItemByRowId = useMemo(() => new Map((batch?.items || []).map((item) => [item.rowId, item])), [batch?.items]);
     const batchSummary = batch ? generationBatchSummary(batch) : null;
     const hasFailedBatchItems = Boolean(batch?.items.some((item) => item.status === "failed"));
-    const hasWaitingBatchItems = Boolean(batch?.items.some((item) => item.status === "waiting" || item.status === "submitting"));
+    const hasWaitingBatchItems = batch?.server
+        ? Boolean(batch.server.revision && batch.server.state !== "stopped" && batch.items.some(item => item.status === "queued" || item.status === "waiting"))
+        : Boolean(batch?.items.some(item => item.status === "waiting" || item.status === "submitting"));
     const hasActiveBatchItems = Boolean(batch?.items.some((item) => item.status === "waiting" || item.status === "submitting" || item.status === "queued" || item.status === "running"));
     const taskStatus = node.metadata?.taskStatus;
     const displayStatus: TaskStatus = taskStatus === "queued" || taskStatus === "succeeded" || taskStatus === "failed" || taskStatus === "cancelled" ? taskStatus : "running";
@@ -204,7 +213,7 @@ export function CanvasScriptNodeContent({
     const pipelineDisabled = !rows.length || node.metadata?.status === "loading" || hasActiveBatchItems;
     const missingImages = Math.max(0, pipeline.images.total - pipeline.images.created);
     const missingVideos = Math.max(0, pipeline.videos.total - pipeline.videos.created);
-    const canMerge = pipeline.successfulVideoNodeIds.length >= 2 && pipeline.final.success === 0;
+    const merge = storyboardMergeAction(pipeline.final);
     const allRowIds = pipeline.rows.map((item) => item.row.id);
     const moreMenuItems: MenuProps["items"] = [
         { key: "import-script-doc", icon: <Upload className="size-3.5" />, label: "导入剧本文件 (.docx/.txt/.md)", onClick: openScriptFilePicker },
@@ -214,8 +223,8 @@ export function CanvasScriptNodeContent({
         {
             key: "merge",
             icon: <Merge className="size-3.5" />,
-            label: pipeline.final.success ? "成片已完成" : pipeline.successfulVideoNodeIds.length >= 2 ? `合并 ${pipeline.successfulVideoNodeIds.length} 段视频` : "合并成片（至少 2 段视频）",
-            disabled: !canMerge,
+            label: merging ? "合成中" : merge.label,
+            disabled: merge.disabled || merging || mergeBusy,
             onClick: () => onMergeVideos(),
         },
         { type: "divider" },
@@ -244,6 +253,9 @@ export function CanvasScriptNodeContent({
             ? [
                   { type: "divider" as const },
                   { key: "retry", icon: <RefreshCw className="size-3.5" />, label: "重试失败项", disabled: !hasFailedBatchItems, onClick: () => onRetryBatch(batch.id) },
+                  ...(batch.server?.revision && onToggleBatchPause && hasWaitingBatchItems
+                    ? [{ key: "pause-batch", label: batch.server.state === "paused" ? "继续批次" : "暂停后续派发", onClick: () => onToggleBatchPause(batch.id) }]
+                    : []),
                   { key: "stop", icon: <Square className="size-3.5" />, label: "停止剩余任务", disabled: !hasWaitingBatchItems, onClick: () => onStopBatch(batch.id) },
                   { key: "details", icon: <ListTree className="size-3.5" />, label: "查看批次详情", onClick: () => setBatchDetailsOpen(true) },
               ]
@@ -336,7 +348,7 @@ export function CanvasScriptNodeContent({
                     <GenerationBatchDetails batch={batch} rows={rows} onRetryItem={(itemId) => onRetryBatchItem(batch.id, itemId)} />
                 </Modal>
             ) : null}
-            <StoryboardMiniPipeline pipeline={pipeline} theme={theme} rows={rows} />
+            <StoryboardMiniPipeline pipeline={pipeline} theme={theme} rows={rows} merging={merging} />
             <div className="storyboard-header-gutter grid h-9 shrink-0 items-center border-b text-xs font-semibold" style={{ borderColor: theme.node.stroke, color: theme.node.muted, gridTemplateColumns: gridTemplate }}>
                 <HeaderCell borderColor={theme.node.stroke} align="center">
                     {hasOriginalShots ? "PART / 原镜号" : "序号"}
@@ -372,14 +384,17 @@ export function CanvasScriptNodeContent({
                 onWheel={(event) => event.stopPropagation()}
             >
                 {rows.length ? (
-                    rows.map((row) => (
+                    rows.map((row, index) => (
                         <div key={row.id} className="relative grid border-b" style={{ height: STORYBOARD_ROW_HEIGHT, borderColor: theme.node.stroke, gridTemplateColumns: gridTemplate }}>
                             <div className="flex flex-col items-center justify-center gap-0.5 border-r tabular-nums" style={{ color: theme.node.muted, borderColor: theme.node.stroke }}>
                                 <div className="flex items-center gap-0.5">
                                     <span className="text-sm">{row.sourcePart || row.shotNumber}</span>
                                     {!readOnly ? <Dropdown
                                         trigger={["click"]}
-                                        menu={{ items: [{ key: "delete", label: "删除镜头", icon: <Trash2 className="size-3.5" />, danger: true, disabled: rows.length <= 1, onClick: () => onRemoveRow(row.id) }] }}
+                                        destroyOnHidden
+                                        menu={{ items: compositionRowMenu(row, pipeline.rows[index].composition, rows.length > 1,
+                                            (patch) => { if (!readOnlyRef.current) onUpdateRow(row.id, patch); },
+                                            () => { if (!readOnlyRef.current) onRemoveRow(row.id); }) }}
                                     >
                                         <button
                                             type="button"
@@ -393,6 +408,9 @@ export function CanvasScriptNodeContent({
                                         </button>
                                     </Dropdown> : null}
                                 </div>
+                                {row.excludeFromFinal || row.finalVideoVersion ? (
+                                    <span className="text-xs leading-[18px]">{compositionRowLabel(row, pipeline.rows[index].composition)}</span>
+                                ) : null}
                                 {row.sourceShotNumbers ? (
                                     <span className="block max-w-full truncate px-1 text-xs leading-[18px]" title={row.sourceShotNumbers}>{row.sourceShotNumbers}</span>
                                 ) : batchItemByRowId.get(row.id) ? (
@@ -557,58 +575,6 @@ export function CanvasScriptNodeContent({
     );
 }
 
-function storyboardStepState(stage: StoryboardPipelineStage): "done" | "current" | "error" | "idle" {
-    if (stage.failed > 0 && stage.success === 0) return "error";
-    if (stage.success > 0) return "done";
-    if (stage.loading > 0 || stage.incomplete > 0) return "current";
-    return "idle";
-}
-
-function StoryboardMiniPipeline({ pipeline, theme, rows }: { pipeline: CanvasStoryboardPipelineProgress; theme: (typeof canvasThemes)[keyof typeof canvasThemes]; rows: StoryboardRow[] }) {
-    const steps: Array<{ key: string; label: string; state: "done" | "current" | "error" | "idle"; hint: string }> = [
-        { key: "script", label: "分镜", state: rows.length > 0 ? "done" : "idle", hint: rows.length > 0 ? `${rows.length} 个镜头` : "待添加镜头" },
-        { key: "images", label: "分镜图（可选）", state: storyboardStepState(pipeline.images), hint: pipelineStatusLabel(pipeline.images) },
-        { key: "videos", label: "视频", state: storyboardStepState(pipeline.videos), hint: pipelineStatusLabel(pipeline.videos) },
-        {
-            key: "final",
-            label: "合并成片",
-            state: pipeline.final.success > 0 ? "done" : pipeline.final.failed > 0 ? "error" : pipeline.final.loading > 0 || pipeline.successfulVideoNodeIds.length >= 2 ? "current" : "idle",
-            hint: pipelineStatusLabel(pipeline.final),
-        },
-    ];
-    return (
-        <div
-            className="flex h-9 shrink-0 items-center justify-center overflow-hidden border-b px-4"
-            style={{ borderColor: theme.node.stroke, background: theme.node.fill }}
-            onMouseDown={(event) => event.stopPropagation()}
-            onPointerDown={(event) => event.stopPropagation()}
-        >
-            {steps.map((step, index) => (
-                <Fragment key={step.key}>
-                    {index > 0 ? <span className="mx-2.5 h-px min-w-3.5 flex-1 max-w-20" style={{ background: theme.node.stroke }} /> : null}
-                    <span
-                        className="flex items-center gap-1.5 whitespace-nowrap text-[var(--fs-tiny)]"
-                        title={step.hint}
-                        style={{
-                            color: step.state === "done" ? theme.node.muted : step.state === "current" ? theme.accent.primary : step.state === "error" ? theme.accent.danger : theme.node.faint,
-                            fontWeight: step.state === "current" || step.state === "error" ? 700 : 500,
-                        }}
-                    >
-                        <span
-                            className="size-2 shrink-0 rounded-full"
-                            style={{
-                                background: step.state === "done" ? theme.node.activeStroke : step.state === "current" ? theme.accent.primary : step.state === "error" ? theme.accent.danger : theme.node.stroke,
-                                boxShadow: step.state === "current" ? `0 0 0 3px ${theme.accent.primarySoft}` : undefined,
-                            }}
-                        />
-                        {step.label}
-                    </span>
-                </Fragment>
-            ))}
-        </div>
-    );
-}
-
 function GenerationBatchDetails({ batch, rows, onRetryItem }: { batch: CanvasGenerationBatch; rows: StoryboardRow[]; onRetryItem: (itemId: string) => void }) {
     const shotByRowId = new Map(rows.map((row) => [row.id, row.shotNumber]));
     return (
@@ -656,7 +622,9 @@ function generationBatchSummary(batch: CanvasGenerationBatch) {
     const count = (status: CanvasGenerationBatchItemStatus) => batch.items.filter((item) => item.status === status).length;
     const generating = count("submitting") + count("queued") + count("running");
     const stopped = count("cancelled");
-    return `${generationBatchModeLabel(batch)}${batch.status === "completed" ? "完成" : batch.status === "cancelled" ? "已停止" : "中"} · 完成 ${count("succeeded")}/${batch.items.length} / 失败 ${count("failed")} / 生成中 ${generating} / 等待 ${count("waiting")}${stopped ? ` / 已停止 ${stopped}` : ""}`;
+    const state = batch.status === "completed" ? "完成" : batch.status === "cancelled" ? "已停止" : batch.server?.state === "paused" ? "已暂停"
+        : batch.server?.state === "preparing" && batch.status !== "partial_failed" ? "准备中" : batch.status === "partial_failed" ? "部分失败" : "中";
+    return `${generationBatchModeLabel(batch)}${state} · 完成 ${count("succeeded")}/${batch.items.length} / 失败 ${count("failed")} / 生成中 ${generating} / 等待 ${count("waiting")}${stopped ? ` / 已停止 ${stopped}` : ""}`;
 }
 
 function generationBatchItemLabel(item: CanvasGenerationBatchItem) {
@@ -735,7 +703,7 @@ export function CanvasScriptEditor({
     const duplicateRow = (row: StoryboardRow) => {
         const index = rows.findIndex((item) => item.id === row.id);
         const next = [...rows];
-        next.splice(index + 1, 0, { ...row, id: `shot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, imageNodeId: undefined, videoNodeId: undefined, status: "idle" });
+        next.splice(index + 1, 0, { ...row, id: `shot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, imageNodeId: undefined, videoNodeId: undefined, excludeFromFinal: undefined, finalVideoVersion: undefined, status: "idle" });
         onUpdateRows(next.map((item, rowIndex) => ({ ...item, shotNumber: rowIndex + 1 })));
     };
     const removeRow = (rowId: string) => onUpdateRows(rows.filter((row) => row.id !== rowId).map((row, index) => ({ ...row, shotNumber: index + 1 })));

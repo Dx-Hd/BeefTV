@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 
 import { resolveResourceVideoPlayback } from "@/services/resource-video-playback";
+import { ownedResourceIdFromMediaRef } from "@/services/api/resources";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 
 // All video surfaces share request ownership, decode fallback and Blob URL disposal.
 export function useResourceVideoPlayback(storageKey: string, fallback: string, active = true) {
@@ -10,6 +12,8 @@ export function useResourceVideoPlayback(storageKey: string, fallback: string, a
     const [compatible, setCompatible] = useState(false);
     const [compatibleTarget, setCompatibleTarget] = useState("");
     const [loadedIdentity, setLoadedIdentity] = useState("");
+    const team = getTeamCanvasSession();
+    const [loadedTeam, setLoadedTeam] = useState(team);
     const [retryEpoch, setRetryEpoch] = useState(0);
     const identity = JSON.stringify([storageKey, fallback]);
     const needsCompatible = compatibleTarget === identity;
@@ -20,6 +24,7 @@ export function useResourceVideoPlayback(storageKey: string, fallback: string, a
         const controller = new AbortController();
         let ownedUrl = "";
         setLoadedIdentity(identity);
+        setLoadedTeam(team);
         setError("");
         setCompatible(false);
         setUrl("");
@@ -32,21 +37,24 @@ export function useResourceVideoPlayback(storageKey: string, fallback: string, a
                     ownedUrl = URL.createObjectURL(resolved.blob);
                     setCompatible(resolved.compatible);
                     setUrl(ownedUrl);
-                } else setUrl(resolved);
+                } else {
+                    setCompatible(needsCompatible);
+                    setUrl(resolved);
+                }
             })
             .catch((error) => {
                 if (!cancelled) setError(error instanceof Error ? error.message : "视频加载失败，请重新打开");
             })
             .finally(() => { if (!cancelled) setLoading(false); });
         return () => { cancelled = true; controller.abort(); if (ownedUrl) URL.revokeObjectURL(ownedUrl); };
-    }, [active, fallback, storageKey, identity, needsCompatible, retryEpoch]);
+    }, [active, fallback, storageKey, identity, needsCompatible, retryEpoch, team]);
 
     const requestCompatible = () => {
-        if (needsCompatible || (loadedIdentity === identity && compatible) || !storageKey.startsWith("resource:")) return false;
+        if (needsCompatible || (loadedIdentity === identity && compatible) || !ownedResourceIdFromMediaRef(storageKey, fallback)) return false;
         setCompatibleTarget(identity);
         return true;
     };
-    const current = active && loadedIdentity === identity;
+    const current = active && loadedIdentity === identity && loadedTeam === team;
     return { url: current ? url : "", loading: active && (!current || loading), error: current ? error : "",
         compatible: current && compatible, requestCompatible, retryEpoch,
         retry: () => { setError(""); setRetryEpoch((value) => value + 1); },

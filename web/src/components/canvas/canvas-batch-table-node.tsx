@@ -34,6 +34,8 @@ type Props = {
     onFillRows: () => void;
     onGenerate: (rowIds?: string[]) => void;
     onRetryItem: (batchId: string, itemId: string) => void;
+    onToggleBatchPause?: (batchId: string) => void;
+    onStopBatch?: (batchId: string) => void;
     onAddReferenceColumn: () => void;
     onRemoveReferenceColumn?: () => void;
     onFocusOutput?: (nodeId: string) => void;
@@ -52,7 +54,7 @@ const OPERATION_OPTIONS = [
 
 const CONCURRENCY_OPTIONS = [1, 5, 10] as const;
 
-export function CanvasBatchTableNodeContent({ node, nodes, connections, batch, theme, onPatchTable, onAddRow, onRemoveRow, onUpdateRow, onFillRows, onGenerate, onRetryItem, onAddReferenceColumn, onRemoveReferenceColumn, onReorderReferenceColumns, onMoveReferenceCell, onUploadReference, onFocusOutput, onConnectStart, onConnectDrop, readOnly = false }: Props) {
+export function CanvasBatchTableNodeContent({ node, nodes, connections, batch, theme, onPatchTable, onAddRow, onRemoveRow, onUpdateRow, onFillRows, onGenerate, onRetryItem, onToggleBatchPause, onStopBatch, onAddReferenceColumn, onRemoveReferenceColumn, onReorderReferenceColumns, onMoveReferenceCell, onUploadReference, onFocusOutput, onConnectStart, onConnectDrop, readOnly = false }: Props) {
     const table = node.metadata?.batchTable || { operation: "try_on" as const, concurrency: 10, rows: [] };
     const referenceColumns = batchReferenceColumns(table);
     const globalPrompt = table.globalPrompt || "";
@@ -182,6 +184,10 @@ export function CanvasBatchTableNodeContent({ node, nodes, connections, batch, t
                     </div>
                     {!readOnly ? (
                         <div className="ml-auto flex shrink-0 items-center gap-1.5" onPointerDown={(event) => event.stopPropagation()}>
+                            {batch?.server?.revision && batch.server.state !== "stopped" && batch.items.some(item => item.status === "queued" || item.status === "waiting") ? <>
+                                <Button size="small" type="text" onClick={() => onToggleBatchPause?.(batch.id)}>{batch.server.state === "paused" ? "继续批次" : "暂停派发"}</Button>
+                                <Button size="small" type="text" onClick={() => onStopBatch?.(batch.id)}>停止剩余</Button>
+                            </> : null}
                             <Tooltip title="增量同步画布连线，不会删除已有任务行">
                                 <Button size="small" type="text" icon={<Rows3 className="size-3.5" />} onClick={onFillRows}>同步连线</Button>
                             </Tooltip>
@@ -387,7 +393,7 @@ function ReferenceThumbnail({ node, label, theme, readOnly, rowId, columnIndex, 
                     if (file && !readOnly) onUploadFile(file);
                 }}
             >
-                {filled ? <CachedResourceImage eager src={node.metadata?.previewContent || node.metadata?.content} storageKey={node.metadata?.storageKey} alt={node.title || "参考图"} className="size-16 object-cover" fallback={fallback} /> : fallback}
+                {filled ? <CachedResourceImage thumbnail src={node.metadata?.previewContent || node.metadata?.content} storageKey={node.metadata?.storageKey} alt={node.title || "参考图"} className="size-16 object-cover" fallback={fallback} /> : fallback}
                 <span className="absolute bottom-1 left-1 rounded px-1 py-0.5 text-[8px] font-medium text-white" style={{ background: "rgba(0,0,0,.58)" }}>{label}</span>
             </button>
         </Tooltip>
@@ -411,7 +417,7 @@ function ResultThumbnail({ output, status, theme, onFocus }: { output?: CanvasNo
                     if (output) onFocus();
                 }}
             >
-                {filled && output ? <CachedResourceImage eager src={output.metadata?.previewContent || output.metadata?.content} storageKey={output.metadata?.storageKey} alt="生成结果" className="size-16 object-cover" fallback={<EmptyThumbnail theme={theme} compact />} /> : <EmptyThumbnail theme={theme} compact />}
+                {filled && output ? <CachedResourceImage thumbnail src={output.metadata?.previewContent || output.metadata?.content} storageKey={output.metadata?.storageKey} alt="生成结果" className="size-16 object-cover" fallback={<EmptyThumbnail theme={theme} compact />} /> : <EmptyThumbnail theme={theme} compact />}
                 {status.loading ? <span className="absolute inset-0 grid place-items-center bg-black/35"><LoaderCircle className="size-4 animate-spin" style={{ color: tone }} /></span> : null}
                 <span className="absolute right-1 top-1 size-2 rounded-full" style={{ background: tone }} />
             </button>

@@ -16,6 +16,8 @@ const auth = { session: "fixture", member: { id: "member", teamId: "team", activ
 async function fixture(work: (f: any) => Promise<void>) {
     const previous = apiClient.defaults.adapter;
     const requests: string[] = [];
+    const statusCalls: string[][] = [];
+    const statuses = new Map<string, any>();
     const asset = { id: "picture", kind: "image", title: "团队参考图", teamRevision: "a".repeat(64), data: { storageKey: "resource:picture", mimeType: "image/png" } };
     const textAsset = { id: "words", kind: "text", title: "文字", teamRevision: "b".repeat(64), data: { content: "红色小船" } };
     apiClient.defaults.adapter = async (request) => {
@@ -29,6 +31,19 @@ async function fixture(work: (f: any) => Promise<void>) {
         else if (path === "/team/audio-point-rates") data = [];
         else if (path === "/team/assets/picture") data = asset;
         else if (path === "/team/assets/words") data = textAsset;
+        else if (path === "/team/generation/batch/status") {
+            const { canvasId, taskIds } = JSON.parse(request.data) as { canvasId: string; taskIds: string[] };
+            expect(request.method).toBe("post");
+            expect(canvasId).toBe("canvas");
+            statusCalls.push(taskIds);
+            const items = taskIds.flatMap(id => {
+                const status = statuses.get(id);
+                if (!status) return [];
+                const active = ["running", "fetching", "retrievable"].includes(status.outcome?.phase);
+                return [{ ...status, active, pollAfterMs: active ? 2500 : 0 }];
+            });
+            data = { canvasId, canvasRevision: 8, items };
+        }
         else if (path === "/team/resources/picture") data = { id: "picture", kind: "image", status: "ready", mimeType: "image/png", size: 100, width: 100, height: 100 };
         else throw new Error(`unexpected route: ${path}`);
         return { config: request, data: { code: 0, data }, headers: {}, status: 200, statusText: "OK" };
@@ -87,7 +102,7 @@ async function fixture(work: (f: any) => Promise<void>) {
         const input = { session: team, mode: "image" as const, config, nodesRef, connectionsRef, setNodes: () => {}, setConnections: () => {}, prepareTargets: () => ["image-a", "image-b"], signal: new AbortController().signal,
             confirm: async (quote: any) => { confirms++; expect(quote.totalPoints).toBe(20); return true; } };
         const executionPorts = { generate: coordinator.generateBatch, capabilities: async () => ({ batch: true }), persist: async (_id: string, patch: any) => { events.push("persist"); server = { ...server, ...structuredClone(patch), revision: server.revision + 1 }; }, project: () => server, sync: async () => { events.push("sync"); } };
-        await work({ team, config, nodesRef, connectionsRef, asset, textAsset, requests, memory, events, operations, ports, coordinator, input, executionPorts, server: () => server, confirms: () => confirms, lose: () => { lose = true; }, breakQuote: () => { wrongQuote = true; }, breakReceipt: () => { wrongReceipt = true; } });
+        await work({ team, config, nodesRef, connectionsRef, asset, textAsset, requests, statusCalls, statuses, memory, events, operations, ports, coordinator, input, executionPorts, server: () => server, confirms: () => confirms, lose: () => { lose = true; }, breakQuote: () => { wrongQuote = true; }, breakReceipt: () => { wrongReceipt = true; } });
     } finally {
         endTeamCanvasSession(team);
         apiClient.defaults.adapter = previous;
@@ -235,9 +250,47 @@ test("团队批量创作表不超过并发上限，也不与其他未决行并�
     f.nodesRef.current.push(running);
     table.metadata.batchTable.rows[1].outputNodeId = running.id;
     const runningStatus = { charge: { id: "charge", teamId: "team", memberId: "member", canvasId: "canvas", nodeId: running.id, taskId: "running", kind: "image", status: "reserved", points: 8 }, taskStatus: "running", progress: 10, outcome: { phase: "running", regenerate: "blocked", reason: "task_running" } } as any;
-    await expect(prepareTeamBatchTableTargets({ ...base, requestedRowIds: ["row-a"], queryStatus: async () => runningStatus })).rejects.toThrow("仍在核对");
+    f.statuses.set("running", runningStatus);
+    await expect(prepareTeamBatchTableTargets({ ...base, requestedRowIds: ["row-a"] })).rejects.toThrow("仍在核对");
     table.metadata.batchTable.rows[0].outputNodeId = running.id;
-    await expect(prepareTeamBatchTableTargets({ ...base, requestedRowIds: ["row-a"], queryStatus: async () => runningStatus })).rejects.toThrow("共用了结果");
+    await expect(prepareTeamBatchTableTargets({ ...base, requestedRowIds: ["row-a"] })).rejects.toThrow("共用了结果");
+}));
+
+test("团队批量表提交一行也核查全部 100 个历史结果，每次确认仅请求一批，不沿用旧的已结算状态", async () => fixture(async (f) => {
+    setupBatchTable(f);
+    const table = f.nodesRef.current.find((node: CanvasNodeData) => node.id === "table").metadata.batchTable;
+    const old = Array.from({ length: 100 }, (_, i) => {
+        const id = "output-" + i;
+        const taskId = "previous-" + i;
+        const output = createCanvasNode(CanvasNodeType.Image, { x: 900, y: i }, { taskId, status: "success", taskStatus: "succeeded", storageKey: "resource:old-" + i });
+        output.id = id;
+        f.nodesRef.current.push(output);
+        table.rows.push({ id: "old-row-" + i, enabled: true, outputNodeId: id, inputNodeIds: ["person-b", "garment"], prompt: "换装" });
+        f.statuses.set(taskId, {
+            charge: { id: "charge-" + i, teamId: "team", memberId: "member", canvasId: "canvas", nodeId: id, taskId, kind: "image", status: "settled", points: 8 },
+            taskStatus: "succeeded", progress: 100, outcome: { phase: "ready", regenerate: "allowed", reason: "result_ready" },
+        });
+        return output;
+    });
+    const input = { session: f.team, nodeId: "table", requestedRowIds: ["row-a"], imageModel: "fixture::image", nodesRef: f.nodesRef, connectionsRef: f.connectionsRef, signal: f.input.signal };
+    const plan = await prepareTeamBatchTableTargets(input);
+    expect(plan.targetIds).toHaveLength(1);
+    expect(f.statusCalls).toEqual([old.map(node => node.metadata!.taskId)]);
+    expect(f.requests.filter((path: string) => path.includes("/generation/task/"))).toEqual([]);
+    const previous = f.statuses.get("previous-99");
+    for (const change of [{ status: "reserved" }, { memberId: "other" }, { teamId: "other" }, { nodeId: "other" }, { canvasId: "other" }]) {
+        f.statuses.set("previous-99", { ...previous, charge: { ...previous.charge, ...change } });
+        await expect(prepareTeamBatchTableTargets(input)).rejects.toThrow("仍在核对");
+    }
+    f.statuses.delete("previous-99");
+    await expect(prepareTeamBatchTableTargets(input)).rejects.toThrow("仍在核对");
+    expect(f.statusCalls.map((calls: string[]) => calls.length)).toEqual([100, 100, 100, 100, 100, 100, 100]);
+    old[99].metadata!.taskId = "previous-98";
+    await expect(prepareTeamBatchTableTargets(input)).rejects.toThrow("同一生成任务");
+    expect(f.statusCalls).toHaveLength(7);
+    f.team.auth.member.role = "viewer";
+    try { await expect(prepareTeamBatchTableTargets(input)).rejects.toThrow("没有团队创作权限"); }
+    finally { f.team.auth.member.role = "editor"; }
 }));
 
 test("团队批量创作表保留旧结果并拒绝状态不明或参考顺序异常", async () => fixture(async (f) => {
@@ -249,14 +302,16 @@ test("团队批量创作表保留旧结果并拒绝状态不明或参考顺序�
     table.metadata.batchTable.rows[0].outputNodeId = "old";
     const base = { session: f.team, nodeId: "table", requestedRowIds: ["row-a"], imageModel: "fixture::image", nodesRef: f.nodesRef, connectionsRef: f.connectionsRef, signal: f.input.signal };
     const status = { charge: { id: "old-charge", teamId: "team", memberId: "member", canvasId: "canvas", nodeId: "old", taskId: "old-task", kind: "image", status: "settled", points: 8 }, taskStatus: "succeeded", progress: 100, outcome: { phase: "ready", regenerate: "allowed", reason: "result_ready" } } as any;
-    await expect(prepareTeamBatchTableTargets({ ...base, queryStatus: async () => ({ ...status, charge: { ...status.charge, status: "reserved" } }) })).rejects.toThrow("仍在核对");
+    f.statuses.set("old-task", { ...status, charge: { ...status.charge, status: "reserved" } });
+    await expect(prepareTeamBatchTableTargets(base)).rejects.toThrow("仍在核对");
     expect(f.nodesRef.current.find((node: CanvasNodeData) => node.id === "old")).toEqual(old);
-    const planned = await prepareTeamBatchTableTargets({ ...base, queryStatus: async () => status });
+    f.statuses.set("old-task", status);
+    const planned = await prepareTeamBatchTableTargets(base);
     expect(planned.targetIds[0]).not.toBe("old");
     expect(planned.nodes.find((node: CanvasNodeData) => node.id === "old")).toEqual(old);
     expect(planned.nodes.find((node: CanvasNodeData) => node.id === "table")?.metadata?.batchTable?.rows[0].outputNodeId).toBe(planned.targetIds[0]);
     table.metadata.batchTable.rows[0].inputNodeIds = ["person-a", "", "garment"];
-    await expect(prepareTeamBatchTableTargets({ ...base, queryStatus: async () => status })).rejects.toThrow("顺序");
+    await expect(prepareTeamBatchTableTargets(base)).rejects.toThrow("顺序");
 }));
 
 test("关联任务、镜头变化、批内依赖和首帧高级模式必须阻断", async () => fixture(async (f) => {

@@ -2,6 +2,53 @@ use beeftv_db::{Database, repo_team_projects as p};
 use serde_json::json;
 
 #[tokio::test]
+async fn nullable_go_canvas_headers_backfill_without_crossing_owners() {
+    let db = Database::open_in_memory().await.unwrap();
+    let pool = db.pool();
+    sqlx::raw_sql(include_str!("fixtures/go_v59_schema.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('a','fixture',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+        INSERT INTO canvas_projects(id,user_id,payload_json)
+        VALUES('legacy','a','{}'),('ownerless',NULL,'{}'),('unknown','b',NULL)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    db.ensure_core_tables().await.unwrap();
+    let page = |owner: &'static str| async move {
+        let query = serde_json::from_value(json!({"page":1})).unwrap();
+        beeftv_db::repo_canvas::page(pool, owner, &query)
+            .await
+            .unwrap()
+    };
+    let own = page("a").await;
+    assert_eq!(own["total"], 1);
+    assert_eq!(own["projects"][0]["createdAt"], "");
+    assert_eq!(own["projects"][0]["updatedAt"], "");
+    assert_eq!(page("b").await["projects"][0]["id"], "unknown");
+    sqlx::query("UPDATE canvas_projects SET user_id=NULL WHERE id='legacy'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(page("a").await["total"], 0);
+    sqlx::query("UPDATE canvas_projects SET user_id='b' WHERE id='ownerless'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(page("b").await["total"], 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM canvas_projects")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn go_v59_existing_units_assets_and_version_links_are_scoped_to_attached_canvas() {
     let db = Database::open_in_memory().await.unwrap();
     let pool = db.pool();

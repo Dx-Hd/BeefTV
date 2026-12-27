@@ -11,7 +11,7 @@ import type { CanvasContextSummary } from "@/lib/canvas/canvas-context-summary";
 import type { CanvasShortDramaProgress } from "@/lib/canvas/canvas-short-drama";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { exportCanvasProjectsByIds } from "@/lib/canvas/canvas-export";
-import { resolveWorkspaceExportCanvasIds } from "@/lib/canvas/canvas-workspace-project";
+import { projectExportIds } from "@/services/workspace-canvas-directory";
 import { loadCanvasProjectForEditing } from "@/services/local-workspace-sync";
 import { getTeamCanvasSession } from "@/services/team-canvas-session";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
@@ -42,6 +42,7 @@ type CanvasTopBarProps = {
     canRedo: boolean;
     onCreateCanvas?: () => void;
     projectCanvases?: Array<{ id: string; title: string }>;
+    canvasPagination?: ReturnType<typeof import("./use-workspace-canvas-group").useWorkspaceCanvasGroup>["pagination"];
     currentCanvasId?: string;
     onSwitchCanvas?: (id: string) => void;
     onOpenCanvasInNewWindow?: (id: string) => void;
@@ -97,6 +98,7 @@ export function CanvasTopBar({
     canRedo,
     onCreateCanvas,
     projectCanvases = [],
+    canvasPagination,
     currentCanvasId,
     onSwitchCanvas,
     onOpenCanvasInNewWindow,
@@ -162,7 +164,7 @@ export function CanvasTopBar({
         if (!canvasId) return;
         try {
             const store = useCanvasStore.getState();
-            const ids = resolveWorkspaceExportCanvasIds(store.projects, [canvasId], { singleCanvasOnly });
+            const ids = await projectExportIds(canvasId, singleCanvasOnly);
             await exportCanvasProjectsByIds(
                 ids,
                 async (id) => (await loadCanvasProjectForEditing(id).catch(() => undefined)) || store.openProject(id),
@@ -319,6 +321,7 @@ export function CanvasTopBar({
                         open={canvasMenuOpen}
                         onOpenChange={(open) => {
                             if (!open && canvasActionMenuId) return;
+                            if (open) canvasPagination?.activate();
                             setCanvasMenuOpen(open);
                         }}
                         popupRender={() => (
@@ -328,7 +331,7 @@ export function CanvasTopBar({
                                 onPointerDown={(event) => event.stopPropagation()}
                             >
                                 <div className="canvas-topbar-canvas-menu-header">
-                                    <span className="canvas-topbar-canvas-menu-heading">画布</span>
+                                    <span className="canvas-topbar-canvas-menu-heading">画布{canvasPagination?.total ? `（${canvasPagination.total}）` : ""}</span>
                                     {!readOnly && onCreateCanvas ? <button type="button" className="canvas-topbar-canvas-menu-add" onClick={onCreateCanvas} aria-label="新建画布">
                                         <Plus className="size-6" />
                                     </button> : null}
@@ -394,6 +397,11 @@ export function CanvasTopBar({
                                             </div>
                                         );
                                     })}
+                                    {canvasPagination && (canvasPagination.loading || canvasPagination.hasMore || canvasPagination.failed) ? (
+                                        <Button type="text" block disabled={canvasPagination.loading} onClick={canvasPagination.more}>
+                                            {canvasPagination.loading ? "正在加载…" : canvasPagination.failed ? "加载失败，重试" : "加载更多画布"}
+                                        </Button>
+                                    ) : null}
                                 </div>
                             </div>
                         )}

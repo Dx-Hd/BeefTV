@@ -1,3 +1,5 @@
+import type { CanvasDocumentDelta } from "@/services/canvas-document-delta";
+import type { CanvasDocumentCommitResult, WorkspaceOperationResult } from "@/services/api/operations";
 import { probeMediaMetadata } from "@/lib/media-metadata";
 import type { GenerationFailureDiagnostics } from "@/lib/generation-error";
 import type { TaskOutcome } from "@/lib/task-outcome";
@@ -10,7 +12,7 @@ export type TeamSession = { member: TeamMember; session: string };
 export type TeamUser = { id: string; login: string; displayName: string; active: boolean; isSuperAdmin?: boolean; permissions?: SystemConfigPermissionKey[]; createdAt: string };
 export type TeamAccountTeam = { teamId: string; teamName: string; memberId: string; role: TeamRole; active: boolean };
 export type TeamAccountSession = { user: TeamUser; session: string; teams: TeamAccountTeam[] };
-export type TeamCanvas = { id: string; title?: string; projectId?: string; nodes?: CanvasNodeData[]; connections?: CanvasConnection[]; revision?: number };
+export type TeamCanvas = { id: string; title?: string; projectId?: string; nodeCount?: number; nodes?: CanvasNodeData[]; connections?: CanvasConnection[]; revision?: number };
 export type TeamProject = { id: string; name: string; status: "active" | "archived"; revision: number; canvasCount: number };
 export type TeamAsset = { id: string; kind: string; title: string; teamRevision: string; data?: { storageKey?: string; content?: string; width?: number; height?: number; mimeType?: string } };
 export type TeamMedia = { id: string; kind: string; mimeType: string; size: number; width: number; height: number; durationMs: number; createdAt: string };
@@ -77,7 +79,7 @@ export const joinAccountTeam = (session: string, invitation: string, accountId: 
     http.post<TeamSession>("/team/account/join", { invitation }, config(session, undefined, accountId));
 export const logoutTeamAccount = (session: string, accountId: string) => http.post("/team/account/logout", undefined, config(session, undefined, accountId));
 export const logoutTeam = (session: string) => http.post("/team/logout", undefined, config(session));
-export const teamMemberMe = (session: string, signal?: AbortSignal) => http.get<TeamMember>("/team/me", config(session, signal));
+export const teamMemberMe = (session: string, signal?: AbortSignal) => http.get<TeamMember & { capabilities?: { canvasDelta?: boolean } }>("/team/me", config(session, signal));
 export const teamPoints = (session: string, signal?: AbortSignal) => http.get<TeamPoints>("/team/points", config(session, signal));
 export const teamPointUsage = (session: string, signal?: AbortSignal) => http.get<TeamPointUsage[]>("/team/points/usage", config(session, signal));
 export const teamPointRates = (session: string, signal?: AbortSignal) => http.get<TeamPointRate[]>("/team/point-rates", config(session, signal));
@@ -103,6 +105,10 @@ export const teamCanvas = (session: string, id: string, signal?: AbortSignal) =>
 export const teamCanvasRevision = (session: string, id: string, signal?: AbortSignal) => http.get<{ revision: number }>(`/team/canvases/${encodeURIComponent(id)}/revision`, config(session, signal));
 export const deleteTeamCanvas = (session: string, id: string, revision: number) => http.delete(`/team/canvases/${encodeURIComponent(id)}`, { ...config(session), params: { revision } });
 export const createTeamCanvas = (session: string, id: string, title: string) => http.post("/team/canvases", { document: { id, title, revision: 0, nodes: [], connections: [] } }, config(session));
+export const patchTeamCanvas = (session: string, id: string, expectedRevision: number, opId: string, delta: CanvasDocumentDelta) =>
+    http.patch<WorkspaceOperationResult<CanvasDocumentCommitResult>>(
+        `/team/canvases/${encodeURIComponent(id)}`, { opId, expectedRevision, delta }, { ...config(session), timeout: 180_000 },
+    );
 export const saveTeamCanvas = (session: string, id: string, revision: number, document: { title: string; nodes: CanvasNodeData[]; connections: CanvasConnection[] }) => http.put<{ document: TeamCanvas }>(`/team/canvases/${encodeURIComponent(id)}`, { revision, document }, { ...config(session), timeout: 180_000 });
 export const teamAssets = (session: string, signal?: AbortSignal) => http.get<TeamAsset[]>("/team/assets", config(session, signal));
 export const teamAsset = (session: string, id: string, signal?: AbortSignal) => http.get<TeamAsset>(`/team/assets/${encodeURIComponent(id)}`, config(session, signal));

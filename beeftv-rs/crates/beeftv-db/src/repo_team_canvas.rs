@@ -118,22 +118,19 @@ pub struct CanvasSummary {
     updated_at: String,
     #[serde(skip)]
     pub preview_nodes: String,
+    pub node_count: i64,
+    #[serde(skip)]
+    pub media: Option<String>,
 }
 
 pub async fn canvases(pool: &SqlitePool, team: &str) -> Result<Vec<CanvasSummary>, DbError> {
-    // 无封面时卡片用节点位置和尺寸生成缩略布局，列表不返回提示词、时间线或聊天记录。
+    // 目录只取小型布局，不能用它作为编辑文档。
     Ok(sqlx::query_as(
-        "SELECT id, COALESCE(title,'') title, COALESCE(project_id,'') project_id, revision,
-         CAST(created_at AS TEXT) created_at, CAST(updated_at AS TEXT) updated_at,
-         (SELECT json_group_array(json_object(
-           'id',n.value->>'id','type',n.value->>'type',
-           'title',COALESCE(n.value->>'title',''),
-           'position',json_object('x',COALESCE(n.value->>'$.position.x',0),'y',COALESCE(n.value->>'$.position.y',0)),
-           'width',n.value->>'width','height',n.value->>'height',
-           'metadata',json_object('storageKey',n.value->>'$.metadata.storageKey',
-             'videoPreview',json_object('storageKey',n.value->>'$.metadata.videoPreview.storageKey'))
-         )) FROM json_each(c.payload_json,'$.nodes') n WHERE n.type='object') preview_nodes
-         FROM canvas_projects c WHERE user_id=? ORDER BY updated_at DESC,id",
+        "SELECT canvas_id id, title, project_id, revision, created_at, updated_at,
+            layout preview_nodes, node_count,
+            CASE WHEN node_count > json_array_length(layout) THEN media END AS media
+         FROM rs_canvas_summaries
+         WHERE user_id=? ORDER BY updated_at DESC,canvas_id",
     ).bind(team).fetch_all(pool).await?)
 }
 

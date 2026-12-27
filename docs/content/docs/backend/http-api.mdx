@@ -63,6 +63,18 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 
 插件请求保留配音音色、格式、语速和朗读指令，以及图片数量、背景、格式和水印等输出选项。下载受保护的结果图时，只在原渠道同源且配置身份仍相符时携带凭据。断流后可以按原回执和文件版本续传。下载完成后必须能解码为有效图片，错误网页与损坏文件不会登记为成品。交付未完成时按 `task.outcome` 取回，避免重复生成。请求发出前失败、上游明确拒绝和受理状态不明分别处理。
 
+### 普通画布的持久批次
+
+以下路径使用 `/api` 前缀。工作区启动响应中的 `capabilities.canvasBatches` 表示支持个人批次。仍按普通生成流程核对模型、素材和费用并确认，先保存每个输出目标和操作号。团队成员必须走团队报价与结算入口。
+
+| 操作 | 请求及回执 |
+| --- | --- |
+| 受理 | `POST /task-batches/{id}` 提交 `projectId`（画布 ID）、`sourceNodeId`、`concurrency`（1 至 10）及 `items`（每次 1 至 256 项）。每项含 `itemId`、`nodeId` 和普通图片或视频任务 `task`。输入中的目标、模式和操作号须与已保存批次相符。一次请求内原子受理，返回 `batch` 和 `tasks`。 |
+| 接续 | `POST /task-batches/{id}/changes` 传 `projectId`、控制版本 `revision` 和 `waitMs`。首次可传任务 ID 到 `updatedAt` 的映射 `known`。末页有 `cursor` 时，下一轮用它代替 `known`。最长等待 15 秒，每页最多返回 128 个变化项，包含 `links`、`tasks`、`total`、`more`。收到 `cursorReset: true` 后清空本地时间表，从本次返回的第一页重新核对。游标只用作读取提示，过期、淘汰或重启均不影响已提交任务。 |
+| 控制 | `POST /task-batches/{id}/control` 传 `projectId`、`revision` 与 `action`。可用 `pause`、`resume`、`stop`、`retry`。重试另传 `failed`，只列已确认的失败任务 ID 与原 `updatedAt`。旧版本冲突返回 409，重新核对后再操作。 |
+
+客户端看到 `stage=batch_waiting` 时，任务已保存并等待派发。暂停不会中断已交付上游的请求。停止只处理待派发项。普通节点单独重试批次任务时给 `POST /tasks/{id}/retry` 附上 `expectedUpdatedAt` 查询参数，服务端再次核对批次状态。操作号 `batch:`、`canvas-workflow:`、`wf:` 前缀保留给对应流程。收到回执前应保持页面打开，断线先查原任务。任务能否重试或取回以 `task.outcome` 为准。
+
 ### 托管账号、定价和任务回放
 
 下列地址都以 `/api` 开头。最高管理员可以通过 `PATCH /team/account/system-permissions/{userId}` 单独提交 `transferSuperAdmin`，转移权限后每个账号保留原个人工作区。指定了 `CANVAS_SUPER_ADMIN_LOGIN` 时以配置为准。管理员重置用户密码或停用用户会撤销该用户的账号和团队会话。
@@ -96,6 +108,10 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 普通工作区的 `/canvas-workflows` 运行视频剪辑和合并时依赖 FFmpeg、FFprobe、H.264 与 AAC 编码器。未安装必要工具时，操作目录不提供对应选项。云端不提供深度动作捕捉。
 
 ### 团队创作
+
+`POST /api/team/generation/batch/status` 使用成员会话，提交 `canvasId` 和 1 至 500 个 `taskIds`。返回 `canvasId`、`canvasRevision` 和 `items`，每项包含原任务状态、`outcome`、积分记录 `charge`、`active` 和 `pollAfterMs`。缺失、不可读和越权记录不会混入结果，也不能将未返回项推断为成功。待交付、待取回、取消核对和结算中的记录仍可更新。
+
+分镜行和批量表格的输出线只记录生成目标的来源。报价与提交共用素材解析，核对来源节点类型后才跳过结构线。真实的角色、场景、媒体、蒙版及首尾帧仍参与校验。
 
 以下路径以 `/api/team` 开头。生成时先保存画布，再按当前版本报价。确认时提交报价中的画布、配置和费率版本，有引用指纹时一并提交。服务端按成员权限、已保存的节点及可用余额再次核对。请求中断后使用原操作号和原参数核对回执，切勿自动换号重发。
 
@@ -149,6 +165,15 @@ Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可�
 - `DELETE /assets/{id}` 会核对业务引用和可选的 `expectedStatus=archived`。共享文件和历史快照仍使用的原件保留。文件移除失败时继续保留素材和资源记录，后台重试会复核素材版本与引用关系。
 - 对保存在服务端本地磁盘的视频，`POST /resources/{id}/playback` 准备 H.264 兼容副本。待 `playbackStatus` 为 `ready` 后访问 `/resources/{id}/file?variant=playback`。原文件仍使用不带该参数的地址。`DELETE /resources/playback-cache` 仅清理本账号的播放缓存。
 
+### 画布目录、增量提交和媒体预览
+
+- `GET /api/canvas-projects` 的分页查询提供摘要。可传 `groupBy=workspace` 按工作区项目合并，`folderId=root` 选择根目录，`workspaceProjectId` 分页列出组员画布。`projectId` 单独筛选已关联的业务项目，`independent` 选择未关联画布。按更新时间、名称或节点数排序后再分页。打开画布用 `GET /api/canvas-projects/{id}` 读取正文。
+- 个人画布的删除请求 `DELETE /api/canvas-projects/{id}?expectedRevision=版本号` 使用当前编辑版本。版本变化返回 `409 stale_revision`，原画布、图层和历史快照全部保留。
+- 支持 `canvasDelta` 的服务接受 `PATCH /api/canvas-projects/{id}` 和 `PATCH /api/team/canvases/{id}`。正文含 `opId`、`expectedRevision` 和 `delta`。节点和连线各自支持 `upsert`、`remove`、`order`，其他允许修改的文档字段用 `set` 和 `unset`。同一操作号重放返回原回执，跨版本编辑需先按最新基线合并。同一条修改不可换号盲重试。
+- 普通画布 `POST /api/ops/canvas.task.bind` 可在请求顶层携带 `projectionRevision`。当本次绑定从该版本恰好前进一版，响应可用完整 `node`、`projectionRevision`、`revision` 和 `updatedAt` 表达变化。缺少可信基线时使用原操作号再取完整回执。删除、版本不符和重放时以当前整图为准。
+- 个人及团队工作区用 `GET /api/resources/{id}/thumbnail` 和 `GET /api/team/resources/{id}/thumbnail` 读取 JPEG 缩略图，支持 ETag 重验。原件与兼容播放继续使用文件接口和 Range。用 `If-Range` 请求旧版本的片段时，版本不匹配会返回完整新文件。请求超出同版本文件的有效范围时返回 `416`。团队视频可先以成员令牌请求 `POST /api/team/resources/{id}/playback-access`，取得有效 600 秒、限本文件路径的 HttpOnly Cookie。播放时仍检查会话是否有效，凭证不能写入媒体 URL。
+- 分片上传按块校验与写入，服务端允许单片连续 120 秒没有数据。断线后用同一上传操作号查询已接收的分片，取消时用 `DELETE /api/resources/uploads/{uploadId}` 撤销未完成会话。
+
 ### Rust 个人剪辑与工作流
 
 个人和团队工作流模板列表分别为 `GET /api/canvas-workflows`、`GET /api/team/canvas-workflows`。可选参数 `limit` 为 1 至 500，默认 500。存在 `nextCursor` 时，下一页将其原样传入 `cursor`。结果按更新时间和模板编号倒序排列。无效或跨工作区游标返回 400，翻页期间列表发生变动时返回 409，请从首屏重读。
@@ -156,6 +181,8 @@ Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可�
 - `POST /timeline/render-plan` 只编译计划。提交 `POST /timeline/renders` 时，时间线中的有效素材必须能解析到当前工作区的已保存资源。渲染按轨道可见性、静音、裁剪、音量和淡入淡出合成，空白段补黑。结果通过任务上的资源编号读取。Linux 烧录中文字幕需要带 libass 的 FFmpeg 和服务账号可见的中文字体。
 - `POST /timeline/transcriptions` 接收已保存的音视频 `resourceId`、语言和可选模型。省略模型走本机回环地址配置的 whisper.cpp，指定模型走个人连接公布的转写能力。任务结果的 `segments` 使用毫秒时间码，另有 `srt`。提交阶段和执行阶段都会检查资源与服务连接。
 - 个人超分先读取 `GET /media-upscale/capabilities`，逐项调用 `POST /media-upscale/estimate` 估算费用。确认后使用独立的 `clientOperationId` 提交 `POST /media-upscale/tasks`。遇到上游已受理或交付中断时，用 `POST /media-upscale/tasks/:id/recover` 核对原任务，避免重复提交。
+- `POST /canvas-workflows/{id}/runs` 需要 1 至 128 字节的非空 `clientOperationId`。断线后复用原操作号。运行按依赖选择就绪步骤，失败分支的后继显示 `blocked`，不影响独立分支。首尾帧续拍和选片严格等待前置结果。
+- `POST /canvas-workflow-runs/changes` 接收 1 至 100 个不重复的 `items`，每项含 `id` 和可选 `version`。可选 `waitMs` 为 0 至 15000，默认 15000。没有变化时 `runs` 为空。暂停和继续使用 `POST /canvas-workflow-runs/{id}/pause`、`POST /canvas-workflow-runs/{id}/resume`。重试时向 `POST /canvas-workflow-runs/{id}/retry` 提交当前 `expectedVersion`，旧版本或需要原回执却无凭据的步骤不能直接重发。
 - 工作流把多个候选接到 `image.select` 后，选图步骤进入 `waiting_selection`，其下游暂停。用 `POST /canvas-workflow-runs/:id/select-image` 传入 `nodeId` 和候选的 `resourceId`。重复提交同一选择返回现有结果，试图改变已经确认的选择返回冲突。
 
 - 个人工作流可按当前配置选模型，团队工作流使用已计价模型。由画布生成记录保存的个人模板固定源任务参数与引用。旧修订按保存时的配方执行，源任务清理或默认模型变化不改变已保存的参数。

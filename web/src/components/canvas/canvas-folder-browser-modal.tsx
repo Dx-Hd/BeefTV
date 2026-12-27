@@ -20,6 +20,8 @@ import {
 } from "lucide-react";
 
 import { CanvasResourceImage, useTeamCanvasMediaUrl } from "@/components/cached-resource-image";
+import { VideoThumbnail } from "@/components/asset-media-preview";
+import { useResourceVideoPlayback } from "@/hooks/use-resource-video-playback";
 import { batchDownloadCanvasMediaNodes, collectDownloadableMediaNodes } from "@/lib/canvas/canvas-batch-download";
 import { canvasNodeVideoPreviewUrl } from "@/lib/canvas/canvas-media-preview";
 import { canvasThemes } from "@/lib/canvas-theme";
@@ -27,10 +29,12 @@ import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 export function CanvasFolderNodePreview({ node }: { node: CanvasNodeData }) {
-    const media = node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio;
+    const media = node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Audio;
+    const player = useResourceVideoPlayback(node.metadata?.storageKey || "", node.metadata?.content || "", node.type === CanvasNodeType.Video);
     const url = useTeamCanvasMediaUrl(media ? node.metadata?.storageKey : undefined, media ? node.metadata?.content || "" : "");
     if (node.type === CanvasNodeType.Image) return <img src={url || undefined} alt={node.title} className="max-h-[70vh] w-full object-contain" />;
-    if (node.type === CanvasNodeType.Video) return <video src={url || undefined} controls className="max-h-[70vh] w-full" />;
+    if (node.type === CanvasNodeType.Video) return player.error ? <span role="status">{player.error}</span>
+        : <video src={player.url || undefined} controls preload="metadata" className="max-h-[70vh] w-full" onError={() => { if (!player.requestCompatible()) player.fail(); }} />;
     if (node.type === CanvasNodeType.Audio) return <audio src={url || undefined} controls className="w-full" />;
     return <div data-canvas-wheel-scroll className="max-h-[70vh] overflow-auto whitespace-pre-wrap break-words">{node.metadata?.content || "暂无内容"}</div>;
 }
@@ -434,42 +438,18 @@ function FolderBrowserCardMedia({ node }: { node: CanvasNodeData }) {
             : node.type === CanvasNodeType.Drawing
               ? node.metadata?.drawingPreviewUrl || node.metadata?.content
               : undefined;
-    const isMedia = node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio;
-    const mediaSrc = isMedia ? node.metadata?.content || "" : "";
-    const poster = node.type === CanvasNodeType.Video ? canvasNodeVideoPreviewUrl(node) : "";
-    const mediaUrl = useTeamCanvasMediaUrl(isMedia ? node.metadata?.storageKey : undefined, mediaSrc);
-    const posterUrl = useTeamCanvasMediaUrl(node.type === CanvasNodeType.Video ? node.metadata?.videoPreview?.storageKey : undefined, poster);
-    if (imageSrc) {
+    const audio = node.type === CanvasNodeType.Audio;
+    const mediaUrl = useTeamCanvasMediaUrl(audio ? node.metadata?.storageKey : undefined, audio ? node.metadata?.content || "" : "");
+    if (imageSrc || (node.type === CanvasNodeType.Image && node.metadata?.storageKey)) {
         const storageKey = node.type === CanvasNodeType.Drawing ? node.metadata?.drawingPreviewStorageKey : node.metadata?.storageKey;
-        return <CanvasResourceImage src={imageSrc} storageKey={storageKey} alt={node.title} className="h-full w-full object-cover transition duration-200 group-hover:scale-[1.02]" loading="lazy" decoding="async" draggable={false} />;
+        return <CanvasResourceImage thumbnail src={imageSrc} storageKey={storageKey} alt={node.title} className="h-full w-full object-cover transition duration-200 group-hover:scale-[1.02]" loading="lazy" decoding="async" draggable={false} />;
     }
 
     if (node.type === CanvasNodeType.Video) {
-        if (mediaSrc) {
-            return (
-                <video
-                    src={mediaUrl || undefined}
-                    poster={posterUrl || undefined}
-                    muted
-                    playsInline
-                    preload="metadata"
-                    className="h-full w-full object-cover"
-                    onMouseEnter={(event) => void event.currentTarget.play().catch(() => undefined)}
-                    onMouseLeave={(event) => {
-                        event.currentTarget.pause();
-                        event.currentTarget.currentTime = 0;
-                    }}
-                />
-            );
-        }
-        if (poster) {
-            return <CanvasResourceImage src={poster} storageKey={node.metadata?.videoPreview?.storageKey} alt={node.title} className="h-full w-full object-cover" loading="lazy" decoding="async" draggable={false} />;
-        }
-        return (
-            <div className="grid h-full w-full place-items-center opacity-50">
-                <Video className="size-7" />
-            </div>
-        );
+        return <VideoThumbnail key={node.id} alt={node.title} url={node.metadata?.content || ""} storageKey={node.metadata?.storageKey}
+            cover={canvasNodeVideoPreviewUrl(node)} coverKey={node.metadata?.videoPreview?.storageKey}
+            className="h-full w-full object-cover" hoverPlayDelayMs={150}
+            fallback={<div className="grid h-full w-full place-items-center opacity-50"><Video className="size-7" /></div>} />;
     }
 
     if (node.type === CanvasNodeType.Audio) {
@@ -479,7 +459,7 @@ function FolderBrowserCardMedia({ node }: { node: CanvasNodeData }) {
                 onClick={(event) => event.stopPropagation()}
             >
                 <FileAudio className="size-7 opacity-65" />
-                {mediaSrc ? (
+                {node.metadata?.content || node.metadata?.storageKey ? (
                     <audio controls preload="none" src={mediaUrl || undefined} className="h-8 w-full max-w-[240px]" />
                 ) : (
                     <span className="text-xs opacity-50">暂无音频内容</span>

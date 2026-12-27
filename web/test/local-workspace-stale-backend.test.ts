@@ -57,6 +57,7 @@ export const useCanvasStore = {
   },
 };
 export const flushCanvasStorePersistence = async () => {};
+export const restoreCachedCanvas = async () => null;
 export const applyExternalCanvasRevision = (remote: any, options: any) => {
   const local = projects.find((project: any) => project.id === remote.id);
   if (options?.hasUnsyncedEdits) {
@@ -183,6 +184,12 @@ export const newCanvasProjectionIdentity = () => "proj-test";
 export const resetCanvasOperationJournalMemory = () => { memory.clear(); };
 `);
 writeFileSync(canvasReadPath, readFileSync(new URL("../src/services/workspace-canvas-read.ts", import.meta.url), "utf8")
+    .replace('"./canvas-hydration-health"', JSON.stringify(new URL("../src/services/canvas-hydration-health.ts", import.meta.url).href))
+    .replace('"@/stores/canvas/use-canvas-store"', JSON.stringify(pathToFileURL(storePath).href))
+    .replace('"@/services/canvas-operation-journal"', JSON.stringify(pathToFileURL(journalPath).href))
+    .replace('"@/services/local-workspace-sync"', JSON.stringify(pathToFileURL(syncStubPath).href))
+    .replace('"@/services/canvas-revision-conflict"', JSON.stringify(pathToFileURL(conflictStubPath).href))
+    .replace('"@/lib/user-scope"', JSON.stringify(pathToFileURL(userScopeStubPath).href))
     .replace('"@/services/api/request"', JSON.stringify(pathToFileURL(requestPath).href))
     .replace('"@/lib/canvas/canvas-content"', JSON.stringify(pathToFileURL(canvasContentStubPath).href)));
 writeFileSync(canvasComparisonPath, readFileSync(new URL("../src/services/workspace-canvas-comparison.ts", import.meta.url), "utf8")
@@ -241,7 +248,7 @@ describe("local workspace stale backend protection", () => {
     it("hydrates every backend page when the server clamps the requested page size", async () => {
         const projects = Array.from({ length: 64 }, (_, index) => project({ id: `paged-${index}`, revision: 1 }));
         request.setRemotePages([projects.slice(0, 50), projects.slice(50)]);
-        expect(await repository.hydrateLocalCanvasProjectsFromBackend()).toBe(true);
+        expect(await repository.hydrateLocalCanvasProjectsFromBackend({ full: true })).toBe(true);
         expect(store.projects).toHaveLength(64);
         expect(store.projects.some(item => item.id === "paged-63")).toBe(true);
     });
@@ -250,12 +257,12 @@ describe("local workspace stale backend protection", () => {
         const local = project({nodes:[{id:"keep"}]});
         for (const path of ["/canvas-projects","/canvas-projects/canvas-a"]) {
             store.resetProjects([local]); request.setRemoteProject(project()); request.setRequestFailure(path);
-            expect(await repository.hydrateLocalCanvasProjectsFromBackend()).toBe(false);
+            expect(await repository.hydrateLocalCanvasProjectsFromBackend({ full: true })).toBe(false);
             expect(store.projects[0]).toEqual(local);
             expect(health.getCanvasHydrationHealth().error).toContain("现有数据已保留");
             expect(health.getCanvasHydrationHealth().loading).toBe(false);
             request.setRequestFailure("");
-            await repository.hydrateLocalCanvasProjectsFromBackend();
+            await repository.hydrateLocalCanvasProjectsFromBackend({ full: true });
             expect(health.getCanvasHydrationHealth().error).toBe("");
         }
     });
@@ -282,7 +289,7 @@ describe("local workspace stale backend protection", () => {
         store.recordCanvasDocumentBase(project({ nodes: [] }));
         request.setRemoteProject(remote);
 
-        await repository.hydrateLocalCanvasProjectsFromBackend();
+        await repository.hydrateLocalCanvasProjectsFromBackend({ full: true });
         expect(store.projects[0].nodes).toEqual([{ id: "kept-node" }]);
     });
 

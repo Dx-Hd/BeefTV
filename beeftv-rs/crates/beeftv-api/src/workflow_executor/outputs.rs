@@ -27,8 +27,13 @@ fn resource_id(value: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-pub(super) async fn task_output(state: &AppState, kind: &str, task: &TaskRow) -> Result<Value, String> {
-    let result: Value = serde_json::from_str(&task.result_json).map_err(|_| "无法读取原任务产物")?;
+pub(super) async fn task_output(
+    state: &AppState,
+    kind: &str,
+    task: &TaskRow,
+) -> Result<Value, String> {
+    let result: Value =
+        serde_json::from_str(&task.result_json).map_err(|_| "无法读取原任务产物")?;
     if kind == "text" {
         let text = result["text"]
             .as_str()
@@ -116,7 +121,10 @@ pub(super) async fn choices(
     for edge in edges.iter().filter(|e| e["toNodeId"] == id) {
         let source = edge["fromNodeId"].as_str().unwrap_or_default();
         let original = values.get(source).ok_or("缺少上游图片结果")?;
-        let set = if original["resourceId"].as_str().is_some_and(|s| !s.is_empty()) {
+        let set = if original["resourceId"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        {
             std::slice::from_ref(original)
         } else {
             original["candidates"]
@@ -131,7 +139,8 @@ pub(super) async fn choices(
             }
             ready(state, resource, "image").await?;
             let slot = value["outputIndex"].as_u64().unwrap_or(index as u64);
-            candidates.push(json!({"resourceId":resource,"outputIndex":slot,"sourceNodeId":source}));
+            candidates
+                .push(json!({"resourceId":resource,"outputIndex":slot,"sourceNodeId":source}));
         }
     }
     if candidates.is_empty() {
@@ -146,11 +155,11 @@ pub(super) async fn choices(
     Ok(output)
 }
 
-pub(super) fn completed(state: &Map<String, Value>) -> HashMap<String, Value> {
+pub(super) fn completed(state: &Map<String, Value>) -> HashMap<&str, &Value> {
     let mut outputs = HashMap::new();
     if let Some(inputs) = state.get("inputs").and_then(Value::as_object) {
         for (id, value) in inputs {
-            outputs.insert(id.clone(), value.clone());
+            outputs.insert(id.as_str(), value);
         }
     }
     for step in state["steps"]
@@ -160,7 +169,7 @@ pub(super) fn completed(state: &Map<String, Value>) -> HashMap<String, Value> {
         .filter(|step| step["status"] == "succeeded")
     {
         if let Some(id) = step["nodeId"].as_str() {
-            outputs.insert(id.to_owned(), step.get("output").unwrap_or(step).clone());
+            outputs.insert(id, step.get("output").unwrap_or(step));
         }
     }
     outputs
@@ -168,24 +177,31 @@ pub(super) fn completed(state: &Map<String, Value>) -> HashMap<String, Value> {
 
 pub(crate) fn project_outputs(definition: &Value, state: &mut Map<String, Value>) -> bool {
     let outputs = completed(state);
-    let mut ids = definition["outputNodeIds"]
+    let ids = definition["outputNodeIds"]
         .as_array()
-        .cloned()
+        .map(Vec::as_slice)
+        .filter(|ids| !ids.is_empty())
+        .or_else(|| {
+            state["steps"]
+                .as_array()?
+                .last()?
+                .get("nodeId")
+                .map(std::slice::from_ref)
+        })
         .unwrap_or_default();
-    if ids.is_empty()
-        && let Some(step) = state["steps"].as_array().and_then(|steps| steps.last())
-    {
-        ids.push(step["nodeId"].clone());
-    }
     let mut result = Vec::new();
     for id in ids {
-        let Some(value) = outputs.get(id.as_str().unwrap_or_default()) else {
+        let Some(value) = outputs.get(id.as_str().unwrap_or_default()).copied() else {
             continue;
         };
         let media = value["mediaType"]
             .as_str()
             .or_else(|| {
-                definition["nodes"].as_array()?.iter().find(|n| n["id"] == id)?["mediaType"].as_str()
+                definition["nodes"]
+                    .as_array()?
+                    .iter()
+                    .find(|n| n["id"] == *id)?["mediaType"]
+                    .as_str()
             })
             .unwrap_or_default();
         let candidates = value["candidates"].as_array().filter(|v| v.len() > 1);

@@ -5,8 +5,7 @@ import { FileAudio, FileText, MoreHorizontal, Pencil, Plus, SlidersHorizontal, S
 import { CANVAS_FOLDER_THEME_OPTIONS, resolveCanvasFolderTheme, resolveCanvasFolderThemeCover } from "@/lib/canvas/canvas-folder-theme";
 import { canvasNodeVideoPreviewUrl } from "@/lib/canvas/canvas-media-preview";
 import { CachedResourceImage } from "@/components/cached-resource-image";
-import { safeResourcePreviewFallback } from "@/services/api/resources";
-import { isTeamCanvasContext } from "@/services/team-canvas-session";
+import { ownedResourceIdFromMediaRef } from "@/services/api/resources";
 import type { CanvasFolderStyle, CanvasFolderTheme, CanvasNodeData } from "@/types/canvas";
 import { CanvasNodeType } from "@/types/canvas";
 
@@ -204,8 +203,7 @@ function canPreviewFolderNode(node: CanvasNodeData) {
 }
 
 function FolderImage({ source, storageKey, eager = false }: { source: string; storageKey?: string; eager?: boolean }) {
-    if (isTeamCanvasContext() && (storageKey || safeResourcePreviewFallback(source) !== source)) return <CachedResourceImage src={source} storageKey={storageKey} eager={eager} alt="" loading={eager ? "eager" : "lazy"} decoding="async" draggable={false} style={{ width: "100%", height: "100%", objectFit: "cover" }} />;
-    return <img src={source} alt="" loading={eager ? "eager" : "lazy"} decoding="async" draggable={false} />;
+    return <CachedResourceImage thumbnail src={source} storageKey={storageKey} eager={eager} alt="" loading={eager ? "eager" : "lazy"} decoding="async" draggable={false} style={{ width: "100%", height: "100%", objectFit: "cover" }} />;
 }
 
 function FolderThemeMedia({ source }: { source: string }) {
@@ -213,8 +211,11 @@ function FolderThemeMedia({ source }: { source: string }) {
 }
 
 function FolderNodeMedia({ node }: { node?: CanvasNodeData }) {
-    if (node?.type === CanvasNodeType.Image && (node.metadata?.content || node.metadata?.previewContent || (isTeamCanvasContext() && node.metadata?.storageKey))) {
+    if (node?.type === CanvasNodeType.Image && (node.metadata?.content || node.metadata?.previewContent || node.metadata?.storageKey)) {
         return <FolderImage source={node.metadata.content || node.metadata.previewContent || ""} storageKey={node.metadata.storageKey} />;
+    }
+    if (node?.type === CanvasNodeType.Video && ownedResourceIdFromMediaRef(node.metadata?.storageKey, node.metadata?.content)) {
+        return <FolderImage source={node.metadata?.content || ""} storageKey={node.metadata?.storageKey} />;
     }
     const videoPreview = node ? canvasNodeVideoPreviewUrl(node) : "";
     if (videoPreview) {

@@ -95,6 +95,7 @@ export async function runBackendGenerationTask(
         streamText,
         enableThinking,
         clientOperationId,
+        allowSubmissionReplay,
         retryOf,
         attemptGroupId,
         resolveReferenceLinks,
@@ -106,7 +107,7 @@ export async function runBackendGenerationTask(
     const prepared = await prepareGenerationReferences({ config, mode, referenceImages, referenceVideos, referenceAudios, mask });
     throwIfAborted(signal);
     return createAndWaitGenerationTask(
-        { projectId, mode, prompt, config, referenceImages, referenceVideos, referenceAudios, textHistory, signal, metadata, onTaskUpdate, onTextDelta, streamText, enableThinking, clientOperationId, retryOf, attemptGroupId, resolveReferenceLinks },
+        { projectId, mode, prompt, config, referenceImages, referenceVideos, referenceAudios, textHistory, signal, metadata, onTaskUpdate, onTextDelta, streamText, enableThinking, clientOperationId, allowSubmissionReplay, retryOf, attemptGroupId, resolveReferenceLinks },
         prepared,
         dependencies,
     );

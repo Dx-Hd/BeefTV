@@ -1,13 +1,12 @@
 use super::{
-    R2Error, ReferenceStorageConfig, delete_object, normalize_object_key, presign_s3_get_url,
-    put_object, resolve_read_url, upload_bytes,
+    R2Error, ReferenceSource, ReferenceStorageConfig, delete_object, normalize_object_key,
+    prepare_reference, presign_s3_get_url, resolve_read_url, upload_bytes,
 };
 use crate::storage::LocalResourceStore;
 use beeftv_providers::client::SafeHttpClient;
 use chrono::Utc;
 use reqwest::header::{HeaderMap, HeaderValue, RANGE};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// 切换账号的参考桶不迁移旧版的远端原件。读取与删除均须匹配登记时的存储身份。
 pub fn validate_binding(
@@ -53,17 +52,18 @@ pub fn bound_read_url(
     Ok(public_url.to_owned())
 }
 
-fn unreadable() -> R2Error {
+pub(super) fn unreadable() -> R2Error {
     R2Error::Upstream("无法读取已上传的参考素材，请检查存储桶和分发地址".into())
 }
 
 // 若存储服务忽略 Range，也只比较前缀。不把临时签名地址或上游错误正文带入错误回执。
-async fn verify_prefix(
+pub(super) async fn verify_prefix(
     client: &SafeHttpClient,
     cfg: &ReferenceStorageConfig,
     key: &str,
     expected: &[u8],
-) -> Result<String, R2Error> {
+    length: u64,
+) -> Result<bool, R2Error> {
     let url = resolve_read_url(cfg, key)?;
     let mut headers = HeaderMap::new();
     headers.insert(RANGE, HeaderValue::from_static("bytes=0-511"));
@@ -73,8 +73,22 @@ async fn verify_prefix(
         .send_json(reqwest::Method::GET, &url, headers, None)
         .await
         .map_err(|_| unreadable())?;
+    if response.status().as_u16() == 404 {
+        return Ok(false);
+    }
     if !matches!(response.status().as_u16(), 200 | 206) || expected.is_empty() {
         return Err(unreadable());
+    }
+    let size = if response.status().as_u16() == 206 {
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok()?.rsplit_once('/')?.1.parse::<u64>().ok())
+    } else {
+        response.content_length()
+    };
+    if size.is_some_and(|n| n != length) {
+        return Ok(false);
     }
     let mut rest = expected;
     while !rest.is_empty() {
@@ -85,11 +99,11 @@ async fn verify_prefix(
             .ok_or_else(unreadable)?;
         let n = part.len().min(rest.len());
         if part[..n] != rest[..n] {
-            return Err(unreadable());
+            return Ok(false);
         }
         rest = &rest[n..];
     }
-    Ok(url)
+    Ok(true)
 }
 
 /// 仅由生成任务为确需链接且已核对归属的本地素材创建副本，原件与数据库不变。
@@ -102,43 +116,21 @@ pub async fn upload_reference(
     size: i64,
     resource_id: &str,
 ) -> Result<String, R2Error> {
-    if !cfg.enabled {
-        return Err(R2Error::Disabled);
-    }
-    cfg.validate()?;
-    let invalid = || R2Error::InvalidConfig("参考素材原件不可用或已变化".into());
-    if resource_id.trim().is_empty() || size <= 0 {
-        return Err(invalid());
-    }
-    let mut file = store
-        .open_verified(object_key, size)
-        .await
-        .map_err(|_| invalid())?;
-    let len = size as u64;
-    let mut hash = Sha256::new();
-    let mut buf = vec![0; 64 * 1024];
-    let mut sample = Vec::with_capacity(512);
-    let mut total = 0;
-    loop {
-        let n = file.read(&mut buf).await.map_err(|_| invalid())?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        if total > len {
-            return Err(invalid());
-        }
-        hash.update(&buf[..n]);
-        sample.extend_from_slice(&buf[..n.min(512 - sample.len())]);
-    }
-    if total != len {
-        return Err(invalid());
-    }
-    file.rewind().await.map_err(|_| invalid())?;
-    let digest = hex::encode(hash.finalize());
-    let key = format!("beeftv/references/{digest}");
-    put_object(client, cfg, &key, file.into(), len, digest, content_type).await?;
-    verify_prefix(client, cfg, &key, &sample).await
+    let owner = object_key
+        .strip_prefix("users/")
+        .unwrap_or(object_key)
+        .split_once('/')
+        .map(|(owner, _)| owner)
+        .ok_or_else(|| R2Error::InvalidConfig("参考素材缺少所属工作区".into()))?;
+    let source = ReferenceSource {
+        owner,
+        resource_id,
+        object_key,
+        content_type,
+        size,
+        etag: "",
+    };
+    Ok(prepare_reference(client, cfg, store, source).await?.0)
 }
 
 pub async fn test_connectivity(
@@ -158,7 +150,9 @@ pub async fn test_connectivity(
     let key = format!("beeftv/references/{}", hex::encode(Sha256::digest(&bytes)));
     let check = async {
         upload_bytes(client, cfg, &key, bytes.clone(), "text/plain").await?;
-        verify_prefix(client, cfg, &key, &bytes).await?;
+        if !verify_prefix(client, cfg, &key, &bytes, bytes.len() as u64).await? {
+            return Err(unreadable());
+        }
         Ok(())
     }
     .await;

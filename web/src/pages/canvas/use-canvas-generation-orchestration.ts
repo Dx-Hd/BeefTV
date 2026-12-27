@@ -130,13 +130,15 @@ export function useCanvasGenerationOrchestration({
         applyGenerationTaskResult,
     });
 
-    const { enqueueGenerationBatch, retryFailedBatchItems, stopRemainingBatchItems } = useCanvasGenerationBatches({
+    const { enqueueGenerationBatch, retryFailedBatchItems, stopRemainingBatchItems, toggleBatchPause } = useCanvasGenerationBatches({
         projectId,
         projectLoaded,
         nodes,
         nodesRef,
         setNodes,
         handleGenerateNode,
+        bindGenerationTask,
+        applyGenerationTaskResult,
     });
 
     const {
@@ -502,6 +504,7 @@ export function useCanvasGenerationOrchestration({
         enqueueGenerationBatch,
         retryFailedBatchItems,
         stopRemainingBatchItems,
+        toggleBatchPause,
         addBatchReferenceColumn,
         addBatchRow,
         fillRowsFromConnections,

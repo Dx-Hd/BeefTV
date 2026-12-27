@@ -170,6 +170,7 @@ async fn ingest(s: AppState, input: Remote, key: Option<String>) -> Result<Resou
             return Ok(row);
         }
     }
+    let _transfer = beeftv_tasks::delivery::download_permit().await;
     let upload = tokio::time::timeout(Duration::from_secs(90), download(&s, &id, &input))
         .await
         .map_err(|_| AppError::new(504, "远程资源下载超时"))??;

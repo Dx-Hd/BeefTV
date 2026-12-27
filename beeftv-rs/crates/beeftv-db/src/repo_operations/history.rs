@@ -325,7 +325,7 @@ pub async fn undo(
            AND t.status IN ('queued','running','held'))").bind(user).bind(&id).bind(json!(restored).to_string())
            .fetch_one(&mut *tx).await?{return Err(changed())}
     let saved = if remove_canvas {
-        if !crate::repo::delete_canvas_in(&mut tx, user, &id).await? {
+        if !crate::repo::delete_canvas_in(&mut tx, user, &id, Some(row.revision)).await? {
             return Err(changed());
         }
         None

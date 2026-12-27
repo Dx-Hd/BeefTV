@@ -2,19 +2,23 @@ import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import { listGenerationTasks, type GenerationTask } from "@/services/api/task-center";
+import { notifyTeamTaskChanges, teamActiveKey } from "@/services/api/team-task-status";
+import { getTeamCanvasSession } from "@/services/team-canvas-session";
 
 export function shouldEnableCanvasActiveTaskQuery(enabled: boolean, projectId: string) {
     return enabled && Boolean(projectId);
 }
 
 export function useCanvasActiveTasks(projectId: string, enabled: boolean) {
+    const team = getTeamCanvasSession();
     const query = useQuery<GenerationTask[]>({
-        queryKey: ["canvas-active-tasks", projectId],
+        queryKey: team ? teamActiveKey(team) : ["canvas-active-tasks", projectId],
         // Agent 的持久化执行仍复用任务队列生命周期，但不应占据画布右上角的“生成任务”浮层。
         // 保留这页中的全部生成任务，面板支持滚动，数量与实际任务一致。
-        queryFn: () => listGenerationTasks(30, { projectId, activeOnly: true }).then((tasks) => tasks.filter((task) => !isRetiredAgentTask(task))),
-        enabled: shouldEnableCanvasActiveTaskQuery(enabled, projectId),
-        refetchInterval: (current) => (current.state.data?.length ? 2_500 : 30_000),
+        queryFn: ({ signal }) => listGenerationTasks(team ? 10_000 : 30, { projectId, activeOnly: true }, undefined, signal).then((tasks) => tasks.filter((task) => !isRetiredAgentTask(task))),
+        enabled: shouldEnableCanvasActiveTaskQuery(enabled, projectId) && (!team || projectId === team.canvasId),
+        // 团队画布由同一状态观察器按服务器给出的间隔刷新，这里仅在前台兜底。
+        refetchInterval: (current) => (!team && current.state.data?.length ? 2_500 : 30_000),
         refetchIntervalInBackground: false,
         refetchOnWindowFocus: true,
     });
@@ -22,7 +26,9 @@ export function useCanvasActiveTasks(projectId: string, enabled: boolean) {
     useEffect(() => {
         const handleTaskChanged = (event: Event) => {
             const task = (event as CustomEvent<{ task?: GenerationTask }>).detail?.task;
-            if (task?.projectId === projectId) void query.refetch();
+            if (task?.projectId !== projectId) return;
+            if (team) notifyTeamTaskChanges(team, [task.id]);
+            else void query.refetch();
         };
         window.addEventListener("canvas:task-created", handleTaskChanged);
         window.addEventListener("canvas:task-cancelled", handleTaskChanged);
@@ -32,7 +38,7 @@ export function useCanvasActiveTasks(projectId: string, enabled: boolean) {
             window.removeEventListener("canvas:task-cancelled", handleTaskChanged);
             window.removeEventListener("canvas:task-updated", handleTaskChanged);
         };
-    }, [projectId, query.refetch]);
+    }, [projectId, query.refetch, team]);
 
     return {
         tasks: query.data || [],

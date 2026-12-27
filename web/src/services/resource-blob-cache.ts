@@ -2,6 +2,7 @@ import { RESOURCE_BLOB_META_STORE_NAME, RESOURCE_BLOBS_STORE_NAME, localForageIn
 import { getActiveUserScope } from "@/lib/user-scope";
 import { getResourceBlob, resourceIdFromStorageKey } from "@/services/api/resources";
 import { createCanvasImagePreviewBlob } from "@/lib/canvas/canvas-image-preview-blob";
+import { readResourceThumbnail } from "@/services/resource-thumbnail";
 import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 
 type ResourceCacheMeta = {
@@ -22,7 +23,6 @@ const objectUrls = new Map<string, string>();
 const sessionBlobs = new Map<string, Blob>();
 const inFlight = new Map<string, Promise<string>>();
 const persistedReads = new Map<string, Promise<Blob | null>>();
-const scheduled = new Set<string>();
 const cacheMetaTouchWarnings = new Set<string>();
 const metaTouchedAt = new Map<string, number>();
 const downloadQueue: Array<{ key?: string; run: () => void }> = [];
@@ -52,7 +52,6 @@ export function clearTeamResourceCache(session?: TeamCanvasSession) {
     }
     for (const key of sessionBlobs.keys()) if (key.startsWith(prefix)) sessionBlobs.delete(key);
     for (const key of inFlight.keys()) if (key.startsWith(prefix)) inFlight.delete(key);
-    for (const key of scheduled) if (key.startsWith(prefix)) scheduled.delete(key);
     cachedTeamSession = undefined;
     teamCachePrefix = "";
     teamCacheGeneration += 1;
@@ -73,7 +72,7 @@ function currentTeamCache() {
 
 function assertCurrentTarget(target: ResourceCacheMeta) {
     if (!target.teamSession) {
-        if (isTeamCanvasContext()) throw new Error("团队素材会话尚未就绪");
+        if (isTeamCanvasContext() || getActiveUserScope() !== target.userScope) throw new Error("素材工作区已切换");
         return;
     }
     requireCurrentTeamCanvasSession(target.teamSession);
@@ -86,18 +85,47 @@ export async function getCachedResourceObjectUrl(storageKey: string) {
     return readCachedObjectUrl(target);
 }
 
-export async function cacheResourceImagePreviewObjectUrl(storageKey: string, maxSize: number, reload = false) {
+function displayTier(maxSize: number, revision?: string) {
+    return maxSize <= 512 ? "thumbnail-" + maxSize + ":" + (revision || "") : "canvas-preview-v2-p3-" + maxSize;
+}
+
+export async function cacheResourceImagePreviewObjectUrl(storageKey: string, maxSize: number, reload = false, revision?: string) {
     const originalTarget = cacheTarget(storageKey, getActiveUserScope());
     if (!originalTarget || ![128, 512, 1024, 2048].includes(maxSize)) return "";
-    const version = `canvas-preview-v2-p3-${maxSize}`;
+    const version = displayTier(maxSize, revision);
     const target = { ...originalTarget, version, key: `${originalTarget.key.slice(0, -"file".length)}${version}` };
-    if (reload) await cacheResourceObjectUrl(storageKey, true);
+    if (reload && maxSize > 512) await cacheResourceObjectUrl(storageKey, true);
     assertCurrentTarget(target);
     const cached = reload ? "" : await readCachedObjectUrl(target);
     if (cached) return cached;
     const requestKey = target.key;
     const pending = inFlight.get(requestKey);
     if (pending) return pending;
+    if (maxSize <= 512 && (reload || revision || !sessionBlobs.has(originalTarget.key))) {
+        const task = withDownloadSlot(async () => {
+            assertCurrentTarget(target);
+            return readResourceThumbnail(target.resourceId, revision);
+        }).then((preview) => {
+            assertCurrentTarget(target);
+            const previous = objectUrls.get(target.key);
+            if (reload) objectUrls.delete(target.key);
+            sessionBlobs.set(target.key, preview);
+            void enqueuePersist(target, preview);
+            const url = objectUrl(target.key, preview);
+            if (reload && previous) URL.revokeObjectURL(previous);
+            return url;
+        }).catch(async (error) => {
+            assertCurrentTarget(target);
+            // Offline use may reuse already stored pixels. Never fetch a full
+            // file in response to a thumbnail miss, including on older hosts.
+            if (target.teamSession || revision || typeof navigator === "undefined" || navigator.onLine) throw error;
+            const offline = await readCachedObjectUrl(originalTarget);
+            if (offline) return offline;
+            throw error;
+        }).finally(() => inFlight.delete(requestKey));
+        inFlight.set(requestKey, task);
+        return task;
+    }
     // Decode one original at a time, sharing work across duplicated nodes.
     const task = imagePreviewQueue.catch(() => undefined).then(async () => {
         assertCurrentTarget(target);
@@ -126,11 +154,11 @@ export async function cacheResourceImagePreviewObjectUrl(storageKey: string, max
 }
 
 /** 同步读取本会话内存中的 Blob URL，命中时节点首帧即可上屏，不必等 IndexedDB 异步读取。 */
-export function peekCachedResourceObjectUrl(storageKey: string, previewSize?: number) {
+export function peekCachedResourceObjectUrl(storageKey: string, previewSize?: number, revision?: string) {
     const target = cacheTarget(storageKey, getActiveUserScope());
     if (!target) return "";
     if (previewSize && [128, 512, 1024, 2048].includes(previewSize)) {
-        return objectUrls.get(`${target.key.slice(0, -"file".length)}canvas-preview-v2-p3-${previewSize}`) || "";
+        return objectUrls.get(`${target.key.slice(0, -"file".length)}${displayTier(previewSize, revision)}`) || "";
     }
     return objectUrls.get(target.key) || "";
 }
@@ -166,34 +194,6 @@ export async function cacheResourceObjectUrl(storageKey: string, reload = false,
     const task = withDownloadSlot(() => downloadAndCacheResource(storageKey, target), priority, requestKey).finally(() => inFlight.delete(requestKey));
     inFlight.set(requestKey, task);
     return task;
-}
-
-/**
- * 播放器先使用支持 Range 的资源 URL 起播；确认用户实际播放后，再延迟下载完整 Blob。
- * 这样不会让 IndexedDB 缓存阻塞首帧，同时后续打开可直接复用本地 Object URL。
- */
-export function scheduleResourceBlobCache(storageKey: string, delayMs = 4_000) {
-    const target = cacheTarget(storageKey, getActiveUserScope());
-    if (!target || scheduled.has(target.key)) return;
-    const requestKey = target.key;
-    scheduled.add(requestKey);
-    const run = () => {
-        void Promise.resolve().then(() => {
-            assertCurrentTarget(target);
-            return cacheResourceObjectUrl(storageKey);
-        })
-            .catch((error) => {
-                // 这是播放后的后台缓存优化，不应让播放器失败；但下载/持久化异常必须可观测。
-                console.warn("后台缓存资源 Blob 失败", { storageKey, error });
-                return "";
-            })
-            .finally(() => scheduled.delete(requestKey));
-    };
-    if (typeof window === "undefined") {
-        run();
-        return;
-    }
-    window.setTimeout(run, Math.max(0, delayMs));
 }
 
 function withDownloadSlot<T>(task: () => Promise<T>, priority = false, key?: string) {

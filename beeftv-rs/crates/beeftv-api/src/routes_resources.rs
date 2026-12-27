@@ -2,7 +2,7 @@
 
 pub(crate) mod cleanup;
 mod import;
-mod playback;
+pub(crate) mod playback;
 pub(crate) mod upload;
 
 use crate::{ApiError, ApiResult, AppState, DeletedPayload, ok};
@@ -60,11 +60,11 @@ async fn list_resources(
 }
 
 #[derive(Debug, Deserialize)]
-struct ResourceContentQuery {
+pub(crate) struct ResourceContentQuery {
     #[serde(default)]
     proxy: Option<String>,
     #[serde(default)]
-    variant: Option<String>,
+    pub(crate) variant: Option<String>,
 }
 
 async fn get_resource(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
@@ -317,7 +317,9 @@ async fn persist(
     if result.is_err() {
         let _ = state.storage.delete_object(&stored.object_key).await;
     }
-    Ok(result?)
+    let row = result?;
+    beeftv_tasks::delivery::preview::schedule(&state.db, &state.storage, &row);
+    Ok(row)
 }
 
 fn parse_byte_range(range_hdr: &str, total_len: u64) -> Option<(u64, u64)> {
@@ -396,7 +398,196 @@ fn storage_mismatch(_: r2::R2Error) -> AppError {
     AppError::conflict("当前存储配置与资源原位置不匹配，请恢复原端点、存储桶及分发配置")
 }
 
-async fn serve_variant(
+fn not_modified(headers: &HeaderMap, etag: Option<&str>) -> bool {
+    let weak = etag.map(|s| s.trim_start_matches("W/"));
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|h| {
+        h.to_str().is_ok_and(|v| {
+            v.split(',').any(|raw| {
+                let value = raw.trim();
+                value == "*" || Some(value.trim_start_matches("W/")) == weak
+            })
+        })
+    })
+}
+
+fn matches_if_range(value: &HeaderValue, response: &HeaderMap) -> bool {
+    let raw = value.as_bytes();
+    if raw.starts_with(b"W/") {
+        return false;
+    }
+    let name = if raw.starts_with(b"\"") {
+        header::ETAG
+    } else {
+        header::LAST_MODIFIED
+    };
+    response.get(name) == Some(value)
+}
+
+fn valid_partial(headers: &HeaderMap, response: &reqwest::Response) -> bool {
+    let Some(requested) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some((range, total)) = response
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|h| h.to_str().ok()?.strip_prefix("bytes ")?.split_once('/'))
+    else {
+        return false;
+    };
+    let Some((start, end)) = total
+        .parse()
+        .ok()
+        .and_then(|n| parse_byte_range(requested, n))
+    else {
+        return false;
+    };
+    range == format!("{start}-{end}")
+        && response
+            .content_length()
+            .is_none_or(|n| n == end - start + 1)
+}
+
+// Old S3 objects may have changed outside the local database. Only an origin
+// validator describes these bytes. Never forward the member's credentials.
+async fn proxy_object(
+    target: &str,
+    row: &ResourceRow,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let client = SafeHttpClient::from_env()
+        .map_err(AppError::internal)?
+        .for_origin(target)
+        .map_err(|_| AppError::conflict("资源读取地址无效"))?;
+    let mut request = HeaderMap::new();
+    request.insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    if let Some(tag) = headers.get(header::IF_NONE_MATCH) {
+        request.insert(header::IF_NONE_MATCH, tag.clone());
+    }
+    if let Some(range) = headers.get(header::RANGE) {
+        request.insert(header::RANGE, range.clone());
+        if let Some(tag) = headers.get(header::IF_RANGE) {
+            request.insert(header::IF_RANGE, tag.clone());
+        }
+    }
+    let read = async |h| {
+        client
+            .send_json(reqwest::Method::GET, target, h, None)
+            .await
+            .map_err(|_| AppError::new(502, "读取原对象存储资源失败"))
+    };
+    let mut source = read(request.clone()).await?;
+    if matches!(
+        source.status(),
+        StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
+    ) && request
+        .get(header::IF_RANGE)
+        .is_some_and(|tag| !matches_if_range(tag, source.headers()))
+    {
+        // Some compatible stores ignore If-Range, including when the new object
+        // is shorter and the old offset no longer exists.
+        drop(source);
+        request.remove(header::RANGE);
+        request.remove(header::IF_RANGE);
+        source = read(request.clone()).await?;
+    }
+    let status = source.status();
+    let meta = source.headers();
+    let mut builder = Response::builder().header(header::CACHE_CONTROL, "private, no-cache");
+    for name in [header::ETAG, header::LAST_MODIFIED, header::ACCEPT_RANGES] {
+        if let Some(value) = meta.get(&name) {
+            builder = builder.header(name, value);
+        }
+    }
+    if status == StatusCode::RANGE_NOT_SATISFIABLE && request.contains_key(header::RANGE) {
+        if let Some(total) = meta.get(header::CONTENT_RANGE).and_then(|v| {
+            v.to_str()
+                .ok()?
+                .strip_prefix("bytes */")?
+                .parse::<u64>()
+                .ok()
+        }) {
+            builder = builder.header(header::CONTENT_RANGE, format!("bytes */{total}"));
+        }
+        return builder
+            .status(status)
+            .body(Body::empty())
+            .map_err(|e| AppError::internal(e).into());
+    }
+    if (status == StatusCode::NOT_MODIFIED && request.contains_key(header::IF_NONE_MATCH))
+        || (matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
+            && not_modified(
+                headers,
+                meta.get(header::ETAG).and_then(|v| v.to_str().ok()),
+            ))
+    {
+        return builder
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .map_err(|e| AppError::internal(e).into());
+    }
+    match status {
+        StatusCode::OK if !meta.contains_key(header::CONTENT_RANGE) => {}
+        StatusCode::PARTIAL_CONTENT if valid_partial(&request, &source) => {}
+        _ => {
+            return Err(AppError::new(
+                502,
+                format!("读取对象存储资源失败 (HTTP {})", status.as_u16()),
+            )
+            .into());
+        }
+    }
+    let mime = meta
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .or_else(|| {
+            HeaderValue::from_str(row.mime_type.trim())
+                .ok()
+                .filter(|h| !h.is_empty())
+        })
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    builder = builder.status(status).header(header::CONTENT_TYPE, mime);
+    for name in [header::CONTENT_LENGTH, header::CONTENT_RANGE] {
+        if let Some(value) = meta.get(&name) {
+            builder = builder.header(name, value);
+        }
+    }
+    builder
+        .body(Body::from_stream(source.bytes_stream()))
+        .map_err(|e| AppError::internal(e).into())
+}
+
+pub(crate) async fn thumbnail(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let row = repo::get_resource(s.db.pool(), &s.workspace_id, &id)
+        .await?
+        .ok_or_else(|| AppError::not_found("资源不存在"))?;
+    let preview = beeftv_tasks::delivery::preview::get(&s.db, &s.storage, &row).await?;
+    let cached = not_modified(&headers, Some(&preview.etag));
+    let builder = Response::builder()
+        .header(header::CACHE_CONTROL, "private, no-cache")
+        .header(header::VARY, "Authorization, Cookie, X-Beeftv-Session")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::ETAG, preview.etag);
+    if cached {
+        return builder
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .map_err(|e| AppError::internal(e).into());
+    }
+    builder
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .header(header::CONTENT_LENGTH, preview.bytes.len())
+        .body(Body::from(preview.bytes))
+        .map_err(|e| AppError::internal(e).into())
+}
+
+pub(crate) async fn serve_variant(
     state: &AppState,
     id: &str,
     headers: &HeaderMap,
@@ -428,74 +619,7 @@ async fn serve_variant(
         let proxy_mode =
             proxy || (!has_custom_public_url && (row.kind == "image" || is_cors_fetch));
         if proxy_mode {
-            let client = SafeHttpClient::from_env().map_err(AppError::internal)?;
-            let mut out_headers = reqwest::header::HeaderMap::new();
-            if let Some(range_val) = headers.get(header::RANGE)
-                && let Ok(range_str) = range_val.to_str()
-                && let Ok(val) = reqwest::header::HeaderValue::from_str(range_str)
-            {
-                out_headers.insert(reqwest::header::RANGE, val);
-            }
-            let upstream_resp = client
-                .for_origin(&target_url)
-                .map_err(|_| AppError::conflict("资源读取地址无效"))?
-                .send_json(reqwest::Method::GET, &target_url, out_headers, None)
-                .await
-                .map_err(|_| AppError::new(502, "读取原对象存储资源失败"))?;
-            let upstream_status = upstream_resp.status();
-            if !upstream_status.is_success() {
-                return Err(AppError::new(
-                    502,
-                    format!("读取对象存储资源失败 (HTTP {})", upstream_status.as_u16()),
-                )
-                .into());
-            }
-            let resp_status =
-                StatusCode::from_u16(upstream_status.as_u16()).unwrap_or(StatusCode::OK);
-            let mut builder = Response::builder()
-                .status(resp_status)
-                .header(header::CACHE_CONTROL, "private, max-age=300");
-            let ct = upstream_resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| {
-                    if row.mime_type.trim().is_empty() {
-                        "application/octet-stream"
-                    } else {
-                        row.mime_type.as_str()
-                    }
-                });
-            if let Ok(ct_val) = HeaderValue::from_str(ct) {
-                builder = builder.header(header::CONTENT_TYPE, ct_val);
-            }
-            for (src_name, dst_name) in [
-                (reqwest::header::CONTENT_LENGTH, header::CONTENT_LENGTH),
-                (reqwest::header::CONTENT_RANGE, header::CONTENT_RANGE),
-                (reqwest::header::ACCEPT_RANGES, header::ACCEPT_RANGES),
-            ] {
-                if let Some(raw_val) = upstream_resp.headers().get(&src_name)
-                    && let Ok(text) = raw_val.to_str()
-                    && let Ok(hv) = HeaderValue::from_str(text)
-                {
-                    builder = builder.header(dst_name, hv);
-                }
-            }
-            let etag = upstream_resp
-                .headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| (!row.etag.trim().is_empty()).then_some(row.etag.as_str()));
-            if let Some(etag_str) = etag
-                && let Ok(hv) = HeaderValue::from_str(etag_str)
-            {
-                builder = builder.header(header::ETAG, hv);
-            }
-            return builder
-                .body(Body::from_stream(upstream_resp.bytes_stream()))
-                .map_err(|e| AppError::internal(e).into());
+            return proxy_object(&target_url, &row, headers).await;
         }
         let loc = HeaderValue::from_str(&target_url).map_err(AppError::internal)?;
         return Response::builder()
@@ -506,6 +630,7 @@ async fn serve_variant(
             .map_err(|e| AppError::internal(e).into());
     }
 
+    beeftv_tasks::delivery::check_local_source(&state.db, &state.storage, &row).await?;
     let compatible = if variant {
         playback::open(state, &row).await?
     } else {
@@ -540,14 +665,7 @@ async fn serve_variant(
     } else {
         "private, max-age=3600"
     };
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|raw| {
-            raw.split(',')
-                .any(|s| s.trim() == "*" || s.trim().trim_start_matches("W/") == row.etag)
-        })
-    {
+    if not_modified(headers, Some(&row.etag)) {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, &row.etag)
@@ -640,6 +758,7 @@ pub(crate) fn routes() -> crate::ApiRoutes {
         .route("/resources/{id}", get(get_resource).delete(delete_resource))
         .route("/resources/{id}/content", get(get_resource_content))
         .route("/resources/{id}/file", get(get_resource_content))
+        .route("/resources/{id}/thumbnail", get(thumbnail))
         .route("/resources/{id}/playback", post(playback::prepare))
         .route("/resources/playback-cache", delete(playback::clear))
 }

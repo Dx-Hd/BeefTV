@@ -7,6 +7,7 @@ const origin = process.env.TEAM_UNIFIED_FIXTURE_URL;
 
 test("视频节点派生首帧随团队会话重登和切换隔离", { skip: origin !== "http://127.0.0.1:4318", timeout: 120000 }, async () => {
     const video = await readFile(new URL("../../backend/internal/app/testdata/reference-fragmented-30fps.mp4", import.meta.url));
+    const preview = await readFile(new URL("../public/short-drama-styles/urban-live-action.jpg", import.meta.url));
     const browser = await chromium.launch({ headless: true });
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: "block" });
     await context.routeWebSocket("**/*", socket => socket.close());
@@ -26,10 +27,10 @@ test("视频节点派生首帧随团队会话重登和切换隔离", { skip: ori
         const authorization = request.headers().authorization || "";
         requests.push({ path: url.pathname, authorization, teamFrame: Boolean(request.frame().parentFrame()), method: request.method() });
         if (url.pathname === "/personal-video.mp4") return route.fulfill({ status: 200, contentType: "video/mp4", body: video });
-        if (url.pathname === "/api/team/resources/video/file") {
+        if (url.pathname === "/api/team/resources/video/thumbnail") {
             if (authorization === "Bearer fixture-second") await secondGate;
             if (authorization === "Bearer fixture-third") await thirdGate;
-            try { await route.fulfill({ status: 200, contentType: "video/mp4", body: video }); }
+            try { await route.fulfill({ status: 200, contentType: "image/jpeg", body: preview }); }
             catch (error) { if (authorization !== "Bearer fixture-third") throw error; }
             finally { if (authorization === "Bearer fixture-third") finishThird(); }
             return;
@@ -59,13 +60,13 @@ test("视频节点派生首帧随团队会话重登和切换隔离", { skip: ori
         await nextPaint(frame);
         assert.equal(await frame.locator('[data-test="drawing-preview"] img').count(), 0);
         assert.equal(requests.some(item => item.teamFrame && item.path.startsWith("/api/")), false);
-        const firstRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/team/resources/video/file" && request.headers().authorization === "Bearer fixture-first");
+        const firstRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/team/resources/video/thumbnail" && request.headers().authorization === "Bearer fixture-first");
         await frame.evaluate(() => { window.__drawingPreviewTest.start("same-member", "first"); window.__drawingPreviewTest.showVideo(); });
         await firstRequest;
         await frame.waitForFunction(() => document.querySelector('[data-test="drawing-preview"] img')?.getAttribute("src")?.startsWith("blob:"), null, { timeout: 30000 });
         const image = frame.locator('[data-test="drawing-preview"] img');
         const firstUrl = await image.getAttribute("src");
-        const secondRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/team/resources/video/file" && request.headers().authorization === "Bearer fixture-second");
+        const secondRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/team/resources/video/thumbnail" && request.headers().authorization === "Bearer fixture-second");
         await frame.evaluate(() => { window.__drawingPreviewTest.end(); window.__drawingPreviewTest.start("same-member", "second"); window.__drawingPreviewTest.showVideo(); });
         await secondRequest;
         await nextPaint(frame);
@@ -73,12 +74,12 @@ test("视频节点派生首帧随团队会话重登和切换隔离", { skip: ori
         releaseSecond();
         await frame.waitForFunction(previous => { const src = document.querySelector('[data-test="drawing-preview"] img')?.getAttribute("src"); return src?.startsWith("blob:") && src !== previous; }, firstUrl, { timeout: 30000 });
         const secondUrl = await image.getAttribute("src");
-        const thirdRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/team/resources/video/file" && request.headers().authorization === "Bearer fixture-third");
+        const thirdRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/team/resources/video/thumbnail" && request.headers().authorization === "Bearer fixture-third");
         await frame.evaluate(() => { window.__drawingPreviewTest.end(); window.__drawingPreviewTest.start("same-member", "third"); window.__drawingPreviewTest.showVideo(); });
         await thirdRequest;
         await nextPaint(frame);
         assert.equal(await image.count(), 0);
-        const fourthRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/team/resources/video/file" && request.headers().authorization === "Bearer fixture-fourth");
+        const fourthRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/team/resources/video/thumbnail" && request.headers().authorization === "Bearer fixture-fourth");
         await frame.evaluate(() => { window.__drawingPreviewTest.end(); window.__drawingPreviewTest.start("same-member", "fourth"); window.__drawingPreviewTest.showVideo(); });
         await fourthRequest;
         await frame.waitForFunction(previous => { const src = document.querySelector('[data-test="drawing-preview"] img')?.getAttribute("src"); return src?.startsWith("blob:") && src !== previous; }, secondUrl, { timeout: 30000 });
@@ -92,6 +93,7 @@ test("视频节点派生首帧随团队会话重登和切换隔离", { skip: ori
         assert.equal(await image.count(), 0);
         assert.equal(requests.some(item => item.teamFrame && item.path.startsWith("/api/resources/")), false);
         assert.ok(requests.filter(item => item.teamFrame).every(item => item.method === "GET"));
+        assert.ok(!requests.some(item => item.teamFrame && item.path.endsWith("/file")));
         assert.deepEqual(errors, []);
     } catch (error) {
         console.error({ requests, errors });

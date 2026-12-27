@@ -2,7 +2,7 @@ import { App, Button, Dropdown, Popover } from "antd";
 import { CheckCircle2, CircleAlert, CloudCheck, CloudOff, LoaderCircle, RefreshCw, Undo2 } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { exportCanvasProjects, exportCanvasProjectsByIds } from "@/lib/canvas/canvas-export";
-import { resolveWorkspaceExportCanvasIds } from "@/lib/canvas/canvas-workspace-project";
+import { projectExportIds } from "@/services/workspace-canvas-directory";
 import { ApiError } from "@/services/api/request";
 import { readAllCanvasSyncDrafts, readCanvasSyncDrafts, type CanvasSyncDraft } from "@/services/canvas-sync-drafts";
 import { fetchExternalCanvasWrites, subscribeExternalCanvasEvent, undoExternalCanvasWrite, type ExternalCanvasWrite } from "@/services/canvas-external-writes";
@@ -302,7 +302,7 @@ export function CanvasSyncStatus({ projectId, onLoadLatest, onOpenVersions }: { 
                                 onClick={() =>
                                     void run(async () => {
                                         const store = useCanvasStore.getState();
-                                        const ids = resolveWorkspaceExportCanvasIds(store.projects, [projectId]);
+                                        const ids = await projectExportIds(projectId);
                                         await exportCanvasProjectsByIds(
                                             ids,
                                             async (id) => (await loadCanvasProjectForEditing(id).catch(() => undefined)) || store.openProject(id),

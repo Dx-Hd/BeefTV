@@ -3,6 +3,8 @@ import { CanvasGenerationDurableAckError, CanvasGenerationMaterializationError, 
 export { CanvasGenerationDurableAckError, CanvasGenerationMaterializationError, CanvasGenerationOutputMissingError, CanvasGenerationTargetSaveError } from "./canvas-generation-errors";
 
 import { bindCanvasTaskOutput, type CanvasTaskBindReceipt } from "@/services/api/operations";
+import { confirmedBatchTarget, expandBatchReceipt, onlyBatchProgress } from "@/services/canvas-batch-projection";
+import { supportsCanvasBatches } from "@/services/workspace-mode";
 import { ApiError } from "@/services/api/request";
 import { queryGenerationTask, type GenerationTask, type GenerationTaskDeliveryProgress, type GenerationTaskOutput } from "@/services/api/task-center";
 import { CanvasBackendSubmitPausedError, isCanvasRevisionConflict } from "@/services/canvas-revision-conflict";
@@ -222,7 +224,6 @@ export async function bindBackendCanvasGenerationResult(input: {
     const hydrateOutputs = runtime.hydrateOutputs ?? hydrateBackendGeneratedOutputs;
     const persistDocument = runtime.persistDocument ?? persistCanvasDocument;
     const bindOutput = runtime.bindOutput ?? bindCanvasTaskOutput;
-    const adoptConfirmedProjection = runtime.adoptConfirmedProjection ?? defaultAdoptConfirmedProjection;
     const refreshTask = runtime.refreshTask ?? ((taskId, options) => queryGenerationTask(taskId, options));
     const sleep = runtime.sleep ?? sleepWithSignal;
     const now = runtime.now ?? Date.now;
@@ -266,8 +267,17 @@ export async function bindBackendCanvasGenerationResult(input: {
 
     assertNodeOwnership();
     const live = useCanvasStore.getState().projects.find((project) => project.id === capturedCanvasId);
-    if (live) {
-        syncInMemoryCanvasProjectMediaAssets(live);
+    if (live) syncInMemoryCanvasProjectMediaAssets(live);
+    const operationId = attachNodeEffectKey(task.id, input.nodeId, outputIndex);
+    const { withCanvasGenerationBinding } = await import("@/services/local-workspace-repository");
+    const batch = Boolean(live?.nodes.some((node) => node.id === input.nodeId && node.metadata?.taskBatchId)) && supportsCanvasBatches();
+    // The queue validates this candidate against the latest confirmed snapshot.
+    // An edit or missing proof takes the ordinary pre-bind save outside the lock.
+    let verifyProgress = batch;
+    const flushBeforeBind = async () => {
+        assertNodeOwnership();
+        const live = useCanvasStore.getState().openProject(capturedCanvasId);
+        if (!live) return;
         try {
             await persistDocument(capturedCanvasId, { nodes: live.nodes, connections: live.connections });
         } catch (error) {
@@ -308,26 +318,53 @@ export async function bindBackendCanvasGenerationResult(input: {
                 throw error instanceof CanvasBindFlushError ? error : new CanvasBindFlushError(error);
             }
         }
-    }
-
-    const operationId = attachNodeEffectKey(task.id, input.nodeId, outputIndex);
-    let response: Awaited<ReturnType<typeof bindCanvasTaskOutput>>;
+    };
+    if (!batch) await flushBeforeBind();
     let healedOnBind = false;
     recordCanvasBindingDiagnostic({ phase: "requested", canvasId: capturedCanvasId, nodeId: input.nodeId, outputIndex, task, project: useCanvasStore.getState().openProject(capturedCanvasId) ?? undefined });
     for (;;) {
-        assertNodeOwnership();
+        let received = false;
+        let needsFlush = false;
         try {
-            response = await bindOutput({
-                operationId,
-                canvasId: capturedCanvasId,
-                taskId: task.id,
-                traceId: task.traceId,
-                nodeId: input.nodeId,
-                outputIndex,
-                signal: input.signal,
+            await withCanvasGenerationBinding(capturedCanvasId, async (adopt, baseline) => {
+                assertNodeOwnership();
+                input.signal?.throwIfAborted();
+                const target = { canvasId: capturedCanvasId, nodeId: input.nodeId, task, operationId, outputIndex };
+                const projection = batch ? confirmedBatchTarget(baseline(), target) : undefined;
+                if (verifyProgress && (!projection || !onlyBatchProgress(projection, useCanvasStore.getState().openProject(capturedCanvasId), task))) {
+                    needsFlush = true;
+                    return;
+                }
+                const request = { operationId, canvasId: capturedCanvasId, taskId: task.id, traceId: task.traceId, nodeId: input.nodeId, outputIndex, signal: input.signal };
+                const response = await bindOutput(projection ? { ...request, projectionRevision: projection.revision } : request);
+                received = true;
+                let receipt = response.result ?? {};
+                if ((projection || receipt.projectionRevision !== undefined) && !receipt.canvas) {
+                    const expanded = projection && expandBatchReceipt(projection, target, response);
+                    // Replaying the identical operation requests the canonical
+                    // full document. It cannot issue another generation job.
+                    receipt = expanded ? { ...receipt, canvas: expanded } : (await bindOutput(request)).result ?? {};
+                }
+                if (receipt.bindingStatus === "deleted" && !receipt.canvas) return;
+                const canonical = canonicalCanvasFromReceipt(capturedCanvasId, receipt);
+                const adoptConfirmedProjection = runtime.adoptConfirmedProjection ?? adopt;
+                const adopted = await adoptConfirmedProjection(canonical);
+                if (adopted && input.isCurrent()) {
+                    input.nodesRef.current = adopted.nodes;
+                    input.setNodes(adopted.nodes);
+                }
+                recordCanvasBindingDiagnostic({ phase: "confirmed", canvasId: capturedCanvasId, nodeId: input.nodeId, outputIndex, task, project: adopted });
             });
-            break;
+            if (needsFlush) {
+                verifyProgress = false;
+                await flushBeforeBind();
+                continue;
+            }
+            return;
         } catch (error) {
+            // A local projection failure cannot turn a successful bind into a
+            // new server mutation. Leave it to journal recovery.
+            if (received) throw error;
             const targetProject = useCanvasStore.getState().projects.find((project) => project.id === capturedCanvasId) ?? live;
             if (!healedOnBind && targetProject && isCanvasMediaAssetGuardError(error)) {
                 healedOnBind = true;
@@ -372,23 +409,6 @@ export async function bindBackendCanvasGenerationResult(input: {
             input.onPhaseChange?.("saving");
         }
     }
-
-    const receipt = response.result ?? {};
-    if (receipt.bindingStatus === "deleted" && !receipt.canvas) return;
-    const canonical = canonicalCanvasFromReceipt(capturedCanvasId, receipt);
-    const adopted = await adoptConfirmedProjection(canonical);
-    if (adopted && input.isCurrent()) {
-        input.nodesRef.current = adopted.nodes;
-        input.setNodes(adopted.nodes);
-    }
-    recordCanvasBindingDiagnostic({ phase: "confirmed", canvasId: capturedCanvasId, nodeId: input.nodeId, outputIndex, task, project: adopted });
-}
-
-async function defaultAdoptConfirmedProjection(project: CanvasProject) {
-    const repository = await import("@/services/local-workspace-repository");
-    const adopt = (repository as { adoptServerConfirmedGenerationPatch?: AdoptServerConfirmedProjection }).adoptServerConfirmedGenerationPatch;
-    if (!adopt) throw new CanvasBindProjectionAdoptionError();
-    return adopt(project);
 }
 
 function canonicalCanvasFromReceipt(canvasId: string, receipt: CanvasTaskBindReceipt): CanvasProject {

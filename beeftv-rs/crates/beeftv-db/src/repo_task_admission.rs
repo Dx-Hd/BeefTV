@@ -17,16 +17,17 @@ pub struct CreateTaskInput {
     pub input_json: String,
 }
 
-async fn lookup(
+pub(super) async fn lookup(
     conn: &mut SqliteConnection,
     user_id: &str,
     key: &str,
 ) -> Result<Option<TaskRow>, DbError> {
     // 早期提交只把操作号保存在 metadata。旧库同号多条时不能替用户选择其中一份。
     let sql = format!(
-        "{TASK_SELECT} WHERE user_id = ?1 AND (client_operation_id = ?2 OR \
-        (COALESCE(client_operation_id, '') = '' AND CASE WHEN json_valid(input_json) \
-            THEN json_extract(input_json, '$.metadata.clientOperationId') END = ?2)) LIMIT 2"
+        "{TASK_SELECT} WHERE user_id=?1 AND client_operation_id=?2 \
+         UNION ALL {TASK_SELECT} WHERE user_id=?1 AND COALESCE(client_operation_id,'')='' \
+         AND CASE WHEN json_valid(input_json) THEN json_extract(input_json,'$.metadata.clientOperationId') END=?2 \
+         LIMIT 2"
     );
     let mut rows = sqlx::query_as::<_, TaskRow>(&sql)
         .bind(user_id)
@@ -117,7 +118,15 @@ pub async fn admit_task(
             return Err(DbError::Conflict("原任务已变化，请重新核对".into()));
         }
     }
-    let row = enqueue_in(&mut tx, user_id, input, fingerprint, bindings).await?;
+    let batch = if let Some(parent) = retry_parent {
+        super::task_batches::confirmed_replacement(&mut tx, user_id, parent, &input).await?
+    } else {
+        None
+    };
+    let row = enqueue_with_status(&mut tx, user_id, input, fingerprint, bindings, batch.is_some()).await?;
+    if let Some(batch) = batch {
+        batch.attach(&mut tx, &row).await?;
+    }
     tx.commit().await?;
     Ok(row)
 }
@@ -125,13 +134,26 @@ pub async fn admit_task(
 pub(crate) async fn enqueue_in(
     tx: &mut SqliteConnection,
     user_id: &str,
-    mut input: CreateTaskInput,
+    input: CreateTaskInput,
     fingerprint: &str,
     bindings: Vec<CreateTaskBindingInput>,
 ) -> Result<TaskRow, DbError> {
+    enqueue_with_status(tx, user_id, input, fingerprint, bindings, false).await
+}
+
+pub(super) async fn enqueue_with_status(
+    tx: &mut SqliteConnection,
+    user_id: &str,
+    mut input: CreateTaskInput,
+    fingerprint: &str,
+    bindings: Vec<CreateTaskBindingInput>,
+    batch_waiting: bool,
+) -> Result<TaskRow, DbError> {
+    let replay;
     if matches!(input.task_type.as_str(), "timeline_render" | "timeline_transcription") {
         let mut data: serde_json::Value = serde_json::from_str(&input.input_json)
             .map_err(|_| DbError::Invalid("时间线任务输入格式无效".into()))?;
+        replay = TaskRow::is_replay(&data);
         if input.task_type == "timeline_render" {
             crate::repo_timeline::prepare_in(tx, user_id, &input.project_id, &mut data).await?;
             input.input_json = data.to_string();
@@ -142,6 +164,7 @@ pub(crate) async fn enqueue_in(
     } else if !input.task_type.starts_with("team_") && !input.input_json.trim().is_empty() {
         let data: serde_json::Value = serde_json::from_str(&input.input_json)
             .map_err(|_| DbError::Invalid("任务输入格式无效".into()))?;
+        replay = TaskRow::is_replay(&data);
         crate::repo_project_context::prepare(
             tx, user_id, &input.project_id, &input.task_type, &data, &mut input.prompt,
         ).await?;
@@ -149,6 +172,8 @@ pub(crate) async fn enqueue_in(
         crate::repo_project_assets::validate_turnaround(
             tx, user_id, &input.project_id, &data, &input.task_type,
         ).await?;
+    } else {
+        replay = TaskRow::manual_replay(&input.input_json);
     }
     let client_op = input
         .client_operation_id
@@ -157,7 +182,6 @@ pub(crate) async fn enqueue_in(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let now = now_rfc3339();
-    let replay = TaskRow::manual_replay(&input.input_json);
     if replay
         && !matches!(
             input.task_type.as_str(),
@@ -166,7 +190,7 @@ pub(crate) async fn enqueue_in(
     {
         return Err(DbError::Conflict("只有文本任务支持回放".into()));
     }
-    let status = if replay { "text_replay" } else { "queued" };
+    let status = if replay { "text_replay" } else if batch_waiting { "held" } else { "queued" };
     let ids = crate::correlation::Ids::current();
     let row = TaskRow {
         id: Uuid::new_v4().to_string(),
@@ -178,7 +202,7 @@ pub(crate) async fn enqueue_in(
         client_operation_hash: fingerprint.to_string(),
         task_type: input.task_type,
         status: status.to_string(),
-        stage: status.to_string(),
+        stage: if batch_waiting { "batch_waiting".to_owned() } else { status.to_string() },
         progress: 0,
         prompt: input.prompt,
         operation: input.operation,
@@ -257,8 +281,24 @@ pub async fn requeue_task(
     task: &TaskRow,
     recover: bool,
 ) -> Result<TaskRow, DbError> {
+    requeue_confirmed(pool,user_id,task,recover,None).await
+}
+
+pub async fn requeue_confirmed(
+    pool: &SqlitePool,
+    user_id: &str,
+    task: &TaskRow,
+    recover: bool,
+    expected_updated_at: Option<&str>,
+) -> Result<TaskRow, DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let batch = !recover && super::task_batches::check_single_retry(
+        &mut tx, user_id, task, expected_updated_at,
+    ).await?;
     let row = requeue_in(&mut tx, user_id, task, recover).await?;
+    let row = if batch {
+        super::task_batches::hold_retry(&mut tx, row).await?
+    } else { row };
     tx.commit().await?;
     Ok(row)
 }

@@ -80,6 +80,7 @@ describe("UI 复用体验细节验收", () => {
                 title: "主镜头画布",
                 projectId: "p1",
                 revision: 3,
+                nodeCount: 1000,
                 nodes: [
                     { id: "img1", type: CanvasNodeType.Image, title: "封面", position: { x: 0, y: 0 }, width: 320, height: 240, metadata: { previewContent: "https://example.invalid/cover.png" } },
                 ],
@@ -134,7 +135,10 @@ describe("UI 复用体验细节验收", () => {
             </>,
         );
         expect(adminHtml).toContain("team-member-card-grid");
-        expect(adminHtml).toContain("https://example.invalid/cover.png");
+        expect(adminHtml.match(/class="team-member-gallery-cover"/g)).toHaveLength(2);
+        // SSR 只输出封面容器。滚动入视口后的真实加载行为由 resource-preview.browser 覆盖。
+        expect(adminHtml).not.toContain("https://example.invalid/cover.png");
+        expect(adminHtml.match(/1000 个节点/g)).toHaveLength(2);
         expect(adminHtml).toContain("全部画布");
         expect(adminHtml).toContain("删除项目");
         expect(adminHtml).toContain("删除画布");

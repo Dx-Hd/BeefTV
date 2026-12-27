@@ -1,6 +1,7 @@
 import { getActiveUserScope, onStorageNamespaceChange } from "@/lib/user-scope";
 import { captureVideoPoster } from "@/lib/video-poster";
-import { resourceIdFromStorageKey } from "@/services/api/resources";
+import { ownedResourceIdFromMediaRef } from "@/services/api/resources";
+import { mediaRevision, readResourceThumbnail } from "@/services/resource-thumbnail";
 import { acquireCanvasVideoSource } from "@/services/canvas-video-source";
 import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession, type TeamCanvasSession } from "@/services/team-canvas-session";
 import type { CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
@@ -155,32 +156,20 @@ async function generateCanvasVideoPreview(node: VideoPreviewSource, requestKey: 
         assertPreviewContext(context);
         const storageKey = node.metadata?.storageKey;
         const fallback = node.metadata?.content || "";
-        const source = await acquireCanvasVideoSource(storageKey, fallback, signal);
-        try { assertPreviewContext(context); } catch (error) { source.release(); throw error; }
-        if (!source.url) { source.release(); return null; }
-        let firstError: unknown;
-        try {
-            captured = await captureVideoPoster(source.url, { signal, maxWidth: 400 });
-        } catch (error) {
-            firstError = error;
-            captured = { width: 0, height: 0, capturedAtMs: 0 };
-        } finally {
-            source.release();
-        }
-        if (!captured.poster) {
-            throwIfAborted(signal);
-            assertPreviewContext(context);
-            if (!resourceIdFromStorageKey(storageKey)) {
-                if (firstError) throw firstError;
-                return null;
-            }
-            const compatibleSource = await acquireCanvasVideoSource(storageKey, fallback, signal, true);
-            try { assertPreviewContext(context); } catch (error) { compatibleSource.release(); throw error; }
-            if (!compatibleSource.url) { compatibleSource.release(); return null; }
+        const resourceId = ownedResourceIdFromMediaRef(storageKey, fallback);
+        if (resourceId) {
+            const poster = await readResourceThumbnail(resourceId, mediaRevision(fallback), signal);
+            const bitmap = await createImageBitmap(poster);
+            captured = { width: bitmap.width, height: bitmap.height, poster, capturedAtMs: 0 };
+            bitmap.close();
+        } else {
+            const source = await acquireCanvasVideoSource(storageKey, fallback, signal);
             try {
-                captured = await captureVideoPoster(compatibleSource.url, { signal, maxWidth: 400 });
+                assertPreviewContext(context);
+                if (!source.url) return null;
+                captured = await captureVideoPoster(source.url, { signal, maxWidth: 400 });
             } finally {
-                compatibleSource.release();
+                source.release();
             }
         }
     } finally {

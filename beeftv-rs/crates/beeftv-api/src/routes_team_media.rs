@@ -1,16 +1,17 @@
 //! 团队文件与素材。文件标识可以重试，素材单独登记、按文档版本修改。
+pub(crate) mod playback_access;
 
 use crate::{
     ApiError, ApiResult, AppState, ok,
-    routes_resources::{MAX_UPLOAD_BYTES, read_upload, serve_resource},
+    routes_resources::{self, MAX_UPLOAD_BYTES, read_upload},
     routes_team_workspace::team_scope,
 };
 use axum::{
     Json,
-    extract::{DefaultBodyLimit, Multipart, Path, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, HeaderValue, header},
     response::Response,
-    routing::get,
+    routing::{get, post},
 };
 use beeftv_core::{AppError, password::sha256_hex};
 use beeftv_db::{models::ResourceRow, repo, repo_team_media};
@@ -23,6 +24,7 @@ fn media_view(item: &ResourceRow) -> Value {
     json!({
         "id": item.id, "kind": item.kind, "status": item.status, "mimeType": item.mime_type,
         "size": item.size, "width": item.width, "height": item.height,
+        "etag":item.etag,"updatedAt":item.updated_at,"playbackStatus":item.playback_status,
         "durationMs": item.duration_ms, "createdAt": item.created_at,
     })
 }
@@ -45,7 +47,9 @@ async fn get_media(
     headers: HeaderMap,
 ) -> ApiResult<Value> {
     let state = team_scope(&state, &headers, false).await?;
-    Ok(ok(media_view(&owned_resource(&state, &id).await?)))
+    let row = owned_resource(&state, &id).await?;
+    let row = routes_resources::playback::recover(&state, row).await?;
+    Ok(ok(media_view(&row)))
 }
 
 async fn upload_media(
@@ -92,13 +96,49 @@ async fn upload_media(
     Ok(ok(media_view(&item)))
 }
 
+async fn thumbnail(
+    State(s): State<AppState>,
+    id: Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let team = team_scope(&s, &headers, false).await?;
+    routes_resources::thumbnail(State(team), id, headers).await
+}
+
+async fn playback(
+    State(s): State<AppState>,
+    id: Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    let team = team_scope(&s, &headers, false).await?;
+    let row = routes_resources::playback::begin(&team, &id, false).await?;
+    Ok(ok(json!({"resource":media_view(&row)})))
+}
+
 async fn read_media(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<routes_resources::ResourceContentQuery>,
+    access: Option<axum::Extension<playback_access::Access>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let state = team_scope(&state, &headers, false).await?;
-    let mut response = serve_resource(&state, &id, &headers, true).await?;
+    let state = match access {
+        Some(axum::Extension(pass)) if pass.resource == id => AppState {
+            workspace_id: pass.team,
+            ..state
+        },
+        Some(_) => return Err(AppError::unauthorized("播放授权无效").into()),
+        None => team_scope(&state, &headers, false).await?,
+    };
+    let mut response = routes_resources::serve_variant(
+        &state,
+        &id,
+        &headers,
+        true,
+        query.variant.as_deref() == Some("playback"),
+    )
+    .await?;
+    let has_media = response.status().is_success();
     let headers = response.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
@@ -112,6 +152,9 @@ async fn read_media(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("sandbox; default-src 'none'"),
     );
+    if !has_media {
+        return Ok(response);
+    }
     let mime = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -331,6 +374,12 @@ pub(crate) fn routes() -> crate::ApiRoutes {
         )
         .route("/team/resources/{id}", get(get_media))
         .route("/team/resources/{id}/file", get(read_media))
+        .route("/team/resources/{id}/thumbnail", get(thumbnail))
+        .route("/team/resources/{id}/playback", post(playback))
+        .route(
+            "/team/resources/{id}/playback-access",
+            post(playback_access::issue),
+        )
         .route("/team/assets", get(list_assets).post(create_asset))
         .route("/team/assets/{id}", get(get_asset).patch(edit_asset))
 }

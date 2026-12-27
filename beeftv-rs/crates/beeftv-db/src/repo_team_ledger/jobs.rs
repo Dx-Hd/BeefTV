@@ -1,4 +1,5 @@
 //! 团队生成在一个写事务中核对额度、预留、建立回执、标记画布并入队。
+pub mod status;
 use super::{Entry, LedgerError, Result, change_balance, check_budget, settlement};
 use crate::{
     DbError,
@@ -63,7 +64,7 @@ impl Record {
     }
 }
 
-const SELECT:&str="SELECT j.team_id,c.canvas_id,j.task_id,j.member_id,j.scene,j.operation_id,j.request_hash,j.batch,j.bind,
+const SELECT:&str="SELECT j.team_id,c.canvas_id,c.node_id,c.kind,j.task_id,j.member_id,j.scene,j.operation_id,j.request_hash,j.batch,j.bind,
     json_object('id',c.id,'teamId',c.team_id,'memberId',c.member_id,'taskId',c.task_id,'canvasId',c.canvas_id,
     'nodeId',c.node_id,'operationId',j.operation_id,'kind',c.kind,'modelKey',c.model_key,'points',c.points,
     'aspectRatio',c.aspect_ratio,'status',c.status,'rateRevision',c.rate_revision,'configRevision',c.config_revision,

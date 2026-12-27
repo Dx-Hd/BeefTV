@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -41,6 +41,52 @@ pub struct StreamingWriter {
 }
 
 impl StreamingWriter {
+    pub fn staged_path(&self) -> &Path {
+        &self.tmp_path
+    }
+    pub fn written(&self) -> usize {
+        self.size as usize
+    }
+    pub fn digest(&self) -> [u8; 32] {
+        self.hasher.clone().finalize().into()
+    }
+
+    pub async fn flush(&mut self) -> Result<(), StorageError> {
+        self.file
+            .as_mut()
+            .ok_or(StorageError::NotFound)?
+            .flush()
+            .await?;
+        Ok(())
+    }
+
+    pub async fn restart(&mut self) -> Result<(), StorageError> {
+        let file = self.file.as_mut().ok_or(StorageError::NotFound)?;
+        file.flush().await?;
+        file.set_len(0).await?;
+        file.rewind().await?;
+        self.hasher = Sha256::new();
+        self.size = 0;
+        Ok(())
+    }
+
+    /// The validated decoder, not an untrusted server filename, selects the
+    /// extension before the staged file becomes visible.
+    pub fn set_media_type(&mut self, mime: &str) {
+        let ext = resolve_extension(None, Some(mime));
+        self.target_path.set_extension(&ext);
+        if let Some((prefix, file)) = self.object_key.rsplit_once('/') {
+            let stem = file.split('.').next().unwrap_or(file);
+            self.object_key = if ext.is_empty() {
+                format!("{prefix}/{stem}")
+            } else {
+                format!("{prefix}/{stem}.{ext}")
+            };
+        }
+        self.kind = infer_kind(mime).to_owned();
+        self.mime_type = mime.to_owned();
+    }
+
     pub async fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
         let file = self
             .file
@@ -77,6 +123,7 @@ impl StreamingWriter {
 impl Drop for StreamingWriter {
     fn drop(&mut self) {
         if !self.committed {
+            drop(self.file.take());
             let _ = std::fs::remove_file(&self.tmp_path);
         }
     }
@@ -205,9 +252,18 @@ impl LocalResourceStore {
         object_key: &str,
     ) -> Result<(), StorageError> {
         if sanitize_segment(user)? != user
-            || object_key.trim() != object_key
             || !(object_key.starts_with(&format!("{user}/"))
                 || object_key.starts_with(&format!("users/{user}/")))
+        {
+            return Err(StorageError::InvalidObjectKey);
+        }
+        self.check_local_path(object_key).await
+    }
+
+    /// Only validates the storage boundary. The caller must already have
+    /// verified ownership of any historical key with no workspace prefix.
+    pub async fn check_local_path(&self, object_key: &str) -> Result<(), StorageError> {
+        if object_key.trim() != object_key
             || object_key
                 .split('/')
                 .any(|part| matches!(part, "" | "." | "..") || part.contains(':'))

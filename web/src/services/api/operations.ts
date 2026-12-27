@@ -1,3 +1,4 @@
+import type { CanvasDocumentDelta } from "@/services/canvas-document-delta";
 import { http } from "@/services/api/request";
 import { taskDiagnosticHeaders } from "@/services/diagnostics/client-diagnostics";
 import { getTeamCanvasSession } from "@/services/team-canvas-session";
@@ -23,7 +24,7 @@ export type CanvasDocumentCommitResult = {
 
 export async function executeWorkspaceOperation<T>(
     op: string,
-    body: { opId?: string; params: unknown },
+    body: { opId?: string; params: unknown; projectionRevision?: number },
     signal?: AbortSignal,
     headers?: Record<string, string>,
 ) {
@@ -35,11 +36,12 @@ export async function commitCanvasDocument(input: {
     canvasId: string;
     expectedRevision: number;
     document: Record<string, unknown>;
+    delta?: CanvasDocumentDelta;
 }) {
     const team = getTeamCanvasSession();
     if (team) {
         if (input.document.id !== input.canvasId) throw new Error("团队画布标识不匹配");
-        const saved = await (await import("@/services/team-canvas-repository")).commitTeamCanvasProject(team, input.document as CanvasProject, input.expectedRevision);
+        const saved = await (await import("@/services/team-canvas-repository")).commitTeamCanvasProject(team, input.document as CanvasProject, input.expectedRevision, input);
         const revision = saved.revision!;
         return {
             op: "canvas.document.commit",
@@ -48,6 +50,20 @@ export async function commitCanvasDocument(input: {
             revision,
             result: { canvasId: saved.id, revision, title: saved.title, updatedAt: (saved as Partial<CanvasProject>).updatedAt },
         };
+    }
+    if (input.delta) {
+        if (input.document.id !== input.canvasId || !input.operationId || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
+            throw new Error("画布增量提交标识或版本无效");
+        }
+        const result = await http.patch<WorkspaceOperationResult<CanvasDocumentCommitResult>>(
+            `/canvas-projects/${encodeURIComponent(input.canvasId)}`,
+            { opId: input.operationId, expectedRevision: input.expectedRevision, delta: input.delta },
+        );
+        if (result.opId !== input.operationId || result.result?.canvasId !== input.canvasId ||
+            result.revision !== input.expectedRevision + 1 || result.result.revision !== result.revision) {
+            throw new Error("画布增量回执不匹配，已保留本地编辑");
+        }
+        return result;
     }
     return executeWorkspaceOperation<CanvasDocumentCommitResult>("canvas.document.commit", {
         opId: input.operationId,
@@ -61,6 +77,8 @@ export async function commitCanvasDocument(input: {
 
 export type CanvasTaskBindReceipt = {
     applied?: boolean;
+    projectionRevision?: number;
+    updatedAt?: string;
     canvasId?: string;
     nodeId?: string;
     taskId?: string;
@@ -85,6 +103,9 @@ export type CanvasTaskBindReceipt = {
     canvas?: CanvasProjectLike;
     node?: {
         id?: string;
+        type?: string;
+        width?: number;
+        height?: number;
         title?: string;
         position?: { x?: number; y?: number };
         metadata?: Record<string, unknown>;
@@ -155,11 +176,13 @@ export async function bindCanvasTaskOutput(input: {
     outputIndex?: number;
     signal?: AbortSignal;
     traceId?: string;
+    projectionRevision?: number;
 }) {
     return executeWorkspaceOperation<CanvasTaskBindReceipt>(
         "canvas.task.bind",
         {
             opId: input.operationId,
+            ...(input.projectionRevision ? { projectionRevision: input.projectionRevision } : {}),
             params: {
                 canvasId: input.canvasId,
                 taskId: input.taskId,

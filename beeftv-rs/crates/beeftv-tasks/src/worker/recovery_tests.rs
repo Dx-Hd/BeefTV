@@ -164,7 +164,7 @@ impl Upstream {
                     json!({"status":"completed","video_url":format!("{root}/movie")}).to_string()
                 } else if request.starts_with("GET /movie ") {
                     content_type = "video/mp4";
-                    "movie-fixture".into()
+                    String::new()
                 } else if request.starts_with("POST /v1/images/generations ") {
                     counter.submissions.fetch_add(1, Ordering::SeqCst);
                     let headers = request.to_ascii_lowercase();
@@ -200,6 +200,9 @@ impl Upstream {
                     "not found".into()
                 };
                 let mut body = body.into_bytes();
+                if content_type == "video/mp4" {
+                    body = samples::mp4();
+                }
                 if let Some(color) = fixture_color {
                     image::GrayImage::from_pixel(2, 2, image::Luma([color]))
                         .write_to(&mut std::io::Cursor::new(&mut body), image::ImageFormat::Png)
