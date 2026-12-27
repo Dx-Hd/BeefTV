@@ -9,7 +9,7 @@ use beeftv_core::crypto;
 use beeftv_domain::pricing::Kind;
 use sha2::{Digest, Sha256};
 
-fn png() -> Vec<u8> {
+pub(super) fn png() -> Vec<u8> {
     let mut data = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(4, 3)
         .write_to(&mut data, image::ImageFormat::Png)

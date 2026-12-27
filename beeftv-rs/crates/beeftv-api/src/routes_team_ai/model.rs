@@ -437,6 +437,9 @@ async fn calls(
     Path(turn): Path<String>,
 ) -> ApiResult<Value> {
     let (m, t) = scope(&s, &h, &turn, false, false).await?;
+    if t.read_only {
+        return Ok(ok(db::legacy::model_info(s.db.pool(), &m, &turn).await?));
+    }
     let mut records = vec![];
     for c in db::calls(s.db.pool(), &m, &t.canvas_id, Some(&turn), None).await? {
         if c.task_id.is_empty() {

@@ -494,7 +494,7 @@ async fn prepare(ctx: &Context<'_>, item: &Value) -> Result<(Order, Value)> {
     if let Some(v) = q["videoFramePlan"].get("middleFrameTime") {
         input["extra"]["middleFrameTime"] = v.clone()
     }
-    input["teamAi"] = json!({"skillIds":skills});
+    beeftv_db::repo_team_ai::bind_skills(&mut input, &prompt, &skills);
     let task = make_task(ctx.s, ctx.c, selected, &prompt, input)?;
     Ok((
         Order {

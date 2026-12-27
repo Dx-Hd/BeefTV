@@ -47,7 +47,7 @@ fn id(value: &Value) -> Check<&str> {
     }
     Ok(id)
 }
-fn output(req: &Value) -> Check<Value> {
+pub fn output(req: &Value) -> Check<Value> {
     let primary = &req["options"];
     let saved = &req["timeline"]["output"];
     let mut out = json!({});

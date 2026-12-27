@@ -27,7 +27,8 @@ use serde_json::{Map, Value, json};
 #[path = "workflow_definition.rs"]
 pub(crate) mod definition;
 use definition::{
-    core_operations, input_values, normalize_definition, parse_stored_definition, validate_metadata,
+    input_values, normalize_definition, operations, parse_stored_definition, recipes,
+    validate_metadata,
 };
 
 #[derive(Clone)]
@@ -46,13 +47,35 @@ impl FromRequestParts<AppState> for TemplateState {
     }
 }
 
-async fn verified_definition(state: &AppState, raw: Value, team: bool) -> Result<Value, ApiError> {
-    let mut definition = normalize_definition(raw)?;
-    if !team {
-        definition::prepare_images(state, &mut definition).await?;
-    }
+async fn verified_definition(
+    state: &AppState,
+    raw: Value,
+    team: bool,
+    previous: Option<(&str, i64, bool)>,
+) -> Result<(Value, repo::workflow_recipes::Snapshot), ApiError> {
+    let mut definition = normalize_definition(raw, team)?;
+    let (prior, cipher) = if let Some((id, version, update)) = previous {
+        let wf = repo::get_workflow(state.db.pool(), &state.workspace_id, id)
+            .await?
+            .ok_or_else(|| AppError::not_found("工作流不存在"))?;
+        if update && version != wf.revision.max(1) {
+            return Err(AppError::conflict("工作流已更新，请保留草稿后重新载入").into());
+        }
+        if version == wf.revision.max(1) {
+            (wf.definition_json, wf.recipe_cipher)
+        } else {
+            let rev =
+                repo::get_workflow_revision(state.db.pool(), &state.workspace_id, id, version)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("工作流或运行记录不存在"))?;
+            (rev.definition_json, rev.recipe_cipher)
+        }
+    } else {
+        Default::default()
+    };
+    let snapshot = recipes::compile(state, &mut definition, team, &prior, &cipher).await?;
     input_values(state, &definition, None).await?;
-    Ok(definition)
+    Ok((definition, snapshot))
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,8 +233,8 @@ fn run_row_to_dto(row: &CanvasWorkflowRunRow) -> Value {
     Value::Object(obj)
 }
 
-async fn list_operations(TemplateState(_, team): TemplateState) -> ApiResult<Value> {
-    Ok(ok(json!({ "operations": core_operations(team) })))
+async fn list_operations(TemplateState(state, team): TemplateState) -> ApiResult<Value> {
+    Ok(ok(json!({ "operations": operations(&state,team).await? })))
 }
 
 async fn list_canvas_workflows(TemplateState(state, _): TemplateState) -> ApiResult<Value> {
@@ -225,8 +248,7 @@ async fn create_canvas_workflow(
     Json(req): Json<CreateCanvasWorkflowRequest>,
 ) -> ApiResult<Value> {
     let name = validate_metadata(&req.name, &req.description)?;
-    let def = verified_definition(&state, req.definition, team).await?;
-    let def_json = serde_json::to_string(&def).map_err(AppError::internal)?;
+    let (_, def_json) = verified_definition(&state, req.definition, team, None).await?;
     let row = repo::create_workflow_with_definition(
         state.db.pool(),
         &state.workspace_id,
@@ -257,27 +279,30 @@ async fn get_workflow_editor(
         .await?
         .ok_or_else(|| AppError::not_found("工作流不存在"))?;
 
-    let workflow_dto = if let Some(raw_rev) = query.revision.as_deref().filter(|s| !s.is_empty()) {
-        let rev_num = raw_rev
-            .parse::<i64>()
-            .ok()
-            .filter(|n| *n >= 1)
-            .ok_or_else(|| AppError::bad_request("工作流版本必须为正整数"))?;
-        if rev_num == wf.revision.max(1) {
-            workflow_row_to_dto(&wf)
+    let (mut workflow_dto, cipher) =
+        if let Some(raw_rev) = query.revision.as_deref().filter(|s| !s.is_empty()) {
+            let rev_num = raw_rev
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| AppError::bad_request("工作流版本必须为正整数"))?;
+            if rev_num == wf.revision.max(1) {
+                (workflow_row_to_dto(&wf), wf.recipe_cipher)
+            } else {
+                let rev =
+                    repo::get_workflow_revision(state.db.pool(), &state.workspace_id, &id, rev_num)
+                        .await?
+                        .ok_or_else(|| AppError::not_found("工作流或运行记录不存在"))?;
+                (revision_row_to_dto(&wf, &rev), rev.recipe_cipher)
+            }
         } else {
-            let rev = repo::get_workflow_revision(state.db.pool(), &state.workspace_id, &id, rev_num)
-                .await?
-                .ok_or_else(|| AppError::not_found("工作流或运行记录不存在"))?;
-            revision_row_to_dto(&wf, &rev)
-        }
-    } else {
-        workflow_row_to_dto(&wf)
-    };
+            (workflow_row_to_dto(&wf), wf.recipe_cipher)
+        };
+    recipes::editor(&state, &mut workflow_dto["definition"], &cipher)?;
 
     Ok(ok(json!({
         "workflow": workflow_dto,
-        "operations": core_operations(team),
+        "operations": operations(&state,team).await?,
     })))
 }
 
@@ -291,8 +316,13 @@ async fn update_canvas_workflow(
         .expected_revision
         .filter(|n| *n >= 1)
         .ok_or_else(|| AppError::bad_request("缺少有效的 expectedRevision"))?;
-    let def = verified_definition(&state, req.definition, team).await?;
-    let def_json = serde_json::to_string(&def).map_err(AppError::internal)?;
+    let (_, def_json) = verified_definition(
+        &state,
+        req.definition,
+        team,
+        Some((&id, expected_revision, true)),
+    )
+    .await?;
     let updated = repo::update_workflow_with_revision(
         state.db.pool(),
         &state.workspace_id,
@@ -322,41 +352,38 @@ async fn validate_canvas_workflow(
     TemplateState(state, team): TemplateState,
     Json(req): Json<ValidateCanvasWorkflowRequest>,
 ) -> ApiResult<Value> {
-    if let Some(template_id) = req
+    let previous = if let Some(id) = req
         .template_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|v| !v.is_empty())
     {
-        let wf = repo::get_workflow(state.db.pool(), &state.workspace_id, template_id)
-            .await?
-            .ok_or_else(|| AppError::not_found("工作流不存在"))?;
-        if let Some(rev_num) = req.template_revision {
-            if rev_num < 1 {
+        let version = match req.template_revision {
+            Some(v) if v < 1 => {
                 return Err(AppError::bad_request("编辑校验需要有效的模板版本").into());
             }
-            if rev_num != wf.revision.max(1) {
-                let exists = repo::get_workflow_revision(
-                    state.db.pool(),
-                    &state.workspace_id,
-                    template_id,
-                    rev_num,
-                )
-                .await?;
-                if exists.is_none() {
-                    return Err(AppError::not_found("工作流或运行记录不存在").into());
-                }
-            }
-        }
-    }
-    let def = verified_definition(&state, req.definition, team).await?;
+            Some(v) => v,
+            None => repo::get_workflow(state.db.pool(), &state.workspace_id, id)
+                .await?
+                .ok_or_else(|| AppError::not_found("工作流不存在"))?
+                .revision
+                .max(1),
+        };
+        Some((id, version, false))
+    } else {
+        None
+    };
+    let (def, _) = verified_definition(&state, req.definition, team, previous).await?;
     Ok(ok(json!({
         "valid": true,
         "definition": def,
     })))
 }
 
-async fn list_workflow_runs(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+async fn list_workflow_runs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
     let _wf = repo::get_workflow(state.db.pool(), &state.workspace_id, &id)
         .await?
         .ok_or_else(|| AppError::not_found("工作流不存在"))?;
@@ -402,39 +429,56 @@ async fn start_workflow_run(
     };
     if !client_op.is_empty()
         && let Some(existing) =
-            repo::get_workflow_run_by_operation(state.db.pool(), &state.workspace_id, client_op).await?
+            repo::get_workflow_run_by_operation(state.db.pool(), &state.workspace_id, client_op)
+                .await?
     {
         return replay(existing);
     }
 
-    let (target_rev, target_name, def_json) = if let Some(rev_num) = req.template_revision {
+    let (target_rev, target_name, def_json, cipher) = if let Some(rev_num) = req.template_revision {
         if rev_num < 1 {
             return Err(AppError::bad_request("工作流版本必须为正整数").into());
         }
         if rev_num == wf.revision.max(1) {
-            (rev_num, wf.name.clone(), wf.definition_json.clone())
+            (
+                rev_num,
+                wf.name.clone(),
+                wf.definition_json.clone(),
+                wf.recipe_cipher.clone(),
+            )
         } else {
-            let rev = repo::get_workflow_revision(state.db.pool(), &state.workspace_id, &id, rev_num)
-                .await?
-                .ok_or_else(|| AppError::not_found("工作流或运行记录不存在"))?;
-            (rev.revision, rev.name, rev.definition_json)
+            let rev =
+                repo::get_workflow_revision(state.db.pool(), &state.workspace_id, &id, rev_num)
+                    .await?
+                    .ok_or_else(|| AppError::not_found("工作流或运行记录不存在"))?;
+            (
+                rev.revision,
+                rev.name,
+                rev.definition_json,
+                rev.recipe_cipher,
+            )
         }
     } else {
-        (wf.revision.max(1), wf.name.clone(), wf.definition_json.clone())
+        (
+            wf.revision.max(1),
+            wf.name.clone(),
+            wf.definition_json.clone(),
+            wf.recipe_cipher.clone(),
+        )
     };
 
-    let mut definition = normalize_definition(parse_stored_definition(&def_json))?;
-    definition::prepare_images(&state, &mut definition).await?;
+    let mut definition = normalize_definition(parse_stored_definition(&def_json), false)?;
+    let def_json = recipes::compile(&state, &mut definition, false, &def_json, &cipher).await?;
     for key in inputs.as_object().unwrap().keys() {
-        if !definition["nodes"]
-            .as_array()
-            .is_some_and(|nodes| nodes.iter().any(|n| n["role"] == "input" && n["id"] == *key))
-        {
+        if !definition["nodes"].as_array().is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|n| n["role"] == "input" && n["id"] == *key)
+        }) {
             return Err(AppError::bad_request("请只为工作流输入节点提供值").into());
         }
     }
     let inputs = input_values(&state, &definition, Some(&inputs)).await?;
-    let def_json = definition.to_string();
     let mut state_value = build_initial_run_state(&definition, inputs);
     state_value["requestHash"] = json!(fingerprint);
     let state_json = serde_json::to_string(&state_value).map_err(AppError::internal)?;
@@ -470,7 +514,10 @@ async fn start_workflow_run(
     Ok(ok(run_row_to_dto(&run)))
 }
 
-async fn get_workflow_run(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+async fn get_workflow_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
     let row = repo::get_workflow_run(state.db.pool(), &state.workspace_id, &id)
         .await?
         .ok_or_else(|| AppError::not_found("工作流或运行记录不存在"))?;
@@ -490,7 +537,10 @@ async fn transition(
     Ok(row)
 }
 
-async fn retry_workflow_run(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+async fn retry_workflow_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
     let mut row = repo::get_workflow_run(state.db.pool(), &state.workspace_id, &id)
         .await?
         .ok_or_else(|| AppError::not_found("工作流或运行记录不存在"))?;
@@ -500,7 +550,7 @@ async fn retry_workflow_run(State(state): State<AppState>, Path(id): Path<String
 
     let mut run_state = parse_run_state(&row.state_json);
     // 用本次运行冻结的模板重新确认输入归属，不依赖前端附带媒体类型。
-    let definition = normalize_definition(parse_stored_definition(&row.definition_json))?;
+    let definition = normalize_definition(parse_stored_definition(&row.definition_json), false)?;
     let inputs = input_values(
         &state,
         &definition,
@@ -527,7 +577,10 @@ async fn retry_workflow_run(State(state): State<AppState>, Path(id): Path<String
     Ok(ok(run_row_to_dto(&row)))
 }
 
-async fn cancel_workflow_run(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+async fn cancel_workflow_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
     let row = repo::get_workflow_run(state.db.pool(), &state.workspace_id, &id)
         .await?
         .ok_or_else(|| AppError::not_found("工作流或运行记录不存在"))?;
@@ -587,7 +640,9 @@ async fn select_workflow_image(
         let definition = parse_stored_definition(&row.definition_json);
         if !definition["nodes"].as_array().is_some_and(|nodes| {
             nodes.iter().any(|n| {
-                n["id"] == node_id && n["operationId"] == "image.select" && n["mediaType"] == "image"
+                n["id"] == node_id
+                    && n["operationId"] == "image.select"
+                    && n["mediaType"] == "image"
             })
         }) {
             return Err(AppError::bad_request("请选择本轮的选图步骤").into());
@@ -624,7 +679,8 @@ async fn select_workflow_image(
         let done = crate::workflow_executor::project_outputs(&definition, &mut run);
         let status = if done { "succeeded" } else { "running" };
         let next = serde_json::to_string(&run).map_err(AppError::internal)?;
-        if repo::workflow_runs::select(state.db.pool(), &mut row, resource_id, status, next).await? {
+        if repo::workflow_runs::select(state.db.pool(), &mut row, resource_id, status, next).await?
+        {
             if !done {
                 crate::workflow_executor::spawn_workflow_run(state, row.clone());
             }
@@ -661,7 +717,10 @@ pub(crate) fn routes() -> crate::ApiRoutes {
         )
         .route("/canvas-workflow-runs/{id}", get(get_workflow_run))
         .route("/canvas-workflow-runs/{id}/retry", post(retry_workflow_run))
-        .route("/canvas-workflow-runs/{id}/cancel", post(cancel_workflow_run))
+        .route(
+            "/canvas-workflow-runs/{id}/cancel",
+            post(cancel_workflow_run),
+        )
         .route(
             "/canvas-workflow-runs/{id}/select-image",
             post(select_workflow_image),

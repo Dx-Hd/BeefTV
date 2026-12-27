@@ -1,4 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as workflowState from "@/services/team-canvas-workflow-state";
+import { endTeamCanvasSession, startTeamCanvasSession } from "@/services/team-canvas-session";
+import type { TeamSession } from "@/services/api/team-member";
+import type { TeamWorkflowRun } from "@/services/api/team-canvas-workflow-runs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { CanvasFrameNode } from "@/components/canvas/canvas-frame-node";
 import { ReusableWorkflowNode } from "@/components/canvas/nodes/reusable-workflow-node";
@@ -11,6 +15,27 @@ const template: CanvasWorkflow = { id: "test", name: "人物替换", description
     { id: "out", role: "generation", title: "生成结果", mediaType: "video", sourceTaskId: "source" },
 ], edges: [{ fromNodeId: "in", toNodeId: "depth" }, { fromNodeId: "depth", toNodeId: "out" }], outputNodeIds: ["out"] } };
 const noop = () => {};
+
+test("archived team confirmations show read-only progress without billing or stop buttons", () => {
+    const graph = createWorkflowInstance(template, { x: 0, y: 0 });
+    const auth = { session: "test-session", member: { teamId: "team", id: "owner", role: "owner", active: true } } as TeamSession;
+    const session = startTeamCanvasSession(auth, "canvas");
+    const run = { memberId: "owner", status: "waiting_confirmation", steps: [{ nodeId: "depth", status: "succeeded" }], legacyReadOnly: true } as TeamWorkflowRun;
+    const state = spyOn(workflowState, "useTeamWorkflowState").mockReturnValue({ phase: "ready", run });
+    try {
+        const render = () => renderToStaticMarkup(<ReusableWorkflowNode node={graph.control} nodes={graph.nodes} readOnly={false} onAction={async () => {}} onValue={async () => {}} onUploadBusy={noop} onError={noop} />);
+        const html = render();
+        expect(html).toContain("历史记录（只读）");
+        expect(html).toContain('aria-valuenow="1"');
+        expect(html).not.toContain("确认积分");
+        expect(html).not.toContain("停止");
+        state.mockReturnValue({ phase: "ready", run: { ...run, legacyReadOnly: false } });
+        expect(render()).toContain("确认积分");
+    } finally {
+        state.mockRestore();
+        endTeamCanvasSession(session);
+    }
+});
 
 test("workflow header sits outside the frame and keeps its screen size", () => {
     const graph = createWorkflowInstance(template, { x: 0, y: 0 });

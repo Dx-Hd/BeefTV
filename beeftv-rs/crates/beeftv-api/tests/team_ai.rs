@@ -1,5 +1,9 @@
 #[allow(dead_code)]
 mod support;
+#[path = "team_ai/legacy.rs"]
+mod legacy;
+#[path = "team_ai/skill_context.rs"]
+mod skill_context;
 
 use axum::{
     Json, Router,
@@ -337,11 +341,11 @@ async fn grants_are_member_specific_versioned_and_checked_again_at_submission() 
     assert_eq!(got["skill"]["revision"], 1);
     deny(a, t, Method::POST, grants, mutation.clone()).await;
     assert_eq!(get(a, &editor, catalog).await["skills"][0]["active"], true);
-    let ids = vec![skill_id.clone()];
+    let mention = format!("@[skill:{skill_id}]");
     assert!(
-        repo_team_ai::resolve_skills(f.s.db.pool(), &team, &member, &ids)
+        repo_team_ai::resolve_skills(&f.s.db, &team, &member, &mention)
             .await
-            .unwrap()[0]
+            .unwrap().0
             .contains("在对白后停顿")
     );
     let mut doc = get(a, t, "/api/team/canvases/doc").await;
@@ -366,7 +370,7 @@ async fn grants_are_member_specific_versioned_and_checked_again_at_submission() 
     post_ok(a, t, &path, revoke.clone()).await;
     deny(a, t, Method::POST, &path, revoke).await;
     assert!(
-        repo_team_ai::resolve_skills(f.s.db.pool(), &team, &member, &ids)
+        repo_team_ai::resolve_skills(&f.s.db, &team, &member, &mention)
             .await
             .is_err()
     );
@@ -394,7 +398,7 @@ async fn grants_are_member_specific_versioned_and_checked_again_at_submission() 
     assert_eq!(updated["skill"]["skillId"], skill_id);
     assert_ne!(updated["skill"]["versionId"], item["versionId"]);
     assert!(
-        repo_team_ai::resolve_skills(f.s.db.pool(), &team, &member, &ids)
+        repo_team_ai::resolve_skills(&f.s.db, &team, &member, &mention)
             .await
             .is_err()
     );

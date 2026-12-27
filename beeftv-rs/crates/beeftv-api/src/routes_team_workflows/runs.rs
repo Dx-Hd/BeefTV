@@ -41,6 +41,11 @@ fn remove(value: &mut Value, keys: &[&str]) {
 
 impl Workflow {
     fn from_row(row: journal::Run) -> Result<Self, AppError> {
+        if row.version < 0 {
+            return Err(AppError::conflict(
+                "迁入的历史运行只可查询，未重新执行或扣费",
+            ));
+        }
         let data: StateData = serde_json::from_str(&row.state_json).map_err(AppError::internal)?;
         let view = &data.view;
         if view["teamId"] != row.team_id
@@ -59,14 +64,23 @@ impl Workflow {
         }
         Ok(Self { row, data })
     }
-    async fn load(s: &AppState, m: &TeamMemberRow, id: &str, owner: bool) -> Result<Self, ApiError> {
+    async fn load(
+        s: &AppState,
+        m: &TeamMemberRow,
+        id: &str,
+        owner: bool,
+    ) -> Result<Self, ApiError> {
         let row = journal::run(s.db.pool(), &m.team_id, id).await?;
         if owner && row.member_id != m.id {
             return Err(forbidden().into());
         }
         Ok(Self::from_row(row)?)
     }
-    async fn save(&mut self, s: &AppState, doc: Option<&CanvasProjectRow>) -> Result<bool, ApiError> {
+    async fn save(
+        &mut self,
+        s: &AppState,
+        doc: Option<&CanvasProjectRow>,
+    ) -> Result<bool, ApiError> {
         self.data.view["updatedAt"] = json!(Utc::now().to_rfc3339());
         self.row.status = string(&self.data.view["status"]).to_owned();
         self.row.state_json = serde_json::to_string(&self.data).map_err(AppError::internal)?;
@@ -76,7 +90,11 @@ impl Workflow {
         }
         Ok(false)
     }
-    async fn persist(&mut self, s: &AppState, doc: Option<&CanvasProjectRow>) -> Result<(), ApiError> {
+    async fn persist(
+        &mut self,
+        s: &AppState,
+        doc: Option<&CanvasProjectRow>,
+    ) -> Result<(), ApiError> {
         if !self.save(s, doc).await? {
             return Err(changed().into());
         }
@@ -89,8 +107,13 @@ impl Workflow {
                 .ok_or_else(changed)?,
         )
     }
-    async fn validate_canvas(&self, s: &AppState, canvas: &CanvasProjectRow) -> Result<Value, ApiError> {
-        let mut doc: Value = serde_json::from_str(&canvas.payload_json).map_err(AppError::internal)?;
+    async fn validate_canvas(
+        &self,
+        s: &AppState,
+        canvas: &CanvasProjectRow,
+    ) -> Result<Value, ApiError> {
+        let mut doc: Value =
+            serde_json::from_str(&canvas.payload_json).map_err(AppError::internal)?;
         let frozen = graph::compile(
             &mut doc,
             &self.data.definition,
@@ -190,7 +213,12 @@ impl Workflow {
             return Err(changed().into());
         }
         let q = team_generation::quote_media(s, h, self.body()).await?;
-        let refs = |value: &Value| value["referenceNodeIds"].as_array().cloned().unwrap_or_default();
+        let refs = |value: &Value| {
+            value["referenceNodeIds"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        };
         if q["canvasRevision"] != canvas.revision
             || q["canvasId"] != self.row.canvas_id
             || q["nodeId"] != step.slot
@@ -263,7 +291,10 @@ impl Workflow {
             ("cancelled", "refunded" | "settled") if phase != "retrievable" => status = "cancelled",
             ("failed", "refunded" | "settled") if phase == "failed" => {
                 status = "failed";
-                retry = matches!(string(&receipt["outcome"]["regenerate"]), "allowed" | "confirm");
+                retry = matches!(
+                    string(&receipt["outcome"]["regenerate"]),
+                    "allowed" | "confirm"
+                );
                 error = string(&receipt["error"]);
                 if error.is_empty() {
                     error = "原任务失败，请核对扣费回执";
@@ -281,7 +312,11 @@ impl Workflow {
         let step = &mut view["steps"][idx];
         remove(step, &["error"]);
         step["taskId"] = charge["taskId"].clone();
-        step["status"] = json!(if resource.is_some() { "succeeded" } else { status });
+        step["status"] = json!(if resource.is_some() {
+            "succeeded"
+        } else {
+            status
+        });
         if let Some(id) = resource {
             step["resourceId"] = json!(id)
         }
@@ -302,21 +337,28 @@ impl Workflow {
                     .iter()
                     .find(|item| item["nodeId"] == *id && item["status"] == "succeeded")
             }) {
-                outputs.push(json!({"nodeId":id,"mediaType":"image","resourceId":step["resourceId"]}));
+                outputs
+                    .push(json!({"nodeId":id,"mediaType":"image","resourceId":step["resourceId"]}));
             }
         }
         view["outputs"] = Value::Array(outputs);
         if view != self.data.view {
             self.data.view = view;
             if !self.save(s, None).await? {
-                *self =
-                    Self::from_row(journal::run(s.db.pool(), &self.row.team_id, &self.row.id).await?)?;
+                *self = Self::from_row(
+                    journal::run(s.db.pool(), &self.row.team_id, &self.row.id).await?,
+                )?;
             }
         }
         Ok(())
     }
 
-    async fn refresh(&mut self, s: &AppState, h: &HeaderMap, m: &TeamMemberRow) -> Result<(), ApiError> {
+    async fn refresh(
+        &mut self,
+        s: &AppState,
+        h: &HeaderMap,
+        m: &TeamMemberRow,
+    ) -> Result<(), ApiError> {
         if !matches!(self.row.status.as_str(), "checking" | "running")
             || (m.id != self.row.member_id && !admin(m))
         {
@@ -358,11 +400,42 @@ async fn check_resource(
     Ok(())
 }
 
+fn view(row: journal::Run) -> Result<Value, AppError> {
+    if row.version >= 0 {
+        return Ok(Workflow::from_row(row)?.data.view);
+    }
+    let v: Value = serde_json::from_str(&row.state_json).map_err(|_| changed())?;
+    if v["legacyReadOnly"] != true
+        || v["teamId"] != row.team_id
+        || v["memberId"] != row.member_id
+        || v["templateId"] != row.template_id
+        || v["canvasId"] != row.canvas_id
+        || v["instanceId"] != row.instance_id
+        || v["id"] != row.id
+        || v["status"] != row.status
+    {
+        return Err(changed());
+    }
+    Ok(v)
+}
+async fn current(
+    s: &AppState,
+    h: &HeaderMap,
+    m: &TeamMemberRow,
+    row: journal::Run,
+) -> Result<Value, ApiError> {
+    if row.version < 0 {
+        return Ok(view(row)?);
+    }
+    let mut wf = Workflow::from_row(row)?;
+    wf.refresh(s, h, m).await?;
+    Ok(wf.data.view)
+}
 fn replay(row: journal::Run, hash: &str) -> ApiResult<Value> {
     if row.request_hash != hash {
         return Err(AppError::conflict("相同工作流操作号已有不同输入").into());
     }
-    Ok(ok(Workflow::from_row(row)?.data.view))
+    Ok(ok(view(row)?))
 }
 
 pub(super) async fn start(
@@ -377,7 +450,7 @@ pub(super) async fn start(
     let op = identifier(&req["clientOperationId"], 128)?;
     let source = revision(&req["canvasRevision"])?;
     let version = revision(&req["templateRevision"])?;
-    let hash = sha256_hex(&json!([template, canvas_id, instance, source, version]).to_string());
+    let hash = journal::intent(&template, canvas_id, instance, source, version);
     let pool = s.db.pool();
     if let Some(row) = journal::by_operation(pool, &m.team_id, &m.id, op).await? {
         return replay(row, &hash);
@@ -455,7 +528,7 @@ pub(super) async fn history(
     let m = member(&s, &h, false).await?;
     let mut runs = vec![];
     for row in journal::history(s.db.pool(), &m.team_id, &id).await? {
-        runs.push(Workflow::from_row(row)?.data.view);
+        runs.push(view(row)?);
     }
     Ok(ok(json!({"runs":runs})))
 }
@@ -476,9 +549,7 @@ pub(super) async fn find(
     let Some(row) = row else {
         return Ok(ok(json!({"run":null})));
     };
-    let mut wf = Workflow::from_row(row)?;
-    wf.refresh(&s, &h, &m).await?;
-    Ok(ok(json!({"run":wf.data.view})))
+    Ok(ok(json!({"run":current(&s,&h,&m,row).await?})))
 }
 
 pub(super) async fn read(
@@ -487,9 +558,8 @@ pub(super) async fn read(
     Path(id): Path<String>,
 ) -> ApiResult<Value> {
     let m = member(&s, &h, false).await?;
-    let mut wf = Workflow::load(&s, &m, &id, false).await?;
-    wf.refresh(&s, &h, &m).await?;
-    Ok(ok(wf.data.view))
+    let row = journal::run(s.db.pool(), &m.team_id, &id).await?;
+    Ok(ok(current(&s, &h, &m, row).await?))
 }
 
 pub(super) async fn quote(
@@ -550,7 +620,11 @@ pub(super) async fn confirm(
         let operation = wf.data.operation;
         wf = Workflow::load(&s, &m, &id, true).await?;
         if wf.data.operation != operation
-            || !wf.data.confirmation.as_ref().is_some_and(confirmation_matches)
+            || !wf
+                .data
+                .confirmation
+                .as_ref()
+                .is_some_and(confirmation_matches)
         {
             submit?;
             return Err(changed().into());
@@ -560,7 +634,13 @@ pub(super) async fn confirm(
     Ok(ok(wf.data.view))
 }
 
-async fn advance(s: &AppState, h: &HeaderMap, id: &str, prior: &str, retry: bool) -> ApiResult<Value> {
+async fn advance(
+    s: &AppState,
+    h: &HeaderMap,
+    id: &str,
+    prior: &str,
+    retry: bool,
+) -> ApiResult<Value> {
     let m = member(s, h, true).await?;
     let mut wf = Workflow::load(s, &m, id, true).await?;
     if retry && wf.data.retry.as_deref() == Some(prior)
@@ -580,7 +660,10 @@ async fn advance(s: &AppState, h: &HeaderMap, id: &str, prior: &str, retry: bool
             || status["taskStatus"] != "failed"
             || !matches!(string(&status["charge"]["status"]), "refunded" | "settled")
             || status["outcome"]["phase"] != "failed"
-            || !matches!(string(&status["outcome"]["regenerate"]), "allowed" | "confirm")
+            || !matches!(
+                string(&status["outcome"]["regenerate"]),
+                "allowed" | "confirm"
+            )
         {
             return Err(changed().into());
         }
@@ -609,7 +692,14 @@ pub(super) async fn next(
     Path(id): Path<String>,
     Json(req): Json<Value>,
 ) -> ApiResult<Value> {
-    advance(&s, &h, &id, identifier(&req["afterStepOperationId"], 128)?, false).await
+    advance(
+        &s,
+        &h,
+        &id,
+        identifier(&req["afterStepOperationId"], 128)?,
+        false,
+    )
+    .await
 }
 pub(super) async fn retry(
     State(s): State<AppState>,

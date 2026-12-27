@@ -19,7 +19,7 @@ pub(super) struct Plan {
     pub rows: String,
     pub count: i64,
     pub duration: i64,
-    pub skills: Vec<String>,
+    pub skills: Vec<beeftv_db::repo_team_ai::SkillProof>,
 }
 
 pub(super) fn first<'a>(v: &'a Value, fields: &[&str]) -> &'a str {
@@ -396,6 +396,9 @@ pub(super) async fn prepare(
             plan.prompt
         );
         plan.context = digest(&json!([row.id, target, model, plan.prompt, refs]));
+        if !plan.skills.is_empty() {
+            plan.context = digest(&json!([plan.context,plan.skills]));
+        }
         plan.rows = digest(&meta["storyboard"]["rows"]);
     } else if !refs.is_empty() {
         plan.context = digest(&json!([

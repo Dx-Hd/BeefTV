@@ -129,6 +129,9 @@ pub(super) async fn scope(
 ) -> Result<(TeamMemberRow, Turn)> {
     let m = member(s, h, write, false).await?;
     let t = db::turn(s.db.pool(), &m, turn).await?;
+    if open && t.read_only {
+        return Err(db::legacy::read_only().into());
+    }
     if open && t.state != "open" {
         return Err(denied().into());
     }
@@ -141,7 +144,7 @@ async fn info(
     Path(turn): Path<String>,
 ) -> ApiResult<Value> {
     let (m, t) = scope(&s, &h, &turn, false, false).await?;
-    let ops = if t.state == "open" {
+    let ops = if !t.read_only && t.state == "open" {
         descriptors(t.permission == "edit" && m.role != "viewer")
     } else {
         vec![]
@@ -167,7 +170,10 @@ async fn end(
     Json(body): Json<Value>,
 ) -> ApiResult<Value> {
     strict(&body, &[])?;
-    let (m, _) = scope(&s, &h, &turn, false, false).await?;
+    let (m, t) = scope(&s, &h, &turn, false, false).await?;
+    if t.read_only {
+        return Err(db::legacy::read_only().into());
+    }
     db::end(s.db.pool(), &m, &turn).await?;
     Ok(ok(json!({"closed":true})))
 }
@@ -179,7 +185,13 @@ async fn receipt(
     Json(body): Json<Value>,
 ) -> ApiResult<Value> {
     strict(&body, &["operationId"])?;
-    let (m, _) = scope(&s, &h, &turn, false, false).await?;
+    let (m, t) = scope(&s, &h, &turn, false, false).await?;
+    if t.read_only {
+        let mut r =
+            db::legacy::receipt(s.db.pool(), &m, &turn, id(&body["operationId"], 128)?).await?;
+        sanitize(&mut r["result"]);
+        return Ok(ok(r));
+    }
     let r = ai::receipt(
         s.db.pool(),
         &m.team_id,

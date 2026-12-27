@@ -26,6 +26,8 @@ mod assistant_ui;
 mod effects;
 #[path = "operations_api/media.rs"]
 mod media;
+#[path = "operations_api/assistant_outputs.rs"]
+mod assistant_outputs;
 
 struct Workspace {
     db: Database,

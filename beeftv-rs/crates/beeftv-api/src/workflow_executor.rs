@@ -147,6 +147,7 @@ async fn is_current(state: &AppState, row: &CanvasWorkflowRunRow) -> Result<bool
 }
 
 struct StepInputs {
+    values: HashMap<String, Value>,
     prompt: String,
     ref_images: Vec<Value>,
     ref_videos: Vec<Value>,
@@ -161,6 +162,7 @@ fn collect_step_inputs(
     let node_id = node.get("id").and_then(Value::as_str).unwrap_or("");
     let cfg = node.get("config").or_else(|| node.get("params"));
     let mut prompt_parts: Vec<String> = Vec::new();
+    let mut values = HashMap::new();
     let mut ref_images = Vec::new();
     let mut ref_videos = Vec::new();
     let mut ref_audios = Vec::new();
@@ -173,6 +175,7 @@ fn collect_step_inputs(
         let Some(upstream) = outputs.get(from_id) else {
             continue;
         };
+        values.insert(from_id.to_owned(), upstream.clone());
         if let Some(text) = upstream
             .get("text")
             .and_then(Value::as_str)
@@ -202,6 +205,7 @@ fn collect_step_inputs(
     }
 
     StepInputs {
+        values,
         prompt: prompt_parts.join("\n\n"),
         ref_images,
         ref_videos,
@@ -322,15 +326,24 @@ async fn resolve_media_channel(
 
 async fn request(
     state: &AppState,
+    run: &str,
     node: &Value,
     kind: &str,
     inputs: StepInputs,
 ) -> Result<CreateTaskInput, String> {
+    let frozen = crate::routes_canvas_workflows::definition::recipes::materialize(
+        state,
+        run,
+        node,
+        &inputs.values,
+    )
+    .await?;
     let StepInputs {
         prompt,
         ref_images,
         ref_videos,
         ref_audios,
+        ..
     } = inputs;
     for (media, refs) in [
         ("image", &ref_images),
@@ -371,6 +384,20 @@ async fn request(
     }
     let mut body = json!({"prompt":prompt,"mode":kind,"config":config,
         "referenceImages":ref_images,"referenceVideos":ref_videos,"referenceAudios":ref_audios});
+    let mut operation = format!("generate.{kind}");
+    if let Some((input, original)) = frozen {
+        body = input;
+        if !original.is_empty() {
+            operation = original;
+        }
+    }
+    let prompt = body["prompt"].as_str().unwrap_or_default().to_string();
+    body["metadata"]["source"] = json!("canvas-workflow");
+    body["metadata"]["clientOperationId"] = json!(workflow_runs::step_operation(
+        run,
+        node["id"].as_str().unwrap_or_default()
+    ));
+    body["metadata"]["nodeId"] = node["id"].clone();
     let task_type = format!("canvas_{kind}");
     beeftv_tasks::worker::bind_managed_task(state.db.data_dir(), &task_type, &model, &mut body)
         .map_err(|e| e.public_message().to_string())?;
@@ -379,7 +406,7 @@ async fn request(
         client_operation_id: None,
         task_type,
         prompt,
-        operation: format!("generate.{kind}"),
+        operation,
         provider,
         model,
         input_json: body.to_string(),
@@ -426,7 +453,44 @@ async fn generate(
     inputs: StepInputs,
 ) -> Result<Value, String> {
     let id = node["id"].as_str().unwrap_or_default();
-    let input = request(state, node, kind, inputs).await;
+    let operation = workflow_runs::step_operation(&row.id, id);
+    let resuming = run["steps"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|s| s["nodeId"] == id && (s["status"] == "running" || s["taskId"].is_string()))
+    });
+    let input = if resuming {
+        Err("原任务回执不可用，未重复生成".into())
+    } else if node["operationId"]
+        .as_str()
+        .is_some_and(|op| op.ends_with(".ai-upscale"))
+    {
+        let refs = if kind == "image" {
+            &inputs.ref_images
+        } else {
+            &inputs.ref_videos
+        };
+        let [resource] = refs.as_slice() else {
+            return Err("超分步骤需要一个原素材".into());
+        };
+        crate::routes_media_upscale::workflow_task(
+            state,
+            node,
+            resource["resourceId"].as_str().ok_or("素材未保存")?,
+            operation,
+        )
+        .await
+    } else {
+        let mut inputs = inputs;
+        if node["operationId"] == "image.describe" {
+            if inputs.ref_images.len() != 1 {
+                return Err("反推提示词需要一张图片".into());
+            }
+            if inputs.prompt.trim().is_empty() {
+                inputs.prompt="请根据参考图片反推一段适合用于 AI 生图的提示词。只输出提示词正文，不要解释。覆盖主体、构图、风格、光线、色彩、材质、镜头和氛围。".into();
+            }
+        }
+        request(state, &row.id, node, kind, inputs).await
+    };
     let task = workflow_runs::admit(state.db.pool(), row, id, kind, input)
         .await
         .map_err(|err| match err {
@@ -490,11 +554,13 @@ async fn execute_workflow_run(
         let inputs = collect_step_inputs(node, &edges, &values);
         let result = match operation {
             "image.select" => outputs::choices(&state, id, &edges, &values).await,
-            "generate.image" | "generate.video" | "generate.audio" | "generate.text" => {
-                let kind = operation.strip_prefix("generate.").unwrap();
+            "generate.image" | "generate.video" | "generate.audio" | "generate.text"
+            | "image.describe" | "image.ai-upscale" | "video.ai-upscale" => {
+                let kind = node["mediaType"].as_str().ok_or("缺少操作输出类型")?;
                 generate(&state, &mut row, &mut run, node, kind, inputs).await
             }
-            "video.trim" | "video.merge" => {
+            "video.trim" | "video.merge" | "image.crop" | "image.resize" | "video.crop"
+            | "video.frame" | "video.audio" => {
                 update_step_field(
                     &mut run,
                     id,
@@ -503,7 +569,12 @@ async fn execute_workflow_run(
                 if !save_state(&state, &mut row, "running", &run).await? {
                     return Ok(());
                 }
-                workflow_video::execute(&state, &row, node, &inputs.ref_videos).await
+                let sources = if operation.starts_with("image.") {
+                    &inputs.ref_images
+                } else {
+                    &inputs.ref_videos
+                };
+                workflow_video::execute(&state, &row, node, sources).await
             }
             _ => Err(format!("不支持的工作流操作: {operation}")),
         };

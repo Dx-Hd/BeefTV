@@ -30,6 +30,8 @@ pub async fn ensure_upload_schema(pool: &SqlitePool) -> Result<(), DbError> {
     ] {
         sqlx::query(sql).execute(&mut *tx).await?;
     }
+    super::quota::ensure(&mut tx).await?;
+    super::cleanup::ensure(&mut tx).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -112,9 +114,26 @@ pub async fn resource_upload_key(
 }
 
 pub async fn expire_uploads(pool: &SqlitePool, user: &str) -> Result<Vec<String>, DbError> {
-    Ok(sqlx::query_scalar(
-        "DELETE FROM rs_upload_sessions WHERE user_id=? AND resource_id IS NULL AND last_seen<? RETURNING id"
-    ).bind(user).bind(Utc::now().timestamp()-SESSION_TTL).fetch_all(pool).await?)
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let expired:Vec<(String,String)>=sqlx::query_as(
+        "DELETE FROM rs_upload_sessions WHERE user_id=? AND resource_id IS NULL AND last_seen<? RETURNING id,upload_key"
+    ).bind(user).bind(Utc::now().timestamp()-SESSION_TTL).fetch_all(&mut *tx).await?;
+    for (id, key) in &expired {
+        super::quota::release(&mut tx, user, id, key).await?;
+    }
+    tx.commit().await?;
+    Ok(expired.into_iter().map(|(id, _)| id).collect())
+}
+
+pub async fn cancel_upload_session(pool: &SqlitePool, user: &str, id: &str) -> Result<(), DbError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let key:Option<String>=sqlx::query_scalar(
+        "DELETE FROM rs_upload_sessions WHERE user_id=? AND id=? AND resource_id IS NULL RETURNING upload_key"
+    ).bind(user).bind(id).fetch_optional(&mut *tx).await?;
+    let key = key.ok_or_else(|| DbError::Conflict("上传已完成或会话不存在".into()))?;
+    super::quota::release(&mut tx, user, id, &key).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn upload_session(
@@ -155,40 +174,51 @@ pub async fn begin_upload_session(
     pool: &SqlitePool,
     user: &str,
     input: &UploadSession,
+    hosted: bool,
 ) -> Result<Option<UploadSession>, DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let now = Utc::now().timestamp();
     let existing:Option<UploadSession>=sqlx::query_as(
         "SELECT id,upload_key,request_json,parts_json,resource_id FROM rs_upload_sessions WHERE user_id=? AND upload_key=?"
     ).bind(user).bind(&input.upload_key).fetch_optional(&mut *tx).await?;
-    if let Some(row) = existing {
-        if row.request_json != input.request_json {
-            return Err(DbError::Conflict("上传编号已绑定其他文件或参数".into()));
-        }
-        sqlx::query("UPDATE rs_upload_sessions SET last_seen=? WHERE user_id=? AND id=?")
-            .bind(now)
-            .bind(user)
-            .bind(&row.id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        return Ok(Some(row));
+    let is_active = existing.as_ref().is_some_and(|v| v.resource_id.is_none());
+    let mut row = existing.unwrap_or_else(|| input.clone());
+    if row.request_json != input.request_json {
+        return Err(DbError::Conflict("上传编号已绑定其他文件或参数".into()));
     }
-    let active: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM rs_upload_sessions WHERE user_id=? AND resource_id IS NULL",
-    )
-    .bind(user)
-    .fetch_one(&mut *tx)
-    .await?;
-    if input.resource_id.is_none() && active >= MAX_OPEN {
-        return Ok(None);
+    if row.resource_id != input.resource_id {
+        if input.resource_id.is_some() {
+            return Err(DbError::Conflict("上传记录已变化，请重试".into()));
+        }
+        row.parts_json = "{}".into();
+        row.resource_id = None;
+    }
+    if row.resource_id.is_none() {
+        if !is_active {
+            let active: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM rs_upload_sessions WHERE user_id=? AND resource_id IS NULL",
+            )
+            .bind(user)
+            .fetch_one(&mut *tx)
+            .await?;
+            if active >= MAX_OPEN {
+                return Ok(None);
+            }
+        }
+        let size = serde_json::from_str::<serde_json::Value>(&row.request_json)
+            .ok()
+            .and_then(|v| v["size"].as_i64())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| DbError::Invalid("上传会话大小无效".into()))?;
+        super::quota::reserve(&mut tx, user, &row.id, &row.upload_key, size, hosted).await?;
     }
     sqlx::query("INSERT INTO rs_upload_sessions(id,user_id,upload_key,request_json,parts_json,resource_id,last_seen)
-        VALUES(?,?,?,?,?,?,?)")
-        .bind(&input.id).bind(user).bind(&input.upload_key).bind(&input.request_json).bind(&input.parts_json)
-        .bind(&input.resource_id).bind(now).execute(&mut *tx).await?;
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,upload_key) DO UPDATE SET
+        last_seen=excluded.last_seen,resource_id=excluded.resource_id,parts_json=excluded.parts_json")
+        .bind(&row.id).bind(user).bind(&row.upload_key).bind(&row.request_json).bind(&row.parts_json)
+        .bind(&row.resource_id).bind(now).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok(Some(input.clone()))
+    Ok(Some(row))
 }
 
 pub async fn save_upload_parts(
@@ -209,28 +239,6 @@ pub async fn save_upload_parts(
     .await?;
     if result.rows_affected() != 1 {
         return Err(DbError::Conflict("上传会话状态已变化".into()));
-    }
-    Ok(())
-}
-
-pub async fn reopen_upload_session(
-    pool: &SqlitePool,
-    user: &str,
-    id: &str,
-    resource: &str,
-) -> Result<(), DbError> {
-    let changed = sqlx::query(
-        "UPDATE rs_upload_sessions SET resource_id=NULL,parts_json='{}',last_seen=?
-        WHERE id=? AND user_id=? AND resource_id=?",
-    )
-    .bind(Utc::now().timestamp())
-    .bind(id)
-    .bind(user)
-    .bind(resource)
-    .execute(pool)
-    .await?;
-    if changed.rows_affected() != 1 {
-        return Err(DbError::Conflict("上传会话已改变".into()));
     }
     Ok(())
 }
@@ -304,11 +312,11 @@ mod tests {
         let session = UploadSession {
             id: "restarted".into(),
             upload_key: KEY.into(),
-            request_json: "{}".into(),
+            request_json: r#"{"size":10}"#.into(),
             parts_json: "{}".into(),
             resource_id: None,
         };
-        begin_upload_session(pool, "a", &session)
+        begin_upload_session(pool, "a", &session, true)
             .await
             .unwrap()
             .unwrap();

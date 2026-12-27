@@ -137,6 +137,64 @@ async fn prepare(
 
 type Body = Result<Json<Request>, JsonRejection>;
 
+fn workflow_request(node: &Value, resource: &str) -> Result<(Request, Options), AppError> {
+    let cfg = &node["config"];
+    let (mode, model) = cfg["preset"]
+        .as_str()
+        .and_then(|v| v.split_once('|'))
+        .ok_or_else(invalid)?;
+    let request: Request = serde_json::from_value(
+        json!({"resourceId":resource,"channelId":cfg["channelId"],"mode":mode,"model":model,
+        "scale":cfg["scale"],"outputFormat":cfg["outputFormat"].as_str().unwrap_or_default()}),
+    )
+    .map_err(|_| invalid())?;
+    let spec = request.options()?;
+    if spec.kind != node["mediaType"] {
+        return Err(invalid());
+    }
+    Ok((request, spec))
+}
+
+pub(crate) fn validate_workflow(node: &Value) -> Result<(), AppError> {
+    workflow_request(node, "workflow-input").map(|_| ())
+}
+
+fn task_input(
+    req: Request,
+    spec: Options,
+    op: String,
+    mut input: Value,
+    source: &str,
+) -> CreateTaskInput {
+    input["metadata"] =
+        json!({"source":source,"operation":UPSCALE,"nodeId":req.node_id,"clientOperationId":op});
+    CreateTaskInput {
+        project_id: req.project_id,
+        client_operation_id: Some(op),
+        task_type: format!("canvas_{}", spec.kind),
+        prompt: "AI 超分".to_owned(),
+        operation: UPSCALE.to_owned(),
+        provider: "beeftv".to_owned(),
+        model: spec.model.to_owned(),
+        input_json: input.to_string(),
+    }
+}
+
+pub(crate) async fn workflow_task(
+    s: &AppState,
+    node: &Value,
+    resource: &str,
+    op: String,
+) -> Result<CreateTaskInput, String> {
+    let (mut req, spec) =
+        workflow_request(node, resource).map_err(|e| e.public_message().to_string())?;
+    req.node_id = node["id"].as_str().unwrap_or_default().to_owned();
+    let (_, _, input) = prepare(s, &req, &spec, true)
+        .await
+        .map_err(|_| "工作流超分素材或官方算力不可用")?;
+    Ok(task_input(req, spec, op, input, "canvas-workflow"))
+}
+
 async fn estimate(State(s): State<AppState>, body: Body) -> ApiResult<Value> {
     let Json(req) = body.map_err(|_| invalid())?;
     let spec = req.options()?;
@@ -214,22 +272,11 @@ async fn create(State(s): State<AppState>, body: Body) -> ApiResult<TaskView> {
         return Ok(ok(view(row)));
     }
     let binding = target(&s, &req, spec.kind, &op).await?;
-    let (_, _, mut input) = prepare(&s, &req, &spec, true).await?;
-    input["metadata"] =
-        json!({"source":"canvas","operation":UPSCALE,"nodeId":req.node_id,"clientOperationId":op});
+    let (_, _, input) = prepare(&s, &req, &spec, true).await?;
     let task = repo::admit_task(
         s.db.pool(),
         &s.workspace_id,
-        CreateTaskInput {
-            project_id: req.project_id,
-            client_operation_id: Some(op),
-            task_type: format!("canvas_{}", spec.kind),
-            prompt: "AI 超分".to_owned(),
-            operation: UPSCALE.to_owned(),
-            provider: "beeftv".to_owned(),
-            model: spec.model.to_owned(),
-            input_json: input.to_string(),
-        },
+        task_input(req, spec, op, input, "canvas"),
         &fingerprint,
         vec![binding],
         None,

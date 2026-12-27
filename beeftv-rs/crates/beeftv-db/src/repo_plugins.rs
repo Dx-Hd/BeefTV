@@ -35,6 +35,22 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), DbError> {
     Ok(())
 }
 
+/// 同步图片可能没有轮询号。取回时仅读取原绑定，不能借此覆盖目标或允许重新生成。
+pub async fn matches_binding(
+    pool: &SqlitePool,
+    user: &str,
+    task: &str,
+    fingerprint: &str,
+) -> Result<bool, DbError> {
+    if user.trim().is_empty() || task.trim().is_empty() || fingerprint.len() != 64 {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_plugin_bindings b JOIN tasks t ON t.id=b.task_id AND t.user_id=b.user_id
+         WHERE t.id=? AND t.user_id=? AND b.fingerprint=? AND t.status='running')",
+    ).bind(task).bind(user).bind(fingerprint).fetch_one(pool).await?)
+}
+
 /// 只保存协议与目标的内容摘要。已受理的原单必须同时匹配任务归属与上游回执。
 pub async fn check_binding(
     pool: &SqlitePool,

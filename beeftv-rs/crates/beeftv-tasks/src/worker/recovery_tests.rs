@@ -155,6 +155,7 @@ impl Upstream {
                 let request = String::from_utf8_lossy(&raw);
                 let mut content_type = "application/json";
                 let mut status = "200 OK";
+                let mut fixture_color = None;
                 let body = if request.starts_with("POST /v1/videos/generations ") {
                     counter.submissions.fetch_add(1, Ordering::SeqCst);
                     json!({"id":"receipt-9","status":"pending"}).to_string()
@@ -183,24 +184,33 @@ impl Upstream {
                 } else if request.starts_with("GET /first ") {
                     counter.first.fetch_add(1, Ordering::SeqCst);
                     content_type = "image/png";
-                    "first-output".into()
+                    fixture_color = Some(32);
+                    String::new()
                 } else if request.starts_with("GET /second?marker=fixture-only ") {
                     if counter.missing.fetch_add(1, Ordering::SeqCst) == 0 {
                         status = "503 Service Unavailable";
                         "missing".into()
                     } else {
                         content_type = "image/png";
-                        "second-output".into()
+                        fixture_color = Some(160);
+                        String::new()
                     }
                 } else {
                     status = "404 Not Found";
                     "not found".into()
                 };
+                let mut body = body.into_bytes();
+                if let Some(color) = fixture_color {
+                    image::GrayImage::from_pixel(2, 2, image::Luma([color]))
+                        .write_to(&mut std::io::Cursor::new(&mut body), image::ImageFormat::Png)
+                        .unwrap();
+                }
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
             }
         });
         Self {

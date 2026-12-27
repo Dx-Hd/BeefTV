@@ -66,7 +66,9 @@ function PersonalAssistantSidebar(props: Props) {
 }
 
 function CanvasAssistantSidebarContent(props: Props & { sidePanelEntries: ReadonlyArray<SlotContributionEntry<"canvas.sidePanel">> }) {
-    const { assistant, dockable, readOnly, selectedNodeIds, references, onLocateNodes, onRunProposal, onOpenModelSettings, sidePanelEntries } = props;
+    const { assistant, dockable, readOnly: canvasReadOnly, selectedNodeIds, references, onLocateNodes, onRunProposal, onOpenModelSettings, sidePanelEntries } = props;
+    const archivedSession = assistant.sessions.some(item => item.sessionId === assistant.sessionId && item.readOnly);
+    const readOnly = canvasReadOnly || archivedSession;
     const team = getTeamCanvasSession();
     const [draft, setDraft] = useState("");
     const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
@@ -180,7 +182,7 @@ function CanvasAssistantSidebarContent(props: Props & { sidePanelEntries: Readon
     const notice = assistant.status && !assistant.status.available && assistant.status.reason !== "host_starting" ? assistantStatusNotice(assistant.status.reason) : null;
     const inputReady = draftLoaded && loadedDraftIdentity === draftIdentity;
     const composerDisabled = readOnly || !inputReady;
-    const composerReason = readOnly ? "这个画布是只读的，不能让助手改动。" : !draftLoaded ? "正在读取未发送内容…" : loadedDraftIdentity !== draftIdentity ? "未能读取草稿，请重新读取后继续。" : undefined;
+    const composerReason = archivedSession ? "历史对话仅供查阅，请新建对话后继续。" : readOnly ? "这个画布是只读的，不能让助手改动。" : !draftLoaded ? "正在读取未发送内容…" : loadedDraftIdentity !== draftIdentity ? "未能读取草稿，请重新读取后继续。" : undefined;
     const attachedIds = [...new Set([...(selectionAttached ? selectedNodeIds : []), ...resultNodeIds])];
     const prepareResultCheck = useCallback((nodeIds: string[]) => {
         if (!inputReady || readOnly || assistant.streaming || assistant.sessionBusy || !assistant.sessionId) return;
@@ -218,13 +220,13 @@ function CanvasAssistantSidebarContent(props: Props & { sidePanelEntries: Readon
 
     const sessionItems = assistant.sessions.length
         ? assistant.sessions.map((item) => {
-              const displayTitle = item.title || "还没有内容的对话";
+              const displayTitle = item.readOnly ? `${item.title}（只读）` : item.title || "还没有内容的对话";
               const deleteTitle = item.title || "新对话";
               return {
                   key: item.sessionId,
                   label: (
                       <div className="flex items-center justify-between gap-2">
-                          <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
+                          <span className="min-w-0 flex-1 truncate" title={displayTitle}>{displayTitle}</span>
                           {!team ? <button
                               type="button"
                               className="inline-flex size-6 shrink-0 items-center justify-center rounded text-[var(--muted-foreground)] transition hover:bg-[var(--muted)] hover:text-[var(--foreground)]"

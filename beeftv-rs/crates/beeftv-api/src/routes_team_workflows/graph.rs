@@ -99,7 +99,10 @@ pub(super) fn compile(
             .is_none_or(|v| v["type"] != "reusable-workflow")
         || saved["templateId"] != template
         || saved["templateRevision"] != revision
-        || saved["definition"] != *definition
+        || !crate::routes_canvas_workflows::definition::same_team_graph(
+            &saved["definition"],
+            definition,
+        )
         || definition["version"] != 1
         || slots.len() != array(definition, "nodes")?.len()
     {

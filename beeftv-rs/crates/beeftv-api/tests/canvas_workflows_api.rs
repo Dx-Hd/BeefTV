@@ -1,3 +1,7 @@
+#[path = "canvas_workflows_api/recipes.rs"]
+mod recipes;
+#[path = "canvas_workflows_api/upscale.rs"]
+mod upscale;
 #[path = "canvas_workflows_api/selection.rs"]
 mod selection;
 mod support;

@@ -1,13 +1,13 @@
 //! 分片写入临时文件后原子发布，校验通过的分片和最终资源回执跨进程重启保留。
 use crate::{
     ApiError, ApiResult, AppState, ok,
-    routes_resources::{MAX_UPLOAD_BYTES, Upload, upload},
+    routes_resources::{Upload, upload},
 };
 use axum::{
     body::to_bytes,
     extract::{Path, Request, State},
     http::HeaderMap,
-    routing::{post, put},
+    routing::{delete, post, put},
 };
 use beeftv_core::{AppError, password::sha256_hex};
 use beeftv_db::repo::{self, UploadSession};
@@ -44,7 +44,7 @@ struct Start {
 }
 impl Start {
     fn count(&self) -> i64 {
-        (self.size + CHUNK - 1) / CHUNK
+        (self.size - 1) / CHUNK + 1
     }
     fn length(&self, i: i64) -> Result<usize> {
         if !(0..self.count()).contains(&i) {
@@ -58,9 +58,6 @@ impl Start {
             || self.file_name.chars().any(char::is_control)
         {
             return Err(AppError::bad_request("文件名不能为空且不能超过 255 字节").into());
-        }
-        if self.size > MAX_UPLOAD_BYTES as i64 {
-            return Err(AppError::new(413, "上传文件超过 512MB 上限").into());
         }
         if self.size < 1 || self.width < 0 || self.height < 0 || self.duration_ms < 0 {
             return Err(AppError::bad_request("上传文件大小、尺寸或时长无效").into());
@@ -174,6 +171,15 @@ async fn refresh(
     Ok((guard, row))
 }
 
+pub(crate) async fn expire(s: &AppState) -> Result<()> {
+    for expired in repo::expire_uploads(s.db.pool(), &s.workspace_id).await? {
+        if cleanup(s, &expired).await.is_err() {
+            tracing::warn!("有过期分片文件未能清理");
+        }
+    }
+    Ok(())
+}
+
 async fn start(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -192,11 +198,7 @@ async fn start(
     let _guard = upload::lock(&s, &key).await;
     let pool = s.db.pool();
     let user = &s.workspace_id;
-    for expired in repo::expire_uploads(pool, user).await? {
-        if cleanup(&s, &expired).await.is_err() {
-            tracing::warn!("有过期分片文件未能清理");
-        }
-    }
+    expire(&s).await?;
     let mut completed = None;
     if let Some(r) = repo::resource_by_upload_key(pool, user, &key).await? {
         if r.size != req.size || r.kind != req.kind {
@@ -219,16 +221,9 @@ async fn start(
         parts_json: "{}".into(),
         resource_id: completed,
     };
-    let mut row = repo::begin_upload_session(pool, user, &meta)
+    let row = repo::begin_upload_session(pool, user, &meta, s.security.require_auth)
         .await?
         .ok_or_else(|| AppError::new(429, "同时进行的上传过多，请稍后重试"))?;
-    if let Some(rid) = &row.resource_id
-        && meta.resource_id.as_ref() != Some(rid)
-    {
-        repo::reopen_upload_session(pool, user, &row.id, rid).await?;
-        row.resource_id = None;
-        row.parts_json = "{}".into();
-    }
     let count = req.count();
     let mut received = Vec::new();
     if row.resource_id.is_some() {
@@ -238,8 +233,16 @@ async fn start(
         }
     } else {
         let (_, parts) = unpack(&row)?;
-        let dir = directory(&s, &row.id, true).await?;
-        for i in 0..count {
+        let dir = match directory(&s, &row.id, true).await {
+            Ok(dir) => dir,
+            Err(err) => {
+                if row.id == meta.id {
+                    repo::cancel_upload_session(pool, user, &row.id).await?;
+                }
+                return Err(err);
+            }
+        };
+        for &i in parts.keys() {
             if verified(&dir, i, req.length(i)?, &parts).await?.is_some() {
                 received.push(i);
             }
@@ -363,9 +366,20 @@ async fn complete(State(s): State<AppState>, Path(id): Path<String>) -> ApiResul
         .await
         .map_err(AppError::internal)?
 }
+async fn cancel(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let (_guard, row) = refresh(&s, &id).await?;
+    if row.resource_id.is_some() {
+        return Err(AppError::conflict("上传已完成，不能取消").into());
+    }
+    cleanup(&s, &id).await?;
+    repo::cancel_upload_session(s.db.pool(), &s.workspace_id, &id).await?;
+    Ok(ok(json!({"cancelled":true})))
+}
+
 pub(crate) fn routes() -> crate::ApiRoutes {
     crate::ApiRoutes::new()
         .route("/resources/uploads", post(start))
+        .route("/resources/uploads/{id}", delete(cancel))
         .route("/resources/uploads/{id}/chunks/{index}", put(put_chunk))
         .route("/resources/uploads/{id}/complete", post(complete))
 }

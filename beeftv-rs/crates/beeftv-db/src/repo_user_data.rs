@@ -62,44 +62,63 @@ pub(crate) async fn check_size(db: &mut SqliteConnection, bytes: usize) -> Resul
     Ok(())
 }
 
-pub async fn usage(pool: &SqlitePool, user: &str, hosted: bool) -> Result<(i64, i64, i64)> {
-    let mut tx = pool.begin().await?;
+pub(crate) struct FilePolicy {
+    pub stored: i64,
+    pub daily: i64,
+}
+
+pub(crate) async fn file_policy(db: &mut SqliteConnection, hosted: bool) -> Result<FilePolicy> {
+    if !hosted {
+        return Ok(FilePolicy {
+            stored: 999 << 30,
+            daily: 999_999 << 20,
+        });
+    }
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT value_json FROM system_settings WHERE key='runtime_policy'")
+            .fetch_optional(db)
+            .await?;
+    let invalid = || DbError::Conflict("工作区文件容量配置无效".into());
+    let data: Value =
+        serde_json::from_str(raw.as_deref().unwrap_or("{}")).map_err(|_| invalid())?;
+    if !data.is_object() || data.get("resource").is_some_and(|v| !v.is_object()) {
+        return Err(invalid());
+    }
+    let amount = |key: &str, default: i64, max: i64| match data["resource"].get(key) {
+        Some(n) => n
+            .as_i64()
+            .filter(|v| (1..=max).contains(v))
+            .ok_or_else(invalid),
+        None => Ok(default),
+    };
+    Ok(FilePolicy {
+        stored: amount("storedFileGB", 20, 999)? << 30,
+        daily: amount("dailyUploadMB", 2048, 999_999)? << 20,
+    })
+}
+
+pub(crate) async fn stored_bytes(db: &mut SqliteConnection, user: &str) -> Result<i64> {
     let bytes: i64 = sqlx::query_scalar(
         "SELECT coalesce(sum(n),0) FROM
         (SELECT max(size) n FROM resources WHERE user_id=? AND status='ready'
         GROUP BY coalesce(nullif(provider,''),'local'),endpoint,bucket,object_key)",
     )
     .bind(user)
-    .fetch_one(&mut *tx)
+    .fetch_one(db)
     .await?;
-    let limit = limit_in(&mut tx).await?;
-    let policy: Option<String> =
-        sqlx::query_scalar("SELECT value_json FROM system_settings WHERE key='runtime_policy'")
-            .fetch_optional(&mut *tx)
-            .await?;
-    tx.commit().await?;
-    let invalid = || DbError::Conflict("工作区文件容量配置无效".into());
-    let gb = if !hosted {
-        999
-    } else if let Some(raw) = policy {
-        let data: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
-        if !data.is_object() || data.get("resource").is_some_and(|v| !v.is_object()) {
-            return Err(invalid());
-        }
-        match data["resource"].get("storedFileGB") {
-            Some(n) => n
-                .as_i64()
-                .filter(|v| (1..=999).contains(v))
-                .ok_or_else(invalid)?,
-            None => 20,
-        }
-    } else {
-        20
-    };
     if bytes < 0 {
-        return Err(invalid());
+        return Err(DbError::Conflict("工作区文件用量无效".into()));
     }
-    Ok((bytes, gb << 30, limit))
+    Ok(bytes)
+}
+
+pub async fn usage(pool: &SqlitePool, user: &str, hosted: bool) -> Result<(i64, i64, i64)> {
+    let mut tx = pool.begin().await?;
+    let bytes = stored_bytes(&mut tx, user).await?;
+    let limit = limit_in(&mut tx).await?;
+    let policy = file_policy(&mut tx, hosted).await?;
+    tx.commit().await?;
+    Ok((bytes, policy.stored, limit))
 }
 
 // 读事务见到同一版本，不能复用仅取列表首页的分页查询。

@@ -5,6 +5,18 @@ use beeftv_media::ffmpeg::{resolve_ffmpeg, resolve_ffprobe};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
+#[path = "workflow_definition/catalog.rs"]
+mod catalog;
+#[path = "workflow_definition/recipes.rs"]
+pub(crate) mod recipes;
+#[path = "workflow_definition/validation.rs"]
+mod validation;
+pub(crate) use validation::crop;
+
+pub(super) async fn operations(state: &AppState, team: bool) -> Result<Vec<Value>, AppError> {
+    Ok(catalog::Choices::load(state, team).await?.operations())
+}
+
 pub(crate) const MAX_DURATION_MS: i64 = 12 * 60 * 60 * 1000;
 
 pub(crate) fn trim_range(config: &Value) -> Result<(i64, i64), AppError> {
@@ -30,7 +42,9 @@ pub(crate) fn trim_range(config: &Value) -> Result<(i64, i64), AppError> {
 fn unavailable_reason(operation: &str) -> Option<&'static str> {
     match operation {
         "video.depth" => Some("云端未安装深度动作捕捉运行时和模型，请在支持该功能的桌面端执行"),
-        "video.trim" | "video.merge" if resolve_ffmpeg().is_err() || resolve_ffprobe().is_err() => {
+        "video.trim" | "video.merge" | "video.frame" | "video.audio" | "video.crop"
+            if resolve_ffmpeg().is_err() || resolve_ffprobe().is_err() =>
+        {
             Some("云端未安装 FFmpeg 或 FFprobe，暂时无法剪辑和合并视频")
         }
         _ => None,
@@ -59,6 +73,9 @@ pub(super) fn core_operations(team: bool) -> Vec<Value> {
         ("audio", "生成音频"),
         ("text", "生成文本"),
     ] {
+        if team && kind == "text" {
+            continue;
+        }
         let mut fields = vec![
             json!({ "key": "modelOption", "label": "模型", "type": "select" }),
             json!({ "key": "prompt", "label": "提示词", "type": "textarea" }),
@@ -117,6 +134,7 @@ pub(super) fn core_operations(team: bool) -> Vec<Value> {
         "fields": [],
     }));
 
+    ops.extend(catalog::media(team));
     for op in &mut ops {
         if let Some(reason) = unavailable_reason(op["id"].as_str().unwrap_or_default()) {
             op["unavailableReason"] = json!(reason);
@@ -144,7 +162,20 @@ pub(super) fn validate_metadata(name: &str, description: &str) -> Result<String,
     Ok(trimmed.to_string())
 }
 
-pub(super) fn normalize_definition(raw: Value) -> Result<Value, AppError> {
+// The UI can place an instance before the saved definition comes back with
+// default edge order and port values. Compare the two validated graphs.
+pub(crate) fn same_team_graph(saved: &Value, definition: &Value) -> bool {
+    if !saved.is_object() || !definition.is_object() {
+        return false;
+    }
+    if saved == definition {
+        return true;
+    }
+    matches!((normalize_definition(saved.clone(), true), normalize_definition(definition.clone(), true)),
+        (Ok(a), Ok(b)) if a==b)
+}
+
+pub(super) fn normalize_definition(raw: Value, team: bool) -> Result<Value, AppError> {
     let mut obj = match raw {
         Value::Null => return Ok(default_definition()),
         Value::Object(map) => map,
@@ -191,12 +222,20 @@ pub(super) fn normalize_definition(raw: Value) -> Result<Value, AppError> {
         if !node_ids.insert(id.to_string()) {
             return Err(AppError::bad_request(format!("节点 ID 重复：{id}")));
         }
-        let media_type = node_obj.get("mediaType").and_then(Value::as_str).unwrap_or("");
-        if !matches!(media_type, "image" | "video" | "audio" | "text") {
+        let media_type = node_obj
+            .get("mediaType")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !matches!(media_type.as_str(), "image" | "video" | "audio" | "text") {
             return Err(AppError::bad_request(format!("节点 {id} 的素材类型不支持")));
         }
-        let role = node_obj.get("role").and_then(Value::as_str).unwrap_or("");
-        match role {
+        let role = node_obj
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        match role.as_str() {
             "generation" => {
                 let op_id = format!("generate.{media_type}");
                 node_obj.insert("role".to_string(), json!("operation"));
@@ -222,15 +261,18 @@ pub(super) fn normalize_definition(raw: Value) -> Result<Value, AppError> {
             }
         }
         if node_obj["role"] == "operation" {
-            let operation = node_obj
-                .get("operationId")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if let Some(reason) = unavailable_reason(operation) {
-                return Err(AppError::bad_request(reason));
+            if role == "generation" && node_obj["operationId"] != format!("generate.{media_type}")
+                || role == "depth" && node_obj["operationId"] != "video.depth"
+            {
+                return Err(AppError::bad_request("工作流角色与操作不匹配"));
             }
-            if operation == "video.trim" {
-                trim_range(node_obj.get("config").unwrap_or(&Value::Null))?;
+            node_obj
+                .entry("operationVersion".to_string())
+                .or_insert(json!(1));
+            if let Some(params) = node_obj.remove("params")
+                && node_obj.insert("config".into(), params).is_some()
+            {
+                return Err(AppError::bad_request("操作参数重复"));
             }
         }
         normalized_nodes.push(Value::Object(node_obj));
@@ -251,8 +293,14 @@ pub(super) fn normalize_definition(raw: Value) -> Result<Value, AppError> {
             Value::Object(map) => map,
             _ => return Err(AppError::bad_request("工作流连线必须是对象")),
         };
-        let from_id = edge_obj.get("fromNodeId").and_then(Value::as_str).unwrap_or("");
-        let to_id = edge_obj.get("toNodeId").and_then(Value::as_str).unwrap_or("");
+        let from_id = edge_obj
+            .get("fromNodeId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let to_id = edge_obj
+            .get("toNodeId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if !node_ids.contains(from_id) || !node_ids.contains(to_id) || from_id == to_id {
             return Err(AppError::bad_request("工作流连线无效或引用了缺失节点"));
         }
@@ -266,48 +314,7 @@ pub(super) fn normalize_definition(raw: Value) -> Result<Value, AppError> {
         normalized_edges.push(Value::Object(edge_obj));
     }
 
-    for node in &normalized_nodes {
-        if node["role"] != "operation" {
-            continue;
-        }
-        let port = match node["operationId"].as_str() {
-            Some("image.select") => "images",
-            Some("video.merge") => "videos",
-            Some("video.trim") => "video",
-            _ => continue,
-        };
-        let input_type = if port == "images" { "image" } else { "video" };
-        if node["mediaType"] != input_type || node.get("operationVersion").is_some_and(|v| v != 1) {
-            return Err(AppError::bad_request("操作版本或输出类型不匹配"));
-        }
-        let mut count = 0;
-        for edge in normalized_edges
-            .iter_mut()
-            .filter(|e| e["toNodeId"] == node["id"])
-        {
-            if !normalized_nodes
-                .iter()
-                .any(|source| source["id"] == edge["fromNodeId"] && source["mediaType"] == input_type)
-                || edge.get("toPort").is_some_and(|value| value != port)
-                || edge["fromPort"] != "output"
-                || edge.get("order").is_some_and(|value| !value.is_u64())
-            {
-                return Err(AppError::bad_request("操作步骤的输入、端口或顺序无效"));
-            }
-            edge["toPort"] = json!(port);
-            count += 1;
-        }
-        if port == "images" && count == 0 {
-            return Err(AppError::bad_request("选图步骤至少需要一个图片输入"));
-        }
-        if port == "video" && count != 1 {
-            return Err(AppError::bad_request("视频裁剪需要一个视频输入"));
-        }
-        if port == "videos" && count < 2 {
-            return Err(AppError::bad_request("视频合并需要至少两个视频输入"));
-        }
-    }
-
+    validation::graph(&normalized_nodes, &mut normalized_edges, team)?;
     let output_node_ids = match obj.remove("outputNodeIds") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => arr,
@@ -329,19 +336,22 @@ pub(super) fn normalize_definition(raw: Value) -> Result<Value, AppError> {
 
     obj.insert("nodes".to_string(), Value::Array(normalized_nodes));
     obj.insert("edges".to_string(), Value::Array(normalized_edges));
-    obj.insert("outputNodeIds".to_string(), Value::Array(normalized_outputs));
+    obj.insert(
+        "outputNodeIds".to_string(),
+        Value::Array(normalized_outputs),
+    );
     let definition = Value::Object(obj);
     crate::workflow_executor::topo_order(&definition).map_err(AppError::bad_request)?;
     Ok(definition)
 }
 
 fn image_count(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| v.as_str()?.parse().ok()).filter(|n| *n > 0)
+    v.as_u64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .filter(|n| *n > 0)
 }
 
-/// A saved canvas node can point to the task that produced it. Only freeze public
-/// generation parameters; credentials, old bindings and task output URLs stay private.
-pub(super) async fn prepare_images(state: &AppState, definition: &mut Value) -> Result<(), ApiError> {
+async fn prepare_images(state: &AppState, definition: &mut Value) -> Result<(), ApiError> {
     let mut multiple = HashSet::new();
     let mut selectors = HashSet::new();
     let stored = beeftv_core::model_config::load(state.db.data_dir()).ok();
@@ -367,72 +377,10 @@ pub(super) async fn prepare_images(state: &AppState, definition: &mut Value) -> 
             .cloned()
             .unwrap_or_default();
         let mut count = 0;
-        if let Some(task_id) = node["sourceTaskId"].as_str().filter(|s| !s.trim().is_empty()) {
-            let task = repo::get_task(state.db.pool(), &state.workspace_id, task_id)
-                .await?
-                .ok_or_else(|| AppError::not_found("原图片任务不存在或无权访问"))?;
-            if task.status != "succeeded" || !matches!(task.task_type.as_str(), "canvas_image" | "image")
-            {
-                return Err(AppError::bad_request("只能使用已成功的图片生成任务").into());
-            }
-            let input: Value = serde_json::from_str(&task.input_json)
-                .map_err(|_| AppError::bad_request("原图片任务参数损坏"))?;
-            let result: Value = serde_json::from_str(&task.result_json)
-                .map_err(|_| AppError::bad_request("原图片任务结果损坏"))?;
-            let cfg = &input["config"];
-            let model = cfg["model"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&task.model);
-            let channel = if cfg["credentialRef"] == "beeftv" {
-                "beeftv"
-            } else {
-                cfg["channelId"].as_str().unwrap_or_default().trim()
-            };
-            let original = if !channel.is_empty() && !model.contains("::") && !model.is_empty() {
-                format!("{channel}::{model}")
-            } else {
-                model.to_owned()
-            };
-            if !original.is_empty() {
-                config.entry("modelOption").or_insert(json!(original));
-            }
-            let edited = config
-                .get("modelOption")
-                .and_then(Value::as_str)
-                .is_some_and(|v| v != original && v != model);
-            config.entry("prompt").or_insert_with(|| {
-                json!(
-                    input["prompt"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&task.prompt)
-                )
-            });
-            if !edited {
-                for key in ["size", "quality", "seed"] {
-                    if cfg[key].is_string() || cfg[key].is_number() {
-                        config.entry(key).or_insert_with(|| cfg[key].clone());
-                    }
-                }
-                count = ["images", "outputs"]
-                    .iter()
-                    .filter_map(|k| result[*k].as_array().map(Vec::len))
-                    .max()
-                    .unwrap_or(0) as u64;
-                for v in [
-                    &cfg["count"],
-                    &input["imageCount"],
-                    &input["n"],
-                    &cfg["capabilityConfig"]["image"]["fixedOutputs"],
-                ] {
-                    count = count.max(image_count(v).unwrap_or(0));
-                }
-            }
-        }
         if let Some(n) = config.get("count") {
-            count = count
-                .max(image_count(n).ok_or_else(|| AppError::bad_request("图片生成数量必须是正整数"))?);
+            count = count.max(
+                image_count(n).ok_or_else(|| AppError::bad_request("图片生成数量必须是正整数"))?,
+            );
         }
         if let Some(stored) = &stored {
             let target = config
@@ -450,8 +398,8 @@ pub(super) async fn prepare_images(state: &AppState, definition: &mut Value) -> 
                 .flat_map(|c| c["modelProfiles"].as_array().into_iter().flatten())
                 .find(|p| p["model"] == model);
             if let Some(p) = profile {
-                count =
-                    count.max(image_count(&p["capabilityConfig"]["image"]["fixedOutputs"]).unwrap_or(0));
+                count = count
+                    .max(image_count(&p["capabilityConfig"]["image"]["fixedOutputs"]).unwrap_or(0));
             }
         }
         if count > 1 {
@@ -466,9 +414,10 @@ pub(super) async fn prepare_images(state: &AppState, definition: &mut Value) -> 
         if multiple.contains(edge["fromNodeId"].as_str().unwrap_or_default())
             && !selectors.contains(edge["toNodeId"].as_str().unwrap_or_default())
         {
-            return Err(
-                AppError::bad_request("多张生成图片请先连接「选择图片结果」，再连接处理步骤").into(),
-            );
+            return Err(AppError::bad_request(
+                "多张生成图片请先连接「选择图片结果」，再连接处理步骤",
+            )
+            .into());
         }
     }
     Ok(())
@@ -520,7 +469,8 @@ pub(super) async fn input_values(
 }
 
 pub(super) fn parse_stored_definition(definition_json: &str) -> Value {
-    let parsed: Value = serde_json::from_str(definition_json).unwrap_or_else(|_| default_definition());
+    let parsed: Value =
+        serde_json::from_str(definition_json).unwrap_or_else(|_| default_definition());
     let mut obj = match parsed {
         Value::Object(map) => map,
         _ => Map::new(),

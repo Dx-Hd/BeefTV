@@ -309,6 +309,7 @@ export type AssistantTurnOutput = { taskId: string; kind: "video"; sourceRevisio
 
 export type AssistantSessionSummary = {
     sessionId: string;
+    readOnly?: boolean;
     title: string;
     updatedAt: string;
     turnCount: number;

@@ -240,18 +240,19 @@ pub(crate) async fn execute_assistant(
     op_id: &str,
     params: Value,
 ) -> Result<Value> {
-    let key = if catalog::descriptor(op).is_some_and(|d| d["readOnly"] == true) {
-        String::new()
-    } else if op == "canvas.task.bind" {
-        format!(
-            "attach-node:{}:{}:{}",
-            required(&params, "taskId")?,
-            required(&params, "nodeId")?,
-            params["outputIndex"].as_u64().unwrap_or(0)
-        )
-    } else {
-        op_id.to_owned()
-    };
+    let key =
+        if op != "media.review" && catalog::descriptor(op).is_some_and(|d| d["readOnly"] == true) {
+            String::new()
+        } else if op == "canvas.task.bind" {
+            format!(
+                "attach-node:{}:{}:{}",
+                required(&params, "taskId")?,
+                required(&params, "nodeId")?,
+                params["outputIndex"].as_u64().unwrap_or(0)
+            )
+        } else {
+            op_id.to_owned()
+        };
     execute(
         s,
         &Actor::assistant(s, turn, canvas).await?,
@@ -313,7 +314,7 @@ async fn execute(s: &AppState, a: &Actor, op: &str, top_id: &str, mut p: Value) 
         ));
     }
     let mut id = if top_id.is_empty() { param_id } else { top_id }.to_owned();
-    if readonly && !id.is_empty() {
+    if readonly && op != "media.review" && !id.is_empty() {
         return Err(issue(400, "unexpected_op_id", "只读操作不支持 opId"));
     }
     if !readonly && id.is_empty() {
@@ -425,6 +426,7 @@ async fn execute(s: &AppState, a: &Actor, op: &str, top_id: &str, mut p: Value) 
         "canvas.generation.propose" => generation::propose(s, a, &key, &p).await,
         "generation.estimate" | "model.catalog" => generation::inspect(s, op, &p).await,
         "canvas.timeline.render" | "canvas.project.export" => media::create(s, &key, &p).await,
+        "media.review" => return media::review::execute(s, &key, &p).await,
         _ if op.starts_with("media.") => media::read(s, op, &p).await,
         _ if op.starts_with("skill.") => {
             crate::routes_assistant_skills::operation(s, op, &p, a.kind, &a.turn)

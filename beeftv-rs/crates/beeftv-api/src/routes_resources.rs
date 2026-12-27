@@ -1,5 +1,6 @@
 //! 本地媒体资源（`/api/resources`）512MB 流式上传、Range 206 下载、引用保护删除路由。
 
+pub(crate) mod cleanup;
 mod import;
 mod playback;
 pub(crate) mod upload;
@@ -24,7 +25,6 @@ use beeftv_media::{
 use beeftv_providers::client::SafeHttpClient;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::io::SeekFrom;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -294,7 +294,7 @@ async fn persist(
         duration_ms,
     } = upload;
     // 参考素材存储只为需要链接的生成协议创建副本，不能替代工作区原件。
-    let result = repo::create_resource_with_receipt(
+    let result = repo::publish_upload(
         state.db.pool(),
         &state.workspace_id,
         CreateResourceInput {
@@ -310,9 +310,8 @@ async fn persist(
             duration_ms,
             etag: stored.etag,
         },
-        "",
-        "",
         receipt,
+        state.security.require_auth,
     )
     .await;
     if result.is_err() {
@@ -619,58 +618,9 @@ async fn delete_resource(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<DeletedPayload> {
-    let key = repo::resource_upload_key(state.db.pool(), &state.workspace_id, &id).await?;
-    let _upload = upload::lock(&state, key.as_deref().unwrap_or(&id)).await;
-    let existing = repo::get_resource(state.db.pool(), &state.workspace_id, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("资源不存在"))?;
-
-    let refs = repo::find_resource_references(state.db.pool(), &state.workspace_id, &id).await?;
-    if !refs.is_empty() {
-        let mut details = BTreeMap::new();
-        details.insert(
-            "references".to_string(),
-            serde_json::to_value(&refs).unwrap_or_default(),
-        );
-        return Err(AppError::conflict("资源仍被引用，无法删除")
-            .with_details(details)
-            .into());
-    }
-
-    let _playback = if existing.provider == "local" && existing.kind == "video" {
-        let guard = playback::CACHE.lock().await;
-        if let Some(current) = repo::get_resource(state.db.pool(), &state.workspace_id, &id).await?
-        {
-            playback::discard(&state, &current).await?;
-        }
-        Some(guard)
-    } else {
-        None
-    };
-    if existing.provider == "s3" {
-        let cfg = legacy_storage(&state, &existing)?;
-        r2::validate_binding(
-            &cfg,
-            &existing.endpoint,
-            &existing.bucket,
-            &existing.object_key,
-        )
-        .map_err(storage_mismatch)?;
-        let client = SafeHttpClient::from_env().map_err(AppError::internal)?;
-        r2::delete_object(&client, &cfg, &existing.object_key)
-            .await
-            .map_err(|e| AppError::new(502, e.to_string()))?;
-    } else if existing.provider == "local" && !existing.object_key.is_empty() {
-        state
-            .storage
-            .delete_object(&existing.object_key)
-            .await
-            .map_err(AppError::internal)?;
-    } else {
-        return Err(AppError::conflict("资源存储信息不足，已保留资源记录").into());
-    }
-
-    let _ = repo::delete_resource(state.db.pool(), &state.workspace_id, &id).await?;
+    tokio::spawn(async move { cleanup::resource(&state, &id).await })
+        .await
+        .map_err(AppError::internal)??;
     Ok(ok(DeletedPayload { deleted: true }))
 }
 

@@ -20,6 +20,7 @@ use beeftv_providers::plugin_runtime::MediaOutput;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+mod picture;
 
 pub(crate) const MAX_REMOTE_MEDIA_BYTES: usize = 256 * 1024 * 1024;
 
@@ -42,9 +43,12 @@ pub(crate) async fn materialize_output(
     http_client: &SafeHttpClient,
     task: &TaskRow,
     out: &MediaOutput,
+    fetched_image: Option<(Vec<u8>, Option<String>)>,
 ) -> Option<DeliveredItem> {
     let user_id = &task.user_id;
-    let (raw_bytes, mime_hint) = if !out.b64_json.trim().is_empty() {
+    let (raw_bytes, mime_hint) = if let Some(image) = fetched_image {
+        image
+    } else if !out.b64_json.trim().is_empty() {
         let Ok(bytes) = decode_base64_payload(&out.b64_json) else {
             tracing::warn!("failed to decode b64_json media output");
             return None;
@@ -93,7 +97,22 @@ pub(crate) async fn materialize_output(
         let (bytes, mime, info) =
             crate::worker::team_media::finish_upscale(db, storage, task, &out.kind, raw_bytes)
                 .await?;
-        (bytes, Some(mime), Some(info))
+        (
+            bytes,
+            Some(mime),
+            Some((
+                i64::from(info.width),
+                i64::from(info.height),
+                info.duration_ms,
+            )),
+        )
+    } else if out.kind == "image" {
+        let (bytes, mime, width, height) = picture::decode(raw_bytes).await?;
+        (
+            bytes,
+            Some(mime),
+            Some((i64::from(width), i64::from(height), 0)),
+        )
     } else {
         (raw_bytes, mime_hint, None)
     };
@@ -117,11 +136,7 @@ pub(crate) async fn materialize_output(
 
     drop(raw_bytes);
     let (width, height, duration_ms) = if let Some(info) = verified {
-        (
-            i64::from(info.width),
-            i64::from(info.height),
-            info.duration_ms,
-        )
+        info
     } else if out.width > 0 && out.height > 0 {
         (out.width, out.height, out.duration_ms)
     } else {

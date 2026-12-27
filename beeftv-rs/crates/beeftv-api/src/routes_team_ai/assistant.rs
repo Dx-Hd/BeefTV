@@ -132,6 +132,9 @@ async fn history(
 ) -> ApiResult<Value> {
     let m = target(&s, &h, &q).await?;
     let sid = session(&s, &m, &q.canvas_id, q.session_id.as_deref()).await?;
+    if db::legacy::is_legacy_session(&sid) {
+        return Ok(ok(db::legacy::history(&s.db, &m, &q.canvas_id, &sid).await?));
+    }
     let mut turns = vec![];
     let mut active = Value::Null;
     if !sid.is_empty() {
@@ -199,6 +202,9 @@ async fn chat(
         return Err(AppError::forbidden("当前画布或回合权限不匹配").into());
     }
     let sid = id(&body["sessionId"], 128)?.to_owned();
+    if db::legacy::is_legacy_session(&sid) {
+        return Err(db::legacy::read_only().into());
+    }
     let request = id(&body["requestId"], 128)?.to_owned();
     let key = id(&body["modelKey"], 320)?.to_owned();
     let msg = body["message"]
@@ -374,6 +380,9 @@ async fn cancel(
     let m = member(&s, &h, true, false).await?;
     let canvas_id = id(&body["canvasId"], 80)?;
     let sid = session(&s, &m, canvas_id, body["sessionId"].as_str()).await?;
+    if db::legacy::is_legacy_session(&sid) {
+        return Err(db::legacy::read_only().into());
+    }
     let calls = db::calls(s.db.pool(), &m, canvas_id, None, Some(&sid)).await?;
     let Some(mut c) = calls
         .into_iter()

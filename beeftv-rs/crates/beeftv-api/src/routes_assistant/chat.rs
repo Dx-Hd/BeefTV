@@ -252,7 +252,17 @@ pub(super) async fn start(
                 return;
             }
         }
-        end(&tx,json!({"turnId":turn.id,"sessionId":turn.session_id,"reply":data["reply"],"error":"保存轮次回执失败，请重新读取历史","errorReason":"turn_persistence_failed","cancelled":false})).await;
+        let outputs = repo_operations::turn_outputs(
+            state.db.pool(),
+            &turn.user_id,
+            &turn.session_id,
+            &turn.id,
+            false,
+        )
+        .await
+        .unwrap_or_default();
+        end(&tx,json!({"turnId":turn.id,"sessionId":turn.session_id,"reply":data["reply"],"outputs":outputs,
+            "error":"保存轮次回执失败，请重新读取历史","errorReason":"turn_persistence_failed","cancelled":false})).await;
     });
     Ok(Opened { turn: t, rx })
 }

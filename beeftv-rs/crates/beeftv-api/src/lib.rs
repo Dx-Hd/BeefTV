@@ -105,6 +105,9 @@ impl From<AppError> for ApiError {
 impl From<DbError> for ApiError {
     fn from(err: DbError) -> Self {
         match err {
+            DbError::UploadQuota(msg) => ApiError(AppError::forbidden(msg)
+                .with_code(40301)
+                .with_reason(beeftv_core::ErrorReason::Custom("quota_exceeded".into()))),
             DbError::CanvasTooLarge(_) => ApiError(AppError::new(413, err.to_string())
                 .with_reason(beeftv_core::ErrorReason::Custom("canvas_document_too_large".into()))),
             DbError::RevisionConflict { expected, actual } => ApiError(AppError::conflict(format!(

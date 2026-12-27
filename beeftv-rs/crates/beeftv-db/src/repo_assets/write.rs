@@ -255,13 +255,3 @@ pub async fn move_assets_folder(
     tx.commit().await?;
     Ok(ids)
 }
-
-pub async fn delete_if_unchanged(pool: &SqlitePool, asset: &AssetRow) -> Result<(), DbError> {
-    let changed=sqlx::query("DELETE FROM assets WHERE id=? AND user_id=? AND COALESCE(status,'draft')=? AND CAST(updated_at AS TEXT)=? AND COALESCE(payload_json,'{}')=?")
-        .bind(&asset.id).bind(&asset.user_id).bind(&asset.status).bind(&asset.updated_at).bind(&asset.payload_json)
-        .execute(pool).await?;
-    if changed.rows_affected() != 1 {
-        return Err(DbError::Conflict("素材已变化，请刷新后重新核对".into()));
-    }
-    Ok(())
-}

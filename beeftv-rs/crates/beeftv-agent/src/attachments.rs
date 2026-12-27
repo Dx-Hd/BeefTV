@@ -18,6 +18,7 @@ use std::{future::Future, sync::Arc};
 
 pub use checks::validate_message;
 pub use references::prepare;
+pub use tool::canonical_wav;
 
 const MAX_REQUEST: usize = 32 << 20;
 const MAX_TEXT: usize = 256 << 10;

@@ -7,6 +7,8 @@
 //! - SSE 流式解析缓冲原始字节直到 `b'\n'` 再做 UTF-8 解码，避免中文跨 TCP 分片产生 `U+FFFD` 乱码
 
 mod assistant_stream;
+mod partial;
+pub use partial::PartialDownload;
 mod unique;
 pub use assistant_stream::{
     AssistantInputError, check_assistant_inputs, stream_assistant, stream_assistant_protocol,
@@ -102,7 +104,7 @@ impl SafeHttpClient {
         Ok((host, validated))
     }
 
-    fn build_pinned_client(&self, host: &str, addrs: &[SocketAddr]) -> Result<Client, ProviderClientError> {
+    fn pinned_builder(&self, host: &str, addrs: &[SocketAddr]) -> reqwest::ClientBuilder {
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
@@ -110,7 +112,34 @@ impl SafeHttpClient {
         if host.parse::<std::net::IpAddr>().is_err() {
             builder = builder.resolve_to_addrs(host, addrs);
         }
-        Ok(builder.build()?)
+        builder
+    }
+
+    fn build_pinned_client(
+        &self,
+        host: &str,
+        addrs: &[SocketAddr],
+    ) -> Result<Client, ProviderClientError> {
+        Ok(self.pinned_builder(host, addrs).build()?)
+    }
+
+    /// 一次付费生成只允许一次网络提交。不跟随重定向，也不让 HTTP/2 传输自动重放。
+    pub(crate) async fn generation_request(
+        &self,
+        method: Method,
+        target: &str,
+        headers: HeaderMap,
+    ) -> Result<reqwest::RequestBuilder, ProviderClientError> {
+        let url = Url::parse(target).map_err(|_| ProviderClientError::InvalidRedirect)?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(ProviderClientError::InvalidRedirect);
+        }
+        let (host, addrs) = self.validate_and_resolve(&url).await?;
+        let client = self
+            .pinned_builder(&host, &addrs)
+            .retry(reqwest::retry::never())
+            .build()?;
+        Ok(client.request(method, url).headers(headers))
     }
 
     /// 已签名的对象上传不允许重定向，避免跨域转发凭据或重复消费流。

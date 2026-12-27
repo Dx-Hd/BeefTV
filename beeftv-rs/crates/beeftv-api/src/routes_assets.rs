@@ -299,29 +299,13 @@ async fn delete_asset(
         .get("expectedStatus")
         .map(|v| v.trim())
         .unwrap_or_default();
-    if !matches!(expected, "" | "archived") {
-        return Err(AppError::bad_request("删除条件无效").into());
-    }
-    let existing = repo::get_asset(state.db.pool(), &state.workspace_id, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("素材不存在"))?;
-    if !expected.is_empty() && existing.status != expected {
-        return Err(AppError::conflict("素材状态已变化，请刷新后重新核对").into());
-    }
-
-    let refs = repo::find_asset_references(state.db.pool(), &state.workspace_id, &id).await?;
-    if !refs.is_empty() {
-        let mut details = BTreeMap::new();
-        details.insert(
-            "references".to_string(),
-            serde_json::to_value(&refs).unwrap_or_default(),
-        );
-        return Err(AppError::conflict("素材仍被引用，无法删除")
-            .with_details(details)
-            .into());
-    }
-
-    repo_assets::delete_if_unchanged(state.db.pool(), &existing).await?;
+    let target = id.clone();
+    let expected = expected.to_owned();
+    tokio::spawn(async move {
+        crate::routes_resources::cleanup::asset(&state, &target, &expected).await
+    })
+    .await
+    .map_err(AppError::internal)??;
     Ok(ok(json!({"id":id,"deleted":true})))
 }
 

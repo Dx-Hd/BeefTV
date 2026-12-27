@@ -54,6 +54,37 @@ fn protocol_kind(protocol: &str) -> &'static str {
 
 impl Catalog {
     pub fn from_config(stored: &StoredModelConfig) -> Self {
+        Self::channels(stored, false)
+    }
+
+    // 个人本地渠道允许无鉴权的模型服务。团队目录仍按授权和费率筛选。
+    pub fn workflow_models(stored: &StoredModelConfig) -> Vec<Value> {
+        Self::channels(stored, true)
+            .models
+            .into_iter()
+            .filter_map(|(key, m)| {
+                let (channel, model) = key.split_once("::")?;
+                if m.protocol.trim().is_empty()
+                    || super::upscale_model_id(model).is_some()
+                    || super::upscale_modes()
+                        .iter()
+                        .filter_map(|r| r["models"].as_array()?.first()?.as_str())
+                        .any(|name| super::upscale_model_id(name) == Some(model))
+                {
+                    return None;
+                }
+                let mut row = json!({"modelKey":key,"capability":m.capability,"protocol":m.protocol,
+                "displayName":format!("{} · {}",m.display,channel)});
+                if let Some(c) = m.profile.get("capabilityConfig").filter(|c| c.is_object()) {
+                    row["capabilityConfig"] = c.clone();
+                }
+                model_config::hide(&mut row);
+                Some(row)
+            })
+            .collect()
+    }
+
+    fn channels(stored: &StoredModelConfig, personal: bool) -> Self {
         let mut models = BTreeMap::new();
         for ch in stored.config["channels"].as_array().into_iter().flatten() {
             let Some(id) = ch["id"]
@@ -76,15 +107,29 @@ impl Catalog {
                     .flatten()
                     .find(|p| p["model"] == model)
                     .unwrap_or(entry);
-                if !available(ch, profile) {
+                if personal {
+                    let base = ch["baseUrl"].as_str().unwrap_or("").trim();
+                    if ch["enabled"] == false
+                        || profile["available"] == false
+                        || profile["enabled"] == false
+                        || !(base.starts_with("https://") || base.starts_with("http://"))
+                    {
+                        continue;
+                    }
+                } else if !available(ch, profile) {
                     continue;
                 }
                 let protocol = profile["protocol"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .or_else(|| ch["interfaceType"].as_str())
+                    .or_else(|| personal.then(|| ch["apiFormat"].as_str()).flatten())
                     .unwrap_or("");
-                let guessed = protocol_kind(protocol);
+                let guessed = match (personal, protocol) {
+                    (true, "openai-images") => "image",
+                    (true, "openai-response" | "chat-completions") => "text",
+                    _ => protocol_kind(protocol),
+                };
                 let capability = profile["capability"].as_str().unwrap_or(guessed);
                 if !matches!(capability, "video" | "audio" | "image" | "text")
                     || (!guessed.is_empty() && guessed != capability)

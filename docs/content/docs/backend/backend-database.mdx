@@ -103,6 +103,9 @@ Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并
 - `team_skill_grants` 记录技能授权。`team_ai_sessions`、`team_ai_turns`、`team_ai_calls` 和 `team_ai_receipts` 按团队、成员及画布隔离会话、确认记录与操作回执。
 - `project_asset_folders`、`project_asset_links`、`asset_versions`、`asset_representations` 和 `character_voice_bindings` 保存项目素材关系、角色版本、造型与音色绑定。绘图使用 `canvas_drawings`。`team_canvas_copy_receipts` 与 `team_canvas_imports` 用于核对复制和导入结果。
 
+- 旧团队助手只读查询使用 `dxtv_team_assistant_turns`、`dxtv_team_assistant_operations`、`dxtv_team_assistant_receipts`、`dxtv_team_assistant_model_proposals` 和 `dxtv_team_assistant_model_calls`。按成员和画布核对会话绑定，模型记录同时核对原计费、提交及完整流回执。仅在用户主动选择旧会话时保存当前会话指针。历史正文按已绑定的 Durable 存档读取，旧任务不进入新执行队列。
+- `rs_imported_team_workflows` 登记已衔接的 Go 团队模板。旧运行保留原始标识与步骤，`team_workflow_journal` 中版本为 `-1` 的历史快照只供查看。
+
 ### Rust 托管版个人项目与分镜
 
 - `projects.revision` 在制作内容或归属变化时递增。批量导入和重排在单个事务内完成。`canvas_projects.project_id` 保存画布当前所属项目，`canvas_unit_links` 保存一个画布和多个章节的关联。恢复历史画布时沿用当前归属。
@@ -117,7 +120,12 @@ Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并
 - 个人画布更新时，符合条件的历史版本与正文同事务保存。自动快照忽略单纯视口和时间戳变化，五分钟内不重复采集。保留上限为 20 份和累计 128 MiB，至少保留最新一份。`canvas_snapshot_resources` 按快照记录资源引用，删除快照时同步清理。`canvas_drawings` 按账号、画布与绘图标识管理笔画和版本。
 - `resources.upload_key` 记录工作区内的上传操作标识，`rs_upload_sessions` 保存分片元数据、校验值和完成回执。分片大小 8 MiB，会话空闲 90 分钟后过期。远程导入通过 `rs_import_receipts` 保存请求摘要。播放副本与原片分别保存，`playback_status`、`playback_object_key` 和 `playback_error` 记录准备进度与结果。
 
+- `user_daily_upload_usages` 记录账号的 UTC 日累计上传字节，含尚未完成的预留。`user_upload_reservations` 记录操作标识、预留日期和大小。发布文件与消费预留在同一事务完成。取消或过期仅按本会话的凭据退回原日期，正常删除成品只释放存储空间。托管工作区按 `runtime_policy.resource.dailyUploadMB` 和 `storedFileGB` 控制，默认分别为 2048 MiB 和 20 GiB。
+- `rs_resource_cleanup` 保留明确的素材删除请求、对象标识或版本摘要、重试次数和复核时间。按素材正文、版本和展示文件核对资源，物理清理失败时回滚记录删除。新登记且未被引用的本地原件保留至少 24 小时。旧本地 `resource_deletion_jobs` 只有在原工作区、路径和引用核验通过后才继续处理。历史原件不会只因创建时间被加入清理队列。
+
 ### Rust 时间线任务和工作流回执
+
+`canvas_workflow_resources` 按工作区、模板或运行编号登记配方依赖，供资源删除保护使用。私有生成参数随模板修订和运行保存为密文，查询公开图定义不会返回密钥。
 
 `tasks` 记录 `timeline_render`、`timeline_transcription` 与个人超分的原操作号、输入摘要和产物。转写保存资源和服务连接指纹。成片在提交与执行时检查素材归属，文件完成后登记资源并更新任务结果。超分保留原上游任务标识，恢复时沿用该标识核对结果。
 

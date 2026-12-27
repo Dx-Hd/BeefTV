@@ -225,11 +225,11 @@ pub(crate) fn check_rate(state: &AppState, req: &Request, norm: &str) -> Result<
         if !state.rate_limiter.check(&bucket, state.security.relay_rpm) {
             return Err(AppError::new(429, "中转请求过于频繁，请稍后重试"));
         }
-    } else if (method == Method::POST
-        && (matches!(norm, "/resources" | "/resources/upload" | "/resources/import" | "/team/resources")
-            || (norm.starts_with("/resources/") && norm.ends_with("/playback"))))
-        || ((method == Method::POST || method == Method::PUT)
-            && norm.starts_with("/resources/uploads"))
+    // A chunk belongs to an authorized, size-reserved session. Counting each
+    // 8 MiB chunk as a new upload would interrupt one large file mid-transfer.
+    } else if method == Method::POST
+        && (matches!(norm, "/resources" | "/resources/upload" | "/resources/import" | "/team/resources" | "/resources/uploads")
+            || (norm.starts_with("/resources/") && norm.ends_with("/playback")))
     {
         let bucket = format!("upload:{client_ip}");
         if !state.rate_limiter.check(&bucket, state.security.upload_rpm) {

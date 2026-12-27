@@ -28,7 +28,7 @@ fn field(body: &Value, key: &str) -> Result<String> {
     Ok(v.to_owned())
 }
 
-fn keep(src: &Value, fields: &[&str]) -> Value {
+pub(crate) fn keep(src: &Value, fields: &[&str]) -> Value {
     let mut out = json!({});
     for key in fields {
         if let Some(v) = src.get(*key) {
@@ -37,7 +37,7 @@ fn keep(src: &Value, fields: &[&str]) -> Value {
     }
     out
 }
-fn output(v: &Value) -> Value {
+pub(crate) fn output(v: &Value) -> Value {
     keep(
         v,
         &["width", "height", "fps", "sampleRate", "burnSubtitles"],

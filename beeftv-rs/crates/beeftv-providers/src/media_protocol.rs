@@ -1,17 +1,14 @@
 //! 图片与视频异步任务执行协议（统一驱动 QuickJS 插件与纯 Rust `beeftv.plugin/v2` 声明式协议）。
 
-use crate::channelurl;
+mod transport;
+use transport::{send_plugin_request, Stage};
+pub use transport::artifact_headers;
 use crate::client::{ProviderClientError, SafeHttpClient};
 use crate::plugin_runtime::{
     MediaOutput, PluginHttpRequest, PluginRegistry, PluginRuntimeError, ProtocolPlugin,
 };
-use crate::plugin_v2::{apply_v2_auth, apply_v2_request_signing, V2AuthSpec};
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
-use reqwest::multipart::{Form, Part};
-use reqwest::Method;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -63,6 +60,10 @@ enum PluginHttpPayload {
 
 #[derive(Debug, Error)]
 pub enum MediaProtocolError {
+    #[error("生成请求未发出")]
+    NotSubmitted,
+    #[error("上游拒绝生成请求（HTTP {status}）")]
+    Rejected { status: u16, input_rejected: bool },
     #[error("协议插件错误: {0}")]
     Plugin(#[from] PluginRuntimeError),
     #[error("上游请求失败: {0}")]
@@ -163,16 +164,7 @@ pub async fn reconcile_cancellation(
         return Ok(Unsupported);
     };
     if request_cancel {
-        let response = send_plugin_request(
-            client,
-            &req.base_url,
-            &req.api_key,
-            &req.secret_key,
-            plugin.auth_spec(),
-            &cancel,
-            false,
-            &req.extra_headers,
-        )
+        let response = send_plugin_request(client,&plugin,req,&cancel,Stage::Query)
         .await;
         // 超时、空响应和错误都不能作为已取消的证据，仍需查询原任务。
         if let Ok(PluginHttpPayload::Json(body)) = response
@@ -191,16 +183,7 @@ pub async fn reconcile_cancellation(
         return Ok(Unknown);
     }
     let poll = plugin.build_poll_request(&ctx)?;
-    let PluginHttpPayload::Json(body) = send_plugin_request(
-        client,
-        &req.base_url,
-        &req.api_key,
-        &req.secret_key,
-        plugin.auth_spec(),
-        &poll,
-        false,
-        &req.extra_headers,
-    )
+    let PluginHttpPayload::Json(body) = send_plugin_request(client,&plugin,req,&poll,Stage::Query)
     .await?
     else {
         return Ok(Unknown);
@@ -279,7 +262,7 @@ where
         return Err(MediaProtocolError::Cancelled);
     }
 
-    let plugin = media_plugin(registry, req)?;
+    let plugin = media_plugin(registry, req).map_err(|_|MediaProtocolError::NotSubmitted)?;
 
     if let Some(id) = &req.resume_provider_request_id {
         return poll_media_generation(
@@ -288,25 +271,20 @@ where
         .await;
     }
 
-    let submit_ctx = json!({
+    let mut submit_ctx = json!({
         "kind": req.kind,
         "model": req.model,
         "prompt": req.prompt,
         "input": req.input,
     });
-    let submit_http = plugin.build_submit_request(&submit_ctx)?;
-    let expect_binary = plugin.expects_binary_payload();
+    if matches!(&plugin.engine, crate::plugin_runtime::ProtocolEngine::QuickJs(_))
+        && let Some(input) = submit_ctx["input"].as_object_mut()
+    {
+        crate::plugin_v2::project_media_options(input);
+    }
+    let submit_http = plugin.build_submit_request(&submit_ctx).map_err(|_|MediaProtocolError::NotSubmitted)?;
     let submit_payload = tokio::select! {
-        res = send_plugin_request(
-            client,
-            &req.base_url,
-            &req.api_key,
-            &req.secret_key,
-            plugin.auth_spec(),
-            &submit_http,
-            expect_binary,
-            &req.extra_headers,
-        ) => res?,
+        res = send_plugin_request(client,&plugin,req,&submit_http,Stage::Create) => res?,
         _ = cancel_rx.changed() => {
             return Err(MediaProtocolError::Cancelled);
         }
@@ -404,16 +382,7 @@ where
         });
         let poll_http = plugin.build_poll_request(&poll_ctx)?;
         let poll_res = tokio::select! {
-            res = send_plugin_request(
-                client,
-                &req.base_url,
-                &req.api_key,
-                &req.secret_key,
-                plugin.auth_spec(),
-                &poll_http,
-                false,
-                &req.extra_headers,
-            ) => res,
+            res = send_plugin_request(client,plugin,req,&poll_http,Stage::Query) => res,
             _ = cancel_rx.changed() => {
                 return Err(MediaProtocolError::Cancelled);
             }
@@ -569,16 +538,7 @@ async fn maybe_fetch_result_endpoint(
     let mut payload_opt = None;
     for attempt in 1..=MAX_RESULT_FETCH_ATTEMPTS {
         let fetch_res = tokio::select! {
-            res = send_plugin_request(
-                client,
-                &req.base_url,
-                &req.api_key,
-                &req.secret_key,
-                plugin.auth_spec(),
-                &result_http,
-                true,
-                &req.extra_headers,
-            ) => res,
+            res = send_plugin_request(client,plugin,req,&result_http,Stage::Result) => res,
             _ = cancel_rx.changed() => {
                 return Err(MediaProtocolError::Cancelled);
             }
@@ -644,175 +604,6 @@ async fn maybe_fetch_result_endpoint(
             }
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn send_plugin_request(
-    client: &SafeHttpClient,
-    base_url: &str,
-    api_key: &str,
-    secret_key: &str,
-    auth_spec: Option<&V2AuthSpec>,
-    spec: &PluginHttpRequest,
-    expect_binary: bool,
-    extra_headers: &[(String, String)],
-) -> Result<PluginHttpPayload, MediaProtocolError> {
-    let mut auth_headers = BTreeMap::new();
-    let mut auth_query = Vec::new();
-    apply_v2_auth(auth_spec, api_key, secret_key, &mut auth_headers, &mut auth_query)?;
-
-    let mut path = spec.path.clone();
-    if !auth_query.is_empty() {
-        let qs = auth_query
-            .iter()
-            .map(|(k, v)| {
-                format!(
-                    "{}={}",
-                    url::form_urlencoded::byte_serialize(k.as_bytes()).collect::<String>(),
-                    url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>(),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("&");
-        let sep = if path.contains('?') { '&' } else { '?' };
-        path.push(sep);
-        path.push_str(&qs);
-    }
-
-    let endpoint = channelurl::join(base_url, &path, "/v1");
-    let method = Method::from_bytes(spec.method.trim().to_ascii_uppercase().as_bytes())
-        .unwrap_or(Method::POST);
-
-    let mut headers = HeaderMap::new();
-    if !spec.multipart {
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    }
-    for (k, v) in auth_headers.into_iter().chain(spec.headers.clone()) {
-        if spec.multipart && k.eq_ignore_ascii_case("content-type") {
-            continue;
-        }
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(&v),
-        ) {
-            headers.insert(name, val);
-        }
-    }
-    for (k, v) in extra_headers {
-        let lower = k.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "host" | "content-length" | "transfer-encoding") {
-            continue;
-        }
-        if spec.multipart && lower == "content-type" {
-            continue;
-        }
-        if lower == "authorization" && headers.contains_key(reqwest::header::AUTHORIZATION) {
-            continue;
-        }
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.trim().as_bytes()),
-            HeaderValue::from_str(v.trim()),
-        ) {
-            headers.entry(name).or_insert(val);
-        }
-    }
-
-    let resp = if spec.multipart {
-        let mut form = Form::new();
-        if let Some(Value::Object(map)) = &spec.body {
-            for (k, v) in map {
-                let text = match v {
-                    Value::Null => continue,
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                form = form.text(k.clone(), text);
-            }
-        }
-        for file_part in &spec.files {
-            let (bytes, mime) =
-                resolve_file_part_bytes(client, &file_part.source, &file_part.mime_type).await?;
-            let filename = if file_part.filename.trim().is_empty() {
-                "upload.bin".to_string()
-            } else {
-                file_part.filename.trim().to_string()
-            };
-            let part = match Part::bytes(bytes.clone())
-                .file_name(filename.clone())
-                .mime_str(&mime)
-            {
-                Ok(p) => p,
-                Err(_) => Part::bytes(bytes).file_name(filename),
-            };
-            form = form.part(file_part.field_name.clone(), part);
-        }
-        client.send_multipart(method, &endpoint, headers, form).await?
-    } else {
-        let body = match &spec.body {
-            Some(val) if !val.is_null() => Some(
-                serde_json::to_vec(val).map_err(|e| ProviderClientError::Parse(e.to_string()))?,
-            ),
-            _ => None,
-        };
-        let payload_ref = body.as_deref().unwrap_or(&[]);
-        apply_v2_request_signing(
-            auth_spec,
-            api_key,
-            secret_key,
-            method.as_str(),
-            &endpoint,
-            &mut headers,
-            payload_ref,
-        )?;
-        client.send_json(method, &endpoint, headers, body).await?
-    };
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
-        .unwrap_or_default();
-
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(ProviderClientError::UpstreamStatus {
-            status: status.as_u16(),
-            message: text.chars().take(300).collect(),
-        }
-        .into());
-    }
-
-    let is_json = content_type == "application/json" || content_type.ends_with("+json");
-    if expect_binary && !is_json {
-        if let Some(cl) = resp.content_length()
-            && cl > MAX_BINARY_MEDIA_BYTES as u64
-        {
-            return Err(ProviderClientError::PayloadTooLarge.into());
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(ProviderClientError::Http)?;
-        if bytes.len() > MAX_BINARY_MEDIA_BYTES {
-            return Err(ProviderClientError::PayloadTooLarge.into());
-        }
-        let mime_type = if content_type.is_empty() {
-            "application/octet-stream".to_string()
-        } else {
-            content_type
-        };
-        return Ok(PluginHttpPayload::Binary {
-            bytes: bytes.to_vec(),
-            mime_type,
-        });
-    }
-
-    let text = resp.text().await.unwrap_or_default();
-    let parsed = serde_json::from_str(&text)
-        .map_err(|e| ProviderClientError::Parse(format!("上游非 JSON 响应: {e}")))?;
-    Ok(PluginHttpPayload::Json(parsed))
 }
 
 #[cfg(test)]

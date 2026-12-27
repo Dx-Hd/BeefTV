@@ -27,7 +27,7 @@ pub async fn setting(pool: &SqlitePool, key: &str) -> Result<Option<Setting>, Db
 }
 
 pub(crate) async fn appearance_refs(
-    pool: &SqlitePool,
+    pool: &mut sqlx::SqliteConnection,
     user: &str,
     resource: &str,
 ) -> Result<Vec<String>, DbError> {

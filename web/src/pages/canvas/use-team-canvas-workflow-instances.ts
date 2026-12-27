@@ -176,6 +176,10 @@ export function useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, node
             guard(session);
             const run = journal?.runId ? await getTeamWorkflowRun(journal.runId) : await findTeamWorkflowRun(id);
             guard(session);
+            if (run?.legacyReadOnly && run.instanceId === id) {
+                publish(session, id, { phase: "ready", run });
+                return;
+            }
             if (journal && (!run || !journalMatches(journal, run))) {
                 publish(session, id, { phase: "error", run, review: true, error: "原工作流操作尚未确认，请继续核对，暂勿重新生成" });
                 return;
@@ -196,6 +200,7 @@ export function useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, node
     };
     const confirm = async (session: TeamCanvasSession, id: string, run: TeamWorkflowRun, journal: TeamWorkflowJournal) => {
         guard(session, true);
+        if (run.legacyReadOnly) throw new Error("历史运行只可查看");
         if (run.memberId !== session.auth.member.id) throw new Error("请由发起成员确认本次积分");
         if (journalConfirmingRun(journal, run)) throw new Error("上次确认尚待核对，请勿重复提交");
         await syncCanvas(session, run, true);
@@ -252,6 +257,7 @@ export function useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, node
                     actions.current.add(id);
                     return;
                 }
+                if (state.run?.legacyReadOnly) throw new Error("历史运行只可查看");
                 let journal = await readTeamWorkflowJournal(session, id);
                 guard(session, true);
                 if (kind === "cancel") {
@@ -266,6 +272,7 @@ export function useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, node
                         await writeTeamWorkflowJournal(session, id, journal);
                     }
                     if (journal && !journalMatches(journal, original)) throw new Error("发现不同的运行，请先核对原操作");
+                    if (original.legacyReadOnly) throw new Error("历史运行只可查看");
                     const run = await cancelTeamWorkflowRun(original.id);
                     guard(session);
                     publish(session, id, { phase: "ready", run, review: run.status === "checking" });
@@ -327,6 +334,10 @@ export function useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, node
                 }
                 const current = await findTeamWorkflowRun(id);
                 guard(session, true);
+                if (current?.legacyReadOnly) {
+                    publish(session, id, { phase: "ready", run: current });
+                    return;
+                }
                 if (current && ["waiting_confirmation", "waiting_next", "checking", "running"].includes(current.status)) {
                     publish(session, id, { phase: "ready", run: current });
                     throw new Error("该实例已有未完成的运行，请先核对原操作");
@@ -373,7 +384,7 @@ export function useTeamCanvasWorkflowInstances({ canvasId, readOnly, nodes, node
         const timer = setInterval(() => {
             for (const id of instances.split("|").filter(Boolean)) {
                 const state = teamWorkflowState(session, id);
-                if (state.run && ["checking", "running"].includes(state.run.status)) void load(session, id);
+                if (state.run && !state.run.legacyReadOnly && ["checking", "running"].includes(state.run.status)) void load(session, id);
             }
         }, 2000);
         return () => clearInterval(timer);

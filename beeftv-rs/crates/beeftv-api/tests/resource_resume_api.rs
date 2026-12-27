@@ -23,6 +23,9 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "resource_resume_api/cleanup.rs"]
+mod cleanup;
+
 const OWNER: &str = "media-owner";
 const OTHER: &str = "media-other";
 const KEY: &str = "k-31-upload-try";

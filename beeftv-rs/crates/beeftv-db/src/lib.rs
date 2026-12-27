@@ -64,6 +64,8 @@ pub const CURRENT_SCHEMA_VERSION: i64 = 59;
 
 #[derive(Debug, Error)]
 pub enum DbError {
+    #[error("{0}")]
+    UploadQuota(String),
     #[error("画布数据超过 {0} MB，请压缩内容、上传媒体到素材库或调整单画布容量")]
     CanvasTooLarge(i64),
     #[error("数据库 IO 错误: {0}")]

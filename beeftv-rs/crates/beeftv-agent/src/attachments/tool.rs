@@ -30,14 +30,17 @@ fn source(v: &Value) -> Result<Value> {
     }
     let mut out = json!({"canvasId":canvas,"resourceId":resource,"nodeId":node,"assetId":asset,
         "version":version,"startMs":start,"endMs":end});
-    if v["timestampKind"] == "sample" {
-        out["timestampKind"] = json!("sample")
+    if matches!(
+        v["timestampKind"].as_str(),
+        Some("sample" | "requested_seek")
+    ) {
+        out["timestampKind"] = v["timestampKind"].clone()
     }
     Ok(out)
 }
 
 // FFmpeg 输出管道中的 RIFF/data 长度可以是 0xffffffff。仅保留已核实的单声道 PCM，去除元数据。
-fn canonical_wav(bytes: &[u8]) -> Result<Vec<u8>> {
+pub fn canonical_wav(bytes: &[u8]) -> Result<Vec<u8>> {
     let size = |n: usize| {
         bytes
             .get(n..n + 4)
@@ -161,6 +164,7 @@ impl Prepared {
                     ("image", "image/png" | "image/jpeg")
                         | ("audio", "audio/wav")
                         | ("video", "video/mp4")
+                        | ("media", "audio/wav" | "video/mp4")
                 )
                 || (kind == "image" && start != end)
                 || (kind != "image" && !(1..=15_000).contains(&(end - start)))

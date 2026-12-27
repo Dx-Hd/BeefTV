@@ -1,3 +1,5 @@
+#[path = "team_workflow_api/legacy.rs"]
+mod legacy;
 #[path = "team_workflow_api/media.rs"]
 mod media;
 #[path = "team_workflow_api/speech.rs"]
@@ -179,12 +181,16 @@ impl Fixture {
             image("second","第二镜"),image("first","开始 @[node:input]")],
             "edges":[{"fromNodeId":"first","fromPort":"output","toNodeId":"second","toPort":"referenceImages","order":0},
             {"fromNodeId":"input","fromPort":"output","toNodeId":"first","toPort":"prompt"}],"outputNodeIds":["second"]});
+        // The saved response fills the omitted port order. The canvas still
+        // has the definition supplied during creation.
+        let mut normalized = def.clone();
+        normalized["edges"][1]["order"] = json!(0);
         let template = repo::create_workflow_with_definition(
             self.db.pool(),
             &self.team,
             "连续分镜".into(),
             String::new(),
-            def.to_string(),
+            normalized.to_string(),
         )
         .await
         .unwrap();
@@ -386,7 +392,7 @@ async fn retry_quotes_a_new_attempt_while_recovery_downloads_only_the_existing_o
             } else {
                 (
                     [("content-type", "image/png")],
-                    vec![137_u8, 80, 78, 71, 13, 10, 26, 10],
+                    media::png(),
                 )
                     .into_response()
             }

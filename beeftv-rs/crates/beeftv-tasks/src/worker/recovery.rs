@@ -1,6 +1,7 @@
 //! 交付与上游提交分离。已受理任务可以再次查询，已保存的产物和已写入的绑定不重复执行。
 
-use super::{MediaGenerationResult, TaskOutcome, TaskRunError};
+mod download;
+use super::{MediaGenerationResult, PluginRegistry, TaskOutcome, TaskRunError};
 use crate::delivery::{DeliveredItem, deliver_task_bindings, materialize_output};
 use beeftv_core::{crypto, password::sha256_hex};
 use beeftv_db::{Database, models::TaskRow, repo};
@@ -80,6 +81,7 @@ async fn cleanup(db: &Database, task: Option<&TaskRow>) {
         let Some((hash, idx)) = name
             .to_str()
             .and_then(|s| s.strip_suffix(".enc"))
+            .map(|s| s.strip_suffix(".part").unwrap_or(s))
             .and_then(|s| s.split_once('-'))
         else {
             continue;
@@ -195,6 +197,7 @@ pub(super) async fn resume(
     db: &Database,
     storage: &LocalResourceStore,
     client: &SafeHttpClient,
+    plugins: &PluginRegistry,
     task: &TaskRow,
     kind: &str,
 ) -> Result<(), TaskRunError> {
@@ -202,13 +205,14 @@ pub(super) async fn resume(
         let result = serde_json::from_str(&task.result_json).map_err(|_| binding_failed())?;
         return bind_and_commit(db, task, result).await;
     }
-    process_media(db, storage, client, task, kind, None).await
+    process_media(db, storage, client, plugins, task, kind, None).await
 }
 
 pub(super) async fn finish(
     db: &Database,
     storage: &LocalResourceStore,
     client: &SafeHttpClient,
+    plugins: &PluginRegistry,
     task: &TaskRow,
     kind: &str,
     output: TaskOutcome,
@@ -226,6 +230,7 @@ pub(super) async fn finish(
                 db,
                 storage,
                 client,
+                plugins,
                 task,
                 kind,
                 Some((response, Value::Null)),
@@ -233,7 +238,16 @@ pub(super) async fn finish(
             .await
         }
         TaskOutcome::Managed(response, info) => {
-            process_media(db, storage, client, task, kind, Some((response, info))).await
+            process_media(
+                db,
+                storage,
+                client,
+                plugins,
+                task,
+                kind,
+                Some((response, info)),
+            )
+            .await
         }
     }
 }
@@ -242,6 +256,7 @@ async fn process_media(
     db: &Database,
     storage: &LocalResourceStore,
     client: &SafeHttpClient,
+    plugins: &PluginRegistry,
     task: &TaskRow,
     kind: &str,
     response: Option<(MediaGenerationResult, Value)>,
@@ -289,7 +304,25 @@ async fn process_media(
                 &cached
             }
         };
-        if let Some(item) = materialize_output(db, storage, client, task, out).await {
+        if kind == "image" && out.kind != "image" {
+            continue;
+        }
+        let image = if out.kind == "image"
+            && out.b64_json.trim().is_empty()
+            && !out.url.trim().is_empty()
+            && !task.task_type.starts_with("team_")
+            && !super::team_media::is_personal_upscale(task)
+        {
+            let Some(image) =
+                download::image(db, client, plugins, task, index, out.url.trim()).await
+            else {
+                continue;
+            };
+            Some(image)
+        } else {
+            None
+        };
+        if let Some(item) = materialize_output(db, storage, client, task, out, image).await {
             progress.delivery_slots.insert(position, index);
             progress.outputs.insert(position, item);
             progress.save(db, task).await?;

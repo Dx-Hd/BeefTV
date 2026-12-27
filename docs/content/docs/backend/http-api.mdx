@@ -59,6 +59,8 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 
 个人官方图片通过统一媒体协议提交，音视频按服务端声明的能力选择提交方式。提交前记录协议和原操作标识。恢复时按原标识核对，不能因断线、取消或重启重复发单。自定义图片编辑请求中的 `input.mask` 为独立蒙版，随原图一起提交。
 
+插件请求保留配音音色、格式、语速和朗读指令，以及图片数量、背景、格式和水印等输出选项。下载受保护的结果图时，只在原渠道同源且配置身份仍相符时携带凭据。断流后可以按原回执和文件版本续传。下载完成后必须能解码为有效图片，错误网页与损坏文件不会登记为成品。交付未完成时按 `task.outcome` 取回，避免重复生成。请求发出前失败、上游明确拒绝和受理状态不明分别处理。
+
 ### 托管账号、定价和任务回放
 
 下列地址都以 `/api` 开头。最高管理员可以通过 `PATCH /team/account/system-permissions/{userId}` 单独提交 `transferSuperAdmin`，转移权限后每个账号保留原个人工作区。指定了 `CANVAS_SUPER_ADMIN_LOGIN` 时以配置为准。管理员重置用户密码或停用用户会撤销该用户的账号和团队会话。
@@ -108,6 +110,10 @@ Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可�
 
 任务回执中的 `charge.status` 表示预留、结算或退款。取消本地执行后，如仍无可靠的上游结果，预留会保留。取回仅查询原请求或继续本地交付。官方媒体使用 `managed-media-v1`，模型服务需支持该协议。上传与下载素材时不转发账号凭据。
 
+团队分镜可以通过技能 ID、`@技能名` 或 `/技能名` 选取已授权的技能。服务端按固定版本读取正文和要求的参考文档，报价后提交与首次发送前核对授权、版本及文件内容。授权或文档变化时需要重新确认。
+
+历史工作流返回 `legacyReadOnly: true` 时可以查看原模板、修订和运行步骤，不可确认、停止、重试或重新扣费。旧版团队助手会话在 `GET /api/team/assistant/sessions` 返回 `readOnly: true`。按原会话读取 `history`，按原轮次读取 `turns/{turn}`、`turns/{turn}/model/calls` 和 `POST turns/{turn}/receipt`。只展示当前成员在原画布上的记录。未确认的历史报价不会继续执行，新消息请新建对话。
+
 ## Rust 托管版的个人项目与分镜
 
 下表中的相对路径以 `/api/projects/{id}` 为起点。账号只能读写本人工作区的项目。团队成员使用团队接口。项目列表 `GET /api/projects` 支持 `page`、`pageSize`，总数统计整个工作区。新建项目带一套项目级制作流程。
@@ -135,6 +141,8 @@ Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可�
 - `submissions/prepare` 从已保存的渠道或已连接的官方模型准备执行项，`submissions/approve` 一次确认 1 至 20 项，`execute` 按确认结果提交。重放已执行的提交单返回原任务。受管配置或引用变更时需重新确认。
 - `GET /canvas-projects` 支持按项目、关键词和排序分页。画布的 `/drawings` 列出图层摘要，`/drawings/{drawingId}` 支持 GET、PUT 和 DELETE，保存时带上版本。`GET /assets` 的分页、过滤和统计覆盖整个工作区。使用 `projectId` 查询真实项目关系，`project` 筛选素材附带的项目标签。
 - 上传和远程导入可传 `X-Idempotency-Key`。用稳定的操作号再次请求 `POST /resources/uploads` 可找回未过期的分片会话，按 `received` 跳过完好的分片，上传剩余部分后调用 `POST /resources/uploads/{uploadId}/complete`。同一操作号用于不同内容时会拒绝写入。
+- 分片上传按 8 MiB 校验每片，最后一片按剩余长度校验。创建会话时预留账号容量和 UTC 当日上传额度。单次普通文件的大小上限不限制整个分片会话。超过配额返回 HTTP 403、业务码 `40301` 与 `quota_exceeded`。通过 `DELETE /resources/uploads/{uploadId}` 取消未完成会话，已完成文件需要走资源删除流程。
+- `DELETE /assets/{id}` 会核对业务引用和可选的 `expectedStatus=archived`。共享文件和历史快照仍使用的原件保留。文件移除失败时继续保留素材和资源记录，后台重试会复核素材版本与引用关系。
 - 对保存在服务端本地磁盘的视频，`POST /resources/{id}/playback` 准备 H.264 兼容副本。待 `playbackStatus` 为 `ready` 后访问 `/resources/{id}/file?variant=playback`。原文件仍使用不带该参数的地址。`DELETE /resources/playback-cache` 仅清理本账号的播放缓存。
 
 ### Rust 个人剪辑与工作流
@@ -144,7 +152,11 @@ Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可�
 - 个人超分先读取 `GET /media-upscale/capabilities`，逐项调用 `POST /media-upscale/estimate` 估算费用。确认后使用独立的 `clientOperationId` 提交 `POST /media-upscale/tasks`。遇到上游已受理或交付中断时，用 `POST /media-upscale/tasks/:id/recover` 核对原任务，避免重复提交。
 - 工作流把多个候选接到 `image.select` 后，选图步骤进入 `waiting_selection`，其下游暂停。用 `POST /canvas-workflow-runs/:id/select-image` 传入 `nodeId` 和候选的 `resourceId`。重复提交同一选择返回现有结果，试图改变已经确认的选择返回冲突。
 
+- 个人工作流可按当前配置选模型，团队工作流使用已计价模型。由画布生成记录保存的个人模板固定源任务参数与引用。旧修订按保存时的配方执行，源任务清理或默认模型变化不改变已保存的参数。
+
 ### Rust 个人创作助手
+
+助手执行 `canvas.timeline.update` 时，省略 `output` 会保留原设置，显式清空才移除。已归属当前画布的直接媒体与视频音轨可以参与剪辑。结束事件和历史中的 `outputs` 由服务端使用已核实的操作回执生成，成片关联任务，工程包关联下载资源。`media.overview` 的 `checks` 使用与单独检查相同的阈值和时间范围。`media.review` 仅接受单份正常结束的完整回答，正文在 `observations` 中。
 
 网页在普通登录后通过 `POST /assistant/ui-session` 取得 30 分钟有效的临时凭据。凭据仅保存在内存中，随工作区、登录会话及进程绑定。请求携带 `X-Beeftv-Ui-Session`。服务重启后需重新签发，读取会话时网页可以自动重取一次。未开启网站登录的本机服务要求回环来源和工作区所有者凭据、桌面外壳或显式本地调试引导。外部客户端不能签发界面凭据或自行批准助手提案。
 

@@ -16,10 +16,11 @@ let running: string | null = null;
 let hydrate: (context: any) => Promise<any> = async (context) => context;
 let executeVideo = async (input: any) => { dispatched++; input.bindGenerationTask(input.nodeId, { id: "task" }); };
 const react = await import("react");
+const antd = await import("antd");
 const clientDiagnostics = await import("@/services/diagnostics/client-diagnostics");
 mock.module("@/lib/canvas/canvas-generation-config", () => ({ resolvedCanvasGenerationRequirements: (config: any, node: any, capability: string, input: any) => ({ capability, input, videoSeconds: config.videoSeconds, videoOperation: node?.metadata?.videoEditOperation }) }));
 mock.module("react", () => ({ ...react, default: react.default, useCallback: (fn: any) => fn, useRef: (value: any) => ({ current: value }) }));
-mock.module("antd", () => ({ App: { useApp: () => ({ modal: { confirm: (input: any) => { confirmations.push(input); return { destroy: () => input.afterClose() }; }, warning: ({ content }: any) => { errors.push(content); }, info: () => {} }, message: {
+mock.module("antd", () => ({ ...antd, App: { useApp: () => ({ modal: { confirm: (input: any) => { confirmations.push(input); return { destroy: () => input.afterClose() }; }, warning: ({ content }: any) => { errors.push(content); }, info: () => {} }, message: {
     error: (x: string) => errors.push(x), info() {}, warning() {}, success() {},
     loading: ({ key }: any) => loading.add(key), destroy: (key: string) => loading.delete(key),
 } }) } }));
@@ -215,7 +216,11 @@ try {
     const beforePersonal = dispatched;
     const teamRequest = generate("video", "video", "team prompt");
     while (teamExecutions === 0) await tick();
-    assert.equal(confirmations.at(-1).content, "本次生成 2 项，预计使用 16 积分。生成声音：关闭。");
+    const [summary, availability] = react.Children.toArray(confirmations.at(-1).content.props.children);
+    assert.equal(summary, "本次生成 2 项，预计使用 16 积分。生成声音：关闭。");
+    assert(react.isValidElement<{ required: number; session: string }>(availability));
+    assert.equal(availability.props.required, 16);
+    assert.equal(availability.props.session, team.auth.session);
     confirmations.at(-1).onOk();
     await teamRequest;
     assert.equal(dispatched, beforePersonal, "team generation cannot enter the personal executor");

@@ -261,6 +261,7 @@ fn workspace_router(routes: Router<AppState>, s: AppState) -> Router {
     let initial = sync.clone();
     let background = s.clone();
     crate::routes_skills::start_sync(&s);
+    crate::routes_resources::cleanup::start(&s);
     tokio::spawn(async move {
         // 无效技能包不能锁死管理员卸载入口。下一次访问技能相关接口时会再核对。
         match initial.refresh().await {

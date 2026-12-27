@@ -99,6 +99,10 @@ async fn view(s: &AppState, t: &Turn) -> Result<Value> {
     if let Some(map) = output.as_object() {
         row.as_object_mut().unwrap().extend(map.clone());
     }
+    row["outputs"] = json!(
+        repo_operations::turn_outputs(s.db.pool(), &s.workspace_id, &t.session_id, &t.id, false)
+            .await?
+    );
     let data = skill_context::turn_data(&s.db, &s.workspace_id, &t.id).await?;
     if data["skills"].is_array() {
         row["skills"] = data["skills"].clone()
@@ -138,7 +142,17 @@ pub(crate) async fn history(s: &AppState, base: AssistantHistoryView) -> Result<
                 turns.push(row)
             }
         } else {
-            turns.push(json!(legacy))
+            let outputs = repo_operations::turn_outputs(
+                s.db.pool(),
+                &s.workspace_id,
+                sid,
+                &legacy.turn_id,
+                true,
+            )
+            .await?;
+            let mut row = json!(legacy);
+            row["outputs"] = json!(outputs);
+            turns.push(row)
         }
     }
     Ok(json!({"sessionId":sid,"plan":plan,"active":active,"turns":turns}))

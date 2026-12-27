@@ -95,7 +95,9 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
         const total = state.definition.nodes.filter(item => item.role === "input").length;
         const operations = state.definition.nodes.filter(isWorkflowOperation);
         const completed = operations.filter(item => run?.steps.some(step => step.nodeId === item.id && step.status === "succeeded")).length;
-        const status = teamMode
+        const status = teamRun?.legacyReadOnly
+            ? `历史记录（只读） · ${labels[teamRun.status] || (teamRun.status === "checking" ? "待核对" : "待确认")}`
+            : teamMode
             ? pending ? "正在核对工作流" : teamState.review || teamRun?.status === "checking" ? "核对原操作" : teamRun?.status === "waiting_next" ? "等待确认下一步积分" : teamRun?.status === "waiting_confirmation" ? "等待确认积分" : teamRun ? labels[teamRun.status] || teamRun.status : ready === total ? "素材已就绪" : "准备素材"
             : state.inputsChanged && run ? "输入已更新" : waitingSelection ? "等待选择图片" : run ? labels[run.status] : ready === total ? "素材已就绪" : "准备素材";
         const error = teamMode ? teamState.error || teamRun?.error : state.error || personalRun?.error;
@@ -111,7 +113,7 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
             {waitingSelection ? <p className="text-sm text-muted-foreground">在“选择图片结果”节点中选择一张，随后继续处理。</p> : null}
             {error ? <p role="alert" className="max-h-14 shrink-0 overflow-auto text-lg text-destructive" data-canvas-wheel-scroll>{error}</p> : null}
             <div className="flex items-center gap-3"><div role="progressbar" aria-label="工作流执行进度" aria-valuemin={0} aria-valuemax={operations.length} aria-valuenow={completed} className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-active)]"><div className="h-full rounded-full bg-[var(--workspace-accent)]" style={{ width: `${operations.length ? completed / operations.length * 100 : 0}%` }} /></div><span className="shrink-0 text-lg tabular-nums text-muted-foreground">步骤 {completed}/{operations.length}</span></div>
-            <div className="flex flex-wrap items-center justify-end gap-2" data-workflow-actions>
+            {teamRun?.legacyReadOnly ? null : <div className="flex flex-wrap items-center justify-end gap-2" data-workflow-actions>
                 {onUpdate ? <Button type="text" className="mr-auto" disabled={readOnly || busy || (teamMode ? locked : running || Boolean(state.intent))} onClick={() => void onUpdate(node.id)}>版本 {state.templateRevision || 1} · 更新实例</Button> : null}
                 {checkTeamRun ? <Button disabled={busy || pending} onClick={() => invoke("check")}>核对原操作</Button> : null}
                 <Button size="large" style={{ fontSize: 20 }} type="primary" icon={running ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />} disabled={primaryDisabled} loading={busy} onClick={() => invoke(teamMode && canConfirm ? "confirm" : canRetryTeam || recoverOriginal ? "retry" : "start")}>{primaryLabel}</Button>
@@ -119,7 +121,7 @@ export function ReusableWorkflowNode({ node, nodes, readOnly, dropTarget, onActi
                     {teamRun?.status === "running" && teamRun.error && canManage ? <Button disabled={busy || pending} onClick={() => invoke("recover")}>取回原结果</Button> : null}
                     {(activeTeamRun || teamState.review) && canManage ? <Button icon={<Square className="size-3" />} disabled={busy || pending} onClick={() => invoke("cancel")}>停止</Button> : null}
                 </> : running ? <Button icon={<Square className="size-3" />} disabled={readOnly || busy} onClick={() => void onAction(node.id, "cancel")}>停止</Button> : personalRun?.status === "failed" && !state.inputsChanged && !recoverOriginal ? <Button icon={<RefreshCw className="size-4" />} disabled={readOnly || busy || Boolean(state.intent)} onClick={() => void onAction(node.id, "retry")}>重试失败步骤</Button> : null}
-            </div>
+            </div>}
         </div>;
     }
     if (!slot) return null;

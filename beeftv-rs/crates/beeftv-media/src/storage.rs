@@ -197,6 +197,48 @@ impl LocalResourceStore {
         }
     }
 
+    /// Validate both the Go and Rust layouts. A missing regular file is an
+    /// idempotent retry. Never follow a symlink, including a parent directory.
+    pub async fn check_owned_object(
+        &self,
+        user: &str,
+        object_key: &str,
+    ) -> Result<(), StorageError> {
+        if sanitize_segment(user)? != user
+            || object_key.trim() != object_key
+            || !(object_key.starts_with(&format!("{user}/"))
+                || object_key.starts_with(&format!("users/{user}/")))
+            || object_key
+                .split('/')
+                .any(|part| matches!(part, "" | "." | "..") || part.contains(':'))
+        {
+            return Err(StorageError::InvalidObjectKey);
+        }
+        let path = self.resolve_path(object_key)?;
+        let mut prefix = self.root().to_path_buf();
+        let mut parts = object_key.split('/');
+        loop {
+            let meta = match fs::symlink_metadata(&prefix).await {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(StorageError::Io(err)),
+            };
+            let Some(part) = parts.next() else {
+                if meta.is_file()
+                    && fs::canonicalize(&path).await?
+                        == fs::canonicalize(self.root()).await?.join(object_key)
+                {
+                    return Ok(());
+                }
+                return Err(StorageError::InvalidObjectKey);
+            };
+            if !meta.is_dir() {
+                return Err(StorageError::InvalidObjectKey);
+            }
+            prefix.push(part);
+        }
+    }
+
     pub async fn delete_object(&self, object_key: &str) -> Result<bool, StorageError> {
         let path = self.resolve_path(object_key)?;
         match fs::remove_file(&path).await {

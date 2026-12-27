@@ -135,7 +135,7 @@ async fn execute_task(
     ) {
         transcribe(&db, &task, &input, &storage, &mut cancel_rx).await
     } else if recovery::can_resume_locally(&task) {
-        recovery::resume(&db, &storage, &http_client, &task, &kind).await
+        recovery::resume(&db, &storage, &http_client, &plugin_registry, &task, &kind).await
     } else {
         match dispatch(
             &db,
@@ -151,7 +151,18 @@ async fn execute_task(
         )
         .await
         {
-            Ok(output) => recovery::finish(&db, &storage, &http_client, &task, &kind, output).await,
+            Ok(output) => {
+                recovery::finish(
+                    &db,
+                    &storage,
+                    &http_client,
+                    &plugin_registry,
+                    &task,
+                    &kind,
+                    output,
+                )
+                .await
+            }
             Err(error) => Err(error),
         }
     };
@@ -252,7 +263,7 @@ async fn dispatch(
         };
     }
     if task.task_type.starts_with("team_") && !accepted && task.attempts == 1 {
-        beeftv_db::repo_team_ai::verify_task_skills(db.pool(), &task.user_id, &task.id)
+        beeftv_db::repo_team_ai::verify_task_skills(db, &task.user_id, &task.id)
             .await
             .map_err(|_| {
                 TaskRunError::failed("REQUEST_NOT_SENT", "团队技能授权已变化，未发出请求")
@@ -501,6 +512,21 @@ async fn run_provider_media_task(
     match gen_result {
         Ok(res) => Ok(TaskOutcome::Media(res)),
         Err(MediaProtocolError::Cancelled) => Err(TaskRunError::Cancelled),
+        Err(MediaProtocolError::NotSubmitted) => Err(TaskRunError::failed(
+            "REQUEST_NOT_SENT",
+            "请求未发送，请检查协议参数、参考素材和渠道连接",
+        )),
+        Err(MediaProtocolError::Rejected {
+            input_rejected: true,
+            ..
+        }) => Err(TaskRunError::failed(
+            "CONTENT_POLICY_VIOLATION",
+            "上游未通过输入审核，请修改提示词或参考素材",
+        )),
+        Err(MediaProtocolError::Rejected { status, .. }) => Err(TaskRunError::failed(
+            "UPSTREAM_FAILED",
+            &format!("上游拒绝了生成请求（HTTP {status}），请核对渠道设置和参数"),
+        )),
         Err(MediaProtocolError::UpstreamFailed(_)) => Err(TaskRunError::failed(
             "UPSTREAM_FAILED",
             "上游报告生成失败，请核对原任务",

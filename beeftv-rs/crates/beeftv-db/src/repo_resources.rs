@@ -1,6 +1,9 @@
 //! 媒体资源（`resources`）Repository 实现。
 
+pub mod cleanup;
 mod playback;
+mod quota;
+pub use quota::publish_upload;
 mod upload;
 pub use playback::*;
 pub use upload::*;
@@ -236,6 +239,7 @@ pub(crate) async fn create_resource_in(
     if let Some(commit) = receipt.as_ref()
         && let UploadSource::Session(session) = commit.source
     {
+        quota::consume(tx,user_id,session,commit.key,row.size).await?;
         let result = sqlx::query(
             "UPDATE rs_upload_sessions SET resource_id=?,last_seen=?
             WHERE id=? AND user_id=? AND upload_key=? AND resource_id IS NULL",
@@ -273,6 +277,7 @@ pub(crate) async fn create_resource_in(
             .bind(user_id)
             .fetch_one(&mut *tx)
             .await?;
+    cleanup::track(tx,&actual).await?;
     Ok(actual)
 }
 

@@ -2,7 +2,7 @@
 
 use crate::{
     AppState,
-    routes_canvas_workflows::definition::{MAX_DURATION_MS, trim_range},
+    routes_canvas_workflows::definition::{MAX_DURATION_MS, crop, trim_range},
     routes_resources::{persist_resource, serve_resource},
 };
 use axum::http::HeaderMap;
@@ -293,15 +293,197 @@ async fn render(
     Ok((output, metadata))
 }
 
-async fn store_result(state: &AppState, id: &str, path: &Path) -> Result<StoredObject, String> {
+async fn process_image(
+    state: &AppState,
+    node: &Value,
+    id: &str,
+    dir: &Path,
+) -> Result<(PathBuf, MediaMetadata), String> {
+    let r = repo::get_resource(state.db.pool(), &state.workspace_id, id)
+        .await
+        .map_err(|_| "读取图片失败")?
+        .filter(|r| r.kind == "image" && r.status == "ready")
+        .ok_or("工作区图片不可用")?;
+    let data = beeftv_tasks::worker::team_media::source(&state.db, &state.storage, &r)
+        .await
+        .map_err(|_| "图片文件不可用")?;
+    let cfg = node["config"].clone();
+    let resize = node["operationId"] == "image.resize";
+    let (data, width, height) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        use image::imageops::FilterType;
+        let reader = image::ImageReader::new(std::io::Cursor::new(&data))
+            .with_guessed_format()
+            .map_err(|_| "图片格式不可用")?;
+        let (w, h) = reader.into_dimensions().map_err(|_| "无法读取图片尺寸")?;
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 32_000_000 {
+            return Err("图片过大或已损坏".into());
+        }
+        let img = image::load_from_memory(&data).map_err(|_| "工作流图片解码失败")?;
+        let result = if resize {
+            let edge = cfg["longEdge"]
+                .as_f64()
+                .filter(|v| (16.0..=4096.0).contains(v) && v.fract() == 0.)
+                .ok_or("图片长边无效")? as u32;
+            let method = match cfg["algorithm"].as_str() {
+                Some("nearest") => FilterType::Nearest,
+                Some("bilinear") => FilterType::Triangle,
+                _ => FilterType::CatmullRom,
+            };
+            img.resize(edge, edge, method)
+        } else {
+            let (x, y, w, h) = crop(&cfg, w, h, false).map_err(|e| e.message)?;
+            img.crop_imm(x, y, w, h)
+        };
+        let mut data = std::io::Cursor::new(Vec::new());
+        result
+            .write_to(&mut data, image::ImageFormat::Png)
+            .map_err(|_| "图片编码失败")?;
+        Ok((
+            data.into_inner(),
+            result.width() as i32,
+            result.height() as i32,
+        ))
+    })
+    .await
+    .map_err(|_| "图片处理失败")??;
+    let path = dir.join("processed.png");
+    fs::write(&path, data)
+        .await
+        .map_err(|_| "写入图片处理结果失败")?;
+    Ok((
+        path,
+        MediaMetadata {
+            width,
+            height,
+            ..Default::default()
+        },
+    ))
+}
+
+async fn process_video(
+    state: &AppState,
+    node: &Value,
+    id: &str,
+    dir: &Path,
+) -> Result<(PathBuf, MediaMetadata), String> {
+    let clip = prepare_clip(state, id, dir.join("source"), None).await?;
+    if clip.duration_ms > MAX_DURATION_MS {
+        return Err("工作流视频超出可处理时长".into());
+    }
+    let mut cmd = ffmpeg()?;
+    cmd.args([
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        VIDEO_CONTAINERS,
+        "-i",
+    ])
+    .arg(&clip.path)
+    .args([
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-threads",
+        "1",
+    ]);
+    let cfg = &node["config"];
+    let metadata = &clip.metadata;
+    let out = match node["operationId"].as_str() {
+        Some("video.crop") => {
+            let (x, y, w, h) = crop(cfg, metadata.width as u32, metadata.height as u32, true)
+                .map_err(|e| e.message)?;
+            cmd.args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-vf",
+                &format!("crop={w}:{h}:{x}:{y}"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+            ]);
+            dir.join("cropped.mp4")
+        }
+        Some("video.frame") => {
+            let seconds = cfg["seconds"].as_f64().unwrap_or(0.0);
+            if seconds < 0.0 || seconds * 1000. >= clip.duration_ms as f64 {
+                return Err("截帧时间已超出视频时长".into());
+            }
+            cmd.args([
+                "-map",
+                "0:v:0",
+                "-ss",
+                &format!("{seconds:.3}"),
+                "-frames:v",
+                "1",
+                "-an",
+                "-f",
+                "image2",
+                "-c:v",
+                "png",
+            ]);
+            dir.join("frame.png")
+        }
+        Some("video.audio") => {
+            if !metadata.has_audio {
+                return Err("该视频没有音轨".into());
+            }
+            cmd.args([
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+            ]);
+            dir.join("track.m4a")
+        }
+        _ => return Err("不支持的媒体操作".into()),
+    };
+    run_ffmpeg(&mut cmd, &out).await?;
+    let mut info = if node["mediaType"] == "image" {
+        beeftv_media::probe::probe_local(&out).await
+    } else {
+        probe_video(&out).await
+    }
+    .map_err(|_| "未能核实视频处理结果")?;
+    if node["mediaType"] == "audio" {
+        if !info.has_audio || info.has_video || info.duration_ms == 0 {
+            return Err("未能提取有效音轨".into());
+        }
+    } else if !info.has_video || info.width <= 0 || info.height <= 0 {
+        return Err("未能读取处理后的画面".into());
+    }
+    if node["mediaType"] == "image" {
+        info.duration_ms = 0;
+    }
+    Ok((out, info))
+}
+
+async fn store_result(
+    state: &AppState,
+    id: &str,
+    path: &Path,
+    kind: &str,
+) -> Result<StoredObject, String> {
+    let (filename, mime) = match kind {
+        "image" => ("workflow.png", "image/png"),
+        "audio" => ("workflow.m4a", "audio/mp4"),
+        _ => ("workflow.mp4", "video/mp4"),
+    };
     let mut writer = state
         .storage
-        .begin_stream_write(
-            &state.workspace_id,
-            id,
-            Some("workflow.mp4"),
-            Some("video/mp4"),
-        )
+        .begin_stream_write(&state.workspace_id, id, Some(filename), Some(mime))
         .await
         .map_err(|_| "无法创建视频资源")?;
     let mut file = fs::File::open(path)
@@ -328,7 +510,7 @@ pub(super) async fn execute(
     state: &AppState,
     row: &CanvasWorkflowRunRow,
     node: &Value,
-    videos: &[Value],
+    sources: &[Value],
 ) -> Result<Value, String> {
     let _slot = VIDEO_SLOT
         .acquire()
@@ -336,6 +518,22 @@ pub(super) async fn execute(
         .map_err(|_| "视频处理服务已关闭")?;
     if !super::is_current(state, row).await? {
         return Err("工作流已取消".into());
+    }
+    // 若在资源落库和步骤提交之间重启，复用该运行步骤的产物。
+    let kind = node["mediaType"].as_str().ok_or("缺少输出类型")?;
+    let step = node["id"].as_str().ok_or("没有步骤编号")?;
+    let id = format!(
+        "wf-{}",
+        beeftv_core::password::sha256_hex(&format!("{}:{}:{step}", state.workspace_id, row.id))
+    );
+    if let Some(resource) = repo::get_resource(state.db.pool(), &state.workspace_id, &id)
+        .await
+        .map_err(|_| "无法读取原步骤产物")?
+    {
+        if resource.kind != kind || resource.status != "ready" {
+            return Err("原工作流产物已不可用".into());
+        }
+        return Ok(json!({"mediaType":kind,"resourceId":id}));
     }
     let dir = state
         .db
@@ -345,10 +543,26 @@ pub(super) async fn execute(
         .await
         .map_err(|_| "创建工作流视频临时目录失败")?;
     let scratch = Scratch(dir);
-    let render = tokio::time::timeout(
-        Duration::from_secs(3600),
-        render(state, node, videos, &scratch.0),
-    );
+    let render = tokio::time::timeout(Duration::from_secs(3600), async {
+        if matches!(
+            node["operationId"].as_str(),
+            Some("video.trim" | "video.merge")
+        ) {
+            return render(state, node, sources, &scratch.0).await;
+        }
+        let [source] = sources else {
+            return Err("此操作只能使用一个输入".into());
+        };
+        let id = source["resourceId"].as_str().ok_or("原素材缺失")?;
+        if matches!(
+            node["operationId"].as_str(),
+            Some("image.crop" | "image.resize")
+        ) {
+            process_image(state, node, id, &scratch.0).await
+        } else {
+            process_video(state, node, id, &scratch.0).await
+        }
+    });
     tokio::pin!(render);
     let (path, metadata) = loop {
         tokio::select! {
@@ -360,8 +574,7 @@ pub(super) async fn execute(
             }
         }
     };
-    let id = Uuid::new_v4().to_string();
-    let stored = store_result(state, &id, &path).await?;
+    let stored = store_result(state, &id, &path, kind).await?;
     match super::is_current(state, row).await {
         Ok(true) => {}
         result => {
@@ -379,5 +592,5 @@ pub(super) async fn execute(
     )
     .await
     .map_err(|_| "保存视频处理结果失败，请检查存储服务")?;
-    Ok(json!({ "mediaType": "video", "resourceId": resource.id }))
+    Ok(json!({ "mediaType": kind, "resourceId": resource.id }))
 }

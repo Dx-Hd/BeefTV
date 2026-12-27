@@ -8,6 +8,8 @@ mod history;
 pub use history::{undo, writes};
 mod orders;
 pub use orders::*;
+mod outputs;
+pub use outputs::turn_outputs;
 
 pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), DbError> {
     for sql in [
@@ -170,14 +172,19 @@ pub async fn finish(
     op: &Operation,
     result: Option<&Value>,
 ) -> Result<(), DbError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if op.op == "canvas.project.export" && let Some(payload) = result {
+        outputs::bind_export(&mut tx, op, payload).await?;
+    }
     let changed=sqlx::query(if result.is_some(){
         "UPDATE operation_receipts SET result_json=?4 WHERE user_id=?1 AND op_id=?2 AND request_hash=?3 AND result_json IS NULL"
     }else{
         "DELETE FROM operation_receipts WHERE user_id=?1 AND op_id=?2 AND request_hash=?3 AND result_json IS NULL AND ?4 IS NULL"
-    }).bind(&op.user).bind(&op.id).bind(&op.hash).bind(result.map(Value::to_string)).execute(pool).await?;
+    }).bind(&op.user).bind(&op.id).bind(&op.hash).bind(result.map(Value::to_string)).execute(&mut *tx).await?;
     if changed.rows_affected() != 1 {
         return Err(DbError::Conflict("操作记录已发生变化".into()));
     }
+    tx.commit().await?;
     Ok(())
 }
 

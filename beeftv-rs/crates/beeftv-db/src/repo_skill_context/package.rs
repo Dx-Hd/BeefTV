@@ -65,6 +65,7 @@ struct Version {
 
 pub(crate) enum Capture {
     Agent(String, bool),
+    TextFiles(Vec<String>),
     Manifest,
     Single(String),
     All,
@@ -222,6 +223,18 @@ fn verify(
 ) -> Result<Package> {
     let (selected, publication, agent) = match &capture {
         Capture::Agent(path, publication) => (path.as_str(), *publication, true),
+        Capture::TextFiles(paths) => {
+            if paths.len() > 3
+                || paths.iter().any(|p| {
+                    !files
+                        .iter()
+                        .any(|f| f.path == *p && f.preview() && !script(p))
+                })
+            {
+                return Err(Error::bad("invalid_skill_path", "仅可读取包内的参考文档"));
+            }
+            ("", false, true)
+        }
         Capture::Single(path) => (path.as_str(), false, false),
         _ => ("", false, false),
     };
@@ -295,11 +308,14 @@ fn verify(
         {
             return Err(mismatch());
         }
-        let keep = matches!(capture, Capture::All)
+        let selected_text =
+            matches!(&capture, Capture::TextFiles(paths) if paths.contains(&file.path));
+        let keep = selected_text
+            || matches!(capture, Capture::All)
             || (matches!(capture, Capture::Search) && file.preview() && file.size <= MAX_PREVIEW);
         let mut bytes = Vec::new();
         if agent
-            && (file.path == "SKILL.md" || file.path == selected)
+            && (file.path == "SKILL.md" || file.path == selected || selected_text)
             && file.size > MAX_TEXT as i64
         {
             return Err(too_large());
@@ -419,11 +435,19 @@ async fn read_checked(
     if matches!(capture, Capture::Agent(_, true)) && Some(version.owner_id.as_str()) != user {
         return Err(inaccessible());
     }
+    let files = manifest_in(c, &pin.version_id).await?;
+    let (dir, pin) = (dir.to_owned(), pin.clone());
+    tokio::task::spawn_blocking(move || verify(&dir, pin, version, files, capture))
+        .await
+        .map_err(|_| Error::stored())?
+}
+
+pub(crate) async fn manifest_in(c: &mut SqliteConnection, version: &str) -> Result<Vec<File>> {
     let mut files: Vec<File> = sqlx::query_as(
         "SELECT path,coalesce(kind,'') AS kind,coalesce(mime_type,'') AS mime_type,size,sha256
         FROM skill_files WHERE skill_version_id=? ORDER BY path COLLATE BINARY",
     )
-    .bind(&pin.version_id)
+    .bind(version)
     .fetch_all(c)
     .await?;
     for file in &mut files {
@@ -431,10 +455,7 @@ async fn read_checked(
             file.kind = kind(&file.path).into();
         }
     }
-    let (dir, pin) = (dir.to_owned(), pin.clone());
-    tokio::task::spawn_blocking(move || verify(&dir, pin, version, files, capture))
-        .await
-        .map_err(|_| Error::stored())?
+    Ok(files)
 }
 
 fn private_data(data: &str) -> bool {

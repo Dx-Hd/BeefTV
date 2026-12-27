@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { apiClient } from "../src/services/api/request";
-import { cancelTeamWorkflowRun, confirmTeamWorkflowStep, getTeamWorkflowRun, prepareNextTeamWorkflowStep, recoverTeamWorkflowDelivery, startTeamWorkflowRun, type TeamWorkflowRun } from "../src/services/api/team-canvas-workflow-runs";
+import { cancelTeamWorkflowRun, confirmTeamWorkflowStep, getTeamWorkflowRun, prepareNextTeamWorkflowStep, prepareRetryTeamWorkflowStep, recoverTeamWorkflowDelivery, startTeamWorkflowRun, type TeamWorkflowRun } from "../src/services/api/team-canvas-workflow-runs";
 import { endTeamCanvasSession, startTeamCanvasSession } from "../src/services/team-canvas-session";
 import type { TeamSession } from "../src/services/api/team-member";
 
@@ -8,6 +8,28 @@ const auth = { session: "fixture-session", member: { id: "member", teamId: "team
 const waiting: TeamWorkflowRun = { id: "run", teamId: "team", memberId: "member", clientOperationId: "intent", canvasId: "canvas", instanceId: "instance", canvasNodeId: "slot", sourceCanvasRevision: 1, canvasRevision: 2, templateId: "template", templateName: "图片", templateRevision: 1, status: "waiting_confirmation", points: 0, steps: [{ nodeId: "picture", title: "图片", status: "pending" }], outputs: [], createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" };
 const quote = { canvasId: "canvas", nodeId: "slot", canvasRevision: 2, configRevision: 3, pricing: { kind: "image", modelKey: "fixture::image", size: "1024x1024", quality: "standard", rateRevision: 4, points: 8, resolution: "", durationMs: 0, pointsPerSecond: 0 } };
 const input = { canvasId: "canvas", instanceId: "instance", canvasRevision: 1, templateRevision: 1, clientOperationId: "intent" };
+
+test("imported waiting runs remain visible without quote, retry or confirmation requests", async () => {
+    const previous = apiClient.defaults.adapter;
+    const calls: string[] = [];
+    const session = startTeamCanvasSession(auth, "canvas");
+    apiClient.defaults.adapter = async request => {
+        calls.push(`${request.method} ${request.url}`);
+        return { config: request, status: 200, statusText: "OK", headers: {}, data: { code: 0, data: { ...waiting, legacyReadOnly: true } } };
+    };
+    try {
+        const old = await getTeamWorkflowRun("run");
+        expect(old.status).toBe("waiting_confirmation");
+        expect(old.legacyReadOnly).toBe(true);
+        await expect(confirmTeamWorkflowStep(old, { beforeSubmit: async () => {}, confirm: async () => true, unchanged: () => true })).rejects.toThrow("历史运行只可查看");
+        await expect(prepareNextTeamWorkflowStep(old)).rejects.toThrow("历史运行只可查看");
+        await expect(prepareRetryTeamWorkflowStep(old)).rejects.toThrow("历史运行只可查看");
+        expect(calls).toEqual(["get /team/canvas-workflow-runs/run"]);
+    } finally {
+        endTeamCanvasSession(session);
+        apiClient.defaults.adapter = previous;
+    }
+});
 
 test("team workflow submits only after the member confirms the quoted points", async () => {
     const previous = apiClient.defaults.adapter;

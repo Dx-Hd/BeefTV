@@ -321,7 +321,7 @@ pub fn apply(op: &str, doc: &mut Value, p: &Value, manual: bool) -> Result<Value
         "canvas.timeline.update" => {
             doc["timeline"] = p["resolvedTimeline"].clone();
             Ok(
-                json!({"timeline":doc["timeline"],"durationMs":doc["timeline"]["durationMs"],"refreshedNodeIds":p["refreshNodeIds"]}),
+                json!({"timelineUpdated":true,"timeline":doc["timeline"],"durationMs":doc["timeline"]["durationMs"],"refreshedNodeIds":p["refreshNodeIds"]}),
             )
         }
         _ if op.starts_with("canvas.script.") => storyboard::apply(op, doc, p),

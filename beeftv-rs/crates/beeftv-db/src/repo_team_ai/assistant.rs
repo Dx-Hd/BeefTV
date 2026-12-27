@@ -1,4 +1,5 @@
 //! 团队对话使用团队、成员、画布三重范围。每次报价持久化一次，确认与取消均使用条件更新。
+pub mod legacy;
 use super::{changed, check_member};
 use crate::{DbError, models::TeamMemberRow};
 use chrono::Utc;
@@ -14,6 +15,9 @@ pub struct Turn {
     pub canvas_id: String,
     pub permission: String,
     pub state: String,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     #[serde(skip)]
     pub session_id: String,
 }
@@ -54,7 +58,7 @@ pub async fn new_turn(
 }
 
 pub async fn turn(pool: &SqlitePool, m: &TeamMemberRow, id: &str) -> Result<Turn> {
-    sqlx::query_as(
+    let row = sqlx::query_as(
         "SELECT t.id AS turn_id,t.canvas_id,t.permission,t.state,t.session_id FROM team_ai_turns t
          JOIN canvas_projects c ON c.id=t.canvas_id AND c.user_id=t.team_id
          WHERE t.id=? AND t.team_id=? AND t.member_id=?",
@@ -63,11 +67,17 @@ pub async fn turn(pool: &SqlitePool, m: &TeamMemberRow, id: &str) -> Result<Turn
     .bind(&m.team_id)
     .bind(&m.id)
     .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| DbError::NotFound("未找到当前团队成员的回合".into()))
+    .await?;
+    match row {
+        Some(t) => Ok(t),
+        None => legacy::turn(pool, m, id).await,
+    }
 }
 
 pub async fn bind(pool: &SqlitePool, m: &TeamMemberRow, t: &Turn, sid: &str) -> Result<()> {
+    if t.read_only || legacy::is_legacy_session(sid) {
+        return Err(legacy::read_only());
+    }
     let changed_rows=sqlx::query(
         "UPDATE team_ai_turns SET session_id=?,updated_at=? WHERE id=? AND team_id=? AND member_id=? AND state='open'
           AND (session_id='' OR session_id=?) AND EXISTS(SELECT 1 FROM team_ai_sessions s
@@ -93,14 +103,20 @@ pub async fn end(pool: &SqlitePool, m: &TeamMemberRow, turn: &str) -> Result<()>
 }
 
 pub async fn sessions(pool: &SqlitePool, m: &TeamMemberRow, canvas: &str) -> Result<Value> {
+    let mut tx = pool.begin().await?;
     let rows:Vec<(String,String,String,bool,i64)>=sqlx::query_as(
         "SELECT s.id,s.title,s.updated_at,s.active,(SELECT COUNT(DISTINCT turn_id) FROM team_ai_calls c
             WHERE c.session_id=s.id AND c.request_id<>'')
          FROM team_ai_sessions s WHERE s.team_id=? AND s.member_id=? AND s.canvas_id=? ORDER BY s.updated_at DESC"
-    ).bind(&m.team_id).bind(&m.id).bind(canvas).fetch_all(pool).await?;
+    ).bind(&m.team_id).bind(&m.id).bind(canvas).fetch_all(&mut *tx).await?;
+    let old = legacy::listed(&mut tx, m, canvas).await?;
+    tx.commit().await?;
     let current = rows.iter().find(|r| r.3).map(|r| r.0.clone());
-    let items:Vec<_>=rows.into_iter().map(|(id,title,updated,_,count)|
+    let mut items:Vec<_>=rows.into_iter().filter(|r|!legacy::is_legacy_session(&r.0)).map(|(id,title,updated,_,count)|
         json!({"sessionId":id,"title":title,"updatedAt":updated,"turnCount":count})).collect();
+    items.extend(old);
+    items.sort_by(|a, b| b["updatedAt"].as_str().cmp(&a["updatedAt"].as_str()));
+    let current = current.filter(|id| items.iter().any(|v| v["sessionId"].as_str() == Some(id)));
     Ok(json!({"sessions":items,"currentSessionId":current}))
 }
 
@@ -122,6 +138,12 @@ pub async fn session_change(
     let id = match op {
         SessionChange::Create => Uuid::new_v4().to_string(),
         SessionChange::Activate(id) | SessionChange::Delete(id) => {
+            if legacy::is_legacy_session(id) {
+                if matches!(op, SessionChange::Delete(_)) {
+                    return Err(legacy::read_only());
+                }
+                legacy::select(&mut tx, m, canvas, id).await?;
+            }
             let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM team_ai_sessions WHERE id=? AND team_id=? AND member_id=? AND canvas_id=?)")
                 .bind(id).bind(&m.team_id).bind(&m.id).bind(canvas).fetch_one(&mut *tx).await?;
             if !allowed {

@@ -5,7 +5,7 @@ use crate::{DbError, models::AssetRow};
 pub use page::{Facets, Filter, Page, page};
 use serde_json::{Value, json};
 use sqlx::{SqlitePool, types::Json};
-pub use write::{delete_if_unchanged, move_assets_folder, upsert_asset};
+pub use write::{move_assets_folder, upsert_asset};
 pub(crate) use write::references;
 
 pub async fn summaries(pool: &SqlitePool, user: &str) -> Result<Value, DbError> {

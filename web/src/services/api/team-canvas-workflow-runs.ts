@@ -9,6 +9,7 @@ export type TeamWorkflowRun = {
     stepOperationId?: string; stepIndex?: number; stepCount?: number; referenceNodeId?: string; referenceResourceId?: string; referenceNodeIds?: string[]; referenceResourceIds?: string[];
     status: "waiting_confirmation" | "waiting_next" | "checking" | "running" | "succeeded" | "failed" | "cancelled";
     canRetryStep?: boolean; error?: string; chargeId?: string; taskId?: string; points: number;
+    legacyReadOnly?: boolean;
     steps: Array<WorkflowValue & { nodeId: string; title: string; status: string; taskId?: string; error?: string }>;
     outputs: WorkflowOutput[]; createdAt: string; updatedAt: string;
 };
@@ -46,6 +47,11 @@ function checkedRun(session: TeamCanvasSession, run: TeamWorkflowRun, expectedId
     return run;
 }
 
+function requireWritableRun(session: TeamCanvasSession, run: TeamWorkflowRun) {
+    checkedRun(session, run);
+    if (run.legacyReadOnly) throw new Error("历史运行只可查看");
+}
+
 export async function startTeamWorkflowRun(templateId: string, input: TeamWorkflowStart) {
     const session = sessionForRun(true);
     if (!templateId || input.canvasId !== session.canvasId || !input.instanceId || !input.clientOperationId || !integer(input.canvasRevision, 1) || !integer(input.templateRevision, 1)) throw new Error("工作流运行信息无效");
@@ -73,7 +79,7 @@ export async function getTeamWorkflowRun(id: string) {
 
 export async function prepareNextTeamWorkflowStep(run: TeamWorkflowRun) {
     const session = sessionForRun(true);
-    checkedRun(session, run);
+    requireWritableRun(session, run);
     if (run.memberId !== session.auth.member.id || run.status !== "waiting_next" || !run.stepOperationId || !run.stepCount) throw new Error("请先核对原工作流步骤");
     const result = checkedRun(session, await http.post<TeamWorkflowRun>(`${runPath(run.id)}/next`, { afterStepOperationId: run.stepOperationId }, config(session)), run.id);
     if (result.memberId !== run.memberId || result.templateId !== run.templateId || result.templateRevision !== run.templateRevision || result.instanceId !== run.instanceId || result.stepCount !== run.stepCount || result.status !== "waiting_confirmation" || result.stepIndex !== (run.stepIndex ?? 0) + 1 || result.stepOperationId === run.stepOperationId) throw new Error("下一步骤状态已变化，请重新核对");
@@ -82,7 +88,7 @@ export async function prepareNextTeamWorkflowStep(run: TeamWorkflowRun) {
 
 export async function prepareRetryTeamWorkflowStep(run: TeamWorkflowRun) {
     const session = sessionForRun(true);
-    checkedRun(session, run);
+    requireWritableRun(session, run);
     if (run.memberId !== session.auth.member.id || run.status !== "failed" || !run.taskId || !run.canRetryStep) throw new Error("请先核对原任务");
     const result = checkedRun(session, await http.post<TeamWorkflowRun>(`${runPath(run.id)}/retry-step`, { failedTaskId: run.taskId }, config(session)), run.id);
     if (result.memberId !== run.memberId || result.instanceId !== run.instanceId || result.templateRevision !== run.templateRevision || result.stepIndex !== run.stepIndex || result.canvasNodeId !== run.canvasNodeId || result.status !== "waiting_confirmation" || !result.stepOperationId || result.stepOperationId === run.stepOperationId) throw new Error("重试步骤状态已变化，请核对原运行");
@@ -101,7 +107,7 @@ export async function recoverTeamWorkflowDelivery(id: string) {
 
 export async function confirmTeamWorkflowStep(run: TeamWorkflowRun, options: { confirm(quote: TeamGenerationQuote): Promise<boolean>; unchanged(): boolean; beforeSubmit(): Promise<void> }) {
     const session = sessionForRun(true);
-    checkedRun(session, run);
+    requireWritableRun(session, run);
     if (run.memberId !== session.auth.member.id || run.status !== "waiting_confirmation") throw new Error("请核对原工作流操作");
     const quote = await http.get<TeamGenerationQuote>(`${runPath(run.id)}/quote`, config(session));
     requireCurrentTeamCanvasSession(session);

@@ -3,8 +3,17 @@
 use crate::{DbError, models::CanvasProjectRow, repo_team_canvas};
 use chrono::Utc;
 use sqlx::{FromRow, SqlitePool};
+mod legacy;
+
+pub fn intent(template: &str, canvas: &str, instance: &str, source: i64, version: i64) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(
+        serde_json::json!([template, canvas, instance, source, version]).to_string(),
+    ))
+}
 
 pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), DbError> {
+    crate::repo::workflow_recipes::ensure(pool).await?;
     for sql in [
         "CREATE TABLE IF NOT EXISTS team_workflow_journal (
             id TEXT PRIMARY KEY,team_id TEXT NOT NULL,member_id TEXT NOT NULL,operation_id TEXT NOT NULL,
@@ -24,7 +33,7 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), DbError> {
             request_hash TEXT NOT NULL,payload_json TEXT NOT NULL,expires_at TEXT NOT NULL,
             UNIQUE(team_id,member_id,operation_id))",
     ]{sqlx::query(sql).execute(pool).await?;}
-    Ok(())
+    legacy::import(pool).await
 }
 
 #[derive(Clone, FromRow)]
@@ -59,7 +68,8 @@ pub async fn latest(
 ) -> Result<Option<Run>, DbError> {
     Ok(sqlx::query_as(
         "SELECT * FROM team_workflow_journal WHERE team_id=? AND canvas_id=? AND instance_id=?
-        ORDER BY created_at DESC,rowid DESC LIMIT 1",
+        ORDER BY CASE WHEN status IN ('waiting_confirmation','waiting_next','checking','running') THEN 0 ELSE 1 END,
+          created_at DESC,rowid DESC LIMIT 1",
     )
     .bind(team)
     .bind(canvas)
@@ -101,6 +111,9 @@ pub async fn save(
     row: &Run,
     canvas: Option<&CanvasProjectRow>,
 ) -> Result<bool, DbError> {
+    if row.version < 0 {
+        return Err(DbError::Conflict("历史运行仅能查询".into()));
+    }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let now = Utc::now().to_rfc3339();
     let changed = if row.version == 0 {
