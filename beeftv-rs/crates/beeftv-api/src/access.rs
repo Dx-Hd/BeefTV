@@ -272,6 +272,10 @@ fn workspace_router(routes: Router<AppState>, s: AppState) -> Router {
     routes
         .layer(axum::middleware::from_fn_with_state(
             s.clone(),
+            crate::correlation::upstream,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            s.clone(),
             crate::routes_user_data::canvas_body,
         ))
         .layer(axum::middleware::from_fn_with_state(

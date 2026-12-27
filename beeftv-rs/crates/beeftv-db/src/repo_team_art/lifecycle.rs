@@ -5,6 +5,7 @@ use crate::repo_team_ledger;
 /// A token is returned to the winning dispatcher only. A lost connection after
 /// this commit must never lead to a second upstream request.
 pub struct SendToken {
+    pub task_id: String,
     run: Run,
     stage_id: String,
     token: String,
@@ -53,6 +54,7 @@ pub async fn claim(
     }
     tx.commit().await?;
     Ok(Some(SendToken {
+        task_id: stage.task_id,
         run,
         stage_id: stage.id,
         token,

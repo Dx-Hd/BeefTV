@@ -237,10 +237,31 @@ async fn list_operations(TemplateState(state, team): TemplateState) -> ApiResult
     Ok(ok(json!({ "operations": operations(&state,team).await? })))
 }
 
-async fn list_canvas_workflows(TemplateState(state, _): TemplateState) -> ApiResult<Value> {
-    let rows = repo::list_workflows(state.db.pool(), &state.workspace_id, 500).await?;
-    let workflows: Vec<Value> = rows.iter().map(workflow_row_to_dto).collect();
-    Ok(ok(json!({ "workflows": workflows })))
+#[derive(Deserialize)]
+struct LibraryQuery {
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+async fn list_canvas_workflows(
+    TemplateState(state, team): TemplateState,
+    query: Result<Query<LibraryQuery>, axum::extract::rejection::QueryRejection>,
+) -> ApiResult<Value> {
+    let Query(q) = query.map_err(|_| AppError::bad_request("工作流分页参数无效"))?;
+    let page = repo::workflow_pages::page(
+        state.db.pool(),
+        &state.workspace_id,
+        team,
+        q.limit.unwrap_or(repo::workflow_pages::MAX_LIMIT),
+        q.cursor.as_deref(),
+    )
+    .await?;
+    let mut data =
+        json!({"workflows":page.rows.iter().map(workflow_row_to_dto).collect::<Vec<_>>()});
+    if let Some(cursor) = page.next {
+        data["nextCursor"] = json!(cursor);
+    }
+    Ok(ok(data))
 }
 
 async fn create_canvas_workflow(

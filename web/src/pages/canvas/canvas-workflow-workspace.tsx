@@ -3,7 +3,9 @@ import { Alert, Button, Dropdown, Popconfirm, Spin, Tooltip } from "antd";
 import { MoreHorizontal, Plus, RefreshCw, Scan, Settings2, Trash2, Workflow, X } from "lucide-react";
 import { AppDrawer } from "@/components/ui/product/app-drawer";
 import { compileCanvasWorkflow } from "@/lib/canvas/reusable-workflow";
-import { deleteCanvasWorkflow, getWorkflowEditor, listWorkflowOperations, listCanvasWorkflows, saveCanvasWorkflow, type CanvasWorkflow, type WorkflowDefinition, type WorkflowOperation } from "@/services/api/canvas-workflows";
+import { ApiError, personalAccountId } from "@/services/api/request";
+import { getTeamCanvasSession, isTeamCanvasContext } from "@/services/team-canvas-session";
+import { deleteCanvasWorkflow, getWorkflowEditor, listWorkflowOperations, listCanvasWorkflows, saveCanvasWorkflow, type CanvasWorkflow, type CanvasWorkflowPage, type WorkflowDefinition, type WorkflowOperation } from "@/services/api/canvas-workflows";
 import { abstractWorkflowDefinition } from "@/lib/canvas/workflow-editor";
 import type { CanvasConnection, CanvasNodeData } from "@/types/canvas";
 import { CanvasWorkflowSave } from "./canvas-workflow-save";
@@ -11,6 +13,10 @@ import { CanvasWorkflowEditor } from "./canvas-workflow-editor";
 import "./canvas-assistant-sidebar.css";
 
 export type CanvasWorkflowsHandle = { openLibrary(): void; toggleLibrary(): void; closeLibrary(): void; saveSelection(): void };
+
+function libraryScope() {
+    return getTeamCanvasSession()?.scope ?? (isTeamCanvasContext() ? "team:pending" : `personal:${personalAccountId()}`);
+}
 
 export const CanvasWorkflowWorkspace = forwardRef<CanvasWorkflowsHandle, {
     nodes: CanvasNodeData[];
@@ -24,24 +30,73 @@ export const CanvasWorkflowWorkspace = forwardRef<CanvasWorkflowsHandle, {
 }>(function CanvasWorkflowWorkspace({ nodes, connections, selection, readOnly, dockable, visible, onOpenChange, onInstantiate }, ref) {
     const [open, setOpen] = useState(false);
     const [draft, setDraft] = useState<{ definition: WorkflowDefinition; externalCount: number } | null>(null);
-    const [workflows, setWorkflows] = useState<CanvasWorkflow[]>([]);
+    const scope = libraryScope();
+    const [library, setLibrary] = useState<CanvasWorkflowPage & { scope: string }>({ scope, workflows: [] });
+    const workflows = library.scope === scope ? library.workflows : [];
+    const nextCursor = library.scope === scope ? library.nextCursor : undefined;
+    const request = useRef<AbortController | null>(null);
     const [adding, setAdding] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
     const [editing, setEditing] = useState<{ workflow: CanvasWorkflow; operations: WorkflowOperation[] }>();
     const [openingEditor, setOpeningEditor] = useState<string>();
     const [deleting, setDeleting] = useState<string>();
-    const setLibraryOpen = (next: boolean) => { setOpen(next); if (!next) setDeleting(undefined); onOpenChange(next); };
+    const setLibraryOpen = (next: boolean) => {
+        setOpen(next);
+        if (!next) {
+            request.current?.abort();
+            request.current = null;
+            setLoading(false);
+            setDeleting(undefined);
+        }
+        onOpenChange(next);
+    };
     const alive = useRef(true);
-    useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-    const load = async () => {
+    useEffect(() => {
+        alive.current = true;
+        return () => {
+            alive.current = false;
+            request.current?.abort();
+            request.current = null;
+        };
+    }, []);
+    const load = async (after?: string): Promise<void> => {
+        const target = libraryScope();
+        const cursor = target === scope ? after : undefined;
+        if (cursor && request.current) return;
+        request.current?.abort();
+        const controller = new AbortController();
+        request.current = controller;
+        if (library.scope !== target) setLibrary({ scope: target, workflows: [] });
         setLoading(true);
         setError("");
         try {
-            const result = await listCanvasWorkflows();
-            if (alive.current) setWorkflows(result.workflows);
-        } catch (cause) { if (alive.current) setError(cause instanceof Error ? cause.message : "读取工作流失败"); }
-        finally { if (alive.current) setLoading(false); }
+            const result = await listCanvasWorkflows({ signal: controller.signal }, { limit: 100, cursor });
+            if (controller.signal.aborted || target !== libraryScope()) return;
+            const all = cursor ? [...workflows, ...result.workflows] : result.workflows;
+            if (new Set(all.map(item => item.id)).size !== all.length) throw new Error("工作流列表已变化，请刷新后重试");
+            setLibrary({ scope: target, workflows: all, nextCursor: result.nextCursor });
+        } catch (cause) {
+            if (controller.signal.aborted || target !== libraryScope()) return;
+            if (cursor && cause instanceof ApiError && cause.status === 409) {
+                // 其他人编辑过模板时，旧页与新页无法直接拼接。
+                await load();
+                return;
+            }
+            setError(cause instanceof Error ? cause.message : "读取工作流失败");
+        } finally {
+            if (request.current === controller) {
+                request.current = null;
+                setLoading(false);
+            }
+        }
+    };
+    const saved = (workflow: CanvasWorkflow) => {
+        if (scope !== libraryScope()) return;
+        setLibrary(current => ({ scope, workflows: [workflow, ...(current.scope === scope ? current.workflows.filter(item => item.id !== workflow.id) : [])] }));
+        setLibraryOpen(true);
+        setError("");
+        if (nextCursor || request.current) void load();
     };
     const saveSelection = () => {
         if (readOnly) return;
@@ -52,21 +107,23 @@ export const CanvasWorkflowWorkspace = forwardRef<CanvasWorkflowsHandle, {
     const save = async (input: { name: string; description: string; definition: WorkflowDefinition }) => {
         const workflow = await saveCanvasWorkflow(input);
         if (alive.current) {
-            setWorkflows(current => [workflow, ...current.filter(item => item.id !== workflow.id)]);
             setDraft(null);
-            setLibraryOpen(true);
-            setError("");
+            saved(workflow);
         }
         return workflow;
     };
     const remove = async (id: string) => {
+        if (scope !== libraryScope()) return;
         try {
             await deleteCanvasWorkflow(id);
-            if (alive.current) setWorkflows(current => current.filter(item => item.id !== id));
+            if (alive.current && scope === libraryScope()) {
+                setLibrary(current => ({ ...current, workflows: current.workflows.filter(item => item.id !== id) }));
+                if (nextCursor || request.current) void load();
+            }
         } catch (cause) { if (alive.current) setError(cause instanceof Error ? cause.message : "删除失败"); }
     };
     const add = async (workflow: CanvasWorkflow) => {
-        if (adding || readOnly) return;
+        if (adding || readOnly || scope !== libraryScope()) return;
         setAdding(workflow.id);
         try {
             await onInstantiate(workflow.definition.presentationVersion ? workflow : { ...workflow, definition: abstractWorkflowDefinition(workflow.definition) });
@@ -75,11 +132,11 @@ export const CanvasWorkflowWorkspace = forwardRef<CanvasWorkflowsHandle, {
         finally { if (alive.current) setAdding(null); }
     };
     const edit = async (workflow: CanvasWorkflow) => {
-        if (openingEditor) return;
+        if (openingEditor || scope !== libraryScope()) return;
         setOpeningEditor(workflow.id);
         try {
             const detail = await getWorkflowEditor(workflow.id);
-            if (alive.current) { setEditing(detail); setLibraryOpen(false); }
+            if (alive.current && scope === libraryScope()) { setEditing(detail); setLibraryOpen(false); }
         } catch (cause) { if (alive.current) setError(cause instanceof Error ? cause.message : "打开工作流设定失败"); }
         finally { if (alive.current) setOpeningEditor(undefined); }
     };
@@ -116,11 +173,12 @@ export const CanvasWorkflowWorkspace = forwardRef<CanvasWorkflowsHandle, {
                         </Dropdown>
                     </Popconfirm>
                 </article>) : !error ? <p className="py-8 text-center text-sm text-muted-foreground">暂无工作流</p> : null}
+                {nextCursor ? <Button type="text" disabled={loading} loading={loading} onClick={() => void load(nextCursor)}>加载更多工作流</Button> : null}
             </div>
         </div>
     </section>;
     return <>
-        {editing ? <CanvasWorkflowEditor key={`${editing.workflow.id}:${editing.workflow.revision}`} initial={editing.workflow} operations={editing.operations} canvasNodes={nodes} canvasConnections={connections} readOnly={readOnly} onClose={() => { setEditing(undefined); setLibraryOpen(true); }} onReturnToCanvas={() => { setEditing(undefined); setLibraryOpen(false); }} onSaved={workflow => { setWorkflows(current => [workflow, ...current.filter(item => item.id !== workflow.id)]); setEditing(undefined); setLibraryOpen(true); }} /> : null}
+        {editing ? <CanvasWorkflowEditor key={`${editing.workflow.id}:${editing.workflow.revision}`} initial={editing.workflow} operations={editing.operations} canvasNodes={nodes} canvasConnections={connections} readOnly={readOnly} onClose={() => { setEditing(undefined); setLibraryOpen(true); }} onReturnToCanvas={() => { setEditing(undefined); setLibraryOpen(false); }} onSaved={workflow => { setEditing(undefined); saved(workflow); }} /> : null}
         {draft ? <CanvasWorkflowSave initial={draft.definition} externalCount={draft.externalCount} onClose={() => setDraft(null)} onSave={save} /> : null}
         {open && visible ? dockable ? <aside className="canvas-assistant-sidebar" style={{ width: 380, flexBasis: 380 }} aria-label="工作流">{content}</aside>
             : <AppDrawer flush open placement="right" title={null} closable={false} size="min(380px, 92vw)" onClose={() => setLibraryOpen(false)} aria-label="工作流">{content}</AppDrawer> : null}

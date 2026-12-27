@@ -304,6 +304,7 @@ impl Decoder {
             return Err(malformed());
         }
         let v = serde_json::from_slice::<Value>(data).map_err(|_| malformed())?;
+        crate::evidence::metadata(&v);
         let kind = v["type"].as_str().unwrap_or(event);
         if !v.is_object()
             || !v["error"].is_null()

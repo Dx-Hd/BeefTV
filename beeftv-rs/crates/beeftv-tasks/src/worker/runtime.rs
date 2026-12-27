@@ -244,10 +244,10 @@ fn spawn_worker(
                         tokio::select! {
                             biased;
                             _ = stopped.changed() => {}
-                            _ = execute_task(
-                                db_clone, replay_clone, storage_clone, registry_clone,
+                            _ = crate::diagnostics::task(&db_clone, &task, Box::pin(execute_task(
+                                db_clone.clone(), replay_clone, storage_clone, registry_clone,
                                 client_clone, task.clone(), cancel_rx, ark_clone,
-                            ) => {}
+                            ))) => {}
                         }
 
                         let mut guard = cancel_map.write().await;

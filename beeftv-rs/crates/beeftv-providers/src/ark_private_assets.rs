@@ -239,6 +239,15 @@ impl Control<'_> {
         s.chars().take(160).collect()
     }
     async fn call(&self, action: &str, payload: Value) -> Result<Value, Failure> {
+        use crate::evidence::{Kind, capture};
+        let kind = if action == "GetAsset" {
+            Kind::Poll
+        } else {
+            Kind::Create
+        };
+        capture(kind, self.exchange(action, payload)).await
+    }
+    async fn exchange(&self, action: &str, payload: Value) -> Result<Value, Failure> {
         let cfg = self.settings;
         let mut url = self.endpoint.api.clone();
         url.query_pairs_mut()
@@ -287,6 +296,7 @@ impl Control<'_> {
             return Err(Failure::transport());
         }
         let response: Value = serde_json::from_slice(&raw).map_err(|_| Failure::transport())?;
+        crate::evidence::metadata(&response);
         let error = &response["ResponseMetadata"]["Error"];
         if !status.is_success() || !error.is_null() {
             let code = error["Code"].as_str().unwrap_or_default();

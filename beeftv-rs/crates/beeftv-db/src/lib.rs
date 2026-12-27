@@ -6,6 +6,7 @@
 //! - 单写连接池（max_connections = 1）避免并发 autosave / task 更新触发 SQLITE_BUSY
 //! - 迁移台账表：`local_schema_migrations`（如实读取，绝不向新库伪造 Go 的 v59 迁移记录）
 
+pub mod correlation;
 pub mod migration;
 pub mod models;
 pub mod repo;

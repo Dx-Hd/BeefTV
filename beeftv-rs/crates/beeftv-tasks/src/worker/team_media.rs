@@ -138,23 +138,38 @@ impl<'a> Client<'a> {
         payload: Option<&Value>,
         key: Option<&str>,
     ) -> Run<Value> {
-        let response = self.exchange(path, payload, key).await?;
-        if !response.status().is_success() {
-            if matches!(path, "/media/tasks" | "/media-upscale/tasks")
-                && response.status().is_client_error()
-                && !matches!(response.status().as_u16(), 408 | 409 | 425 | 429)
-            {
-                return Err(TaskRunError::failed(
-                    "UPSTREAM_FAILED",
-                    "官方媒体服务拒绝本次生成",
-                ));
+        use beeftv_providers::evidence::{self, Kind};
+        let kind = if path.starts_with("/media/uploads") {
+            Kind::Upload
+        } else if path.ends_with("/cancel") {
+            Kind::Cancel
+        } else if payload.is_some() {
+            Kind::Create
+        } else {
+            Kind::Poll
+        };
+        evidence::capture(kind, async {
+            let response = self.exchange(path, payload, key).await?;
+            if !response.status().is_success() {
+                if matches!(path, "/media/tasks" | "/media-upscale/tasks")
+                    && response.status().is_client_error()
+                    && !matches!(response.status().as_u16(), 408 | 409 | 425 | 429)
+                {
+                    return Err(TaskRunError::failed(
+                        "UPSTREAM_FAILED",
+                        "官方媒体服务拒绝本次生成",
+                    ));
+                }
+                return Err(pending());
             }
-            return Err(pending());
-        }
-        if path == "/models" && response.headers().get(HEADER).is_none_or(|v| v != PROTOCOL) {
-            return Err(before());
-        }
-        Self::read_json(response, 4 << 20).await
+            if path == "/models" && response.headers().get(HEADER).is_none_or(|v| v != PROTOCOL) {
+                return Err(before());
+            }
+            let value = Self::read_json(response, 4 << 20).await?;
+            evidence::metadata(&value);
+            Ok(value)
+        })
+        .await
     }
     async fn read_json(mut response: reqwest::Response, max: usize) -> Run<Value> {
         let mut data = vec![];

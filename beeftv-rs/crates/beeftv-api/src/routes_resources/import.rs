@@ -211,7 +211,7 @@ pub(super) async fn from_url(
     {
         return Err(AppError::bad_request("媒体类型、尺寸或时长无效").into());
     }
-    let resource = tokio::spawn(ingest(s, input, key))
+    let resource = beeftv_tasks::diagnostics::child(ingest(s, input, key))
         .await
         .map_err(AppError::internal)??;
     Ok(ok(json!({"resource":resource})))

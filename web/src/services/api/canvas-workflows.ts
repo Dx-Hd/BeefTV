@@ -1,5 +1,5 @@
 import { getTeamCanvasSession, isTeamCanvasContext, requireCurrentTeamCanvasSession } from "@/services/team-canvas-session";
-import { http, type HttpRequestConfig } from "./request";
+import { compactApiParams, http, type HttpRequestConfig } from "./request";
 
 export type WorkflowMediaType = "image" | "video" | "audio" | "text";
 export type WorkflowNodeRole = "input" | "constant" | "operation" | "generation" | "depth";
@@ -75,7 +75,20 @@ function personalRunRequest<T>(send: () => Promise<T>): Promise<T> {
     return send();
 }
 
-export const listCanvasWorkflows = (config?: HttpRequestConfig) => workflowRequest(config, (prefix, options) => http.get<{ workflows: CanvasWorkflow[] }>(`${prefix}/canvas-workflows`, options));
+export type CanvasWorkflowPage = { workflows: CanvasWorkflow[]; nextCursor?: string };
+
+export function listCanvasWorkflows(config?: HttpRequestConfig, page?: { limit?: number; cursor?: string }) {
+    return workflowRequest(config, async (prefix, options) => {
+        const data = await http.get<CanvasWorkflowPage>(`${prefix}/canvas-workflows`, page
+            ? { ...options, params: { ...options?.params, ...compactApiParams(page) } }
+            : options);
+        if (!Array.isArray(data?.workflows) || data.workflows.some(item => !item?.id) ||
+            (data.nextCursor !== undefined && (typeof data.nextCursor !== "string" || !data.nextCursor || !data.workflows.length || data.nextCursor === page?.cursor))) {
+            throw new Error("工作流列表不完整，请刷新后重试");
+        }
+        return data;
+    });
+}
 export const getCanvasWorkflow = (id: string, config?: HttpRequestConfig) => workflowRequest(config, (prefix, options) => http.get<CanvasWorkflow>(`${prefix}${workflowPath(id)}`, options));
 export const saveCanvasWorkflow = (input: { name: string; description: string; definition: WorkflowDefinition }, config?: HttpRequestConfig) => workflowRequest(config, (prefix, options) => http.post<CanvasWorkflow>(`${prefix}/canvas-workflows`, input, options));
 export const deleteCanvasWorkflow = (id: string, config?: HttpRequestConfig) => workflowRequest(config, (prefix, options) => http.delete(`${prefix}${workflowPath(id)}`, options));

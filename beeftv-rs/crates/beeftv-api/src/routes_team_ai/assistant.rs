@@ -254,7 +254,7 @@ async fn chat(
         model::create(&s, &m, &t, body, q, &request).await?;
     }
     let (tx, rx) = tokio::sync::mpsc::channel(8);
-    tokio::spawn(async move {
+    beeftv_tasks::diagnostics::child(async move {
         if !send(&tx, json!({"type":"session","sessionId":sid})).await {
             return;
         }

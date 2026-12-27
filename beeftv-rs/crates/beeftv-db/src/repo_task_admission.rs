@@ -167,8 +167,11 @@ pub(crate) async fn enqueue_in(
         return Err(DbError::Conflict("只有文本任务支持回放".into()));
     }
     let status = if replay { "text_replay" } else { "queued" };
+    let ids = crate::correlation::Ids::current();
     let row = TaskRow {
         id: Uuid::new_v4().to_string(),
+        request_id: ids.request,
+        trace_id: ids.trace,
         user_id: user_id.to_string(),
         project_id: input.project_id,
         client_operation_id: client_op,
@@ -209,8 +212,8 @@ pub(crate) async fn enqueue_in(
         "INSERT INTO tasks \
          (id, user_id, project_id, client_operation_id, client_operation_hash, type, status, stage, progress, prompt, \
           operation, provider, model, provider_request_id, input_json, result_json, text_draft, \
-          error, error_code, attempts, started_at, completed_at, created_at, updated_at, route_run) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+          error, error_code, attempts, started_at, completed_at, created_at, updated_at, route_run, request_id, trace_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     )
     .bind(&row.id)
     .bind(&row.user_id)
@@ -236,6 +239,8 @@ pub(crate) async fn enqueue_in(
     .bind(&row.completed_at)
     .bind(&row.created_at)
     .bind(&row.updated_at)
+    .bind(&row.request_id)
+    .bind(&row.trace_id)
     .execute(&mut *tx)
     .await?;
 
@@ -278,15 +283,18 @@ pub(crate) async fn requeue_in(
     };
     let now = now_rfc3339();
     let allowed = crate::migration::NATIVE_TASK;
+    let ids = crate::correlation::Ids::current();
     let updated = sqlx::query(&format!(
         "UPDATE tasks SET status = 'queued', stage = ?, error = '', error_code = ?, progress = 0, \
-         started_at = NULL, completed_at = NULL, updated_at = ? WHERE id = ? AND user_id = ? \
+         started_at = NULL, completed_at = NULL, updated_at = ?, request_id=?, trace_id=coalesce(nullif(trace_id,''),?) WHERE id = ? AND user_id = ? \
          AND status = ? AND updated_at = ? AND COALESCE(error_code,'') = ? \
          AND COALESCE(provider_request_id,'') = ? AND COALESCE(result_json,'') = ? AND {allowed}",
     ))
     .bind(stage)
     .bind(code)
     .bind(&now)
+    .bind(&ids.request)
+    .bind(&ids.trace)
     .bind(&task.id)
     .bind(user_id)
     .bind(&task.status)

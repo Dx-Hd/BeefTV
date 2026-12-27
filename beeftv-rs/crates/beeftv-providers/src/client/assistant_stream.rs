@@ -113,42 +113,45 @@ impl<'a> Request<'a> {
         }
         let mut body = Limited(Vec::new());
         serde_json::to_writer(&mut body, &self).map_err(|_| Error::PayloadTooLarge)?;
-        let mut response = client
-            .for_origin(&endpoint)?
-            .send_json(Method::POST, &endpoint, headers, Some(body.0))
-            .await
-            .map_err(|e| match e {
-                Error::Http(cause) => Error::Http(cause.without_url()),
-                other => other,
-            })?;
-        if !response.status().is_success() {
-            return Err(Error::UpstreamStatus {
-                status: response.status().as_u16(),
-                message: "模型渠道未完成助手请求".into(),
-            });
-        }
-        if response
-            .content_length()
-            .is_some_and(|n| n > RESPONSE_LIMIT as u64)
-        {
-            return Err(Error::PayloadTooLarge);
-        }
-        let sse = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream"));
-        let mut reader = Reader::new(sse, self.tools, secret, on_delta);
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| Error::Http(e.without_url()))?
-        {
-            if reader.push(&chunk).await? {
-                break;
+        crate::evidence::parsed(crate::evidence::Kind::Create, async {
+            let mut response = client
+                .for_origin(&endpoint)?
+                .send_json(Method::POST, &endpoint, headers, Some(body.0))
+                .await
+                .map_err(|e| match e {
+                    Error::Http(cause) => Error::Http(cause.without_url()),
+                    other => other,
+                })?;
+            if !response.status().is_success() {
+                return Err(Error::UpstreamStatus {
+                    status: response.status().as_u16(),
+                    message: "模型渠道未完成助手请求".into(),
+                });
             }
-        }
-        reader.finish().await
+            if response
+                .content_length()
+                .is_some_and(|n| n > RESPONSE_LIMIT as u64)
+            {
+                return Err(Error::PayloadTooLarge);
+            }
+            let sse = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream"));
+            let mut reader = Reader::new(sse, self.tools, secret, on_delta);
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| Error::Http(e.without_url()))?
+            {
+                if reader.push(&chunk).await? {
+                    break;
+                }
+            }
+            reader.finish().await
+        })
+        .await
     }
 }
 

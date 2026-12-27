@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     channelurl,
+    evidence::{self, Attempt, Kind},
     outbound::same_origin,
     plugin_v2::{V2AuthSpec, apply_v2_auth, apply_v2_request_signing},
 };
@@ -21,6 +22,7 @@ use std::collections::BTreeMap;
 pub(super) enum Stage {
     Create,
     Query,
+    Cancel,
     Result,
 }
 
@@ -216,22 +218,29 @@ impl Request {
     }
     async fn send(self, client: &SafeHttpClient, stage: Stage) -> Result<Response, Error> {
         if stage == Stage::Create {
-            let request = client
-                .generation_request(self.method, &self.endpoint, self.headers)
+            let url = Url::parse(&self.endpoint).map_err(|_| Error::NotSubmitted)?;
+            let attempt = Attempt::start(&self.method, &url, &self.headers);
+            let mut sent = false;
+            return attempt
+                .send(async {
+                    let request = client
+                        .generation_request(self.method, url, self.headers)
+                        .await?;
+                    let request = match self.payload {
+                        Payload::Json(Some(data)) => request.body(data),
+                        Payload::Json(None) => request,
+                        Payload::Multipart(form) => request.multipart(form),
+                    };
+                    sent = true;
+                    Ok(request.send().await?)
+                })
                 .await
-                .map_err(|_| Error::NotSubmitted)?;
-            let request = match self.payload {
-                Payload::Json(Some(data)) => request.body(data),
-                Payload::Json(None) => request,
-                Payload::Multipart(form) => request.multipart(form),
-            };
-            return request.send().await.map_err(|e| {
-                if e.is_builder() || e.is_connect() {
-                    Error::NotSubmitted
-                } else {
-                    Error::ReceiptUnavailable
-                }
-            });
+                .map_err(|e| match e {
+                    ProviderClientError::Http(e) if sent && !e.is_builder() && !e.is_connect() => {
+                        Error::ReceiptUnavailable
+                    }
+                    _ => Error::NotSubmitted,
+                });
         }
         Ok(match self.payload {
             Payload::Json(body) => {
@@ -296,6 +305,21 @@ pub(super) async fn send_plugin_request(
                 err
             }
         })?;
+    let kind = match stage {
+        Stage::Create => Kind::Create,
+        Stage::Query => Kind::Poll,
+        Stage::Cancel => Kind::Cancel,
+        Stage::Result => Kind::Download,
+    };
+    evidence::capture(kind, exchange(request, client, plugin, stage)).await
+}
+
+async fn exchange(
+    request: Request,
+    client: &SafeHttpClient,
+    plugin: &ProtocolPlugin,
+    stage: Stage,
+) -> Result<PluginHttpPayload, Error> {
     let response = request.send(client, stage).await?;
     let status = response.status();
     if !status.is_success() {
@@ -306,7 +330,10 @@ pub(super) async fn send_plugin_request(
                 .await
                 .ok()
                 .and_then(|body| serde_json::from_slice(&body).ok())
-                .is_some_and(|doc| moderation(&doc));
+                .is_some_and(|doc| {
+                    evidence::metadata(&doc);
+                    moderation(&doc)
+                });
             return Err(Error::Rejected {
                 status: code,
                 input_rejected,
@@ -338,6 +365,7 @@ pub(super) async fn send_plugin_request(
     }
     let doc: Value = serde_json::from_slice(&bytes)
         .map_err(|_| ProviderClientError::Parse("上游响应无法按 JSON 读取".into()))?;
+    evidence::metadata(&doc);
     if stage == Stage::Create && doc["error"].is_object() && moderation(&doc) {
         return Err(Error::Rejected {
             status: status.as_u16(),

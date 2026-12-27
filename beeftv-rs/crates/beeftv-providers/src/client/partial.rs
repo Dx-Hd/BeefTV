@@ -130,44 +130,64 @@ impl SafeHttpClient {
                 );
                 request.insert(IF_RANGE, HeaderValue::from_str(&progress.etag).ok()?);
             }
-            let mut response = self
-                .send_json(Method::GET, source, request, None)
-                .await
-                .ok()?;
-            if !response.status().is_success() {
-                if resume && matches!(response.status().as_u16(), 400 | 412 | 416) {
+            use crate::evidence::{Kind, capture};
+            enum Incomplete {
+                Retry,
+                Stop,
+            }
+            let step = capture(Kind::Download, async {
+                let mut response = self
+                    .send_json(Method::GET, source, request, None)
+                    .await
+                    .map_err(|_| Incomplete::Stop)?;
+                if !response.status().is_success() {
+                    if resume && matches!(response.status().as_u16(), 400 | 412 | 416) {
+                        *progress = PartialDownload::default();
+                        return Err(Incomplete::Retry);
+                    }
+                    return Err(Incomplete::Stop);
+                }
+                if !progress.accept(&response, max) {
                     *progress = PartialDownload::default();
-                    continue;
+                    if resume {
+                        return Err(Incomplete::Retry);
+                    }
+                    return Err(Incomplete::Stop);
                 }
-                return None;
-            }
-            if !progress.accept(&response, max) {
-                *progress = PartialDownload::default();
-                if resume {
-                    continue;
-                }
-                return None;
-            }
-            let before = progress.bytes.len();
-            loop {
-                match response.chunk().await {
-                    Ok(Some(chunk)) => {
-                        let len = progress.bytes.len().checked_add(chunk.len())?;
-                        if len > max || (progress.total > 0 && len > progress.total) {
-                            *progress = PartialDownload::default();
-                            return None;
+                let before = progress.bytes.len();
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let len = progress
+                                .bytes
+                                .len()
+                                .checked_add(chunk.len())
+                                .ok_or(Incomplete::Stop)?;
+                            if len > max || (progress.total > 0 && len > progress.total) {
+                                *progress = PartialDownload::default();
+                                return Err(Incomplete::Stop);
+                            }
+                            progress.bytes.extend_from_slice(&chunk);
                         }
-                        progress.bytes.extend_from_slice(&chunk);
+                        Ok(None)
+                            if progress.total == 0 || progress.bytes.len() == progress.total =>
+                        {
+                            let complete = std::mem::take(progress);
+                            return Ok((complete.bytes, complete.mime));
+                        }
+                        _ => break,
                     }
-                    Ok(None) if progress.total == 0 || progress.bytes.len() == progress.total => {
-                        let complete = std::mem::take(progress);
-                        return Some((complete.bytes, complete.mime));
-                    }
-                    _ => break,
                 }
-            }
-            if progress.bytes.len() <= before || !progress.resumable(max) {
-                return None;
+                if progress.bytes.len() <= before || !progress.resumable(max) {
+                    return Err(Incomplete::Stop);
+                }
+                Err(Incomplete::Retry)
+            })
+            .await;
+            match step {
+                Ok(result) => return Some(result),
+                Err(Incomplete::Retry) => continue,
+                Err(Incomplete::Stop) => return None,
             }
         }
         None

@@ -14,6 +14,7 @@ pub fn intent(template: &str, canvas: &str, instance: &str, source: i64, version
 
 pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), DbError> {
     crate::repo::workflow_recipes::ensure(pool).await?;
+    crate::repo::workflow_pages::ensure(pool).await?;
     for sql in [
         "CREATE TABLE IF NOT EXISTS team_workflow_journal (
             id TEXT PRIMARY KEY,team_id TEXT NOT NULL,member_id TEXT NOT NULL,operation_id TEXT NOT NULL,

@@ -138,7 +138,7 @@ async fn run(
 ) -> ApiResult<Value> {
     require_ui(&s, &headers)?;
     let body = read(req).await?;
-    tokio::spawn(decision(s, turn, id, body, false))
+    beeftv_tasks::diagnostics::child(decision(s, turn, id, body, false))
         .await
         .map_err(AppError::internal)?
 }

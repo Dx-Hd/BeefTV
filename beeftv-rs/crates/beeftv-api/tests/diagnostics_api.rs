@@ -319,10 +319,12 @@ async fn protected_zip_redacts_and_correlates_scoped_evidence() {
         assert_eq!(preview[key], 1, "{key}: {preview}");
     }
     assert_eq!(preview["collectors"]["clientEvents"]["records"], 1);
-    assert_eq!(
-        preview["collectors"]["upstreamCalls"]["status"],
-        "unavailable"
-    );
+    assert_eq!(preview["collectors"]["upstreamCalls"]["status"], "complete");
+    assert_eq!(preview["collectors"]["upstreamCalls"]["records"], 0);
+    sqlx::query("ALTER TABLE api_call_logs RENAME TO old_api_calls").execute(pool).await.unwrap();
+    let missing = s.post(PREVIEW, input.clone()).await;
+    assert_eq!(missing["collectors"]["upstreamCalls"]["status"], "unavailable");
+    sqlx::query("ALTER TABLE old_api_calls RENAME TO api_call_logs").execute(pool).await.unwrap();
     assert_eq!(preview["collectors"]["tasks"]["scope"], "task_history");
     assert_eq!(preview["updateLog"]["lines"], 1);
     assert!(!preview.to_string().contains(SECRET));

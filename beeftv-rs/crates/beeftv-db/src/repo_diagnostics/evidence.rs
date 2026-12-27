@@ -209,7 +209,8 @@ pub async fn read(pool: &SqlitePool, user: &str, q: &Scope) -> Result<Snapshot, 
 }
 
 const TASKS:&str="SELECT json_object(
-    'id',substr(id,1,128),'projectId',substr(project_id,1,128),'clientOperationId',substr(client_operation_id,1,128),
+    'id',substr(id,1,128),'traceId',substr(trace_id,1,96),'requestId',substr(request_id,1,96),
+    'projectId',substr(project_id,1,128),'clientOperationId',substr(client_operation_id,1,128),
     'type',substr(type,1,40),'status',substr(status,1,48),'stage',substr(stage,1,48),
     'operation',substr(operation,1,48),'progress',CAST(progress AS INTEGER),'attempts',CAST(attempts AS INTEGER),
     'provider',substr(provider,1,128),'model',substr(model,1,128),'providerRequestId',substr(provider_request_id,1,128),
@@ -232,6 +233,8 @@ const CALLS:&str="SELECT json_object('id',substr(id,1,128),'taskId',substr(task_
     'model',substr(model,1,128),'providerRequestId',substr(provider_request_id,1,128),
     'status',substr(status,1,40),'statusCode',CAST(status_code AS INTEGER),'durationMs',CAST(duration_ms AS INTEGER),
     'pollCount',CAST(poll_count AS INTEGER),'errorCode',substr(error_code,1,80),
+    'operation',substr(operation,1,48),'kind',substr(request_kind,1,24),'source',substr(source,1,32),
+    'inputTokens',CAST(input_tokens AS INTEGER),'outputTokens',CAST(output_tokens AS INTEGER),'cachedTokens',CAST(cached_tokens AS INTEGER),
     'startedAt',substr(started_at,1,42),'createdAt',substr(created_at,1,42)) FROM api_call_logs";
 const LOG_SCOPE: &str = " WHERE user_id=?1 AND ((?2<>'' AND task_id=?2) OR
     (?2='' AND julianday(created_at) BETWEEN julianday(?4) AND julianday(?5)

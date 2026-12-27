@@ -7,6 +7,7 @@ mod api_routes;
 use api_routes::ApiRoutes;
 mod account_credentials;
 mod assistant_access;
+mod correlation;
 mod routes_agent;
 mod routes_assistant;
 mod routes_assistant_skills;
@@ -324,6 +325,8 @@ fn build_cors_layer() -> CorsLayer {
             header::RANGE,
             header::ACCEPT,
             header::HeaderName::from_static("last-event-id"),
+            header::HeaderName::from_static("traceparent"),
+            header::HeaderName::from_static("x-canvas-trace-id"),
             header::HeaderName::from_static("x-canvas-upstream-url"),
             header::HeaderName::from_static("x-canvas-upstream-format"),
             header::HeaderName::from_static("x-canvas-upstream-base-url"),
@@ -336,6 +339,8 @@ fn build_cors_layer() -> CorsLayer {
         ])
         .expose_headers([
             header::CONTENT_DISPOSITION,
+            header::HeaderName::from_static("x-request-id"),
+            header::HeaderName::from_static("x-canvas-trace-id"),
             header::HeaderName::from_static("x-diagnostic-bundle-id"),
             header::HeaderName::from_static("x-diagnostic-schema-version"),
         ])
@@ -439,4 +444,5 @@ pub fn build_router(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http().make_span_with(|req: &axum::extract::Request| {
             tracing::info_span!("api", method = %req.method())
         }))
+        .layer(axum::middleware::from_fn(correlation::stamp))
 }

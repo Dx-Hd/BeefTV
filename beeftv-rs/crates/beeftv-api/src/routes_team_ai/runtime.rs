@@ -40,7 +40,7 @@ pub(super) fn resume(s: &AppState, h: &HeaderMap, turn: &str) {
     let s = s.clone();
     let h = h.clone();
     let turn = turn.to_owned();
-    tokio::spawn(async move {
+    beeftv_tasks::diagnostics::child(async move {
         if drive(&s, &h, &turn).await.is_err()
             && let Ok((m, t)) = tools::scope(&s, &h, &turn, true, true).await
             && let Ok(mut rows) = db::calls(s.db.pool(), &m, &t.canvas_id, Some(&turn), None).await

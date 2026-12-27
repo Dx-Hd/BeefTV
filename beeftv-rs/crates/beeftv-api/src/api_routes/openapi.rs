@@ -1,4 +1,6 @@
 //! 只把实际挂载的 HTTP 操作放进规范。共享的字段说明也用于业务工具发现。
+mod pricing;
+mod transport;
 use super::Catalog;
 use crate::{ApiError, AppState, access, security};
 use axum::{
@@ -9,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use beeftv_core::AppError;
+use beeftv_domain::pricing::Kind;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -148,12 +151,24 @@ fn binary(path: &str) -> Option<&'static str> {
     None
 }
 
+fn success(description: &str, data: Value) -> Value {
+    json!({"description":description,"content":{"application/json":{"schema":{
+        "type":"object","required":["code","data","msg"],
+        "properties":{"code":{"type":"integer","enum":[0]},"data":data,"msg":{"type":"string"}}
+    }}}})
+}
+
+fn failure(description: &str) -> Value {
+    json!({"description":description,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Envelope"}}}})
+}
+
 fn operation(path: &str, method: &str, hosted: bool) -> Value {
     let raw = path.strip_prefix("/system-config").unwrap_or(path);
     let mut parameters = parameters(path)
         .iter()
         .map(|k| json!({"in":"path","name":k,"required":true,"schema":{"type":"string"}}))
         .collect::<Vec<_>>();
+    parameters.extend(transport::parameters());
     if path.ends_with("/text-events") {
         parameters
             .push(json!({"in":"query","name":"after","schema":{"type":"integer","minimum":0}}));
@@ -202,23 +217,44 @@ fn operation(path: &str, method: &str, hosted: bool) -> Value {
         };
         entry["requestBody"] = json!({"content":{(mime):{"schema":body}}});
     }
+    if let Some(kind) = raw.strip_prefix("/settings/").and_then(Kind::for_path) {
+        pricing::describe(&mut entry, method, kind);
+    } else if matches!(method, "HEAD" | "GET")
+        && matches!(path, "/canvas-workflows" | "/team/canvas-workflows")
+    {
+        transport::workflows(&mut entry, method, path.starts_with("/team/"));
+    } else if method == "DELETE" && path == "/resources/uploads/{id}" {
+        transport::cancel_upload(&mut entry);
+    }
+    for response in entry["responses"].as_object_mut().unwrap().values_mut() {
+        transport::response_headers(response);
+    }
     entry
 }
 
 fn document(tree: &Catalog, hosted: bool) -> Value {
     let mut paths = json!({});
-    for (path, methods) in &tree.paths {
-        let open_path = path.replace("{*", "{");
-        for method in methods {
-            let key = method.to_ascii_lowercase();
-            paths[&open_path][&key] = operation(path, method, hosted);
-            if hosted && access::config_permission(path).is_some() {
-                let alias = format!("/system-config{open_path}");
-                paths[&alias][&key] = operation(&alias, method, hosted);
+    for (template, methods) in &tree.paths {
+        let mut register = |path: &str| {
+            let open_path = path.replace("{*", "{");
+            for method in methods {
+                let key = method.to_ascii_lowercase();
+                paths[&open_path][&key] = operation(path, method, hosted);
+                if hosted && access::config_permission(path).is_some() {
+                    let alias = format!("/system-config{open_path}");
+                    paths[&alias][&key] = operation(&alias, method, hosted);
+                }
             }
+        };
+        if template == crate::routes_pricing::RATE_PATH {
+            for (name, _) in Kind::SETTINGS {
+                register(&template.replace("{kind}", name));
+            }
+        } else {
+            register(template);
         }
     }
-    json!({"openapi":"3.0.3","info":{"title":"BeefTV Rust HTTP API","version":env!("CARGO_PKG_VERSION"),
+    let mut doc = json!({"openapi":"3.0.3","info":{"title":"BeefTV Rust HTTP API","version":env!("CARGO_PKG_VERSION"),
         "description":"路由来自运行中的 Rust 服务。成功时业务 code 为 0。工作区账号、团队会话、管理员权限、短时票据及外部工具授权按路径分别校验。"},
         "servers":[{"url":"/api"}],"paths":paths,
         "components":{"securitySchemes":{
@@ -228,7 +264,12 @@ fn document(tree: &Catalog, hosted: bool) -> Value {
             "clientId":{"type":"apiKey","in":"header","name":"X-Beeftv-Client"}},
         "schemas":{"Envelope":{"type":"object","properties":{"code":{"type":"integer"},"data":{},"msg":{"type":"string"},"reason":{"type":"string"}}}},
         "responses":{"Envelope":{"description":"业务结果","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Envelope"}}}},
-        "Failure":{"description":"请求错误或服务不可用","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Envelope"}}}}}}})
+        "Failure":{"description":"请求错误或服务不可用","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Envelope"}}}}}}});
+    if tree.paths.contains_key(crate::routes_pricing::RATE_PATH) {
+        pricing::add_schemas(&mut doc["components"]["schemas"]);
+    }
+    transport::register(&mut doc["components"]);
+    doc
 }
 
 pub(crate) async fn yaml(

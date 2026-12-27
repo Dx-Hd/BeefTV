@@ -2,5 +2,6 @@
 
 pub mod canvas_binding;
 pub mod delivery;
+pub mod diagnostics;
 pub mod text_replay;
 pub mod worker;

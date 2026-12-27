@@ -174,6 +174,10 @@ impl TaskRecovery {
 pub struct TaskRow {
     pub id: String,
     pub user_id: String,
+    #[serde(default,skip_serializing_if="crate::correlation::hidden")]
+    pub request_id: String,
+    #[serde(default,skip_serializing_if="crate::correlation::hidden")]
+    pub trace_id: String,
     pub project_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_operation_id: Option<String>,

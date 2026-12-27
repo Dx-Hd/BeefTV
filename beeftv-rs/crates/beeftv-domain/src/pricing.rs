@@ -1,5 +1,6 @@
 //! 个人估算和团队模型目录读取同一份、带修订号的积分设置。
 mod catalog;
+pub mod contract;
 mod estimate;
 mod normalize;
 mod published;
@@ -27,17 +28,20 @@ pub enum Kind {
 impl Kind {
     pub const MEDIA: [Self; 3] = [Self::Image, Self::Video, Self::Audio];
 
+    pub const SETTINGS: [(&'static str, Self); 7] = [
+        ("point-rates", Self::Video),
+        ("image-point-rates", Self::Image),
+        ("audio-point-rates", Self::Audio),
+        ("text-point-rates", Self::Text),
+        ("art-critique-point-rates", Self::Art),
+        ("upscale-point-rates", Self::Upscale),
+        ("transcription-point-rates", Self::Transcription),
+    ];
+
     pub fn for_path(path: &str) -> Option<Self> {
-        match path {
-            "point-rates" => Some(Self::Video),
-            "image-point-rates" => Some(Self::Image),
-            "audio-point-rates" => Some(Self::Audio),
-            "text-point-rates" => Some(Self::Text),
-            "art-critique-point-rates" => Some(Self::Art),
-            "upscale-point-rates" => Some(Self::Upscale),
-            "transcription-point-rates" => Some(Self::Transcription),
-            _ => None,
-        }
+        Self::SETTINGS
+            .into_iter()
+            .find_map(|(name, kind)| (name == path).then_some(kind))
     }
 
     pub fn label(self) -> &'static str {
@@ -66,11 +70,8 @@ impl Kind {
 
     fn document(self, revision: i64, items: Vec<Value>) -> Value {
         let mut v = json!({"revision": revision,"items":items});
-        if matches!(self, Self::Image | Self::Video) {
-            v["referencePricingVersion"] = json!(1);
-        }
-        if matches!(self, Self::Image | Self::Audio) {
-            v["advancedPricingVersion"] = json!(1);
+        for &(key, version) in self.format_versions() {
+            v[key] = json!(version);
         }
         v
     }
@@ -93,7 +94,7 @@ impl Kind {
             return Err(AppError::forbidden("缺少定价操作者"));
         }
         let (revision, rows) = normalize::rates(self, data)?;
-        if revision >= 9_007_199_254_740_991 {
+        if revision >= contract::MAX_REVISION {
             return Err(AppError::bad_request("费率版本超限"));
         }
         let document = self.document(revision + 1, rows);

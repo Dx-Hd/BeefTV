@@ -109,7 +109,7 @@ async fn replay(s: &AppState, t: Turn) -> Result<Opened> {
     );
     let c = s.clone();
     let orig = t.clone();
-    tokio::spawn(async move {
+    beeftv_tasks::diagnostics::child(async move {
         let mut t = orig;
         while t.active() && !tx.is_closed() {
             tokio::time::sleep(std::time::Duration::from_millis(180)).await;
@@ -213,7 +213,7 @@ pub(super) async fn start(
     let (guard, cancel) = s.agent.track_turn(&t).await;
     let state = s.clone();
     let turn = t.clone();
-    tokio::spawn(async move {
+    beeftv_tasks::diagnostics::child(async move {
         let guard = guard;
         let mut data = json!({"reply":"","toolCalls":[],"reasoning":[],"change":null,"error":null,"cancelled":false});
         let outcome = host::perform(&state, &turn, prepared, policy, &tx, cancel, &mut data).await;

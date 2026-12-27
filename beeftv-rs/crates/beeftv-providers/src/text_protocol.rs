@@ -188,15 +188,18 @@ impl TextRequest {
         } else {
             client
         };
-        let res = sender
-            .send_json(Method::POST, &self.url, self.headers, Some(self.body))
-            .await?;
-        if !res.status().is_success() {
-            return Err(ProviderClientError::UpstreamStatus {
-                status: res.status().as_u16(),
-                message: "文本请求失败".into(),
-            });
-        }
-        response::read(self.protocol, res, on_delta, assistant).await
+        crate::evidence::parsed(crate::evidence::Kind::Create, async {
+            let res = sender
+                .send_json(Method::POST, &self.url, self.headers, Some(self.body))
+                .await?;
+            if !res.status().is_success() {
+                return Err(ProviderClientError::UpstreamStatus {
+                    status: res.status().as_u16(),
+                    message: "文本请求失败".into(),
+                });
+            }
+            response::read(self.protocol, res, on_delta, assistant).await
+        })
+        .await
     }
 }

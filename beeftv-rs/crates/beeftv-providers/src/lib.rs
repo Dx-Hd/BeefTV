@@ -5,6 +5,7 @@ pub mod channelurl;
 pub mod capability;
 pub mod client;
 pub mod cloud_sign;
+pub mod evidence;
 pub mod media_protocol;
 pub mod outbound;
 pub mod plugin_runtime;

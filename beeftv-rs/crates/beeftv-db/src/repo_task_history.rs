@@ -119,6 +119,8 @@ pub async fn ensure_task_history_schema(pool: &SqlitePool) -> Result<(), DbError
         .fetch_all(&mut *tx)
         .await?;
     for (column, ty) in [
+        ("trace_id", "TEXT"),
+        ("request_id", "TEXT"),
         ("provider_cancel_status", "TEXT"),
         ("provider_cancel_error", "TEXT"),
         ("provider_cancel_attempts", "INTEGER NOT NULL DEFAULT 0"),
@@ -141,6 +143,7 @@ pub async fn ensure_task_history_schema(pool: &SqlitePool) -> Result<(), DbError
     ] {
         sqlx::query(sql).execute(&mut *tx).await?;
     }
+    crate::correlation::ensure(&mut tx).await?;
     // 日志和任务状态共用事务。只保存白名单阶段和归类后的错误码，不复制请求与上游错误正文。
     for (name, event) in [
         ("created", "INSERT ON tasks"),
@@ -178,6 +181,10 @@ pub async fn ensure_task_history_schema(pool: &SqlitePool) -> Result<(), DbError
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskLogView {
+    #[serde(skip_serializing_if = "crate::correlation::hidden")]
+    request_id: String,
+    #[serde(skip_serializing_if = "crate::correlation::hidden")]
+    trace_id: String,
     level: &'static str,
     message: &'static str,
     payload: &'static str,
@@ -187,8 +194,9 @@ pub struct TaskLogView {
 
 pub async fn task_logs(pool: &SqlitePool, user: &str, id: &str) -> Result<Vec<TaskLogView>, DbError> {
     // 旧 Go 日志的 message/payload 可能带有地址或凭证，永远不将原文交给客户端。
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT COALESCE(level,''),COALESCE(message,''),COALESCE(payload,''),CAST(created_at AS TEXT)
+    let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT COALESCE(level,''),COALESCE(message,''),COALESCE(payload,''),CAST(created_at AS TEXT),
+            COALESCE(request_id,''),COALESCE(trace_id,'')
          FROM task_logs WHERE user_id=? AND task_id=? ORDER BY created_at DESC,rowid DESC LIMIT 200",
     )
     .bind(user)
@@ -197,7 +205,7 @@ pub async fn task_logs(pool: &SqlitePool, user: &str, id: &str) -> Result<Vec<Ta
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(level, event, code, created_at)| {
+        .map(|(level, event, code, created_at, request_id, trace_id)| {
             let level = match level.as_str() {
                 "error" => "error",
                 "warn" => "warn",
@@ -241,6 +249,8 @@ pub async fn task_logs(pool: &SqlitePool, user: &str, id: &str) -> Result<Vec<Ta
                 .map(|d| d.to_rfc3339())
                 .unwrap_or_default();
             TaskLogView {
+                request_id,
+                trace_id,
                 level,
                 message,
                 payload,

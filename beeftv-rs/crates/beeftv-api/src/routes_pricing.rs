@@ -17,6 +17,8 @@ use beeftv_domain::pricing::{self, Catalog, Kind, Target};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub(crate) const RATE_PATH: &str = "/settings/{kind}";
+
 pub(super) fn points_actor<'a>(
     state: &'a AppState,
     account: Option<&'a Account>,
@@ -150,7 +152,7 @@ pub(crate) fn routes() -> crate::ApiRoutes {
         .route("/media-upscale/capabilities", get(|| async {
             ok(json!({"modes":pricing::upscale_modes(),"maxVideoDurationMs":300000,"cloudProcessing":true}))
         }))
-        .route("/settings/{kind}", get(current_rates).put(save_rates))
+        .route(RATE_PATH, get(current_rates).put(save_rates))
         .route("/settings/catalog-price-reference", post(public_prices))
         .route(
             "/settings/transcription-models/refresh",

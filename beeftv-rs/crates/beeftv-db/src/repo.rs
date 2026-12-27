@@ -279,6 +279,7 @@ pub async fn delete_asset(pool: &SqlitePool, user_id: &str, id: &str) -> Result<
 pub use crate::repo_assets::{move_assets_folder, upsert_asset};
 
 pub(crate) const TASK_SELECT: &str = "SELECT id, user_id, COALESCE(project_id, '') AS project_id, client_operation_id, \
+    COALESCE(request_id,'') AS request_id, COALESCE(trace_id,'') AS trace_id, \
     COALESCE(client_operation_hash, '') AS client_operation_hash, \
     COALESCE(type, '') AS task_type, COALESCE(status, '') AS status, \
     COALESCE(stage, '') AS stage, COALESCE(progress, 0) AS progress, \

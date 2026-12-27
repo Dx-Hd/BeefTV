@@ -65,7 +65,7 @@ pub(super) async fn run(
             Ok(Some(task)) => {
                 let observed = tokio::select! {
                     _=stop.changed()=>return,
-                    result=tokio::time::timeout(Duration::from_secs(30),observe(&db,&registry,&task))=>
+                    result=tokio::time::timeout(Duration::from_secs(30),crate::diagnostics::task(&db,&task,observe(&db,&registry,&task)))=>
                         result.unwrap_or(Observation::Unavailable),
                 };
                 if repo::record_provider_cancellation(db.pool(), &task, observed)

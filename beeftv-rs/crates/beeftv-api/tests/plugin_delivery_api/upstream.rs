@@ -201,7 +201,7 @@ impl Fixture {
             status,
             "application/json",
             response.to_string().as_bytes(),
-            "",
+            "X-Request-ID: fixture-response-27\r\n",
         )
         .await;
     }

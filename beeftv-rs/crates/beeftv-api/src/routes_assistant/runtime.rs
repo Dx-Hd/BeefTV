@@ -29,7 +29,7 @@ pub(super) fn watch(s: AppState, entry: follow::Entry) {
     {
         return;
     }
-    tokio::spawn(async move {
+    beeftv_tasks::diagnostics::child(async move {
         let mut delay = 250;
         loop {
             tokio::time::sleep(Duration::from_millis(delay)).await;

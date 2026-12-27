@@ -37,7 +37,7 @@ pub(crate) fn resume(state: AppState) {
 }
 
 pub(crate) fn spawn_workflow_run(state: AppState, row: CanvasWorkflowRunRow) {
-    tokio::spawn(async move {
+    beeftv_tasks::diagnostics::child(async move {
         let run_id = row.id.clone();
         if let Err(err) = execute_workflow_run(state, row).await {
             tracing::warn!(run_id = %run_id, error = %err, "workflow run executor terminated with error");

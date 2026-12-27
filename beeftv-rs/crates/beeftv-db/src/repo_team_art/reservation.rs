@@ -208,9 +208,11 @@ pub async fn reserve(
     }
     repo_team_ledger::reserve_art(&mut tx, &actor.team, &actor.member, &charge, q.pricing.points)
         .await?;
-    sqlx::query("INSERT INTO tasks(id,user_id,project_id,type,status,stage,model,route_run,started_at,
+    let ids=crate::correlation::Ids::current();
+    sqlx::query("INSERT INTO tasks(request_id,trace_id,id,user_id,project_id,type,status,stage,model,route_run,started_at,
         input_json,created_at,updated_at,progress,prompt,operation,provider,provider_request_id,result_json,text_draft,error,error_code,attempts)
-        VALUES(?,?,?,'team_art_critique','art_critique_pending','审美批改阶段',?,1,?,'{}',?,?,0,'','','','','','','','',0)")
+        VALUES(?,?,?,?,?,'team_art_critique','art_critique_pending','审美批改阶段',?,1,?,'{}',?,?,0,'','','','','','','','',0)")
+        .bind(&ids.request).bind(&ids.trace)
         .bind(&task).bind(&actor.team).bind(&r.canvas_id).bind(&r.model_key).bind(&now).bind(&now).bind(&now)
         .execute(&mut *tx).await?;
     sqlx::query("INSERT INTO dxtv_team_generation_charges(id,team_id,member_id,operation_id,request_hash,canvas_id,

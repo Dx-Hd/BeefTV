@@ -191,6 +191,7 @@ impl<'a> Decoder<'a> {
             return Ok(String::new());
         }
         let response = parse(raw)?;
+        crate::evidence::metadata(&response);
         if !response["error"].is_null()
             || response["code"]
                 .as_i64()

@@ -16,6 +16,7 @@ pub use assistant_stream::{
 pub use unique::validate_json_keys;
 
 use crate::channelurl;
+use crate::evidence::{self, Attempt, Kind};
 use crate::outbound::{same_origin, OutboundError, OutboundPolicy};
 use futures::StreamExt;
 use reqwest::header::{
@@ -127,10 +128,9 @@ impl SafeHttpClient {
     pub(crate) async fn generation_request(
         &self,
         method: Method,
-        target: &str,
+        url: Url,
         headers: HeaderMap,
     ) -> Result<reqwest::RequestBuilder, ProviderClientError> {
-        let url = Url::parse(target).map_err(|_| ProviderClientError::InvalidRedirect)?;
         if !url.username().is_empty() || url.password().is_some() {
             return Err(ProviderClientError::InvalidRedirect);
         }
@@ -149,12 +149,14 @@ impl SafeHttpClient {
         headers: HeaderMap,
         body: reqwest::Body,
     ) -> Result<Response, ProviderClientError> {
-        let (host, addrs) = self.validate_and_resolve(url).await?;
-        let response = self.build_pinned_client(&host, &addrs)?
-            .put(url.clone())
-            .headers(headers)
-            .body(body)
-            .send().await?;
+        let response = Attempt::start(&Method::PUT, url, &headers).send(async {
+            let (host, addrs) = self.validate_and_resolve(url).await?;
+            Ok(self.build_pinned_client(&host, &addrs)?
+                .put(url.clone())
+                .headers(headers)
+                .body(body)
+                .send().await?)
+        }).await?;
         if response.status().is_redirection() {
             return Err(ProviderClientError::InvalidRedirect);
         }
@@ -175,17 +177,18 @@ impl SafeHttpClient {
         let mut current_body = body;
 
         for _ in 0..=MAX_REDIRECTS {
-            let (host, addrs) = self.validate_and_resolve(&current_url).await?;
-            let pinned_client = self.build_pinned_client(&host, &addrs)?;
-
-            let mut req = pinned_client
-                .request(current_method.clone(), current_url.clone())
-                .headers(headers.clone());
-            if let Some(ref payload) = current_body {
-                req = req.body(payload.clone());
-            }
-
-            let resp = req.send().await?;
+            let attempt = Attempt::start(&current_method, &current_url, &headers);
+            let resp = attempt.send(async {
+                let (host, addrs) = self.validate_and_resolve(&current_url).await?;
+                let pinned_client = self.build_pinned_client(&host, &addrs)?;
+                let mut req = pinned_client
+                    .request(current_method.clone(), current_url.clone())
+                    .headers(headers.clone());
+                if let Some(ref payload) = current_body {
+                    req = req.body(payload.clone());
+                }
+                Ok(req.send().await?)
+            }).await?;
             let status = resp.status();
 
             if is_redirect(status) {
@@ -231,14 +234,16 @@ impl SafeHttpClient {
     ) -> Result<Response, ProviderClientError> {
         let current_url =
             Url::parse(url_str).map_err(|_| OutboundError::InvalidUrl(url_str.to_string()))?;
-        let (host, addrs) = self.validate_and_resolve(&current_url).await?;
-        let pinned_client = self.build_pinned_client(&host, &addrs)?;
-        let resp = pinned_client
-            .request(method, current_url)
-            .headers(headers)
-            .multipart(form)
-            .send()
-            .await?;
+        let resp = Attempt::start(&method, &current_url, &headers).send(async {
+            let (host, addrs) = self.validate_and_resolve(&current_url).await?;
+            let pinned_client = self.build_pinned_client(&host, &addrs)?;
+            Ok(pinned_client
+                .request(method, current_url)
+                .headers(headers)
+                .multipart(form)
+                .send()
+                .await?)
+        }).await?;
         if is_redirect(resp.status()) {
             return Err(ProviderClientError::InvalidRedirect);
         }
@@ -251,37 +256,39 @@ impl SafeHttpClient {
         url_str: &str,
         max_bytes: usize,
     ) -> Result<(Vec<u8>, Option<String>), ProviderClientError> {
-        let resp = self
-            .send_json(Method::GET, url_str, HeaderMap::new(), None)
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(ProviderClientError::UpstreamStatus {
-                status: status.as_u16(),
-                message: format!("下载远程媒体失败: HTTP {status}"),
-            });
-        }
-        let mime = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
-        if let Some(cl) = resp.content_length()
-            && cl > max_bytes as u64
-        {
-            return Err(ProviderClientError::PayloadTooLarge);
-        }
-
-        let mut out = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res?;
-            if out.len().saturating_add(chunk.len()) > max_bytes {
+        evidence::parsed(Kind::Download, async {
+            let resp = self
+                .send_json(Method::GET, url_str, HeaderMap::new(), None)
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(ProviderClientError::UpstreamStatus {
+                    status: status.as_u16(),
+                    message: format!("下载远程媒体失败: HTTP {status}"),
+                });
+            }
+            let mime = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
+            if let Some(cl) = resp.content_length()
+                && cl > max_bytes as u64
+            {
                 return Err(ProviderClientError::PayloadTooLarge);
             }
-            out.extend_from_slice(&chunk);
-        }
-        Ok((out, mime))
+
+            let mut out = Vec::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res?;
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(ProviderClientError::PayloadTooLarge);
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok((out, mime))
+        }).await
     }
 }
 
@@ -334,6 +341,12 @@ struct OpenAiChatRequest<'a> {
 struct OpenAiStreamChunk {
     #[serde(default)]
     choices: Vec<OpenAiStreamChoice>,
+    #[serde(default)]
+    usage: serde_json::Value,
+    #[serde(default)]
+    id: serde_json::Value,
+    #[serde(default)]
+    error: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,6 +378,7 @@ pub fn parse_openai_sse_line(line: &str) -> Result<Option<SseChunkAction>, Provi
     }
     let chunk: OpenAiStreamChunk = serde_json::from_str(payload)
         .map_err(|e| ProviderClientError::Parse(format!("JSON 解析失败: {e}")))?;
+    evidence::chat_fields(chunk.id, chunk.usage, chunk.error);
     let mut combined = String::new();
     for choice in chunk.choices {
         if let Some(content) = choice.delta.content {
@@ -457,56 +471,59 @@ where
     let body_bytes =
         serde_json::to_vec(&body_struct).map_err(|e| ProviderClientError::Parse(e.to_string()))?;
 
-    let resp = client
-        .send_json(Method::POST, &endpoint, headers, Some(body_bytes))
-        .await?;
+    evidence::parsed(Kind::Create, async {
+        let resp = client
+            .send_json(Method::POST, &endpoint, headers, Some(body_bytes))
+            .await?;
 
-    let status = resp.status();
-    if !status.is_success() {
-        let snippet = resp
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(300)
-            .collect::<String>();
-        return Err(ProviderClientError::UpstreamStatus {
-            status: status.as_u16(),
-            message: snippet,
-        });
-    }
-
-    let content_type = resp
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if content_type.contains("application/json") {
-        let val: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| ProviderClientError::Parse(format!("解析文本响应 JSON 失败: {e}")))?;
-        let text = match val.pointer("/choices/0/message/content") {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Array(parts)) => parts
-                .iter()
-                .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
-                .collect::<Vec<_>>()
-                .join(""),
-            _ => String::new(),
-        };
-        if !text.is_empty() {
-            let mut cb = on_delta;
-            cb(text.clone()).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let snippet = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect::<String>();
+            return Err(ProviderClientError::UpstreamStatus {
+                status: status.as_u16(),
+                message: snippet,
+            });
         }
-        return Ok(text);
-    }
 
-    let byte_stream = resp
-        .bytes_stream()
-        .map(|item| item.map(|b| b.to_vec()));
-    consume_openai_sse_byte_chunks(byte_stream, on_delta).await
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if content_type.contains("application/json") {
+            let val: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| ProviderClientError::Parse(format!("解析文本响应 JSON 失败: {e}")))?;
+            evidence::metadata(&val);
+            let text = match val.pointer("/choices/0/message/content") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Array(parts)) => parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(""),
+                _ => String::new(),
+            };
+            if !text.is_empty() {
+                let mut cb = on_delta;
+                cb(text.clone()).await?;
+            }
+            return Ok(text);
+        }
+
+        let byte_stream = resp
+            .bytes_stream()
+            .map(|item| item.map(|b| b.to_vec()));
+        consume_openai_sse_byte_chunks(byte_stream, on_delta).await
+    }).await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

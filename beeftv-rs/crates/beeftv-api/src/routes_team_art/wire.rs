@@ -235,13 +235,15 @@ impl Wire {
         };
         // Finish a claimed request even if the browser navigates away. The token
         // remains a durable barrier if this process is killed instead.
-        let pool = s.db.pool().clone();
-        Ok(tokio::spawn(async move {
-            let outcome = tokio::time::timeout(Duration::from_secs(180), self.response())
-                .await
-                .ok()
-                .flatten();
-            art::finish(&pool, token, outcome).await
+        let db = s.db.clone();
+        let team = a.team.clone();
+        Ok(beeftv_tasks::diagnostics::child(async move {
+            let request = tokio::time::timeout(Duration::from_secs(180), self.response());
+            let outcome = match repo::get_task(db.pool(), &team, &token.task_id).await {
+                Ok(Some(task)) => beeftv_tasks::diagnostics::task(&db, &task, request).await,
+                _ => request.await,
+            }.ok().flatten();
+            art::finish(db.pool(), token, outcome).await
         })
         .await
         .map_err(AppError::internal)??)

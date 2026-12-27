@@ -1,3 +1,5 @@
+#[path = "canvas_workflows_api/pages.rs"]
+mod pages;
 #[path = "canvas_workflows_api/recipes.rs"]
 mod recipes;
 #[path = "canvas_workflows_api/upscale.rs"]

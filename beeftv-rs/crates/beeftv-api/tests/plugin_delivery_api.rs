@@ -25,6 +25,8 @@ use uuid::Uuid;
 
 #[path = "plugin_delivery_api/upstream.rs"]
 mod upstream;
+#[path = "plugin_delivery_api/correlation.rs"]
+mod correlation;
 use upstream::Server;
 
 struct Workspace {

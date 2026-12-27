@@ -11,8 +11,9 @@ use chrono::Utc;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-pub mod workflow_runs;
+pub mod workflow_pages;
 pub mod workflow_recipes;
+pub mod workflow_runs;
 
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
@@ -25,20 +26,10 @@ pub async fn list_workflows(
     user_id: &str,
     limit: i64,
 ) -> Result<Vec<CanvasWorkflowRow>, DbError> {
-    let limit = limit.clamp(1, 500);
-    let rows = sqlx::query_as::<_, CanvasWorkflowRow>(
-        "SELECT id, user_id, COALESCE(revision, 1) AS revision, \
-         COALESCE(name, '') AS name, COALESCE(description, '') AS description, \
-         COALESCE(definition_json, '{}') AS definition_json, \
-         COALESCE(recipe_cipher, '') AS recipe_cipher, \
-         CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at \
-         FROM canvas_workflows WHERE user_id = ? ORDER BY updated_at DESC LIMIT ?",
-    )
-    .bind(user_id)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    let limit = limit.clamp(1, workflow_pages::MAX_LIMIT);
+    Ok(workflow_pages::page(pool, user_id, false, limit, None)
+        .await?
+        .rows)
 }
 
 pub async fn get_workflow(

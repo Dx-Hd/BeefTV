@@ -164,7 +164,7 @@ pub async fn reconcile_cancellation(
         return Ok(Unsupported);
     };
     if request_cancel {
-        let response = send_plugin_request(client,&plugin,req,&cancel,Stage::Query)
+        let response = send_plugin_request(client,&plugin,req,&cancel,Stage::Cancel)
         .await;
         // 超时、空响应和错误都不能作为已取消的证据，仍需查询原任务。
         if let Ok(PluginHttpPayload::Json(body)) = response
@@ -783,14 +783,18 @@ mod tests {
             extra_headers: Vec::new(),
         };
         let (_tx, mut rx) = watch::channel(false);
-        let result = execute_media_generation_with_delay_unit(
-            &client,
-            &registry,
-            &req,
-            |_| async { Ok(()) },
-            |_, _| async {},
-            &mut rx,
-            Duration::from_millis(10),
+        let (recorder, mut calls) = crate::evidence::tests::recorder();
+        let result = crate::evidence::observe(
+            recorder,
+            execute_media_generation_with_delay_unit(
+                &client,
+                &registry,
+                &req,
+                |_| async { Ok(()) },
+                |_, _| async {},
+                &mut rx,
+                Duration::from_millis(10),
+            ),
         )
         .await
         .expect("should recover from socket drop, 502 poll, and 503 content fetch");
@@ -800,6 +804,24 @@ mod tests {
         assert!(!result.outputs[0].b64_json.is_empty());
         assert_eq!(poll_count.load(Ordering::SeqCst), 3);
         assert_eq!(content_count.load(Ordering::SeqCst), 2);
+        for (kind, status) in [
+            ("create", 200),
+            ("poll", 0),
+            ("poll", 502),
+            ("poll", 200),
+            ("download", 503),
+            ("download", 200),
+        ] {
+            let call = calls.try_recv().unwrap();
+            assert_eq!(call.request_kind, kind);
+            assert_eq!(call.status_code, status);
+            assert_eq!(call.error_code.is_empty(), status == 200);
+            assert!(!call.path.contains("task_retry_1"));
+            if kind == "create" {
+                assert_eq!(call.response_id, "task_retry_1");
+            }
+        }
+        assert!(calls.try_recv().is_err());
         server.abort();
     }
 
