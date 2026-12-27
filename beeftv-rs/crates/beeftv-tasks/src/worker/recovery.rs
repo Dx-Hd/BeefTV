@@ -222,7 +222,18 @@ pub(super) async fn finish(
             bind_and_commit(db, task, result).await
         }
         TaskOutcome::Media(response) => {
-            process_media(db, storage, client, task, kind, Some(response)).await
+            process_media(
+                db,
+                storage,
+                client,
+                task,
+                kind,
+                Some((response, Value::Null)),
+            )
+            .await
+        }
+        TaskOutcome::Managed(response, info) => {
+            process_media(db, storage, client, task, kind, Some((response, info))).await
         }
     }
 }
@@ -233,8 +244,12 @@ async fn process_media(
     client: &SafeHttpClient,
     task: &TaskRow,
     kind: &str,
-    response: Option<MediaGenerationResult>,
+    response: Option<(MediaGenerationResult, Value)>,
 ) -> Result<(), TaskRunError> {
+    let (response, extra) = match response {
+        Some((media, info)) => (Some(media), info),
+        None => (None, Value::Null),
+    };
     let mut progress = Progress::previous(task, response.as_ref())?;
     let request_id = response
         .as_ref()
@@ -286,7 +301,23 @@ async fn process_media(
     if progress.outputs.len() != progress.expected_outputs {
         return Err(pending());
     }
-    let result = media_result(task, kind, request_id, &progress.outputs);
+    let mut result = media_result(task, kind, request_id, &progress.outputs);
+    for key in [
+        "imageLayers",
+        "usage",
+        "metadata",
+        "billingState",
+        "usageState",
+        "quota",
+        "reservedQuota",
+        "chargedQuota",
+        "adjustmentQuota",
+        "reconcileDeadline",
+    ] {
+        if let Some(value) = extra.get(key) {
+            result[key] = value.clone();
+        }
+    }
     bind_and_commit(db, task, result).await
 }
 

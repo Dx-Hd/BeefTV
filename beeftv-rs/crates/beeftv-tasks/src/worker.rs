@@ -3,6 +3,7 @@
 pub mod ark;
 mod channel;
 mod managed;
+pub mod references;
 pub mod team_media;
 mod timeline;
 pub mod transcription;
@@ -33,13 +34,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 
-use channel::{
-    ResolvedTaskProvider, hydrate_reference_media_urls, normalize_task_mode, resolve_task_provider,
-};
+use channel::{ResolvedTaskProvider, normalize_task_mode, resolve_task_provider};
 
 enum TaskOutcome {
     Text(TextResult),
     Media(MediaGenerationResult),
+    Managed(MediaGenerationResult, Value),
 }
 
 #[derive(Debug)]
@@ -270,6 +270,10 @@ async fn dispatch(
     if !accepted && let Some(reason) = selected.and_then(|id| plugin_registry.blocked_reason(id)) {
         return Err(TaskRunError::failed("REQUEST_NOT_SENT", &reason));
     }
+    if media && team_media::personal::selected(task, &input) {
+        return team_media::personal::run(db, storage, task, &provider, kind, &input, cancel_rx)
+            .await;
+    }
     if media
         && (task.task_type.starts_with("team_") || team_media::is_personal_upscale(task))
         && provider.provider_label == "beeftv"
@@ -283,6 +287,37 @@ async fn dispatch(
         ));
     }
     let mut client = provider.client(http_client)?;
+    let mut pinned = None;
+    let mut plan = None;
+    if !accepted && references::has_references(&input) {
+        references::normalize(&mut input)
+            .map_err(|e| TaskRunError::failed("REQUEST_NOT_SENT", e.public_message()))?;
+        if media {
+            let id = provider.protocol(kind);
+            let Some((runtime, digest, true)) =
+                plugin_registry.pin_media(id, &provider.base_url, kind, &provider.model)
+            else {
+                return Err(TaskRunError::failed(
+                    "REQUEST_NOT_SENT",
+                    "协议插件不可用，未上传参考素材",
+                ));
+            };
+            pinned = Some((runtime, digest));
+        }
+        let rules = pinned
+            .as_ref()
+            .map_or(plugin_registry, |(registry, _)| registry);
+        let checked = references::Plan::inspect(db, &task.user_id, rules, kind, &provider, &input)
+            .await
+            .map_err(|e| TaskRunError::failed("REQUEST_NOT_SENT", e.public_message()))?;
+        tokio::select! {
+            biased;
+            _=cancel_rx.changed()=>return Err(TaskRunError::Cancelled),
+            result=checked.prepare(&mut input,storage,http_client)=>result
+                .map_err(|e|TaskRunError::failed("REQUEST_NOT_SENT",e.public_message()))?,
+        }
+        plan = Some(checked);
+    }
     if !accepted && kind == "video" {
         if provider.plugin_id.as_deref().is_some_and(|id| {
             beeftv_providers::ark_private_assets::video(id, &provider.base_url)
@@ -305,6 +340,33 @@ async fn dispatch(
                 .map_err(|_| TaskRunError::failed("REQUEST_NOT_SENT", "方舟生成服务地址无效"))?;
         }
     }
+    if let Some(checked) = plan {
+        tokio::select! {
+            biased;
+            _=cancel_rx.changed()=>return Err(TaskRunError::Cancelled),
+            result=checked.finish(kind,&mut input,storage,http_client)=>result
+                .map_err(|e|TaskRunError::failed("REQUEST_NOT_SENT",e.public_message()))?,
+        }
+    }
+    let plugin_registry = if let Some((runtime, digest)) = &pinned {
+        if !plugin_registry
+            .pin_media(
+                provider.protocol(kind),
+                &provider.base_url,
+                kind,
+                &provider.model,
+            )
+            .is_some_and(|(_, current, enabled)| enabled && current == *digest)
+        {
+            return Err(TaskRunError::failed(
+                "REQUEST_NOT_SENT",
+                "准备素材期间协议插件已变化，请重新提交",
+            ));
+        }
+        runtime
+    } else {
+        plugin_registry
+    };
     let http_client = &client;
     let stage = if accepted { "polling" } else { "submitting" };
     match repo::update_task_progress(db.pool(), &task.id, stage, task.progress, None).await {
@@ -314,25 +376,6 @@ async fn dispatch(
             return Err(TaskRunError::failed(
                 "REQUEST_NOT_SENT",
                 "任务状态不可写，未发出请求",
-            ));
-        }
-    }
-    if !accepted {
-        hydrate_reference_media_urls(db, storage, &task.user_id, &mut input).await;
-        if task.task_type.starts_with("team_")
-            && ["referenceImages", "referenceVideos", "referenceAudios"]
-                .iter()
-                .any(|k| {
-                    input[*k]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|v| v["url"].as_str().is_none_or(str::is_empty))
-                })
-        {
-            return Err(TaskRunError::failed(
-                "REQUEST_NOT_SENT",
-                "团队素材不可用，未发出请求",
             ));
         }
     }
@@ -371,18 +414,9 @@ async fn media_request(
     provider: ResolvedTaskProvider,
     input_val: Value,
 ) -> Result<(MediaGenerateRequest, PluginRegistry), TaskRunError> {
-    let plugin_id = provider
-        .plugin_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(if kind == "video" {
-            "async-video-generic"
-        } else {
-            "openai-images"
-        });
+    let plugin_id = provider.protocol(kind).to_owned();
     let (pinned, digest, enabled) = plugin_registry
-        .pin_media(plugin_id, &provider.base_url, kind, &provider.model)
+        .pin_media(&plugin_id, &provider.base_url, kind, &provider.model)
         .ok_or_else(|| TaskRunError::failed("PLUGIN_NOT_FOUND", "指定的协议插件不可用"))?;
     if !beeftv_db::repo_plugins::check_binding(
         db.pool(),
@@ -411,7 +445,7 @@ async fn media_request(
             model: provider.model,
             prompt: task.prompt.clone(),
             input: input_val,
-            plugin_id: Some(plugin_id.to_owned()),
+            plugin_id: Some(plugin_id),
             extra_headers: provider.extra_headers,
         },
         pinned,

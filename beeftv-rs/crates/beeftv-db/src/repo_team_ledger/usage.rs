@@ -95,9 +95,13 @@ pub(super) async fn usage(
 pub async fn member_usage(
     pool: &SqlitePool,
     team: &str,
-    member: Option<&str>,
+    principal: &super::Principal,
 ) -> Result<Vec<Usage>> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let member = match principal.member_scope(&mut tx, team).await? {
+        Some((id, false)) => Some(id),
+        _ => None,
+    };
     settlement::reconcile(&mut tx, team).await?;
     let result = usage(&mut tx, team, member).await?;
     tx.commit().await?;
@@ -107,19 +111,19 @@ pub async fn member_usage(
 pub async fn set_limit(
     pool: &SqlitePool,
     team: &str,
-    actor: &str,
+    principal: &super::Principal,
     member: &str,
     limit: Option<i64>,
     revision: i64,
 ) -> Result<()> {
-    if actor.is_empty()
-        || member.is_empty()
+    if member.is_empty()
         || !(0..MAX_POINTS).contains(&revision)
         || limit.is_some_and(|v| !(0..=MAX_POINTS).contains(&v))
     {
         return Err(LedgerError::Invalid);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let actor = principal.admin(&mut tx, Some(team)).await?;
     balance(&mut tx, team).await?;
     let (previous, actual): (Option<i64>, i64) = sqlx::query_as(
         "SELECT l.point_limit,COALESCE(l.revision,0) FROM dxtv_team_members m
@@ -234,10 +238,14 @@ async fn evaluate(
 pub async fn available(
     pool: &SqlitePool,
     team: &str,
+    principal: &super::Principal,
     member: &str,
     required: i64,
 ) -> Result<Availability> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if principal.member_scope(&mut tx, team).await?.is_some_and(|(id, _)| id != member) {
+        return Err(LedgerError::Forbidden);
+    }
     let result = evaluate(&mut tx, team, member, required, false).await?;
     tx.commit().await?;
     Ok(result)

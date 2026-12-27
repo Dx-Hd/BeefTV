@@ -1,12 +1,11 @@
 use super::TaskRunError;
-use base64::Engine as _;
 use beeftv_core::crypto;
 use beeftv_db::{Database, models::TaskRow, repo};
-use beeftv_media::{r2, storage::LocalResourceStore};
 use beeftv_providers::client::SafeHttpClient;
 use serde_json::{Value, json};
 
 pub(super) struct ResolvedTaskProvider {
+    pub(super) reference_transport: Value,
     pub(super) provider_label: String,
     pub(super) base_url: String,
     pub(super) api_key: String,
@@ -17,6 +16,17 @@ pub(super) struct ResolvedTaskProvider {
 }
 
 impl ResolvedTaskProvider {
+    pub(super) fn protocol<'a>(&'a self, kind: &str) -> &'a str {
+        self.plugin_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(match kind {
+                "video" => "async-video-generic",
+                "text" => "",
+                _ => "openai-images",
+            })
+    }
     pub(super) fn client(&self, http: &SafeHttpClient) -> Result<SafeHttpClient, TaskRunError> {
         if self.provider_label == "beeftv" {
             return http
@@ -149,29 +159,58 @@ fn load_saved_channels(
         .unwrap_or_default())
 }
 
+pub(super) struct Selection<'a> {
+    pub user_id: &'a str,
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub task_type: &'a str,
+}
+
 pub(super) async fn resolve_task_provider(
     db: &Database,
     task: &TaskRow,
     input_val: &Value,
 ) -> Result<ResolvedTaskProvider, TaskRunError> {
+    let team = if task.task_type.starts_with("team_") {
+        let (hosted, revision, _) = super::execution(db, task).await?;
+        Some((hosted, revision))
+    } else {
+        None
+    };
+    let selection = Selection {
+        user_id: &task.user_id,
+        provider: &task.provider,
+        model: &task.model,
+        task_type: &task.task_type,
+    };
+    resolve(db, selection, input_val, team).await
+}
+
+pub(super) async fn resolve(
+    db: &Database,
+    task: Selection<'_>,
+    input_val: &Value,
+    team: Option<(bool, i64)>,
+) -> Result<ResolvedTaskProvider, TaskRunError> {
     let cfg_obj = input_val.get("config").and_then(Value::as_object);
     let mut dir = db.data_dir().to_path_buf();
-    let mut revision = input_val.pointer("/config/creationModelRevision").and_then(Value::as_i64);
-    if task.task_type.starts_with("team_") {
-        let (hosted, version, _) = super::execution(db, task).await?;
+    let mut revision = input_val
+        .pointer("/config/creationModelRevision")
+        .and_then(Value::as_i64);
+    if let Some((hosted, version)) = team {
         if hosted {
             dir = beeftv_core::connection::system_dir(&dir);
         }
         revision = Some(version);
     }
-    if let Some(provider) = super::managed::resolve(&dir, &task.model, input_val)? {
+    if let Some(provider) = super::managed::resolve(&dir, task.model, input_val)? {
         return Ok(provider);
     }
     let raw_model_from_cfg = cfg_obj
         .and_then(|c| c.get("model"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let (ch_from_task_model, clean_task_model) = split_channel_and_model(&task.model);
+    let (ch_from_task_model, clean_task_model) = split_channel_and_model(task.model);
     let (ch_from_cfg_model, clean_cfg_model) = split_channel_and_model(raw_model_from_cfg);
 
     let clean_model = if !clean_cfg_model.is_empty() {
@@ -267,13 +306,14 @@ pub(super) async fn resolve_task_provider(
             extract_headers_list(cfg_obj.and_then(|c| c.get("headers")))
         };
 
-        let profile_protocol = saved_obj
+        let profile = saved_obj
             .and_then(|c| c.get("modelProfiles"))
             .and_then(Value::as_array)
             .and_then(|arr| {
                 arr.iter()
                     .find(|p| p.get("model").and_then(Value::as_str) == Some(clean_model.as_str()))
-            })
+            });
+        let profile_protocol = profile
             .and_then(|p| p.get("protocol"))
             .and_then(Value::as_str)
             .map(str::trim)
@@ -300,7 +340,7 @@ pub(super) async fn resolve_task_provider(
                     .filter(|s| !s.is_empty())
             })
             .or_else(|| {
-                if normalize_task_mode(&task.task_type, input_val) != "text" {
+                if normalize_task_mode(task.task_type, input_val) != "text" {
                     return None;
                 }
                 [cfg_obj, saved_obj]
@@ -335,9 +375,21 @@ pub(super) async fn resolve_task_provider(
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
             })
-            .unwrap_or_else(|| task.provider.clone());
+            .unwrap_or_else(|| task.provider.to_owned());
 
         return Ok(ResolvedTaskProvider {
+            reference_transport: if task.task_type.starts_with("team_")
+                || saved_obj
+                    .is_some_and(|ch| ch.get("scope").and_then(Value::as_str) == Some("system"))
+            {
+                Value::Null
+            } else {
+                profile
+                    .and_then(|p| p.get("referenceMediaTransport"))
+                    .filter(|v| !v.is_null())
+                    .unwrap_or(&input_val["config"]["referenceMediaTransport"])
+                    .clone()
+            },
             provider_label,
             base_url,
             api_key,
@@ -356,7 +408,7 @@ pub(super) async fn resolve_task_provider(
         ));
     }
 
-    let setting = repo::find_provider_setting_by_provider(db.pool(), &task.user_id, &task.provider)
+    let setting = repo::find_provider_setting_by_provider(db.pool(), task.user_id, task.provider)
         .await
         .map_err(|e| TaskRunError::Failed {
             code: "DB_ERROR".to_string(),
@@ -409,7 +461,8 @@ pub(super) async fn resolve_task_provider(
         .map(ToOwned::to_owned);
 
     Ok(ResolvedTaskProvider {
-        provider_label: task.provider.clone(),
+        reference_transport: input_val["config"]["referenceMediaTransport"].clone(),
+        provider_label: task.provider.to_owned(),
         base_url: setting.base_url,
         api_key,
         secret_key,
@@ -417,82 +470,4 @@ pub(super) async fn resolve_task_provider(
         plugin_id,
         extra_headers: Vec::new(),
     })
-}
-
-pub(super) async fn hydrate_reference_media_urls(
-    db: &Database,
-    storage: &LocalResourceStore,
-    user_id: &str,
-    input_val: &mut Value,
-) {
-    let r2_cfg = r2::load_config(db.data_dir()).ok().filter(|c| c.enabled);
-    for key in ["referenceImages", "referenceVideos", "referenceAudios"] {
-        let Some(items) = input_val.get_mut(key).and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for item in items.iter_mut() {
-            if let Some(existing_url) = item
-                .get("url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|u| {
-                    u.starts_with("http://") || u.starts_with("https://") || u.starts_with("data:")
-                })
-                .map(ToOwned::to_owned)
-            {
-                if let Some(obj) = item.as_object_mut() {
-                    let needs_value = obj
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty());
-                    if needs_value {
-                        obj.insert("value".to_string(), json!(existing_url));
-                    }
-                }
-                continue;
-            }
-            let Some(storage_key) = item
-                .get("storageKey")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-            else {
-                continue;
-            };
-            let resource_id = storage_key
-                .strip_prefix("resource:")
-                .unwrap_or(&storage_key);
-            let Ok(Some(res)) = repo::get_resource(db.pool(), user_id, resource_id).await else {
-                continue;
-            };
-            let resolved_url = if res.provider == "s3" {
-                if !res.public_url.trim().is_empty() && res.public_url.starts_with("http") {
-                    Some(res.public_url.clone())
-                } else if let Some(ref cfg) = r2_cfg {
-                    r2::resolve_read_url(cfg, &res.object_key).ok()
-                } else {
-                    None
-                }
-            } else {
-                storage.read_bytes(&res.object_key).await.ok().map(|bytes| {
-                    let mime = if res.mime_type.trim().is_empty() {
-                        "application/octet-stream"
-                    } else {
-                        res.mime_type.trim()
-                    };
-                    format!(
-                        "data:{mime};base64,{}",
-                        base64::engine::general_purpose::STANDARD.encode(&bytes)
-                    )
-                })
-            };
-            if let Some(u) = resolved_url
-                && let Some(obj) = item.as_object_mut()
-            {
-                obj.insert("url".to_string(), json!(u));
-                obj.insert("value".to_string(), json!(u));
-            }
-        }
-    }
 }

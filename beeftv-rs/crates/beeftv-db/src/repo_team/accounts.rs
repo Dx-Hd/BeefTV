@@ -15,7 +15,7 @@ fn auth_time(value: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.and_utc())
 }
 
-pub(super) fn auth_expired(value: &str) -> bool {
+pub(crate) fn auth_expired(value: &str) -> bool {
     auth_time(value).is_none_or(|end| end <= Utc::now())
 }
 

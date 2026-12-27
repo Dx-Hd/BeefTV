@@ -1,5 +1,7 @@
 //! 官方媒体共用受管提交、轮询与上传。个人超分单独绑定账号和报价。
 mod artifact;
+pub(super) mod personal;
+mod upload;
 mod upscale;
 use super::*;
 pub(crate) use artifact::finish_upscale;
@@ -36,13 +38,8 @@ pub async fn source(
     }
     let bytes = if r.provider == "s3" {
         let cfg = r2::load_config(db.data_dir()).map_err(|_| error())?;
-        if !cfg.enabled
-            || r.bucket != cfg.bucket
-            || r.endpoint.trim_end_matches('/') != cfg.endpoint.trim_end_matches('/')
-        {
-            return Err(error());
-        }
-        let url = r2::resolve_read_url(&cfg, &r.object_key).map_err(|_| error())?;
+        let url = r2::bound_read_url(&cfg, &r.endpoint, &r.bucket, &r.object_key, &r.public_url)
+            .map_err(|_| error())?;
         SafeHttpClient::from_env()
             .and_then(|c| c.for_origin(&url))
             .map_err(|_| error())?
@@ -80,7 +77,7 @@ fn pending() -> TaskRunError {
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
-const PROTOCOL: &str = "managed-media-v1";
+pub(super) const PROTOCOL: &str = "managed-media-v1";
 const HEADER: &str = "x-beefapi-media-protocol";
 
 struct Client<'a> {
@@ -97,12 +94,12 @@ impl<'a> Client<'a> {
     async fn request(&self, path: &str, payload: Option<&Value>) -> Run<Value> {
         self.request_with_key(path, payload, None).await
     }
-    async fn request_with_key(
+    async fn exchange(
         &self,
         path: &str,
         payload: Option<&Value>,
         key: Option<&str>,
-    ) -> Run<Value> {
+    ) -> Run<reqwest::Response> {
         let url = format!("{}{path}", self.provider.base_url.trim_end_matches('/'));
         let mut headers = HeaderMap::new();
         if !path.starts_with("/media-upscale/") {
@@ -125,8 +122,7 @@ impl<'a> Client<'a> {
         } else {
             Method::GET
         };
-        let mut response = self
-            .api
+        self.api
             .send_json(
                 method,
                 &url,
@@ -134,13 +130,19 @@ impl<'a> Client<'a> {
                 payload.map(|v| v.to_string().into_bytes()),
             )
             .await
-            .map_err(|_| pending())?;
+            .map_err(|_| pending())
+    }
+    async fn request_with_key(
+        &self,
+        path: &str,
+        payload: Option<&Value>,
+        key: Option<&str>,
+    ) -> Run<Value> {
+        let response = self.exchange(path, payload, key).await?;
         if !response.status().is_success() {
             if matches!(path, "/media/tasks" | "/media-upscale/tasks")
-                && matches!(
-                    response.status().as_u16(),
-                    400 | 401 | 403 | 413 | 415 | 422
-                )
+                && response.status().is_client_error()
+                && !matches!(response.status().as_u16(), 408 | 409 | 425 | 429)
             {
                 return Err(TaskRunError::failed(
                     "UPSTREAM_FAILED",
@@ -152,12 +154,18 @@ impl<'a> Client<'a> {
         if path == "/models" && response.headers().get(HEADER).is_none_or(|v| v != PROTOCOL) {
             return Err(before());
         }
+        Self::read_json(response, 4 << 20).await
+    }
+    async fn read_json(mut response: reqwest::Response, max: usize) -> Run<Value> {
         let mut data = vec![];
         while let Some(chunk) = response.chunk().await.map_err(|_| pending())? {
-            if data.len() + chunk.len() > 4 << 20 {
+            if data.len() + chunk.len() > max {
                 return Err(pending());
             }
             data.extend_from_slice(&chunk);
+        }
+        if !beeftv_providers::client::validate_json_keys(&data) {
+            return Err(pending());
         }
         serde_json::from_slice(&data).map_err(|_| pending())
     }
@@ -173,88 +181,14 @@ impl<'a> Client<'a> {
         }
         Ok(url)
     }
-    async fn put(&self, part: &Value, data: &[u8]) -> Run<()> {
-        let url = self.link(field(part, "upload_url"))?;
-        let mut headers = HeaderMap::new();
-        if let Some(required) = part["required_headers"].as_object() {
-            for (k, v) in required {
-                let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| before())?;
-                if matches!(
-                    name.as_str(),
-                    "authorization"
-                        | "cookie"
-                        | "host"
-                        | "transfer-encoding"
-                        | "proxy-authorization"
-                ) {
-                    return Err(before());
-                }
-                if name == "content-length" {
-                    continue;
-                }
-                headers.insert(
-                    name,
-                    HeaderValue::from_str(v.as_str().ok_or_else(before)?).map_err(|_| before())?,
-                );
-            }
-        }
-        let http = SafeHttpClient::from_env()
-            .and_then(|c| c.for_origin(url.as_str()))
-            .map_err(|_| before())?;
-        let res = http
-            .put_object(&url, headers, data.to_vec().into())
-            .await
-            .map_err(|_| before())?;
-        if !res.status().is_success() {
-            return Err(before());
-        }
-        Ok(())
-    }
-    async fn upload(&self, r: &ResourceRow, data: &[u8], proof: &str) -> Run<String> {
-        let sha = format!("{:x}", Sha256::digest(data));
-        if !proof.is_empty() && proof != sha {
-            return Err(before());
-        }
-        let req = json!({"resumable":true,"kind":r.kind,"bytes":data.len(),"sha256":sha,"mime":r.mime_type});
-        let session = self.request("/media/uploads", Some(&req)).await?;
-        let ticket = field(&session, "ticket");
-        if ticket.is_empty() || !matches!(field(&session, "upload_method"), "" | "PUT") {
-            return Err(before());
-        }
-        if let Some(parts) = session["multipart"]["parts"].as_array() {
-            let mut offset = 0usize;
-            for (i, part) in parts.iter().enumerate() {
-                let count = part["bytes"]
-                    .as_u64()
-                    .filter(|&n| n > 0 && n <= data.len() as u64)
-                    .ok_or_else(before)? as usize;
-                if part["number"] != i + 1 || offset + count > data.len() {
-                    return Err(before());
-                }
-                if part["received"] != true {
-                    self.put(part, &data[offset..offset + count]).await?
-                }
-                offset += count;
-            }
-            if offset != data.len() {
-                return Err(before());
-            }
-        } else {
-            self.put(&session, data).await?
-        }
-        let confirmed = self
-            .request("/media/uploads/complete", Some(&json!({"ticket":ticket})))
-            .await?;
-        if confirmed["kind"] != r.kind
-            || confirmed["sha256"] != sha
-            || confirmed["bytes"] != data.len()
-        {
-            return Err(before());
-        }
-        Ok(self.link(field(&confirmed, "url"))?.to_string())
-    }
-
     async fn supports(&self, mode: &str) -> Run<bool> {
+        Ok(
+            self.discover().await?["media_protocol"]["supported_media_types"]
+                .as_array()
+                .is_some_and(|types| types.iter().any(|v| v == mode)),
+        )
+    }
+    async fn discover(&self) -> Run<Value> {
         let discovery = self.request("/models", None).await?;
         let spec = &discovery["media_protocol"];
         if spec["version"] != PROTOCOL
@@ -267,10 +201,14 @@ impl<'a> Client<'a> {
         let types = spec["supported_media_types"]
             .as_array()
             .ok_or_else(before)?;
-        if types.is_empty() || types.iter().any(|v| !v.is_string()) {
+        if types.is_empty()
+            || types
+                .iter()
+                .any(|v| v.as_str().is_none_or(|s| s.is_empty() || s.trim() != s))
+        {
             return Err(before());
         }
-        Ok(types.iter().any(|v| v == mode))
+        Ok(discovery)
     }
 
     async fn prepare(

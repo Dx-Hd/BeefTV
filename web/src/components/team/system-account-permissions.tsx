@@ -156,7 +156,7 @@ export function SystemAccountPermissions({ refresh = 0 }: { refresh?: number }) 
                     </label>
                 </div>
             </div>
-            <p className="text-sm text-foreground/65">仅最高权限账号与被授权账号可见「模型配置」「存储设置」「积分定价」与「DXTV MCP」。</p>
+            <p className="text-sm text-foreground/65">仅最高权限账号与被授权账号可见「模型配置」「存储设置」「积分定价」与「DXTV MCP」。授权「积分定价」后可设置模型价格，团队账本、积分发放、更正和成员限额仍由最高管理员管理。</p>
             {permissionsError ? <Alert type="error" showIcon title={permissionsError} /> : null}
             {permissionsLoading ? (
                 <p className="text-sm text-foreground/65">正在读取账号权限…</p>

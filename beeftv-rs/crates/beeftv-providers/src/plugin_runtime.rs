@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 mod catalog;
+mod reference;
 pub use catalog::{PluginCatalog, PluginRegistry, PluginSkillPackage};
+pub use reference::{MediaTransport, ReferenceContract};
 
 const MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STACK_BYTES: usize = 1024 * 1024;

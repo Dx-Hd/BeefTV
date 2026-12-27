@@ -356,9 +356,11 @@ async fn team_create_team(
         return Err(AppError::bad_request("团队名称不能为空").into());
     }
     let user = resolve_authed_user(&state, &headers).await?;
-    if req.initial_credits != 0 {
-        points::require_initial_credits(&state, &headers, req.initial_credits).await?;
-    }
+    let authority = if req.initial_credits != 0 {
+        Some(points::point_actor(&state, &headers, points::PointAccess::AccountWrite).await?)
+    } else {
+        None
+    };
     let invite_code = Uuid::new_v4()
         .simple()
         .to_string()
@@ -371,11 +373,12 @@ async fn team_create_team(
         state.db.pool(),
         &state.workspace_id,
         name,
-        req.initial_credits.max(0),
+        req.initial_credits,
         &user.id,
         &user.login,
         &user.display_name,
         Some(&invite_hash),
+        authority.as_ref(),
     )
     .await?;
     let mut view = team_detail_view(&state, &team, &user.id).await?;
@@ -722,8 +725,12 @@ async fn get_team_entry(headers: HeaderMap) -> ApiResult<Value> {
     })))
 }
 
-async fn mgmt_list_teams(State(state): State<AppState>) -> ApiResult<Vec<TeamRow>> {
-    let items = repo::list_teams(state.db.pool(), &state.workspace_id).await?;
+async fn mgmt_list_teams(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<TeamRow>> {
+    let actor = points::point_actor(&state, &headers, points::PointAccess::WorkspaceRead).await?;
+    let items = beeftv_db::repo_team_ledger::teams(state.db.pool(), &actor).await?;
     Ok(ok(items))
 }
 
@@ -740,18 +747,16 @@ async fn mgmt_create_team(
     headers: HeaderMap,
     Json(req): Json<MgmtCreateTeamRequest>,
 ) -> ApiResult<TeamRow> {
-    if req.initial_credits != 0 {
-        points::require_initial_credits(&state, &headers, req.initial_credits).await?;
-    }
+    let authority = points::point_actor(&state, &headers, points::PointAccess::WorkspaceWrite).await?;
     let name = req.name.trim().to_string();
     if name.is_empty() {
         return Err(AppError::bad_request("团队名称不能为空").into());
     }
     let item = repo::create_team(
         state.db.pool(),
-        &state.workspace_id,
+        &authority,
         name,
-        req.initial_credits.max(0),
+        req.initial_credits,
     )
     .await?;
     Ok(ok(item))

@@ -85,6 +85,10 @@ Rust 启动时为缺少字段的旧库追加 `tasks.client_operation_hash`，并
 
 首次读取旧版 `model-config.json` 时先校验内容，再原子替换为加密文件，保留原修订号。解密失败会停止覆盖。备份要同时保留个人目录、主库、配置、对应密钥和 `pending-media/` 下待补交的加密产物。升级前备份可用于回退旧程序。
 
+个人官方媒体在 `tasks` 上使用 `rs_managed_media_wire` 固定任务提交方式，并复用或补齐 `image_job_id` 和 `beef_reconcile_deadline`。原单标识、结算和用量状态分别按任务保存。旧任务不补写虚构的供应商回执。托管账号写入团队账本及成员限额时在同一事务内复核授权。
+
+`resources` 的新工作区原件使用本地文件存储。旧版 `provider=s3` 记录保持原位置，不能依据新存储配置改写端点或桶。数据库备份保存这些资源的索引与摘要，远端文件需另行备份。
+
 ### Rust 托管版管理及计价数据
 
 - 主库的 `team_system_permissions` 设置记录最高管理员与授权。原始数据库仍绑定最初的账号。分组和成员关系使用 `dxtv_team_groups` 和 `dxtv_team_group_members`。

@@ -45,6 +45,32 @@ pub struct CreateResourceInput {
     pub etag: String,
 }
 
+/// 用于离线备份副本。不能用普通 Database::open，避免为不存在的路径建库或进行迁移。
+pub async fn archived_s3_rows(config: &crate::DbConfig) -> Result<Vec<ResourceRow>, DbError> {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+    let path = config.db_path();
+    if !std::fs::symlink_metadata(&path)?.is_file()
+        || ["-wal", "-journal"].iter().any(|ext| {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(ext);
+            std::fs::symlink_metadata(sidecar).is_ok_and(|m| m.len() > 0)
+        })
+    {
+        return Err(DbError::Invalid("请从已完成的 SQLite 备份副本读取对象清单".into()));
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(true)
+        .pragma("query_only", "ON");
+    let mut db = SqliteConnection::connect_with(&options).await?;
+    let rows = sqlx::query_as(&format!("{RESOURCE_SELECT} WHERE provider='s3' ORDER BY user_id, id"))
+        .fetch_all(&mut db)
+        .await?;
+    db.close().await?;
+    Ok(rows)
+}
+
 pub async fn list_resources(
     pool: &SqlitePool,
     user_id: &str,

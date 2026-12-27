@@ -42,9 +42,10 @@ pub struct StreamingWriter {
 
 impl StreamingWriter {
     pub async fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
-        let file = self.file.as_mut().ok_or_else(|| {
-            StorageError::Io(std::io::Error::other("writer already finalized"))
-        })?;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| StorageError::Io(std::io::Error::other("writer already finalized")))?;
         file.write_all(bytes).await?;
         self.hasher.update(bytes);
         self.size += bytes.len() as i64;
@@ -163,6 +164,28 @@ impl LocalResourceStore {
         };
         let meta = file.metadata().await?;
         Ok((file, meta.len()))
+    }
+
+    /// 向工具和第三方传递内容前核对本地文件身份与长度。链接不能把工作区外文件当作参考素材。
+    pub async fn open_verified(
+        &self,
+        object_key: &str,
+        expected_size: i64,
+    ) -> Result<fs::File, StorageError> {
+        let path = self.resolve_path(object_key)?;
+        let root = fs::canonicalize(self.root()).await?;
+        if expected_size <= 0
+            || !fs::symlink_metadata(self.root()).await?.is_dir()
+            || !fs::symlink_metadata(&path).await?.is_file()
+            || fs::canonicalize(&path).await? != root.join(object_key)
+        {
+            return Err(StorageError::InvalidObjectKey);
+        }
+        let (file, len) = self.open_file(object_key).await?;
+        if len != expected_size as u64 {
+            return Err(StorageError::InvalidObjectKey);
+        }
+        Ok(file)
     }
 
     pub async fn read_bytes(&self, object_key: &str) -> Result<Vec<u8>, StorageError> {
@@ -304,7 +327,13 @@ mod tests {
         assert!(store.resolve_path("a\\b.png").is_err());
 
         let stored = store
-            .put_bytes("ws-1", "res-1", Some("frame.png"), Some("image/png"), b"png-bytes")
+            .put_bytes(
+                "ws-1",
+                "res-1",
+                Some("frame.png"),
+                Some("image/png"),
+                b"png-bytes",
+            )
             .await
             .unwrap();
         assert_eq!(stored.object_key, "ws-1/res-1.png");

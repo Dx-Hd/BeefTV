@@ -70,7 +70,7 @@ pub struct LedgerPage {
 
 pub async fn ledger(
     pool: &SqlitePool,
-    workspace: &str,
+    principal: &super::Principal,
     team: &str,
     q: LedgerFilter,
 ) -> Result<LedgerPage> {
@@ -94,6 +94,8 @@ pub async fn ledger(
         return Err(LedgerError::Invalid);
     }
     let mut tx = pool.begin().await?;
+    principal.admin(&mut tx, Some(team)).await?;
+    let workspace = principal.workspace();
     let snapshot = if q.snapshot > 0 {
         q.snapshot
     } else {
@@ -190,7 +192,7 @@ const RECEIPT:&str="SELECT id,team_id,actor_id,operation_id,kind,amount,COALESCE
 pub async fn correct_grant(
     pool: &SqlitePool,
     team: &str,
-    actor: &str,
+    principal: &super::Principal,
     source: &str,
     req: Correction,
 ) -> Result<CorrectionReceipt> {
@@ -205,13 +207,13 @@ pub async fn correct_grant(
         || !(0..=MAX_POINTS).contains(&req.expected_total)
         || !(0..=MAX_POINTS).contains(&req.corrected_total)
         || req.expected_total == req.corrected_total
-        || actor.is_empty()
         || source.is_empty()
     {
         return Err(LedgerError::Invalid);
     }
     let amount = req.corrected_total - req.expected_total;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let actor = principal.admin(&mut tx, Some(team)).await?;
     let effective = sqlx::query_scalar::<_, i64>(
         "SELECT e.amount+(SELECT COALESCE(SUM(x.amount),0) FROM dxtv_team_point_events x
             WHERE x.team_id=e.team_id AND x.source_event_id=e.id AND x.kind='grant_correction')

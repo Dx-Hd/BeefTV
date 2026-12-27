@@ -23,7 +23,7 @@ pub(super) fn points_actor<'a>(
 ) -> Result<&'a str, AppError> {
     if let Some(a) = account {
         if !a.permits("points") {
-            return Err(AppError::forbidden("需要积分管理权限"));
+            return Err(AppError::forbidden("需要积分定价权限"));
         }
         return Ok(&a.id);
     }

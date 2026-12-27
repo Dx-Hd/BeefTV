@@ -492,6 +492,12 @@ async fn check_switches(temp: &Temp) {
     .await
     .unwrap();
     let boot = get(&app, "/api/workspace/bootstrap", &reader).await;
+    assert_eq!(
+        boot["runtimeLimits"],
+        json!({"activeTaskLimit":1, "resourceUploadMB":512, "recycleBinRetentionDays":0})
+    );
+    let primary = get(&app, "/api/workspace/bootstrap", &admin).await;
+    assert_eq!(primary["runtimeLimits"], boot["runtimeLimits"]);
     assert_ne!(boot["workspace"]["id"], workspace);
     assert_eq!(boot["profile"], "local");
     assert_eq!(boot["storageMode"], "local");

@@ -49,10 +49,15 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 | 操作 | 约定 |
 | --- | --- |
 | 模型配置 | `/api/workspace/model-config` 对应个人工作区。只回传 `hasApiKey`、`hasSecretKey` 和 `hasHeaders` 等状态。相同渠道与地址下留空保存会保留原凭据。更换地址或协议时需重新提供凭据。 |
-| 系统设置 | `/api/system-config` 下的管理入口按渠道、存储、积分或助手权限校验。仅有积分权限时，模型目录只供定价读取。普通账号的个人设置与全局配置分开保存。 |
-| 积分发放 | `POST /api/team/account/point-admin/teams/{id}/points/grants` 和 `POST /api/teams/{id}/points/grants` 使用相同的团队操作号。传入 `operationId`、正整数 `amount` 和可选的 `expectedBalance`。重复提交同一笔发放返回原流水。复用编号改变发放内容或首次提交时余额已变化会返回冲突。 |
+| 工作区 | `GET /api/workspace/bootstrap` 的 `runtimeLimits` 提供并发上限 `activeTaskLimit`、普通文件上传上限 `resourceUploadMB` 与回收站保留天数 `recycleBinRetentionDays`。并发上限取自运行中的任务池配置。各账号共享工作进程名额，单次返回值不随其他账号任务数变化。 |
+| 系统设置 | `/api/system-config` 下的管理入口按渠道、存储、积分定价或助手权限校验。仅有 `points` 权限的账号可读取定价所需目录并设置费率，不能管理团队账本、发放积分、更正流水、调整成员限额或查看团队成本。 |
+| 积分发放 | 托管站点限最高管理员操作。`POST /api/team/account/point-admin/teams/{id}/points/grants` 和 `POST /api/teams/{id}/points/grants` 使用相同的团队操作号。传入 `operationId`、正整数 `amount` 和可选的 `expectedBalance`。重复提交同一笔发放返回原流水。复用编号改变发放内容或首次提交时余额已变化会返回冲突。 |
 | 提交与取回 | `POST /api/tasks` 使用 `input.metadata.clientOperationId`，也接受一致的顶层操作号。超时后通过 `GET /api/tasks/by-operation/{id}` 查询原任务。未配置渠道会报告失败。 |
 | 恢复 | 以服务端 `outcome` 为准。向 `/api/tasks/{id}/query-provider` 发送 POST 查询原单，向 `/recover` 子路径发送 POST 补交结果或绑定。只有确认请求未发出时才允许 `/retry` 原单重试。确认重新生成需使用新的操作号。 |
+
+托管账号的记账操作会在数据库写入事务中重新核对会话、团队归属和当前授权。权限转移或会话失效后，尚未落账的旧请求不能继续写入。
+
+个人官方图片通过统一媒体协议提交，音视频按服务端声明的能力选择提交方式。提交前记录协议和原操作标识。恢复时按原标识核对，不能因断线、取消或重启重复发单。自定义图片编辑请求中的 `input.mask` 为独立蒙版，随原图一起提交。
 
 ### 托管账号、定价和任务回放
 
@@ -61,7 +66,7 @@ Wails 和浏览器开发模式共用同一套 `127.0.0.1` HTTP 合同。路由�
 | 业务 | 请求和返回 |
 | --- | --- |
 | 成员、分组和邀请 | `PATCH /team/members/{id}` 修改角色或启用状态。`/team/groups` 管理分组，`PUT /team/groups/{group}/members/{id}` 以 `present` 表示是否加入。团队管理角色才可列出、创建或撤销邀请。 |
-| 团队账本 | 积分管理员在 `/team/account/point-admin/teams/{id}/ledger` 查询分页流水，后续页传回 `snapshot`。向 `/ledger/{event}/corrections` 子路径 POST 提交 `operationId`、`expectedTotal`、`correctedTotal` 和 `reason`。原发放流水保留。 |
+| 团队账本 | 最高管理员在 `/team/account/point-admin/teams/{id}/ledger` 查询分页流水，后续页传回 `snapshot`。向 `/ledger/{event}/corrections` 子路径 POST 提交 `operationId`、`expectedTotal`、`correctedTotal` 和 `reason`。原发放流水保留。 |
 | 成员限额 | 在同一管理入口的 `/members/{member}/point-limit` 子路径 PUT 提交 `revision` 和 `limit`，明确传入 `null` 可移除限额。成员从 `GET /team/points/availability?required=10` 读取当前可用积分和不足原因。普通成员仅能查询自己的用量，流水不展示内部备注和操作者。 |
 | 成本复核 | `/teams/{id}/generation-costs` 支持按成员和起止时间查记录。向 `/{charge}/resolution` 子路径 POST 提交状态与说明，后端检查原任务、结算状态与回执。证据不足时保留预留记录。 |
 | 模型与费率 | 托管系统配置入口为 `/system-config/workspace/model-config`。积分管理员通过 `/system-config/settings/` 下的 `point-rates`、`image-point-rates`、`audio-point-rates`、`text-point-rates`、`upscale-point-rates`、`art-critique-point-rates` 和 `transcription-point-rates` 读写带版本的定价。提交过期版本返回 409。 |
@@ -199,6 +204,8 @@ Rust 成员会话中的 `skillGrantMode` 为 `member` 时，团队管理员可�
 - `GET /features` 和 `GET /workspace/bootstrap` 共用功能开关和当前工作区能力。登录前可读取 `GET /public/appearance` 和 `GET /public/appearance/assets/:slot`，槽位限定为 `logo`、`logo-dark`、`video` 和 `poster`。媒体支持 HEAD、条件请求和范围读取。仅最高管理员可通过 GET 和 PUT 的 `/appearance` 管理配置。管理员转移后，可保留或移除原站点已公开媒体，不能把原账号私有素材直接设为公开资源。
 
 ## 核心路由组
+
+Rust 工作区普通上传、分片上传、生成结果、时间线成片和团队画布导入均保留本地原件。启用参考存储只允许为需要链接的生成请求创建副本。读取或删除旧版 S3 原件前核对登记的工作区、端点、桶和对象路径。停用或切换存储后配置不匹配时返回冲突并保留原记录。不要在未备份原件前清理旧桶。
 
 生成任务按协议的图片、视频、音频传输声明分别准备素材。自定义渠道可通过 `config.referenceMediaTransport` 覆盖对应类型，取值为 `auto`、`inline`、`url` 或 `link`；托管渠道不接受该覆盖。启用本地参考素材对象存储后，需要 URL 的本机资源在任务执行阶段上传，画布、创作页及其他后端任务入口共用同一流程。`link` 要求调用方提供现成链接，不自动上传。私有 S3 兼容桶将 `publicBaseURL` 留空，服务端为上传到 `beeftv/references/` 的对象签发一小时有效的 GET 链接，并实际读取文件前缀。只需要这个目录的上传和读取权限。显式填写的分发地址沿用原有读取方式。同地域云主机若将桶域名解析至链路本地网关，可把 S3 端点设为完整桶域名，并用服务环境变量 `CANVAS_PUBLIC_DNS_ROUTE=桶域名=公共DNS的IP` 为该域名单独选择公网解析。连接时校验公网地址和 TLS 证书。
 

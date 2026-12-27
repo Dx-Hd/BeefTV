@@ -318,6 +318,7 @@ async fn real_go_v59_108_table_bidirectional_interop() {
         .await
         .unwrap()
         .is_some());
+    let actor = beeftv_db::repo_team_ledger::Principal::account(&ws.id, &user.id, "session-hash-1");
     let team = repo::create_team_with_owner_and_invite(
         pool,
         &ws.id,
@@ -327,6 +328,7 @@ async fn real_go_v59_108_table_bidirectional_interop() {
         &user.login,
         &user.display_name,
         Some("invite-hash-1"),
+        Some(&actor),
     )
     .await
     .unwrap();
@@ -337,7 +339,7 @@ async fn real_go_v59_108_table_bidirectional_interop() {
         &team.id,
         repo::TeamCreditChange {
             operation_id: "generation-interop",
-            actor_id: &user.id,
+            actor: &actor,
             delta: -120,
             note: "生成扣费",
             expected_balance: Some(500),

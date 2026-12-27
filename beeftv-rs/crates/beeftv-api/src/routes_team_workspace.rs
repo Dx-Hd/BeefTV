@@ -137,6 +137,7 @@ async fn create_account_team(
         &user.login,
         &user.display_name,
         None,
+        None,
     )
     .await?;
     let member = repo::find_team_member_by_user(state.db.pool(), &team.id, &user.id)

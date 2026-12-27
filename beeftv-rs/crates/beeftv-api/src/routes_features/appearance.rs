@@ -52,21 +52,17 @@ async fn available(s: &AppState, row: &ResourceRow) -> bool {
         let Ok(cfg) = r2::load_config(s.db.data_dir()) else {
             return false;
         };
-        if !cfg.enabled
-            || cfg.bucket != row.bucket
-            || cfg.endpoint.trim_end_matches('/') != row.endpoint.trim_end_matches('/')
-            || !row
-                .object_key
-                .starts_with(&format!("beeftv/resources/{}/", s.workspace_id))
-        {
-            return false;
-        }
-        let Ok(url) = r2::resolve_read_url(&cfg, &row.object_key) else {
-            return false;
-        };
-        return row.public_url.is_empty()
-            || row.public_url.starts_with("/api/resources/")
-            || row.public_url == url;
+        return row
+            .object_key
+            .starts_with(&format!("beeftv/resources/{}/", s.workspace_id))
+            && r2::bound_read_url(
+                &cfg,
+                &row.endpoint,
+                &row.bucket,
+                &row.object_key,
+                &row.public_url,
+            )
+            .is_ok();
     }
     if row.provider != "local" {
         return false;

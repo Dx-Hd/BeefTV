@@ -187,9 +187,8 @@ async fn import_canvas(
     tokio::spawn(async move {
         let mut plan = db::Plan::default();
         let result: Result<_, ApiError> = async {
-            let files = media::stage(&s, &team, &archive.media, &mut plan.media).await?;
+            media::stage(&s, &team, &archive.media, &mut plan.media).await?;
             projection::bind(archive, &mut plan)?;
-            media::publish(&s, &team, &files, &mut plan.media).await?;
             let (current, active) = principal(&s, &h, &op, true).await?;
             if (current.as_str(), active.as_str()) != (team.as_str(), member.as_str()) {
                 return Err(AppError::forbidden("团队或成员已变更").into());

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 struct Fixture {
     db: Database,
+    actor: ledger::Principal,
     team: String,
     member: String,
 }
@@ -15,7 +16,8 @@ impl Fixture {
         let db = Database::open_in_memory().await.unwrap();
         db.ensure_core_tables().await.unwrap();
         ledger::ensure_schema(db.pool()).await.unwrap();
-        let team = repo::create_team(db.pool(), "workspace", "试验组".into(), 100)
+        let actor = ledger::Principal::local("workspace");
+        let team = repo::create_team(db.pool(), &actor, "试验组".into(), 100)
             .await
             .unwrap()
             .id;
@@ -33,7 +35,7 @@ impl Fixture {
         )
         .await
         .unwrap();
-        Self { db, team, member }
+        Self { db, actor, team, member }
     }
 
     async fn reserve(&self, id: &str, kind: &str, task_status: &str) -> Result<(), LedgerError> {
@@ -67,7 +69,7 @@ impl Fixture {
     async fn costs(&self) -> Value {
         let filter=serde_json::from_value(json!({"memberId":self.member,"from":"2026-01-02T12:00:00Z","until":"2026-01-03T00:00:00Z"})).unwrap();
         json!(
-            ledger::generation_costs(self.db.pool(), &self.team, filter)
+            ledger::generation_costs(self.db.pool(), &self.team, &self.actor, filter)
                 .await
                 .unwrap()
         )
@@ -127,7 +129,7 @@ async fn concurrent_team_polling_observes_one_consistent_settlement() {
         "SELECT count(*) FROM dxtv_team_point_events WHERE team_id=? AND charge_id='draft' AND kind='settled'"
     ).bind(&f.team).fetch_one(pool).await.unwrap();
     assert_eq!(events, 1);
-    let budget = ledger::available(pool, &f.team, &f.member, 10)
+    let budget = ledger::available(pool, &f.team, &f.actor, &f.member, 10)
         .await
         .unwrap();
     assert_eq!(budget.team_balance, 90);
@@ -137,7 +139,7 @@ async fn concurrent_team_polling_observes_one_consistent_settlement() {
 async fn competing_reservations_cannot_overspend_and_a_refund_is_applied_once() {
     let f = Fixture::new().await;
     let pool = f.db.pool();
-    ledger::set_limit(pool, &f.team, "finance", &f.member, Some(15), 0)
+    ledger::set_limit(pool, &f.team, &f.actor, &f.member, Some(15), 0)
         .await
         .unwrap();
     let (a, b) = tokio::join!(
@@ -148,7 +150,7 @@ async fn competing_reservations_cannot_overspend_and_a_refund_is_applied_once() 
         (&a, &b),
         (Ok(()), Err(LedgerError::Quota)) | (Err(LedgerError::Quota), Ok(()))
     ));
-    let budget = ledger::available(pool, &f.team, &f.member, 100)
+    let budget = ledger::available(pool, &f.team, &f.actor, &f.member, 100)
         .await
         .unwrap();
     assert_eq!(budget.shortage, Some("both"));
@@ -160,21 +162,21 @@ async fn competing_reservations_cannot_overspend_and_a_refund_is_applied_once() 
     assert_eq!(list[0]["apiCostMicros"], 0);
     assert!(!list.to_string().contains("private-fixture"));
     let refund =
-        || ledger::resolve_generation(pool, &f.team, id, "finance", "refunded", "未收到结果");
+        || ledger::resolve_generation(pool, &f.team, id, &f.actor, "refunded", "未收到结果");
     let (first, retry) = tokio::join!(refund(), refund());
     assert!(first.is_ok() && retry.is_ok());
     assert!(matches!(
-        ledger::resolve_generation(pool, &f.team, id, "finance", "settled", "改为结算").await,
+        ledger::resolve_generation(pool, &f.team, id, &f.actor, "settled", "改为结算").await,
         Err(LedgerError::OperationConflict)
     ));
-    let budget = ledger::available(pool, &f.team, &f.member, 10)
+    let budget = ledger::available(pool, &f.team, &f.actor, &f.member, 10)
         .await
         .unwrap();
     assert_eq!(budget.team_balance, 100);
     assert_eq!(budget.member_remaining, Some(15));
     let history = ledger::ledger(
         pool,
-        "workspace",
+        &f.actor,
         &f.team,
         ledger::LedgerFilter {
             kind: "refunded".into(),
@@ -237,14 +239,14 @@ async fn costs_and_settlement_require_matching_final_evidence() {
     for id in ["pending", "old", "live", "art"] {
         assert_eq!(find(id)["reviewable"], false);
         assert!(matches!(
-            ledger::resolve_generation(pool, &f.team, id, "finance", "settled", "核对").await,
+            ledger::resolve_generation(pool, &f.team, id, &f.actor, "settled", "核对").await,
             Err(LedgerError::Review)
         ));
     }
-    ledger::resolve_generation(pool, &f.team, "manual", "finance", "settled", "确认交付")
+    ledger::resolve_generation(pool, &f.team, "manual", &f.actor, "settled", "确认交付")
         .await
         .unwrap();
-    let view = ledger::account(pool, &f.team, false).await.unwrap();
+    let view = ledger::account(pool, &f.team, &f.actor).await.unwrap();
     assert_eq!(view.account.balance, 30);
     assert_eq!(
         view.events
@@ -260,7 +262,7 @@ async fn costs_and_settlement_require_matching_final_evidence() {
             .count(),
         2
     );
-    let usage = ledger::member_usage(pool, &f.team, Some(&f.member))
+    let usage = ledger::member_usage(pool, &f.team, &f.actor)
         .await
         .unwrap();
     assert_eq!(usage[0].reserved, 50);
@@ -278,6 +280,11 @@ async fn go_v59_text_and_transcription_require_bound_receipts() {
         .unwrap();
     db.ensure_core_tables().await.unwrap();
     // 两笔各 7 分的预留。指纹按 Go model.TeamGenerationChargeFingerprint 的固定字段顺序生成。
+    let actor = ledger::Principal::local("workspace");
+    sqlx::query("INSERT INTO dxtv_teams(id,workspace_id,name) VALUES ('team','workspace','legacy')")
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO dxtv_team_point_accounts(team_id,balance) VALUES ('team',86)")
         .execute(pool)
         .await
@@ -329,7 +336,7 @@ async fn go_v59_text_and_transcription_require_bound_receipts() {
     .execute(pool)
     .await
     .unwrap();
-    let before = ledger::account(pool, "team", false).await.unwrap();
+    let before = ledger::account(pool, "team", &actor).await.unwrap();
     assert_eq!(before.account.balance, 86);
     assert!(before.events.is_empty());
     sqlx::query("UPDATE dxtv_team_text_submissions SET result_json=?")
@@ -341,14 +348,14 @@ async fn go_v59_text_and_transcription_require_bound_receipts() {
         .execute(pool)
         .await
         .unwrap();
-    let text = ledger::account(pool, "team", false).await.unwrap();
+    let text = ledger::account(pool, "team", &actor).await.unwrap();
     assert_eq!(text.events.len(), 1);
     assert_eq!(text.events[0].kind, "settled");
     sqlx::query("UPDATE team_transcription_quotes SET points_per_minute=7")
         .execute(pool)
         .await
         .unwrap();
-    let reviewed = ledger::account(pool, "team", false).await.unwrap();
+    let reviewed = ledger::account(pool, "team", &actor).await.unwrap();
     assert_eq!(reviewed.account.balance, 93);
     assert_eq!(reviewed.events.len(), 2);
     assert_eq!(

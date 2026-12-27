@@ -128,16 +128,86 @@ async fn grants_are_idempotent_across_routes_and_reject_stale_balances() {
         request(&app, Method::POST, &account_grant, &regular, Some(payload))
             .await
             .0,
-        StatusCode::CONFLICT
+        StatusCode::FORBIDDEN
     );
-    let (status, granted) = request(
+    let team = format!("/api/teams/{id}");
+    let admin = "/api/team/account/point-admin/teams";
+    let base = format!("{admin}/{id}");
+    let team_token = created["data"]["session"].as_str().unwrap();
+    let me = request(&app, Method::GET, "/api/team/me", team_token, None)
+        .await
+        .1;
+    let member = me["data"]["id"].as_str().unwrap();
+    let event = a.1["data"]["event"]["id"].as_str().unwrap();
+    for path in [
+        admin.to_owned(),
+        base.clone(),
+        format!("{base}/ledger"),
+        "/api/teams".to_owned(),
+        points.clone(),
+        format!("{points}/usage"),
+        format!("{team}/generation-costs"),
+    ] {
+        let (status, response) = request(&app, Method::GET, &path, &regular, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} {response}");
+    }
+    let adjusted = json!({"delta":10,"operationId":"credit","expectedBalance":30});
+    let fresh = json!({"amount":10,"operationId":"grant.B","expectedBalance":30});
+    let limit = json!({"limit":10,"revision":0});
+    for (method, path, body) in [
+        (Method::POST, account_grant, fresh.clone()),
+        (Method::POST, grant.clone(), fresh.clone()),
+        (Method::POST, bypass, adjusted.clone()),
+        (Method::POST, format!("{team}/credits"), adjusted),
+        (
+            Method::PUT,
+            format!("{team}/members/{member}/point-limit"),
+            limit.clone(),
+        ),
+        (
+            Method::PUT,
+            format!("{base}/members/{member}/point-limit"),
+            limit,
+        ),
+        (
+            Method::POST,
+            format!("{base}/ledger/{event}/corrections"),
+            json!({"operationId":"correct","expectedTotal":30,"correctedTotal":20,"reason":"更正"}),
+        ),
+        (
+            Method::POST,
+            format!("{team}/generation-costs/charge/resolution"),
+            json!({"status":"refunded","note":"核对"}),
+        ),
+        (
+            Method::POST,
+            "/api/team/teams".to_owned(),
+            json!({"name":"新组","initialCredits":1}),
+        ),
+    ] {
+        let (status, response) = request(&app, method, &path, &regular, Some(body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} {response}");
+    }
+    let (_, detail) = request(&app, Method::GET, &points, &owner, None).await;
+    assert_eq!(detail["data"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["data"]["account"]["balance"], 30);
+    // The same sessions remain valid after a transfer. Authority follows the new administrator.
+    let (status, transferred) = request(
         &app,
-        Method::POST,
-        &account_grant,
-        &regular,
-        Some(json!({"amount":10,"operationId":"grant.B","expectedBalance":30})),
+        Method::PATCH,
+        &permissions,
+        &owner,
+        Some(json!({"transferSuperAdmin":true})),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{transferred}");
+    assert_eq!(
+        request(&app, Method::POST, &grant, &owner, Some(fresh.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, granted) = request(&app, Method::POST, &grant, &regular, Some(fresh)).await;
     assert_eq!(status, StatusCode::OK, "{granted}");
     assert_eq!(granted["data"]["account"]["balance"], 40);
 }

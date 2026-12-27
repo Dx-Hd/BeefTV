@@ -1,18 +1,20 @@
 //! 团队积分使用团队 ID 分账。预留时扣减可用余额，结算只记状态，退款才回增余额。
 
+mod authority;
 mod history;
 pub mod jobs;
 mod schema;
 mod settlement;
 mod usage;
 
+pub use authority::Principal;
 pub use history::{Correction, LedgerFilter, correct_grant, ledger};
 pub use schema::ensure_schema;
 pub use settlement::{CostFilter, generation_costs, resolve_generation};
 pub(crate) use settlement::{charge_fingerprint, finalize_art};
 pub use usage::{Availability, available, check_budget, member_usage, set_limit};
 
-use crate::{models::TeamPointEventRow, repo::MAX_POINTS};
+use crate::{models::{TeamMemberRow, TeamPointEventRow, TeamRow}, repo::MAX_POINTS};
 use chrono::Utc;
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -182,8 +184,17 @@ async fn read_account(
     Ok(PointView { account, events })
 }
 
-pub async fn account(pool: &SqlitePool, team: &str, member_view: bool) -> Result<PointView> {
+pub async fn teams(pool: &SqlitePool, actor: &Principal) -> Result<Vec<TeamRow>> {
+    let mut tx = pool.begin().await?;
+    actor.admin(&mut tx, None).await?;
+    let teams = crate::repo_team::teams_in(&mut tx, actor.workspace()).await?;
+    tx.commit().await?;
+    Ok(teams)
+}
+
+pub async fn account(pool: &SqlitePool, team: &str, actor: &Principal) -> Result<PointView> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let member_view = actor.member_scope(&mut tx, team).await?.is_some();
     let result = read_account(&mut tx, team, member_view).await?;
     tx.commit().await?;
     Ok(result)
@@ -192,12 +203,15 @@ pub async fn account(pool: &SqlitePool, team: &str, member_view: bool) -> Result
 pub async fn administration(
     pool: &SqlitePool,
     team: &str,
-) -> Result<(PointView, Vec<usage::Usage>)> {
+    actor: &Principal,
+) -> Result<(PointView, Vec<usage::Usage>, Vec<TeamMemberRow>)> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    actor.admin(&mut tx, Some(team)).await?;
+    let members = crate::repo_team::members_in(&mut tx, team).await?;
     let points = read_account(&mut tx, team, false).await?;
     let totals = usage::usage(&mut tx, team, None).await?;
     tx.commit().await?;
-    Ok((points, totals))
+    Ok((points, totals, members))
 }
 
 pub(super) async fn reconcile_for_grant(

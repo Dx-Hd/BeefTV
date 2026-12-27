@@ -127,7 +127,7 @@ async fn grants_are_independent_revocable_and_cannot_delegate_user_management() 
         ("channels", "/api/settings/providers"),
         ("storage", "/api/settings/reference-storage"),
         ("agents", "/api/system-config/assistant/settings"),
-        ("points", "/api/teams"),
+        ("points", "/api/system-config/settings/point-rates"),
     ];
     for permission in ["", "channels", "storage", "agents", "points", ""] {
         let list = if permission.is_empty() {
@@ -151,6 +151,7 @@ async fn grants_are_independent_revocable_and_cannot_delegate_user_management() 
             );
         }
         for (method, path) in [
+            (Method::GET, "/api/teams"),
             (Method::POST, "/api/teams"),
             (Method::PUT, grant.as_str()),
             (Method::POST, "/api/system-config/tasks"),

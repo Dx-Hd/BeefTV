@@ -51,16 +51,20 @@ impl TeamService {
 
     pub async fn create(
         db: &Database,
-        workspace_id: &str,
+        actor: &beeftv_db::repo_team_ledger::Principal,
         name: String,
         initial_credits: i64,
     ) -> Result<TeamRow, AppError> {
         if name.trim().is_empty() {
             return Err(AppError::bad_request("团队名称不能为空"));
         }
-        repo::create_team(db.pool(), workspace_id, name.trim().to_string(), initial_credits)
+        repo::create_team(db.pool(), actor, name.trim().to_string(), initial_credits)
             .await
-            .map_err(AppError::internal)
+            .map_err(|e| match e {
+                DbError::Forbidden(msg) => AppError::forbidden(msg),
+                DbError::Invalid(msg) => AppError::bad_request(msg),
+                other => AppError::internal(other),
+            })
     }
 
     pub async fn members(
@@ -119,6 +123,8 @@ impl TeamService {
         {
             Ok(Some(res)) => Ok(res),
             Ok(None) => Err(AppError::not_found("团队或积分账户不存在")),
+            Err(DbError::Forbidden(msg)) => Err(AppError::forbidden(msg)),
+            Err(DbError::NotFound(msg)) => Err(AppError::not_found(msg)),
             Err(DbError::RevisionConflict { .. }) => Err(AppError::conflict("团队余额已变更，请刷新后核对")
                 .with_reason(beeftv_core::ErrorReason::Custom("team_point_balance_changed".into()))),
             Err(DbError::Conflict(msg)) => Err(AppError::conflict(msg)

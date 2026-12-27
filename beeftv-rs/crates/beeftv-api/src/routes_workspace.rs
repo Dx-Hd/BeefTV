@@ -42,8 +42,9 @@ async fn workspace_bootstrap(
         "storageMode": "local",
         "logicalModels": [],
         "runtimeLimits": {
-            "maxUploadBytes": 536_870_912_u64,
-            "maxCanvasProjects": 500
+            "activeTaskLimit": state.worker.active_task_limit(),
+            "resourceUploadMB": crate::routes_resources::MAX_UPLOAD_BYTES >> 20,
+            "recycleBinRetentionDays": 0
         },
         "features": availability.features
     })))

@@ -275,3 +275,126 @@ async fn a_member_token_cannot_access_the_account_ledger() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn cookie_writes_require_current_account_binding_even_on_the_account_alias() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let (app, admin) = account_app().await;
+    let account = ok(&app, Method::GET, "/api/team/account/me", &admin, None).await;
+    let id = account["user"]["id"].as_str().unwrap();
+    let member = support::create_team(&app, &admin, "team").await;
+    let identity = ok(&app, Method::GET, "/api/team/me", &member, None).await;
+    let team = identity["teamId"].as_str().unwrap();
+    let endpoint = format!("/api/team/account/point-admin/teams/{team}/points/grants");
+    for (binding, expected) in [
+        (None, StatusCode::CONFLICT),
+        (Some("other-account"), StatusCode::CONFLICT),
+        (Some(id), StatusCode::OK),
+    ] {
+        let mut req = Request::post(&endpoint)
+            .header("content-type", "application/json")
+            .header("cookie", format!("dxtv_team_session={admin}"));
+        if let Some(value) = binding {
+            req = req.header("x-dxtv-account", value);
+        }
+        let body = json!({"operationId":"cookie","amount":8,"expectedBalance":0});
+        let response = app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(
+        ok(&app, Method::GET, "/api/team/points", &member, None).await["account"]["balance"],
+        8
+    );
+}
+
+#[tokio::test]
+async fn local_authority_is_only_for_requests_without_account_credentials() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let app = support::workspace(false).await;
+    let created = ok(
+        &app,
+        Method::POST,
+        "/api/teams",
+        "",
+        Some(json!({"name":"local","initialCredits":7})),
+    )
+    .await;
+    let team = created["id"].as_str().unwrap();
+    let points = format!("/api/teams/{team}/points");
+    let grant = format!("{points}/grants");
+    let payload = json!({"operationId":"new","amount":10,"expectedBalance":7});
+    let admin = register(&app, "local-admin").await;
+    let regular = register(&app, "local-member").await;
+    let other_member = support::create_team(&app, &regular, "another-team").await;
+    let other = ok(&app, Method::GET, "/api/team/account/me", &regular, None).await;
+    for (token, expected) in [
+        (regular.as_str(), StatusCode::FORBIDDEN),
+        (other_member.as_str(), StatusCode::UNAUTHORIZED),
+        ("expired", StatusCode::UNAUTHORIZED),
+    ] {
+        assert_eq!(
+            request(&app, Method::POST, &grant, token, Some(payload.clone()))
+                .await
+                .0,
+            expected
+        );
+    }
+    for (name, value, expected) in [
+        ("authorization", "Bearer ", StatusCode::UNAUTHORIZED),
+        ("x-beeftv-session", "stale", StatusCode::UNAUTHORIZED),
+        (
+            "x-dxtv-account",
+            other["user"]["id"].as_str().unwrap(),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let request = Request::post(&grant)
+            .header("cookie", format!("dxtv_team_session={admin}"))
+            .header(name, value)
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{name}");
+    }
+    assert_eq!(
+        ok(&app, Method::GET, &points, "", None).await["account"]["balance"],
+        7
+    );
+    let receipt = ok(&app, Method::POST, &grant, "", Some(payload)).await;
+    assert_eq!(receipt["account"]["balance"], 17);
+    let authenticated_only = format!("/api/team/account/point-admin/teams/{team}");
+    assert_eq!(
+        request(&app, Method::GET, &authenticated_only, "", None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        ok(&app, Method::GET, &authenticated_only, &admin, None).await["account"]["balance"],
+        17
+    );
+    assert_eq!(
+        request(
+            &app,
+            Method::GET,
+            "/api/settings/point-rates",
+            &regular,
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        ok(&app, Method::GET, "/api/settings/point-rates", "", None).await["revision"],
+        0
+    );
+}

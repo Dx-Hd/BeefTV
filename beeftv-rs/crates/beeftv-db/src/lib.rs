@@ -14,6 +14,7 @@ pub mod repo_assets;
 pub mod repo_user_data;
 pub mod repo_diagnostics;
 pub mod repo_features;
+pub mod repo_managed_media;
 pub mod repo_canvas;
 pub mod repo_creation;
 mod repo_bindings;

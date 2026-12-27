@@ -45,6 +45,12 @@ pub async fn request(
 }
 
 pub async fn account_app() -> (Router, String) {
+    let app = workspace(true).await;
+    let account = register(&app, "teamowner").await;
+    (app, account)
+}
+
+pub async fn workspace(require_auth: bool) -> Router {
     let dir = std::env::temp_dir().join(format!("beeftv-team-api-{}", Uuid::new_v4()));
     let db = Database::open(&DbConfig::from_data_dir(&dir))
         .await
@@ -66,7 +72,7 @@ pub async fn account_app() -> (Router, String) {
         workspace_id.clone(),
         Some(worker.clone()),
     ));
-    let app = build_router(AppState {
+    build_router(AppState {
         db,
         workspace_id,
         text_replay,
@@ -75,13 +81,11 @@ pub async fn account_app() -> (Router, String) {
         worker,
         agent,
         security: SecurityConfig {
-            require_auth: true,
+            require_auth,
             ..SecurityConfig::default()
         },
         rate_limiter: RateLimiter::new(),
-    });
-    let account = register(&app, "teamowner").await;
-    (app, account)
+    })
 }
 
 pub async fn register(app: &Router, login: &str) -> String {

@@ -80,7 +80,7 @@ sudo chmod 750 /opt/beeftv/data
    - 调用 `POST /api/team/account/system-permissions/users`（或管理后台「开通成员账号」）创建成员账号与初始密码（≥8 位）；
    - 创建团队后调用 `POST /api/team/teams/{id}/invites` 生成 24 小时一次性邀请码；
    - 成员用账号密码登录后输入邀请码加入团队。
-4. **配置 Cloudflare R2（强烈推荐用于 1核1G 小硬盘）**：
+4. **按需配置 Cloudflare R2 参考素材副本**
    - 在 Cloudflare 控制台创建一个 R2 Bucket 与 API Token（对象读写权限）。
    - 在系统设置「参考素材对象存储」中填入：
      - Endpoint：`https://<ACCOUNT_ID>.r2.cloudflarestorage.com`
@@ -88,7 +88,8 @@ sudo chmod 750 /opt/beeftv/data
      - Region：`auto`
      - Access Key ID / Secret Access Key
      - Public Base URL（可选：绑定了自定义公开域名就填上；留空则自动用私有桶 3600 秒预签名链接）
-   - 点击「测试连接」通过后启用。此后新上传与生成交付的媒体自动存进 R2 并删除本地副本，读取走 `302` 直链由 R2 承载带宽与 Range 播放。
+   - 启用并保存配置后测试连接。仅需要外链的生成协议会使用 `beeftv/references/` 下的副本。普通上传、导入、转码和生成结果保留在工作区的本地数据盘，请给媒体和备份留足空间。
+   - 旧版远端原件需要原端点、存储桶和授权。配置不匹配时停止读取和删除，不将原对象改指向新桶。更换设置前先备份旧桶，并确认能按原对象路径恢复。
 
 ---
 
@@ -103,6 +104,8 @@ sudo chmod 600 /root/.beeftv-backup.pass
 # 0 3 * * * CANVAS_BACKEND_DATA_DIR=/opt/beeftv/data CANVAS_BACKUP_DIR=/opt/beeftv/backups CANVAS_BACKUP_PASSPHRASE_FILE=/root/.beeftv-backup.pass /opt/beeftv/deploy/backup-sqlite.sh
 ```
 请定期把 `/opt/beeftv/backups/*.enc` 同步到异地存储，并离线保管 `/root/.beeftv-backup.pass`（丢失 `.settings-key` 将无法解密渠道与 R2 密钥）。
+
+旧版上传到 S3 的原件需单独归档。将标准备份恢复到独立的受信目录后，可用 `beeftv-server --data-dir <恢复目录> --archive-legacy-s3 <新目录>` 逐工作区只读导出。该命令不启动服务，只按原端点和桶读取有完整登记的对象，并校验长度和 SHA-256。没有这类对象时返回数量零。主库与各个人库分开执行，输出放在源目录外。命令成功后在每个新目录执行 `sha256sum -c SHA256SUMS`。按资源 ID 将归档文件与同批数据库记录对应，恢复远端对象时使用数据库中的原始对象键。将校验过的目录加密后与对应备份一同保管，核实加密包后清除临时明文。配置不符、文件缺失或校验失败时，不能把部分输出当作完整备份。
 
 备份脚本将主工作区和个人工作区的 `plugin-packages/`、`plugins/` 和 `skill-packages/` 一并保存。`manifest.json` 的 `pluginsIncluded` 表示包含插件运行目录。备份遇到插件目录链接或特殊文件时会停止。恢复脚本只对主库和各个人工作区的主库执行 SQLite 完整性检查。恢复前先校验归档并准备空目录。
 

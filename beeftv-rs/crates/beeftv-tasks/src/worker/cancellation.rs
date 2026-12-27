@@ -24,6 +24,9 @@ async fn observe(db: &Database, registry: &PluginRegistry, task: &TaskRow) -> Ob
     let Ok(provider) = resolve_task_provider(db, task, &input).await else {
         return Observation::Unavailable;
     };
+    if super::team_media::personal::selected(task, &input) {
+        return super::team_media::personal::observe(db, &provider, task, &kind).await;
+    }
     if (task.task_type.starts_with("team_") || super::team_media::is_personal_upscale(task))
         && provider.provider_label == "beeftv"
     {
@@ -38,8 +41,7 @@ async fn observe(db: &Database, registry: &PluginRegistry, task: &TaskRow) -> Ob
     let Ok((req, pinned)) = media_request(db, registry, task, &kind, provider, input).await else {
         return Observation::Unavailable;
     };
-    match reconcile_cancellation(&client, &pinned, &req, task.provider_cancel_attempts == 1).await
-    {
+    match reconcile_cancellation(&client, &pinned, &req, task.provider_cancel_attempts == 1).await {
         Ok(ProviderCancellation::Confirmed) => Observation::Confirmed,
         Ok(ProviderCancellation::Completed) => Observation::Completed,
         Ok(ProviderCancellation::Failed) => Observation::Failed,

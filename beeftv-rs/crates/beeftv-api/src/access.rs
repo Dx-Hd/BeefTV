@@ -84,9 +84,14 @@ impl Account {
         }
     }
 
-    fn check_binding(&self, req: &Request, team: bool) -> Result<(), AppError> {
-        let h = req.headers();
-        let explicit = security::explicit_session(h, site_bearer(req)).is_some();
+    pub(crate) fn require_team_management(&self) -> Result<(), AppError> {
+        if !self.is_admin {
+            return Err(AppError::forbidden("仅最高管理员可以管理团队和积分账本"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bound_account(&self, h: &HeaderMap) -> Result<bool, AppError> {
         let mut bound = false;
         for name in ["x-dxtv-personal-account", "x-dxtv-account"] {
             for value in h.get_all(name) {
@@ -96,6 +101,13 @@ impl Account {
                 bound = true;
             }
         }
+        Ok(bound)
+    }
+
+    fn check_binding(&self, req: &Request, team: bool) -> Result<(), AppError> {
+        let h = req.headers();
+        let explicit = security::explicit_session(h, site_bearer(req)).is_some();
+        let mut bound = self.bound_account(h)?;
         if matches!(*req.method(), Method::GET | Method::HEAD)
             && (req.uri().path().starts_with("/resources/")
                 || matches!(
@@ -172,6 +184,29 @@ fn at(path: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Supplied or malformed account credentials must never silently select the
+/// credential-free local workspace principal.
+pub(crate) fn claims_account(h: &HeaderMap) -> bool {
+    [
+        "authorization",
+        security::SESSION_HEADER_NAME,
+        "x-dxtv-account",
+        "x-dxtv-personal-account",
+    ]
+    .iter()
+    .any(|key| h.contains_key(*key))
+        || h.get_all(header::COOKIE).iter().any(|value| {
+            value.to_str().map_or(true, |cookies| {
+                cookies.split(';').any(|cookie| {
+                    cookie
+                        .split('=')
+                        .next()
+                        .is_some_and(|k| k.trim() == security::TEAM_SESSION_COOKIE)
+                })
+            })
+        })
+}
+
 pub(crate) fn config_permission(path: &str) -> Option<&'static str> {
     match path {
         "/workspace/model-config"
@@ -191,10 +226,13 @@ pub(crate) fn config_permission(path: &str) -> Option<&'static str> {
         _ if at(path, "/settings/providers") => Some("channels"),
         "/settings/ark-private-assets" => Some("storage"),
         _ if at(path, "/settings/reference-storage") => Some("storage"),
-        _ if path.starts_with("/settings/")
-            && (path.ends_with("point-rates")
-                || path == "/settings/catalog-price-reference"
-                || path == "/settings/transcription-models/refresh") =>
+        "/settings/catalog-price-reference" | "/settings/transcription-models/refresh" => {
+            Some("points")
+        }
+        _ if path
+            .strip_prefix("/settings/")
+            .and_then(beeftv_domain::pricing::Kind::for_path)
+            .is_some() =>
         {
             Some("points")
         }
@@ -392,6 +430,21 @@ impl WorkspaceGateway {
             };
         }
         if !root.security.require_auth || security::is_public_api_path(req.method(), path) {
+            let team_management = at(path, "/teams");
+            let pricing = at(path, "/settings") && config_permission(path) == Some("points");
+            if !root.security.require_auth
+                && (team_management || pricing)
+                && claims_account(req.headers())
+            {
+                let account = Account::from_headers(&root.db, req.headers(), true).await?;
+                account.bound_account(req.headers())?;
+                if team_management {
+                    account.require_team_management()?;
+                } else {
+                    account.require("points")?;
+                }
+                req.extensions_mut().insert(account);
+            }
             return Ok(self.0.primary.clone());
         }
         let team = at(path, "/team");
@@ -418,10 +471,11 @@ impl WorkspaceGateway {
             root.plugin_registry.bind_primary_once(&account.id);
         }
         req.extensions_mut().insert(account.clone());
+        if at(path, "/teams") || at(path, "/team/account/point-admin") {
+            account.require_team_management()?;
+            return Ok(self.0.primary.clone());
+        }
         if team {
-            if at(path, "/team/account/point-admin") {
-                account.require("points")?;
-            }
             return Ok(self.0.primary.clone());
         }
         if path != normalized {
@@ -446,24 +500,6 @@ impl WorkspaceGateway {
             *req.uri_mut() = format!("{normalized}{tail}")
                 .parse::<Uri>()
                 .map_err(|_| AppError::bad_request("设置路径无效"))?;
-            return Ok(self.0.primary.clone());
-        }
-        if at(path, "/teams") {
-            let pieces = path.split('/').collect::<Vec<_>>();
-            let points = matches!(
-                pieces.get(3),
-                Some(&"generation-costs" | &"points" | &"credits")
-            ) || matches!(
-                pieces.as_slice(),
-                ["", "teams", _, "members", _, "point-limit"]
-            );
-            if points
-                || (path == "/teams" && req.method() == Method::GET && account.permits("points"))
-            {
-                account.require("points")?;
-            } else if !account.is_admin {
-                return Err(AppError::forbidden("仅最高管理员可以管理团队"));
-            }
             return Ok(self.0.primary.clone());
         }
         if at(path, "/settings") && !at(path, "/settings/prompt-templates") {

@@ -67,14 +67,22 @@ pub async fn resolve_member_session(
     workspace_id: &str,
     secret_hash: &str,
 ) -> Result<Option<TeamMemberRow>, DbError> {
-    Ok(sqlx::query_as::<_, TeamMemberRow>(&format!(
+    Ok(resolve_member_session_in(&mut *pool.acquire().await?, workspace_id, secret_hash).await?)
+}
+
+pub(crate) async fn resolve_member_session_in(
+    conn: &mut sqlx::SqliteConnection,
+    workspace_id: &str,
+    secret_hash: &str,
+) -> Result<Option<TeamMemberRow>, sqlx::Error> {
+    sqlx::query_as::<_, TeamMemberRow>(&format!(
         "SELECT m.id, m.team_id, COALESCE(m.user_id, '') AS user_id, m.login, COALESCE(m.display_name, '') AS display_name, \
          m.role, m.active, CAST(m.created_at AS TEXT) AS created_at, CAST(m.updated_at AS TEXT) AS updated_at \
          FROM dxtv_team_sessions s JOIN dxtv_team_members m ON m.id = s.member_id \
          JOIN dxtv_teams t ON m.team_id = t.id LEFT JOIN dxtv_team_users u ON m.user_id = u.id \
          WHERE s.secret_hash = ? AND t.workspace_id = ? AND {ACTIVE_MEMBER_SQL} \
          AND julianday(s.expires_at) > julianday('now')"
-    )).bind(secret_hash).bind(workspace_id).fetch_optional(pool).await?)
+    )).bind(secret_hash).bind(workspace_id).fetch_optional(conn).await
 }
 
 pub async fn delete_member_session(pool: &SqlitePool, secret_hash: &str) -> Result<(), DbError> {

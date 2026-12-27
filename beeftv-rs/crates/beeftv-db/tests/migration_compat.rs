@@ -183,6 +183,7 @@ async fn go_inflight_and_unsettled_charges_are_visible_but_cannot_be_repeated() 
       UPDATE tasks SET error_code='PROVIDER_POLL_PENDING' WHERE id='retry';
       INSERT INTO canvas_workflow_runs(id,user_id,status,template_id,definition_json,state_json,created_at,updated_at)
         VALUES('run','w','running','tpl','{\"nodes\":[]}','{\"steps\":[]}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+      INSERT INTO dxtv_teams(id,workspace_id,name,created_at,updated_at) VALUES('team','w','legacy',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
       INSERT INTO dxtv_team_point_accounts(team_id,balance,updated_at) VALUES('team',88,CURRENT_TIMESTAMP);
       INSERT INTO dxtv_team_point_events(team_id,id,charge_id,operation_id,actor_id,kind,amount,created_at)
         VALUES('team','e','charge','generation-reserve:charge','owner','reserve',-12,CURRENT_TIMESTAMP);
@@ -213,8 +214,9 @@ async fn go_inflight_and_unsettled_charges_are_visible_but_cannot_be_repeated() 
     );
     let retry = repo::get_task(pool, "w", "retry").await.unwrap().unwrap();
     assert!(repo::requeue_task(pool, "w", &retry, true).await.is_err());
+    let actor = ledger::Principal::local("w");
     assert_eq!(
-        ledger::account(pool, "team", false)
+        ledger::account(pool, "team", &actor)
             .await
             .unwrap()
             .account
@@ -222,7 +224,7 @@ async fn go_inflight_and_unsettled_charges_are_visible_but_cannot_be_repeated() 
         88
     );
     assert!(
-        ledger::resolve_generation(pool, "team", "charge", "actor", "refunded", "核对")
+        ledger::resolve_generation(pool, "team", "charge", &actor, "refunded", "核对")
             .await
             .is_err()
     );
@@ -398,7 +400,7 @@ async fn standalone_member_only_runs_its_own_jobs_while_authorized() {
     let db = Database::open_in_memory().await.unwrap();
     db.ensure_core_tables().await.unwrap();
     let pool = db.pool();
-    let team = repo::create_team(pool, "local", "team".into(), 100)
+    let team = repo::create_team(pool, &ledger::Principal::local("local"), "team".into(), 100)
         .await
         .unwrap()
         .id;

@@ -138,7 +138,7 @@ impl Test {
             team,
             repo::TeamCreditChange {
                 operation_id: "seed",
-                actor_id: me["id"].as_str().unwrap(),
+                actor: &beeftv_db::repo_team_ledger::Principal::local(&workspace),
                 delta: 100,
                 note: "",
                 expected_balance: Some(0),
@@ -746,12 +746,14 @@ async fn lost_settlement_keeps_the_dispatch_fence_and_rejects_generic_recovery()
             .fetch_one(f.db.pool())
             .await
             .unwrap();
+    let workspace = repo::ensure_default_workspace(f.db.pool()).await.unwrap();
+    let actor = beeftv_db::repo_team_ledger::Principal::local(&workspace.id);
     for status in ["settled", "refunded"] {
         let err = beeftv_db::repo_team_ledger::resolve_generation(
             f.db.pool(),
             &team,
             &charge,
-            "admin",
+            &actor,
             status,
             "核查",
         )

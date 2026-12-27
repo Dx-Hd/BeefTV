@@ -4,6 +4,8 @@
 //! 并自动托管前端界面：若检测到 `CANVAS_WEB_DIST_DIR/index.html`（默认 `../web/dist`）则直接托管静态前端，
 //! 否则自动提供内置的 `beeftv-web` 交互式工作台界面。
 
+mod object_backup;
+
 use anyhow::Result;
 use axum::{
     Router,
@@ -38,6 +40,10 @@ struct Cli {
     #[arg(long, env = "CANVAS_BACKEND_DATA_DIR", default_value = "../.local/project-workbench-debug")]
     data_dir: PathBuf,
 
+    /// 只读取备份副本中的旧 S3 资源，校验并导出到新目录，不启动服务。
+    #[arg(long)]
+    archive_legacy_s3: Option<PathBuf>,
+
     /// 可选静态前端构建目录（存在 index.html 时优先托管，否则回退内置工作台 UI）
     #[arg(long, env = "CANVAS_WEB_DIST_DIR", default_value = "../web/dist")]
     web_dir: PathBuf,
@@ -68,6 +74,11 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(target) = &cli.archive_legacy_s3 {
+        let count = object_backup::archive(&cli.data_dir, target).await?;
+        println!("Verified {count} remote objects");
+        return Ok(());
+    }
     let db = Database::open(&DbConfig::from_data_dir(&cli.data_dir)).await?;
     db.ensure_core_tables().await?;
     beeftv_core::model_config::load(db.data_dir())?;

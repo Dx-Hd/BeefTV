@@ -100,19 +100,15 @@ impl Host {
     pub(super) async fn url(&self, s: &Session, r: &ResourceRow) -> Result<String> {
         if r.provider == "s3" {
             let cfg = r2::load_config(s.workspace.db.data_dir()).map_err(|_| missing())?;
-            if !cfg.enabled
-                || !s.endpoint.accepts_storage(&cfg.endpoint)
-                || cfg.endpoint.trim_end_matches('/') != r.endpoint.trim_end_matches('/')
-                || cfg.bucket != r.bucket
+            if !s.endpoint.accepts_storage(&cfg.endpoint)
                 || !r
                     .object_key
                     .starts_with(&format!("beeftv/resources/{}/", s.owner))
-                || r.object_key
-                    .split('/')
-                    .any(|part| matches!(part, "" | ".." | "."))
             {
                 return Err(missing());
             }
+            r2::validate_binding(&cfg, &r.endpoint, &r.bucket, &r.object_key)
+                .map_err(|_| missing())?;
             return r2::presign_s3_get_url(&cfg, &r.object_key, 3600, chrono::Utc::now())
                 .map_err(|_| missing());
         }

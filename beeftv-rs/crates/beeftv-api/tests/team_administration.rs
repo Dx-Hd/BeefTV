@@ -297,6 +297,7 @@ async fn login_verified_before_password_reset_cannot_issue_a_new_session_afterwa
         &account.login,
         &account.display_name,
         None,
+        None,
     )
     .await
     .unwrap();

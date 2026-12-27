@@ -79,7 +79,8 @@ test("个人工作台及个人、团队画布按账号和团队角色提供管�
         await ownerCall(rates, { method: "PUT", body: { revision: table.revision, items: [item] } });
 
         await Promise.all([openWorkspace(p), openWorkspace(q), openWorkspace(admin), openWorkspace(member)]);
-        for (const title of ["团队管理", "模型配置", "积分定价"]) await link(p, title).waitFor();
+        const managedLink = (page, title) => link(page, title).and(page.locator('a[data-nav-id^="hosted:"]'));
+        for (const title of ["团队管理", "模型配置", "积分定价"]) await managedLink(p, title).waitFor();
         await link(admin, "团队管理").waitFor();
         await link(member, "个人模型服务").waitFor();
         for (const actor of [member, admin]) {
@@ -91,7 +92,7 @@ test("个人工作台及个人、团队画布按账号和团队角色提供管�
         await admin.getByRole("button", { name: "进入团队", exact: true }).click();
         await admin.getByRole("heading", { name: "团队管理" }).waitFor();
 
-        await link(q, "积分定价").click();
+        await managedLink(q, "积分定价").click();
         const amount = page => page.getByLabel("第 1 条文本积分", { exact: true });
         await amount(q).waitFor();
         assert.equal(await amount(q).inputValue(), "3");
@@ -212,7 +213,7 @@ test("网站团队积分只允许最高权限账号发放和调整成员上限",
         const credited = await ledger();
         assert.equal(credited.events.filter(v => v.kind === "grant").length, 1);
         assert.equal(credited.events.find(v => v.kind === "grant").actorId, root.id);
-        const editorPanel = page => page.locator("details").filter({ hasText: "管理" + editorLogin + "积分上限" });
+        const editorPanel = page => page.locator("details").filter({ has: page.getByLabel(`管理${editorLogin}积分上限`, { exact: true }) });
         await editorPanel(p).locator("summary").click();
         await editorPanel(p).getByRole("spinbutton").fill("35");
         await editorPanel(p).getByRole("button", { name: "保存上限" }).click();

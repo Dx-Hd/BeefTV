@@ -1,6 +1,7 @@
 //! 统一团队账号、团队、成员、邀请码与积分账本仓储（1:1 映射 Go `dxtv_*` 物理表，全事务化）。
 
 use crate::models::{TeamMemberRow, TeamPointEventRow, TeamRow, TeamUserRow};
+use crate::repo_team_ledger::Principal;
 use crate::DbError;
 use chrono::{Duration, Utc};
 use serde::Serialize;
@@ -36,12 +37,15 @@ const TEAM_SELECT: &str = "SELECT t.id, t.workspace_id, COALESCE(t.name, '') AS 
     FROM dxtv_teams t LEFT JOIN dxtv_team_point_accounts a ON a.team_id = t.id";
 
 pub async fn list_teams(pool: &SqlitePool, workspace_id: &str) -> Result<Vec<TeamRow>, DbError> {
+    Ok(teams_in(&mut *pool.acquire().await?, workspace_id).await?)
+}
+
+pub(crate) async fn teams_in(
+    db: &mut sqlx::SqliteConnection,
+    workspace_id: &str,
+) -> Result<Vec<TeamRow>, sqlx::Error> {
     let sql = format!("{TEAM_SELECT} WHERE t.workspace_id = ? ORDER BY t.updated_at DESC");
-    let rows = sqlx::query_as::<_, TeamRow>(&sql)
-        .bind(workspace_id)
-        .fetch_all(pool)
-        .await?;
-    Ok(rows)
+    sqlx::query_as(&sql).bind(workspace_id).fetch_all(db).await
 }
 
 pub async fn list_teams_for_user(
@@ -78,19 +82,20 @@ pub async fn get_team(
 
 pub async fn create_team(
     pool: &SqlitePool,
-    workspace_id: &str,
+    principal: &Principal,
     name: String,
     initial_credits: i64,
 ) -> Result<TeamRow, DbError> {
     create_team_with_owner_and_invite(
         pool,
-        workspace_id,
+        principal.workspace(),
         name,
         initial_credits,
         "",
         "owner",
         "Workspace Owner",
         None,
+        Some(principal),
     )
     .await
 }
@@ -105,11 +110,22 @@ pub async fn create_team_with_owner_and_invite(
     owner_login: &str,
     owner_display_name: &str,
     invite_secret_hash: Option<&str>,
+    principal: Option<&Principal>,
 ) -> Result<TeamRow, DbError> {
-    let mut tx = pool.begin().await?;
+    if !(0..=MAX_POINTS).contains(&initial_credits) {
+        return Err(DbError::Invalid("初始积分超出允许范围".into()));
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    match principal {
+        Some(principal) => {
+            principal.check_admin(&mut tx, workspace_id, None).await?;
+        }
+        None if initial_credits == 0 => {}
+        None => return Err(DbError::Forbidden("只有最高管理员可以发放初始积分".into())),
+    }
     let now = Utc::now();
     let now_str = now.to_rfc3339();
-    let balance = initial_credits.max(0);
+    let balance = initial_credits;
     let team_id = Uuid::new_v4().to_string();
 
     sqlx::query(
@@ -180,6 +196,13 @@ pub async fn list_team_members(
     pool: &SqlitePool,
     team_id: &str,
 ) -> Result<Vec<TeamMemberRow>, DbError> {
+    Ok(members_in(&mut *pool.acquire().await?, team_id).await?)
+}
+
+pub(crate) async fn members_in(
+    db: &mut sqlx::SqliteConnection,
+    team_id: &str,
+) -> Result<Vec<TeamMemberRow>, sqlx::Error> {
     let rows = sqlx::query_as::<_, TeamMemberRow>(
         "SELECT id, team_id, COALESCE(user_id, '') AS user_id, login, \
          COALESCE(display_name, '') AS display_name, role, COALESCE(active, 1) AS active, \
@@ -187,7 +210,7 @@ pub async fn list_team_members(
          FROM dxtv_team_members WHERE team_id = ? AND active = 1 ORDER BY created_at ASC",
     )
     .bind(team_id)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
     Ok(rows)
 }
@@ -362,7 +385,7 @@ pub const MAX_POINTS: i64 = 9_007_199_254_740_991;
 
 pub struct TeamCreditChange<'a> {
     pub operation_id: &'a str,
-    pub actor_id: &'a str,
+    pub actor: &'a Principal,
     pub delta: i64,
     pub note: &'a str,
     pub expected_balance: Option<i64>,
@@ -370,7 +393,7 @@ pub struct TeamCreditChange<'a> {
 
 impl TeamCreditChange<'_> {
     pub fn valid(&self) -> bool {
-        !self.actor_id.trim().is_empty()
+        !self.actor.id().trim().is_empty()
             && !self.operation_id.trim().is_empty()
             && self.operation_id.len() <= 128
             && !self.operation_id.chars().any(char::is_control)
@@ -391,8 +414,9 @@ pub async fn append_team_credit(
     if !change.valid() {
         return Err(DbError::Conflict("积分变更请求无效".into()));
     }
-    let TeamCreditChange { operation_id, actor_id, delta, note, expected_balance } = change;
+    let TeamCreditChange { operation_id, actor, delta, note, expected_balance } = change;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let actor_id = actor.check_admin(&mut tx, workspace_id, Some(team_id)).await?;
     let sql = format!("{TEAM_SELECT} WHERE t.id = ? AND t.workspace_id = ? AND a.team_id IS NOT NULL");
     let Some(mut team) = sqlx::query_as::<_, TeamRow>(&sql)
         .bind(team_id)

@@ -34,6 +34,7 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), DbError> {
             .await?;
         }
     }
+    crate::repo_managed_media::ensure(&mut tx).await?;
     const DDL:&[&str]=&[
         "CREATE TABLE IF NOT EXISTS dxtv_team_member_point_limits (
             member_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, point_limit INTEGER,

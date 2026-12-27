@@ -189,13 +189,10 @@ pub async fn feed(
     let mut total = 0;
     match row.provider.as_str() {
         "local" => {
-            let (mut file, length) = store
-                .open_file(&row.object_key)
+            let mut file = store
+                .open_verified(&row.object_key, row.size)
                 .await
                 .map_err(|_| CHANGED)?;
-            if length != row.size as u64 {
-                return Err(CHANGED);
-            }
             let mut buffer = vec![0; 65536];
             loop {
                 let n = file.read(&mut buffer).await.map_err(|_| CHANGED)?;
@@ -212,13 +209,14 @@ pub async fn feed(
         }
         "s3" => {
             let cfg = r2::load_config(db.data_dir()).map_err(|_| CHANGED)?;
-            if !cfg.enabled
-                || cfg.bucket != row.bucket
-                || cfg.endpoint.trim_end_matches('/') != row.endpoint.trim_end_matches('/')
-            {
-                return Err(CHANGED);
-            }
-            let url = r2::resolve_read_url(&cfg, &row.object_key).map_err(|_| CHANGED)?;
+            let url = r2::bound_read_url(
+                &cfg,
+                &row.endpoint,
+                &row.bucket,
+                &row.object_key,
+                &row.public_url,
+            )
+            .map_err(|_| CHANGED)?;
             let mut res = SafeHttpClient::from_env()
                 .and_then(|c| c.for_origin(&url))
                 .map_err(|_| CHANGED)?

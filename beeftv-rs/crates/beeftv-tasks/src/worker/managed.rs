@@ -76,6 +76,11 @@ pub fn bind_managed_task(
     if !selected(input)? {
         return Ok(());
     }
+    let kind = normalize_task_mode(task_type, input);
+    let media = matches!(kind.as_str(), "image" | "video" | "audio");
+    if media && !task_type.starts_with("team_") {
+        super::references::normalize(input)?;
+    }
     let snapshot = Snapshot::load(dir)?;
     if snapshot.status != "connected" {
         return Err(mismatch());
@@ -89,7 +94,13 @@ pub fn bind_managed_task(
     if catalog["connectionFingerprint"] != connection || catalog["targetFingerprint"] != target {
         return Err(mismatch());
     }
-    let kind = normalize_task_mode(task_type, input);
+    let effective = task_type
+        .strip_prefix("canvas_")
+        .or_else(|| task_type.strip_prefix("team_"))
+        .unwrap_or(task_type);
+    if (media || matches!(effective, "image" | "video" | "audio")) && effective != kind {
+        return Err(AppError::bad_request("生成类型与官方媒体任务不一致"));
+    }
     let model = catalog["models"]
         .as_array()
         .and_then(|rows| {
@@ -108,8 +119,30 @@ pub fn bind_managed_task(
     {
         return Err(mismatch());
     }
-    input["config"]["managedReceipt"] =
-        json!({"connection":connection,"protocol":protocol,"model":id});
+    let mut receipt = json!({"connection":connection,"protocol":protocol,"model":id});
+    if !task_type.starts_with("team_") && media {
+        receipt["media"] = json!(kind);
+        receipt["wire"] = json!(super::team_media::PROTOCOL);
+        receipt["origin"] = json!(beeftv_core::password::sha256_hex(&credential.base_url));
+        for (version, key) in [
+            ("imageCapabilitiesVersion", "imageCapabilities"),
+            ("videoCapabilitiesVersion", "videoCapabilities"),
+            ("mediaCapabilitiesVersion", "mediaCapabilities"),
+        ] {
+            if let Some(v) = model
+                .get(version)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                receipt[version] = json!(v);
+            }
+            if let Some(v) = model.get(key).filter(|s| s.is_object()) {
+                receipt[key] = v.clone();
+            }
+        }
+        input["config"]["mediaProtocolVersion"] = json!(super::team_media::PROTOCOL);
+    }
+    input["config"]["managedReceipt"] = receipt;
     Ok(())
 }
 
@@ -130,6 +163,9 @@ pub(super) fn resolve(
     let (connection, target) = credential.fingerprints();
     if receipt["connection"] != connection
         || receipt["model"] != id
+        || receipt
+            .get("origin")
+            .is_some_and(|v| v != &beeftv_core::password::sha256_hex(&credential.base_url))
         || receipt.get("target").is_some_and(|v| v != &target)
     {
         return Err(invalid());
@@ -145,6 +181,7 @@ pub(super) fn resolve(
         secret_key: String::new(),
         model: id.to_owned(),
         plugin_id: Some(protocol.to_owned()),
+        reference_transport: Value::Null,
         extra_headers: vec![],
     }))
 }

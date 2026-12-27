@@ -124,7 +124,8 @@ mod tests {
         .unwrap();
         assert_eq!(skill.name, "storyboard-pro");
 
-        let team = TeamService::create(&db, &ws.id, "越界制作组".into(), 100)
+        let actor = beeftv_db::repo_team_ledger::Principal::local(&ws.id);
+        let team = TeamService::create(&db, &actor, "越界制作组".into(), 100)
             .await
             .unwrap();
         let (updated_team, entry) = TeamService::adjust_credits(
@@ -133,7 +134,7 @@ mod tests {
             &team.id,
             beeftv_db::repo::TeamCreditChange {
                 operation_id: "diagnostic-render",
-                actor_id: &ws.id,
+                actor: &actor,
                 delta: -30,
                 note: "渲染扣费",
                 expected_balance: Some(100),

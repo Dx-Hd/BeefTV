@@ -14,6 +14,7 @@ pub struct TaskWorkerHandle {
     cancellations: Arc<RwLock<HashMap<String, watch::Sender<bool>>>>,
     shutdown_tx: watch::Sender<bool>,
     pub(super) permits: Arc<Semaphore>,
+    active_limit: usize,
 }
 
 struct ClaimedTask(Arc<AtomicUsize>);
@@ -38,6 +39,11 @@ impl TaskWorkerHandle {
         self.active.load(Ordering::Relaxed)
     }
 
+    /// 供画布安排批次。当前剩余许可会随其他账号变化，不能作为页面的固定上限。
+    pub fn active_task_limit(&self) -> usize {
+        self.active_limit
+    }
+
     pub fn ark_host(&self) -> Option<&ark::Host> {
         self.ark.as_ref()
     }
@@ -58,7 +64,8 @@ impl TaskWorkerHandle {
             text_replay,
             storage,
             plugin_registry,
-            self.permits.clone(),
+            self.active_limit,
+            Some(self.permits.clone()),
             ark,
         )
     }
@@ -76,7 +83,8 @@ impl TaskWorkerHandle {
             text_replay,
             storage,
             plugin_registry,
-            self.permits.clone(),
+            self.active_limit,
+            Some(self.permits.clone()),
             None,
         )
     }
@@ -111,7 +119,8 @@ pub fn spawn_task_worker(
         text_replay,
         storage,
         plugin_registry,
-        Arc::new(Semaphore::new(concurrency.max(1))),
+        concurrency,
+        None,
         None,
     )
 }
@@ -129,7 +138,8 @@ pub fn spawn_hosted_task_worker(
         text_replay,
         storage,
         plugin_registry,
-        Arc::new(Semaphore::new(concurrency.max(1))),
+        concurrency,
+        None,
         Some(host),
     )
 }
@@ -139,9 +149,12 @@ fn spawn_worker(
     text_replay: TextReplayHub,
     storage: LocalResourceStore,
     plugin_registry: PluginRegistry,
-    permits: Arc<Semaphore>,
+    concurrency: usize,
+    shared: Option<Arc<Semaphore>>,
     ark: Option<ark::Host>,
 ) -> TaskWorkerHandle {
+    let active_limit = concurrency.max(1);
+    let permits = shared.unwrap_or_else(|| Arc::new(Semaphore::new(active_limit)));
     let notify = Arc::new(Notify::new());
     let cancellations: Arc<RwLock<HashMap<String, watch::Sender<bool>>>> =
         Arc::new(RwLock::new(HashMap::new()));
@@ -276,5 +289,6 @@ fn spawn_worker(
         cancellations: signals,
         shutdown_tx,
         permits: slots,
+        active_limit,
     }
 }

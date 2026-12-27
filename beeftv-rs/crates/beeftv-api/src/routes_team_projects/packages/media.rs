@@ -1,8 +1,6 @@
 use super::{AppError, AppState, Value, db::Media, invalid};
-use crate::routes_resources::maybe_offload_to_r2;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use beeftv_media::{probe, r2, storage::StoredObject};
-use beeftv_providers::client::SafeHttpClient;
+use beeftv_media::probe;
 use image::{ImageFormat, ImageReader};
 use std::io::Cursor;
 use uuid::Uuid;
@@ -274,8 +272,7 @@ pub(super) async fn stage(
     team: &str,
     input: &[Input],
     items: &mut Vec<Media>,
-) -> Result<Vec<StoredObject>, AppError> {
-    let mut files = Vec::new();
+) -> Result<(), AppError> {
     for f in input {
         let id = Uuid::new_v4().to_string();
         let stored = s
@@ -317,45 +314,13 @@ pub(super) async fn stage(
             row.duration_ms = m.duration_ms;
             row.has_audio = m.has_audio;
         }
-        files.push(stored);
-    }
-    Ok(files)
-}
-
-pub(super) async fn publish(
-    s: &AppState,
-    team: &str,
-    files: &[StoredObject],
-    items: &mut [Media],
-) -> Result<(), AppError> {
-    for (item, file) in items.iter_mut().zip(files) {
-        if let Some((endpoint, bucket, key, url)) =
-            maybe_offload_to_r2(s.db.data_dir(), &s.storage, team, &item.id, file).await?
-        {
-            item.endpoint = endpoint;
-            item.bucket = bucket;
-            item.key = key;
-            item.public_url = url;
-        }
     }
     Ok(())
 }
 
 pub(super) async fn cleanup(s: &AppState, items: &[Media]) {
     for item in items {
-        let result = if item.bucket.is_empty() {
-            s.storage.delete_object(&item.key).await.is_ok()
-        } else {
-            match (r2::load_config(s.db.data_dir()), SafeHttpClient::from_env()) {
-                (Ok(cfg), Ok(client))
-                    if cfg.bucket == item.bucket && cfg.endpoint == item.endpoint =>
-                {
-                    r2::delete_object(&client, &cfg, &item.key).await.is_ok()
-                }
-                _ => false,
-            }
-        };
-        if !result {
+        if s.storage.delete_object(&item.key).await.is_err() {
             tracing::warn!(resource=%item.id,"导入回滚后暂存文件清理失败");
         }
     }

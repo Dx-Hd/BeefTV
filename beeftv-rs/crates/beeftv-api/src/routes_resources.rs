@@ -19,7 +19,7 @@ use beeftv_db::{
 };
 use beeftv_media::{
     probe, r2,
-    storage::{LocalResourceStore, StorageError, StoredObject},
+    storage::{StorageError, StoredObject},
 };
 use beeftv_providers::client::SafeHttpClient;
 use serde::Deserialize;
@@ -73,32 +73,6 @@ async fn get_resource(State(state): State<AppState>, Path(id): Path<String>) -> 
         .ok_or_else(|| AppError::not_found("资源不存在"))?;
     let item = playback::recover(&state, item).await?;
     Ok(ok(json!({ "resource": item })))
-}
-
-/// 仅在存储明确关闭时落本地；无法读取配置时不能将上传误报为成功。
-pub(crate) async fn maybe_offload_to_r2(
-    data_dir: &std::path::Path,
-    storage: &LocalResourceStore,
-    workspace_id: &str,
-    resource_id: &str,
-    stored: &StoredObject,
-) -> Result<Option<(String, String, String, String)>, AppError> {
-    let cfg = r2::load_config(data_dir).map_err(AppError::internal)?;
-    if !cfg.enabled {
-        return Ok(None);
-    }
-    let r2_key = format!("beeftv/resources/{workspace_id}/{}", stored.object_key);
-    let client = SafeHttpClient::from_env().map_err(AppError::internal)?;
-    let (_obj_url, public_base_url) = r2::upload_stored(&client, &cfg, &r2_key, stored)
-        .await
-        .map_err(|e| AppError::new(502, e.to_string()))?;
-    let _ = storage.delete_object(&stored.object_key).await;
-    let public_url = if public_base_url.is_empty() {
-        format!("/api/resources/{resource_id}/content")
-    } else {
-        public_base_url
-    };
-    Ok(Some((cfg.endpoint, cfg.bucket, r2_key, public_url)))
 }
 
 async fn upload_resource(
@@ -319,36 +293,16 @@ async fn persist(
         height,
         duration_ms,
     } = upload;
-    let offload = match maybe_offload_to_r2(
-        state.db.data_dir(),
-        &state.storage,
-        &state.workspace_id,
-        id,
-        &stored,
-    )
-    .await
-    {
-        Ok(offload) => offload,
-        Err(err) => {
-            let _ = state.storage.delete_object(&stored.object_key).await;
-            return Err(err.into());
-        }
-    };
-    let (provider, endpoint, bucket, object_key, public_url) = match &offload {
-        Some((endpoint, bucket, key, url)) => {
-            ("s3", endpoint.as_str(), bucket.as_str(), key, url.clone())
-        }
-        None => ("local", "", "", &stored.object_key, String::new()),
-    };
+    // 参考素材存储只为需要链接的生成协议创建副本，不能替代工作区原件。
     let result = repo::create_resource_with_receipt(
         state.db.pool(),
         &state.workspace_id,
         CreateResourceInput {
             id: Some(id.to_owned()),
             kind: stored.kind,
-            provider: provider.to_owned(),
-            object_key: object_key.clone(),
-            public_url,
+            provider: "local".into(),
+            object_key: stored.object_key.clone(),
+            public_url: String::new(),
             mime_type: stored.mime_type,
             size: stored.size,
             width,
@@ -356,22 +310,13 @@ async fn persist(
             duration_ms,
             etag: stored.etag,
         },
-        endpoint,
-        bucket,
+        "",
+        "",
         receipt,
     )
     .await;
     if result.is_err() {
-        if offload.is_some() {
-            if let (Ok(cfg), Ok(client)) = (
-                r2::load_config(state.db.data_dir()),
-                SafeHttpClient::from_env(),
-            ) {
-                let _ = r2::delete_object(&client, &cfg, object_key).await;
-            }
-        } else {
-            let _ = state.storage.delete_object(object_key).await;
-        }
+        let _ = state.storage.delete_object(&stored.object_key).await;
     }
     Ok(result?)
 }
@@ -435,6 +380,23 @@ pub(crate) async fn serve_resource(
     serve_variant(state, id, headers, proxy, false).await
 }
 
+fn legacy_storage(
+    state: &AppState,
+    row: &ResourceRow,
+) -> Result<r2::ReferenceStorageConfig, AppError> {
+    if !row
+        .object_key
+        .starts_with(&format!("beeftv/resources/{}/", row.user_id))
+    {
+        return Err(AppError::conflict("原对象不属于此工作区，已保留资源记录"));
+    }
+    r2::load_config(state.db.data_dir()).map_err(|_| AppError::conflict("无法读取原对象存储配置"))
+}
+
+fn storage_mismatch(_: r2::R2Error) -> AppError {
+    AppError::conflict("当前存储配置与资源原位置不匹配，请恢复原端点、存储桶及分发配置")
+}
+
 async fn serve_variant(
     state: &AppState,
     id: &str,
@@ -450,16 +412,16 @@ async fn serve_variant(
         return Err(AppError::conflict("资源尚未就绪").into());
     }
     if row.provider == "s3" {
-        let cfg = r2::load_config(state.db.data_dir())
-            .map_err(|e| AppError::internal(std::io::Error::other(e.to_string())))?;
-        let has_custom_public_url = !row.public_url.is_empty()
-            && (row.public_url.starts_with("http://") || row.public_url.starts_with("https://"));
-        let target_url = if has_custom_public_url {
-            row.public_url.clone()
-        } else {
-            r2::resolve_read_url(&cfg, &row.object_key)
-                .map_err(|e| AppError::new(502, e.to_string()))?
-        };
+        let cfg = legacy_storage(state, &row)?;
+        let target_url = r2::bound_read_url(
+            &cfg,
+            &row.endpoint,
+            &row.bucket,
+            &row.object_key,
+            &row.public_url,
+        )
+        .map_err(storage_mismatch)?;
+        let has_custom_public_url = row.public_url == target_url;
         let is_cors_fetch = headers
             .get("sec-fetch-mode")
             .and_then(|v| v.to_str().ok())
@@ -476,9 +438,11 @@ async fn serve_variant(
                 out_headers.insert(reqwest::header::RANGE, val);
             }
             let upstream_resp = client
+                .for_origin(&target_url)
+                .map_err(|_| AppError::conflict("资源读取地址无效"))?
                 .send_json(reqwest::Method::GET, &target_url, out_headers, None)
                 .await
-                .map_err(|e| AppError::new(502, e.to_string()))?;
+                .map_err(|_| AppError::new(502, "读取原对象存储资源失败"))?;
             let upstream_status = upstream_resp.status();
             if !upstream_status.is_success() {
                 return Err(AppError::new(
@@ -683,21 +647,27 @@ async fn delete_resource(
     } else {
         None
     };
-    if !existing.object_key.is_empty() {
-        if existing.provider == "s3" {
-            let cfg = r2::load_config(state.db.data_dir())
-                .map_err(|e| AppError::internal(std::io::Error::other(e.to_string())))?;
-            let client = SafeHttpClient::from_env().map_err(AppError::internal)?;
-            r2::delete_object(&client, &cfg, &existing.object_key)
-                .await
-                .map_err(|e| AppError::new(502, e.to_string()))?;
-        } else {
-            state
-                .storage
-                .delete_object(&existing.object_key)
-                .await
-                .map_err(AppError::internal)?;
-        }
+    if existing.provider == "s3" {
+        let cfg = legacy_storage(&state, &existing)?;
+        r2::validate_binding(
+            &cfg,
+            &existing.endpoint,
+            &existing.bucket,
+            &existing.object_key,
+        )
+        .map_err(storage_mismatch)?;
+        let client = SafeHttpClient::from_env().map_err(AppError::internal)?;
+        r2::delete_object(&client, &cfg, &existing.object_key)
+            .await
+            .map_err(|e| AppError::new(502, e.to_string()))?;
+    } else if existing.provider == "local" && !existing.object_key.is_empty() {
+        state
+            .storage
+            .delete_object(&existing.object_key)
+            .await
+            .map_err(AppError::internal)?;
+    } else {
+        return Err(AppError::conflict("资源存储信息不足，已保留资源记录").into());
     }
 
     let _ = repo::delete_resource(state.db.pool(), &state.workspace_id, &id).await?;

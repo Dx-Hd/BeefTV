@@ -101,7 +101,8 @@ async fn unlinked_member_is_bound_to_one_team_and_never_becomes_a_site_user() {
     db.ensure_core_tables().await.unwrap();
     let p = db.pool();
     let ws = repo::ensure_default_workspace(p).await.unwrap();
-    let team = repo::create_team(p, &ws.id, "archive".into(), 0)
+    let actor = beeftv_db::repo_team_ledger::Principal::local(&ws.id);
+    let team = repo::create_team(p, &actor, "archive".into(), 0)
         .await
         .unwrap();
     let old_hash = format!("$2a$10${}", ".".repeat(53));

@@ -95,7 +95,7 @@ impl Fixture {
             &team,
             repo::TeamCreditChange {
                 operation_id: "fixture-credit",
-                actor_id: &member,
+                actor: &beeftv_db::repo_team_ledger::Principal::local(&workspace),
                 delta: 100,
                 note: "test",
                 expected_balance: Some(0),

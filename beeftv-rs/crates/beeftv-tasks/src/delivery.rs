@@ -14,7 +14,7 @@ use beeftv_db::{
     models::TaskRow,
     repo::{self, CreateResourceInput},
 };
-use beeftv_media::{probe, r2, storage::LocalResourceStore};
+use beeftv_media::{probe, storage::LocalResourceStore};
 use beeftv_providers::client::SafeHttpClient;
 use beeftv_providers::plugin_runtime::MediaOutput;
 use serde::{Deserialize, Serialize};
@@ -137,28 +137,15 @@ pub(crate) async fn materialize_output(
         out.kind.clone()
     };
 
-    let Ok(cfg) = r2::load_config(db.data_dir()) else {
-        let _ = storage.delete_object(&stored.object_key).await;
-        return None;
-    };
-    let (provider, key, url, endpoint, bucket) = if cfg.enabled {
-        let key = format!("beeftv/resources/{user_id}/{}", stored.object_key);
-        let uploaded = r2::upload_stored(http_client, &cfg, &key, &stored).await;
-        let _ = storage.delete_object(&stored.object_key).await;
-        let (_, url) = uploaded.ok()?;
-        ("s3", key, url, cfg.endpoint.as_str(), cfg.bucket.as_str())
-    } else {
-        ("local", stored.object_key.clone(), String::new(), "", "")
-    };
-    let row = repo::create_stored_resource(
+    let row = repo::create_resource(
         db.pool(),
         user_id,
         CreateResourceInput {
             id: Some(resource_id),
             kind,
-            provider: provider.to_owned(),
-            object_key: key.clone(),
-            public_url: url,
+            provider: "local".into(),
+            object_key: stored.object_key.clone(),
+            public_url: String::new(),
             mime_type: stored.mime_type,
             size: stored.size,
             width,
@@ -166,16 +153,10 @@ pub(crate) async fn materialize_output(
             duration_ms,
             etag: stored.etag,
         },
-        endpoint,
-        bucket,
     )
     .await;
     let Ok(row) = row else {
-        if cfg.enabled {
-            let _ = r2::delete_object(http_client, &cfg, &key).await;
-        } else {
-            let _ = storage.delete_object(&key).await;
-        }
+        let _ = storage.delete_object(&stored.object_key).await;
         return None;
     };
     Some(DeliveredItem {

@@ -42,6 +42,71 @@ fn audio() -> Value {
 }
 
 #[tokio::test]
+async fn pricing_permission_only_exposes_the_catalog_and_prices_until_revocation() {
+    let (app, admin) = account_app().await;
+    let editor = register(&app, "pricing-only").await;
+    let id = get(&app, &editor, "/api/team/account/me").await["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let grant = format!("/api/team/account/system-permissions/{id}");
+    let catalog = "/api/system-config/workspace/model-config";
+    let rates = "/api/system-config/settings/image-point-rates";
+    let cfg = json!({"expectedRevision":1,"config":{"channels":[{
+        "id":"studio","baseUrl":"https://catalog.example.test","apiKey":"pricing-fixture",
+        "enabled":true,"models":["still"],"modelProfiles":[{"model":"still","capability":"image","protocol":"openai-image"}]
+    }]}});
+    api(&app, &admin, Method::PUT, catalog, cfg.clone()).await;
+    api(
+        &app,
+        &admin,
+        Method::PUT,
+        &grant,
+        json!({"permissions":["points"]}),
+    )
+    .await;
+    let directory = get(&app, &editor, catalog).await;
+    let channel = &directory["config"]["channels"][0];
+    assert_eq!(channel["id"], "studio");
+    assert_eq!(channel["models"][0], "still");
+    for key in ["apiKey", "hasApiKey", "baseUrl", "headers"] {
+        assert!(channel.get(key).is_none(), "{key}");
+    }
+    assert!(!directory.to_string().contains("pricing-fixture"));
+    assert_eq!(
+        request(&app, Method::PUT, catalog, &editor, Some(cfg))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    put(&app, &editor, "image-point-rates", json!([image()])).await;
+    assert_eq!(
+        get(&app, &editor, "/api/settings/image-point-rates").await["revision"],
+        1
+    );
+    api(&app, &admin, Method::PUT, &grant, json!({"permissions":[]})).await;
+    for path in [catalog, rates, "/api/settings/image-point-rates"] {
+        assert_eq!(
+            request(&app, Method::GET, path, &editor, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        request(
+            &app,
+            Method::PUT,
+            rates,
+            &editor,
+            Some(json!({"revision":1,"items":[]}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(get(&app, &admin, rates).await["revision"], 1);
+}
+
+#[tokio::test]
 async fn versioned_rates_are_atomic_and_do_not_leak_costs_to_members() {
     let (app, owner) = account_app().await;
     let guest = register(&app, "pay-reader").await;

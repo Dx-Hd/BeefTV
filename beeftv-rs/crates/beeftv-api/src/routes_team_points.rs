@@ -17,7 +17,7 @@ use axum::{
 };
 use beeftv_core::{AppError, ErrorReason};
 use beeftv_db::{
-    repo::{self, TeamCreditChange},
+    repo::TeamCreditChange,
     repo_team_ledger::{self as ledger, LedgerError},
 };
 use beeftv_domain::TeamService;
@@ -52,51 +52,91 @@ impl From<LedgerError> for ApiError {
     }
 }
 
-async fn admin_team(
-    state: &AppState,
-    headers: &HeaderMap,
-    id: &str,
-    local: bool,
-) -> Result<String, ApiError> {
-    let actor = point_actor(state, headers, local).await?;
-    repo::get_team(state.db.pool(), &state.workspace_id, id)
-        .await?
-        .ok_or(LedgerError::NotFound)?;
-    Ok(actor)
+fn session_hash(headers: &HeaderMap) -> Result<String, AppError> {
+    let invalid = || AppError::unauthorized("请提供有效的登录会话");
+    let token = super::extract_session_token(headers).ok_or_else(invalid)?;
+    if headers.get_all("authorization").iter().count() > 1
+        || headers
+            .get_all(crate::security::SESSION_HEADER_NAME)
+            .iter()
+            .count()
+            > 1
+        || headers
+            .get(crate::security::SESSION_HEADER_NAME)
+            .is_some_and(|value| value.to_str().ok().map(str::trim) != Some(token.as_str()))
+        || headers.get("authorization").is_some_and(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::trim)
+                != Some(token.as_str())
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(beeftv_core::password::sha256_hex(&token))
 }
 
-fn management_path(uri: &axum::http::Uri) -> bool {
-    uri.path()
+async fn member_actor(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(String, ledger::Principal), AppError> {
+    let hash = session_hash(headers)?;
+    let (team, member) = resolve_active_team_and_member(state, headers).await?;
+    Ok((
+        team.id,
+        ledger::Principal::member(&state.workspace_id, &member.id, &hash),
+    ))
+}
+
+pub(super) enum PointAccess {
+    AccountRead,
+    AccountWrite,
+    WorkspaceRead,
+    WorkspaceWrite,
+}
+use PointAccess::{AccountRead, AccountWrite, WorkspaceRead, WorkspaceWrite};
+
+fn write_access(uri: &axum::http::Uri) -> PointAccess {
+    if uri
+        .path()
         .strip_prefix("/api")
         .unwrap_or(uri.path())
         .starts_with("/teams/")
+    {
+        WorkspaceWrite
+    } else {
+        AccountWrite
+    }
 }
 
-async fn point_actor(
+pub(super) async fn point_actor(
     state: &AppState,
     headers: &HeaderMap,
-    local: bool,
-) -> Result<String, AppError> {
-    if local && !state.security.require_auth && super::extract_session_token(headers).is_none() {
-        return Ok(state.workspace_id.clone());
+    access: PointAccess,
+) -> Result<ledger::Principal, AppError> {
+    if matches!(access, WorkspaceRead | WorkspaceWrite)
+        && !state.security.require_auth
+        && !crate::access::claims_account(headers)
+    {
+        return Ok(ledger::Principal::local(&state.workspace_id));
     }
+    let hash = session_hash(headers)?;
     let account = Account::from_headers(&state.db, headers, true).await?;
-    if !account.permits("points") {
-        return Err(AppError::forbidden("当前账号没有系统积分管理权限"));
+    account.require_team_management()?;
+    let bound = account.bound_account(headers)?;
+    if matches!(access, AccountWrite | WorkspaceWrite)
+        && !bound
+        && crate::security::explicit_session(headers, true).is_none()
+    {
+        return Err(AppError::conflict("当前页面未绑定账号，请刷新后重试"));
     }
-    Ok(account.id)
-}
-
-pub(super) async fn require_initial_credits(
-    state: &AppState,
-    headers: &HeaderMap,
-    amount: i64,
-) -> Result<(), AppError> {
-    point_actor(state, headers, true).await?;
-    if !(1..=repo::MAX_POINTS).contains(&amount) {
-        return Err(AppError::bad_request("初始积分超出允许范围"));
-    }
-    Ok(())
+    Ok(ledger::Principal::account(
+        &state.workspace_id,
+        &account.id,
+        &hash,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -111,9 +151,9 @@ struct Grant {
 }
 
 impl Grant {
-    fn change<'a>(&'a self, actor: &'a str) -> TeamCreditChange<'a> {
+    fn change<'a>(&'a self, actor: &'a ledger::Principal) -> TeamCreditChange<'a> {
         TeamCreditChange {
-            actor_id: actor,
+            actor,
             operation_id: self.operation_id.trim(),
             delta: self.amount,
             note: self.note.trim(),
@@ -129,7 +169,7 @@ async fn grant(
     Path(team_id): Path<String>,
     Json(grant): Json<Grant>,
 ) -> ApiResult<Value> {
-    let actor = point_actor(&state, &headers, management_path(&uri)).await?;
+    let actor = point_actor(&state, &headers, write_access(&uri)).await?;
     if grant.amount <= 0 {
         return Err(AppError::bad_request("发放数量必须大于零").into());
     }
@@ -163,15 +203,19 @@ async fn adjust(
     req: Adjustment,
     member_path: bool,
 ) -> ApiResult<Value> {
-    let actor = point_actor(&state, &headers, !member_path).await?;
-    if member_path {
-        let (_, role) = super::require_team_member(&state, &team_id, &actor).await?;
-        if !matches!(role.as_str(), "owner" | "admin") {
-            return Err(AppError::forbidden("仅团队所有者或管理员可调整积分").into());
-        }
-    }
+    let access = if member_path {
+        AccountWrite
+    } else {
+        WorkspaceWrite
+    };
+    let actor = point_actor(&state, &headers, access).await?;
+    let actor = if member_path {
+        actor.require_team_admin()?
+    } else {
+        actor
+    };
     let change = TeamCreditChange {
-        actor_id: &actor,
+        actor: &actor,
         operation_id: req.operation_id.trim(),
         delta: req.delta,
         note: req.reason.trim(),
@@ -180,7 +224,7 @@ async fn adjust(
     let (team, event) =
         TeamService::adjust_credits(&state.db, &state.workspace_id, &team_id, change).await?;
     if member_path {
-        let view = super::team_detail_view(&state, &team, &actor).await?;
+        let view = super::team_detail_view(&state, &team, actor.id()).await?;
         Ok(ok(
             json!({"team":view,"delta":event.amount,"reason":event.note,
             "balanceAfter":team.credit_balance,"eventId":event.id}),
@@ -191,8 +235,8 @@ async fn adjust(
 }
 
 async fn list_teams(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
-    point_actor(&state, &headers, false).await?;
-    let teams = repo::list_teams(state.db.pool(), &state.workspace_id).await?;
+    let actor = point_actor(&state, &headers, AccountRead).await?;
+    let teams = ledger::teams(state.db.pool(), &actor).await?;
     Ok(ok(Value::Array(
         teams
             .iter()
@@ -210,9 +254,8 @@ async fn team_detail(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Value> {
-    admin_team(&state, &headers, &id, false).await?;
-    let members = repo::list_team_members(state.db.pool(), &id).await?;
-    let (points, usage) = ledger::administration(state.db.pool(), &id).await?;
+    let actor = point_actor(&state, &headers, AccountRead).await?;
+    let (points, usage, members) = ledger::administration(state.db.pool(), &id, &actor).await?;
     Ok(ok(json!({
         "account":points.account,
         "members":members.iter().map(member_view).collect::<Vec<_>>(),
@@ -227,10 +270,10 @@ async fn ledger_page(
     Path(team): Path<String>,
     query: Result<Query<ledger::LedgerFilter>, QueryRejection>,
 ) -> ApiResult<Value> {
-    admin_team(&state, &headers, &team, false).await?;
+    let actor = point_actor(&state, &headers, AccountRead).await?;
     let Query(filter) = query.map_err(|_| LedgerError::Invalid)?;
     Ok(ok(json!(
-        ledger::ledger(state.db.pool(), &state.workspace_id, &team, filter).await?
+        ledger::ledger(state.db.pool(), &actor, &team, filter).await?
     )))
 }
 
@@ -240,7 +283,7 @@ async fn correct_grant(
     Path((team, event)): Path<(String, String)>,
     body: Result<Json<ledger::Correction>, JsonRejection>,
 ) -> ApiResult<Value> {
-    let actor = admin_team(&state, &headers, &team, false).await?;
+    let actor = point_actor(&state, &headers, AccountWrite).await?;
     let Json(req) = body.map_err(|_| LedgerError::Invalid)?;
     Ok(ok(json!(
         ledger::correct_grant(state.db.pool(), &team, &actor, &event, req).await?
@@ -254,7 +297,7 @@ async fn set_limit(
     Path((team, member)): Path<(String, String)>,
     Json(req): Json<Value>,
 ) -> ApiResult<Value> {
-    let actor = admin_team(&state, &headers, &team, management_path(&uri)).await?;
+    let actor = point_actor(&state, &headers, write_access(&uri)).await?;
     let revision = req["revision"].as_i64().ok_or(LedgerError::Invalid)?;
     let limit = match req.get("limit") {
         Some(Value::Null) => None,
@@ -269,8 +312,8 @@ async fn team_points(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<ledger::PointView> {
-    let (team, _) = resolve_active_team_and_member(&state, &headers).await?;
-    Ok(ok(ledger::account(state.db.pool(), &team.id, true).await?))
+    let (team, actor) = member_actor(&state, &headers).await?;
+    Ok(ok(ledger::account(state.db.pool(), &team, &actor).await?))
 }
 
 async fn admin_points(
@@ -278,16 +321,14 @@ async fn admin_points(
     headers: HeaderMap,
     Path(team): Path<String>,
 ) -> ApiResult<ledger::PointView> {
-    admin_team(&state, &headers, &team, true).await?;
-    Ok(ok(ledger::account(state.db.pool(), &team, false).await?))
+    let actor = point_actor(&state, &headers, WorkspaceRead).await?;
+    Ok(ok(ledger::account(state.db.pool(), &team, &actor).await?))
 }
 
 async fn team_usage(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
-    let (team, member) = resolve_active_team_and_member(&state, &headers).await?;
-    let only_self =
-        (!matches!(member.role.as_str(), "admin" | "owner")).then_some(member.id.as_str());
+    let (team, actor) = member_actor(&state, &headers).await?;
     Ok(ok(json!(
-        ledger::member_usage(state.db.pool(), &team.id, only_self).await?
+        ledger::member_usage(state.db.pool(), &team, &actor).await?
     )))
 }
 
@@ -296,9 +337,9 @@ async fn admin_usage(
     headers: HeaderMap,
     Path(team): Path<String>,
 ) -> ApiResult<Value> {
-    admin_team(&state, &headers, &team, true).await?;
+    let actor = point_actor(&state, &headers, WorkspaceRead).await?;
     Ok(ok(json!(
-        ledger::member_usage(state.db.pool(), &team, None).await?
+        ledger::member_usage(state.db.pool(), &team, &actor).await?
     )))
 }
 
@@ -313,12 +354,13 @@ async fn availability(
     headers: HeaderMap,
     query: Result<Query<AvailabilityRequest>, QueryRejection>,
 ) -> ApiResult<ledger::Availability> {
-    let (team, member) = resolve_active_team_and_member(&state, &headers).await?;
+    let (team, actor) = member_actor(&state, &headers).await?;
     let Query(q) = query.map_err(|_| LedgerError::Invalid)?;
     Ok(ok(ledger::available(
         state.db.pool(),
-        &team.id,
-        &member.id,
+        &team,
+        &actor,
+        actor.id(),
         q.required,
     )
     .await?))
@@ -330,10 +372,10 @@ async fn generation_costs(
     Path(team): Path<String>,
     query: Result<Query<ledger::CostFilter>, QueryRejection>,
 ) -> ApiResult<Value> {
-    admin_team(&state, &headers, &team, true).await?;
+    let actor = point_actor(&state, &headers, WorkspaceRead).await?;
     let Query(q) = query.map_err(|_| LedgerError::Invalid)?;
     Ok(ok(json!(
-        ledger::generation_costs(state.db.pool(), &team, q).await?
+        ledger::generation_costs(state.db.pool(), &team, &actor, q).await?
     )))
 }
 
@@ -343,7 +385,7 @@ async fn resolve_cost(
     Path((team, charge)): Path<(String, String)>,
     Json(req): Json<Value>,
 ) -> ApiResult<Value> {
-    let actor = admin_team(&state, &headers, &team, true).await?;
+    let actor = point_actor(&state, &headers, WorkspaceWrite).await?;
     let status = req["status"].as_str().ok_or(LedgerError::Invalid)?;
     let note = req["note"].as_str().ok_or(LedgerError::Invalid)?;
     Ok(ok(json!(

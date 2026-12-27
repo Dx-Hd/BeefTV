@@ -141,13 +141,15 @@ impl Review {
     }
 }
 
-pub async fn generation_costs(pool: &SqlitePool, team: &str, q: CostFilter) -> Result<Vec<Cost>> {
+pub async fn generation_costs(pool: &SqlitePool, team: &str, actor: &super::Principal, q: CostFilter) -> Result<Vec<Cost>> {
     if !(0..=10_000_000).contains(&q.offset)
         || q.member_id.len() > 36
         || q.from.zip(q.until).is_some_and(|(a, b)| a >= b)
     {
         return Err(LedgerError::Invalid);
     }
+    let mut tx = pool.begin().await?;
+    actor.admin(&mut tx, Some(team)).await?;
     let rows=sqlx::query_as::<_,Review>(&format!(
         "{REVIEW} AND (?2='' OR c.member_id=?2)
           AND (?3 IS NULL OR julianday(c.created_at)>=julianday(?3))
@@ -155,7 +157,8 @@ pub async fn generation_costs(pool: &SqlitePool, team: &str, q: CostFilter) -> R
           ORDER BY (c.status='reserved') DESC,CASE WHEN c.status='reserved' THEN c.created_at END ASC,
             c.created_at DESC,c.id DESC LIMIT 100 OFFSET ?5"
     )).bind(team).bind(q.member_id).bind(q.from.map(|v|v.to_rfc3339()))
-        .bind(q.until.map(|v|v.to_rfc3339())).bind(q.offset).fetch_all(pool).await?;
+        .bind(q.until.map(|v|v.to_rfc3339())).bind(q.offset).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
     Ok(rows.into_iter().map(Review::cost).collect())
 }
 
@@ -417,7 +420,7 @@ pub async fn resolve_generation(
     pool: &SqlitePool,
     team: &str,
     id: &str,
-    actor: &str,
+    principal: &super::Principal,
     status: &str,
     note: &str,
 ) -> Result<Charge> {
@@ -425,7 +428,6 @@ pub async fn resolve_generation(
     if !matches!(status, "settled" | "refunded")
         || id.is_empty()
         || id.len() > 80
-        || actor.is_empty()
         || note.is_empty()
         || note.chars().count() > 200
         || note.chars().any(char::is_control)
@@ -433,6 +435,7 @@ pub async fn resolve_generation(
         return Err(LedgerError::Invalid);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let actor = principal.admin(&mut tx, Some(team)).await?;
     super::balance(&mut tx, team).await?;
     let mut row = sqlx::query_as::<_, Review>(&format!("{REVIEW} AND c.id=?"))
         .bind(team)

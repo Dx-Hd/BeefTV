@@ -398,6 +398,28 @@ async fn create_task(
     beeftv_tasks::worker::bind_managed_task(
         state.db.data_dir(), &req.task_type, &req.model, &mut input
     )?;
+    // 原操作的回执不应依赖素材在重发时是否仍可读取。完整的内容比对仍由 admit_task 同事务执行。
+    let replay = if let Some(op) = &key
+        && beeftv_tasks::worker::references::has_references(&input)
+    {
+        repo::task_by_operation(state.db.pool(), &state.workspace_id, op)
+            .await?
+            .is_some_and(|existing| existing.client_operation_hash == fingerprint)
+    } else {
+        false
+    };
+    if !replay {
+        beeftv_tasks::worker::references::admit(
+            &state.db,
+            &state.plugin_registry,
+            &state.workspace_id,
+            &req.task_type,
+            &req.provider,
+            &req.model,
+            &input,
+        )
+        .await?;
+    }
     let task = repo::admit_task(
         state.db.pool(),
         &state.workspace_id,

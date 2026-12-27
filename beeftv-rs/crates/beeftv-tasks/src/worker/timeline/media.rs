@@ -2,8 +2,7 @@ use super::{
     Check, Database, Job, LocalResourceStore, Media, MediaMetadata, Plan, ResourceRow, TaskRow,
     TaskRunError, fail, repo, timeline, transcription,
 };
-use beeftv_media::{ffmpeg::resolve_ffprobe, probe, r2};
-use beeftv_providers::client::SafeHttpClient;
+use beeftv_media::{ffmpeg::resolve_ffprobe, probe};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     fs,
@@ -18,25 +17,6 @@ pub(super) async fn write_source(
     row: &ResourceRow,
     path: &Path,
 ) -> Check<()> {
-    if row.provider == "local" {
-        let invalid = || fail("本地素材路径无效");
-        let source = store.resolve_path(&row.object_key).map_err(|_| invalid())?;
-        let root = fs::canonicalize(store.root())
-            .await
-            .map_err(|_| invalid())?;
-        if !fs::symlink_metadata(&source)
-            .await
-            .map_err(|_| invalid())?
-            .file_type()
-            .is_file()
-            || !fs::canonicalize(&source)
-                .await
-                .map_err(|_| invalid())?
-                .starts_with(root)
-        {
-            return Err(invalid());
-        }
-    }
     let mut dst = fs::File::create_new(path)
         .await
         .map_err(|_| fail("无法创建本地素材缓存"))?;
@@ -195,38 +175,16 @@ pub(super) async fn publish(
     job: Job,
 ) -> Check<()> {
     let mut staged = None;
-    let mut remote = None;
     let file = if let Some((path, metadata)) = job.output {
-        let cfg = r2::load_config(db.data_dir()).map_err(|_| fail("无法读取资源存储设置"))?;
         let id = Uuid::new_v4().to_string();
         let stored = save_local(store, &task.user_id, &id, &path).await?;
-        let mut key = stored.object_key.clone();
-        let mut public_url = String::new();
-        let (provider, endpoint, bucket) = if cfg.enabled {
-            key = format!("beeftv/resources/{}/{}", task.user_id, stored.object_key);
-            let client = SafeHttpClient::from_env();
-            let upload = match &client {
-                Ok(client) => r2::upload_stored(client, &cfg, &key, &stored).await.ok(),
-                Err(_) => None,
-            };
-            let _ = store.delete_object(&stored.object_key).await;
-            let (Ok(client), Some((_, url))) = (client, upload) else {
-                return Err(fail("成片写入对象存储失败"));
-            };
-            public_url = url;
-            let location = ("s3", cfg.endpoint.clone(), cfg.bucket.clone());
-            remote = Some((client, cfg, key.clone()));
-            location
-        } else {
-            staged = Some(stored.object_key);
-            ("local", String::new(), String::new())
-        };
+        staged = Some(stored.object_key.clone());
         let row = repo::CreateResourceInput {
             id: Some(id),
             kind: "video".into(),
-            provider: provider.into(),
-            object_key: key,
-            public_url,
+            provider: "local".into(),
+            object_key: stored.object_key,
+            public_url: String::new(),
             mime_type: "video/mp4".into(),
             size: stored.size,
             width: i64::from(metadata.width),
@@ -236,8 +194,8 @@ pub(super) async fn publish(
         };
         Some(timeline::RenderFile {
             row,
-            endpoint,
-            bucket,
+            endpoint: String::new(),
+            bucket: String::new(),
         })
     } else {
         None
@@ -261,11 +219,6 @@ pub(super) async fn publish(
         && store.delete_object(&key).await.is_err()
     {
         tracing::warn!("未能清除未登记的本地成片");
-    }
-    if let Some((client, cfg, key)) = remote
-        && r2::delete_object(&client, &cfg, &key).await.is_err()
-    {
-        tracing::warn!("未能清除未登记的对象存储成片");
     }
     match result {
         Ok(_) => Err(TaskRunError::Cancelled),

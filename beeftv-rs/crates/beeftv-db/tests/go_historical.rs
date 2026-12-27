@@ -63,7 +63,7 @@ async fn go_upgrade_then_rust_restart_preserves_history_and_pending_receipts() {
                 .unwrap();
                 assert_eq!(charge, ("member".to_owned(), "charge".to_owned(), -12));
                 assert_eq!(
-                    ledger::account(pool, "team", false)
+                    ledger::account(pool, "team", &ledger::Principal::local(&owner.id))
                         .await
                         .unwrap()
                         .account
